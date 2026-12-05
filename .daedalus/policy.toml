@@ -9,9 +9,9 @@ default_branch = "main"
 group_issue_labels = ["task-group"]
 
 [repository]
-# Required status checks; must match the CI job names. The `rust` job joins
-# this list once it has merged and run green.
-required_checks = ["issue link", "adr lint", "repo"]
+# Required status checks: the same list as the branch ruleset's, and each name
+# must match a CI job name. The `siril` job is not required.
+required_checks = ["issue link", "adr lint", "repo", "rust", "macos"]
 
 [commits]
 # Who workers commit as; every pushed commit must be by this author.

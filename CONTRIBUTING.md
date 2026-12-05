@@ -84,6 +84,9 @@ table, changes the test too.
 
 - Every change has an issue and a pull request. Say "Fixes #N" when the PR
   completes the issue and "Part of #N" when it is one piece of it.
+- The required checks are `issue link`, `adr lint`, `repo`, `rust` and
+  `macos`. The `siril` job is not required. `.daedalus/policy.toml` names the
+  same five as the branch ruleset; change the two together.
 - The `issue link` check fails unless the description references an open
   issue of this repository with `Fixes #N`, `Closes #N`, `Resolves #N` or
   `Part of #N`. A number that is a pull request, is closed, does not exist or
