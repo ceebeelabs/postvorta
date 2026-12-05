@@ -12,6 +12,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{Degrees, J2000, OfDate, Reading, SiderealTime};
@@ -152,7 +153,8 @@ pub struct SinkError(pub String);
 /// Where an image goes as it arrives (ADR 0005, ADR 0019). The bytes are the
 /// decoded file the device delivered. The calls block, so they are made on
 /// the frame thread (ADR 0030). A sink that returned `Ok` from `finish` has
-/// the whole delivery; that alone does not mean a frame is saved.
+/// the whole delivery; that alone does not mean a frame is saved. After a
+/// call has returned an error, no other call follows.
 pub trait FrameSink: Send {
     /// A delivery of `length` bytes starts.
     fn begin(&mut self, length: u64) -> Result<(), SinkError>;
@@ -161,6 +163,14 @@ pub trait FrameSink: Send {
     fn finish(&mut self) -> Result<(), SinkError>;
     /// The delivery failed and no more bytes follow.
     fn fail(&mut self, reason: &str);
+}
+
+/// Where the images go that arrive with no [`Camera::expose`] call waiting for
+/// them, such as one still on its way from before a restart.
+pub trait UnclaimedImages: Send + Sync {
+    /// A sink for one such image, which is lost if this fails. Called on the
+    /// frame thread, as the image starts.
+    fn sink(&self) -> Result<Box<dyn FrameSink>, SinkError>;
 }
 
 pub trait Camera: Send + Sync {
@@ -177,6 +187,9 @@ pub trait Camera: Send + Sync {
         sink: S,
     ) -> impl Future<Output = Outcome> + Send;
     fn abort(&self) -> impl Future<Output = Outcome> + Send;
+    /// Sets where unclaimed images go. Call it before `connect`: until then
+    /// there is nowhere to keep one.
+    fn keep_unclaimed(&self, images: Arc<dyn UnclaimedImages>);
 }
 
 // Filter wheel
