@@ -1,6 +1,6 @@
 # 0019. The core builds each FITS file
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
