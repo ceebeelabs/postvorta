@@ -1,6 +1,6 @@
 # 0034. In-repository fakes, and a night that runs the real binary
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context

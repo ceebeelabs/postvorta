@@ -66,6 +66,6 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0031](0031-api-snapshots-and-preview.md) | HTTP commands, server-sent snapshots and a PNG preview | Accepted |
 | [0032](0032-network-exposure-and-token.md) | Loopback by default, a token on every request | Accepted |
 | [0033](0033-interface-without-a-build-step.md) | A static interface with no JavaScript toolchain | Accepted |
-| [0034](0034-fakes-and-test-strategy.md) | In-repository fakes, and a night that runs the real binary | Proposed |
+| [0034](0034-fakes-and-test-strategy.md) | In-repository fakes, and a night that runs the real binary | Accepted |
 | [0035](0035-keep-awake-with-caffeinate.md) | Keep the Mac awake with caffeinate | Proposed |
 | [0036](0036-configuration-and-data-locations.md) | Configuration, data locations and IDs | Proposed |
