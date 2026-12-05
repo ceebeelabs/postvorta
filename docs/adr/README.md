@@ -35,6 +35,9 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-scope-and-positioning-of-the-alpha.md) | Scope and positioning of the Postvorta alpha | Accepted |
+| [0003](0003-indi-on-macos.md) | Build INDI from source for the alpha on macOS | Accepted |
+| [0004](0004-device-identity-and-roles.md) | Identify devices by name and serial, and keep one owner per camera | Accepted |
+| [0005](0005-stream-image-data.md) | Stream image data over a separate INDI connection | Accepted |
 | [0010](0010-unknown-mount-state.md) | When the mount's state is unknown | Proposed |
 | [0011](0011-confirmed-meridian-flip.md) | The meridian flip step and its confirmation | Proposed |
 | [0012](0012-center-by-offset.md) | Center by offset, without sync | Proposed |
