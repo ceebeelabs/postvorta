@@ -63,8 +63,9 @@ When in doubt, stop and ask.
 
 ### The `repo` check
 
-The `repo` check reads the lines each commit of a pull request adds, and fails
-on:
+The `repo` check reads each commit of a pull request: the lines it adds, its
+message and its author and committer email addresses. In the added lines it
+fails on:
 
 - a secret, found by [gitleaks](https://github.com/gitleaks/gitleaks) with
   `.gitleaks.toml`;
@@ -72,6 +73,17 @@ on:
 - an email address, other than a GitHub no-reply address or an address under a
   reserved example name: `example.com`, `example.net`, `example.org`,
   `.test`, `.example`, `.invalid` or `.localhost`.
+
+In a commit message, trailers such as `Signed-off-by` included, it fails on the
+same home directory paths and email addresses. A commit with an `encoding`
+header other than UTF-8 fails, because git would decode its message into text
+the check did not read. The author and committer email
+addresses must each be a GitHub no-reply address (`noreply@github.com` or an
+address at `users.noreply.github.com`); any other fails, a reserved example name
+too, so set `git config user.email` to yours before committing. A finding names
+the commit and the field, not the matched text. The squash commit GitHub writes
+on merge is outside a pull request's range, so its message and author fields are
+not checked: look at them when merging.
 
 Every commit counts: removing the line in a later commit does not clear the
 finding, so rewrite the branch's commits, and revoke any secret that was
@@ -89,13 +101,15 @@ change to it is reviewed as part of the diff.
 A file that has to contain such a path or address can be listed in
 `.github/repo-check-allow.txt` as `path # reason`. The entry must be
 committed, and it is read from the pull request, so the diff shows each
-exemption with its reason. It does not exempt the file from gitleaks.
+exemption with its reason. It does not exempt the file from gitleaks, and
+nothing exempts a commit message or an author field.
 `gitleaks:allow` comments are ignored, and the check fails if the repository
 root has a `.gitleaksignore`. gitleaks' default rules still skip some paths,
 among them files named `gitleaks.toml` or `.gitleaks.toml` and some binary
 types such as PDF, so look for secrets in those yourself. The check does not
-cover device serial numbers, site coordinates, people's names or
-commit messages; those stay the author's and reviewer's job.
+cover device serial numbers, site coordinates or people's names, the author and
+committer names included, and it does not look for secrets in commit messages;
+those stay the author's and reviewer's job.
 
 ### Hardware claims
 

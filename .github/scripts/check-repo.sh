@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Fails when the commits between two revisions add a secret, a home directory
-# path or an email address.
+# path or an email address, or carry one in their message or author fields.
 #
 # Every commit is checked on its own, so something added by one commit and
 # removed by a later one is still found. A merge commit is checked for what it
-# adds on top of git's automatic merge. Only added lines are read.
+# adds on top of git's automatic merge. Of the files, only added lines are read.
 #
 # - Secrets: gitleaks (it must be on PATH) with the .gitleaks.toml that sits
 #   two directories above this script. "gitleaks:allow" comments are ignored,
@@ -14,11 +14,17 @@
 #   reserved example name (RFC 2606): example.com, example.net, example.org,
 #   .test, .example, .invalid or .localhost.
 #
+# The path and email rules also apply to each commit's message, trailers
+# included, and a message in an encoding other than UTF-8 fails. Its author and
+# committer addresses must be GitHub no-reply addresses; no other passes. Names are not checked, and gitleaks does not read
+# messages.
+#
 # CI runs the base commit's copy of this script and of .gitleaks.toml (see
 # .github/workflows/ci.yml), so a pull request cannot change them for itself.
 #
 # .github/repo-check-allow.txt, as committed in HEAD, exempts a file from the
-# path and email rules. It does not exempt it from gitleaks.
+# path and email rules. It does not exempt it from gitleaks, and it exempts
+# nothing in a commit's message or author fields.
 #
 # Usage:
 #   check-repo.sh [BASE [HEAD]]  check BASE..HEAD (default origin/main..HEAD)
@@ -76,6 +82,16 @@ allowed_email() {
     $1 =~ [@.](test|example|invalid|localhost)$ ]]; then
     rc=0
   fi
+  shopt -u nocasematch
+  return $rc
+}
+
+# A whole author or committer address that GitHub hides the real one behind.
+noreply_email() {
+  local rc=1
+  shopt -s nocasematch
+  [[ $1 =~ ^${WEB_NOREPLY}$ || $1 =~ ^[^@[:space:]]+@users\.noreply\.github\.com$ ]] &&
+    rc=0
   shopt -u nocasematch
   return $rc
 }
@@ -183,6 +199,51 @@ check_lines() {
   return $found
 }
 
+# check_commits BASE HEAD: each commit's encoding, message and author and
+# committer addresses. Findings name the commit and the field, never the matched text.
+check_commits() {
+  local commits commit field address object headers message text
+  local path email found=0
+  commits=$(git rev-list "$1..$2" --) || return 2
+  for commit in $commits; do
+    for field in author:%ae committer:%ce; do
+      address=$(git log -1 --no-show-signature --format="${field#*:}" "$commit" --) ||
+        return 2
+      noreply_email "$address" && continue
+      echo "commit ${commit:0:12}: ${field%:*} email: not a GitHub no-reply address"
+      found=1
+    done
+    # The raw object, so that a NUL byte does not cut the message short. The
+    # headers end at the first empty line.
+    object=$(git cat-file commit "$commit" | tr '\000' ' ') || return 2
+    # git decodes a message by its encoding header, so its bytes may not show
+    # what it says. Only UTF-8 is read as it is.
+    # Every command here reads all of its input: one that stopped early would
+    # fail the pipeline on a long message, and pipefail would hide the finding.
+    headers=$(printf '%s\n' "$object" | sed -n '1,/^$/p') || return 2
+    if printf '%s\n' "$headers" | grep '^encoding ' |
+      grep -viE '^encoding utf-?8$' >/dev/null; then
+      echo "commit ${commit:0:12}: encoding: not UTF-8"
+      found=1
+    fi
+    message=$(printf '%s\n' "$object" | sed '1,/^$/d') || return 2
+    path=0 email=0
+    while IFS= read -r text; do
+      has_home_path "$text" && path=1
+      has_email "$text" && email=1
+    done <<<"$message"
+    if [ "$path" = 1 ]; then
+      echo "commit ${commit:0:12}: message: machine-specific home directory path"
+      found=1
+    fi
+    if [ "$email" = 1 ]; then
+      echo "commit ${commit:0:12}: message: email address"
+      found=1
+    fi
+  done
+  return $found
+}
+
 # gitleaks always reads a .gitleaksignore at the root of the tree it scans, and
 # no flag turns that off, so there must be none. check_ignore_file HEAD
 check_ignore_file() {
@@ -212,7 +273,8 @@ check_secrets() {
 }
 
 check() {
-  local base head top octopus secrets_rc=0 lines_rc=0 ignore_rc=0
+  local base head top octopus secrets_rc=0 lines_rc=0 commits_rc=0
+  local ignore_rc=0
   top=$(git rev-parse --show-toplevel) || return 2
   cd "$top" || return 2
   # Resolve first: gitleaks must never be handed a range git cannot read.
@@ -237,9 +299,11 @@ check() {
   check_ignore_file "$head" || ignore_rc=1
   check_lines "$base" "$head" || lines_rc=$?
   [ "$lines_rc" -le 1 ] || return 2
+  check_commits "$base" "$head" || commits_rc=$?
+  [ "$commits_rc" -le 1 ] || return 2
   check_secrets "$base" "$head" || secrets_rc=$?
   [ "$secrets_rc" -le 1 ] || return 2
-  if [ "$secrets_rc" != 0 ] || [ "$lines_rc" != 0 ]; then
+  if [ "$secrets_rc" != 0 ] || [ "$lines_rc" != 0 ] || [ "$commits_rc" != 0 ]; then
     echo "Remove it from every commit of the branch (a later commit does not remove it from history)."
     echo "A secret that was pushed must also be revoked."
     return 1
@@ -257,8 +321,8 @@ self_test() {
   root=$(mktemp -d "${TMPDIR:-/tmp}/check-repo.XXXXXX") || return 2
   trap 'rm -rf "$root"' EXIT
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
-  export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+  export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@users.noreply.github.com
+  export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@users.noreply.github.com
 
   # Assembled here so that this file does not trip the check.
   u=/Users h=/home r=/root d=c w='C:' lw='c:' at=@
@@ -430,6 +494,110 @@ self_test() {
     expect 1 "adding .gitleaksignore fails by itself" ".gitleaksignore: not allowed"
   fresh headignore && : >.gitleaksignore && commit ignore && rm .gitleaksignore &&
     expect 1 ".gitleaksignore in HEAD but not on disk" ".gitleaksignore: not allowed"
+
+  # Commit messages and the author and committer addresses.
+  unprinted() { # unprinted NAME FINDING MATCH: fails without printing MATCH
+    local out rc=0
+    out=$(check base HEAD 2>&1) || rc=$?
+    if [ "$rc" = 1 ] && [[ $out == *"$2"* && $out != *"$3"* ]]; then
+      echo "ok:   $1"
+    else
+      # The output is left out: it may hold the match.
+      echo "FAIL: $1 (exit $rc, wanted 1 and '$2', without the match)"
+      fails=$((fails + 1))
+    fi
+  }
+  # The short ID of HEAD, as findings name it.
+  id() { git rev-parse HEAD | cut -c1-12; }
+
+  fresh author && GIT_AUTHOR_EMAIL="alice${at}mail.com" commit add &&
+    unprinted "personal author address" \
+      "commit $(id): author email: not a GitHub no-reply address" alice
+  fresh committer && GIT_COMMITTER_EMAIL="alice${at}mail.com" commit add &&
+    unprinted "personal committer address" \
+      "commit $(id): committer email: not a GitHub no-reply address" alice
+  fresh trailer && commit $'add\n\nReviewed-by: Someone <alice'"${at}mail.com>" &&
+    unprinted "personal address in a message trailer" \
+      "commit $(id): message: email address" alice
+  fresh subject && commit "ask alice${at}mail.com" &&
+    unprinted "personal address in a message subject" \
+      "commit $(id): message: email address" alice
+  fresh msgpath && commit $'add\n\nCopied from '"$u/alice/data" &&
+    unprinted "home path in a message" \
+      "commit $(id): message: machine-specific home directory path" alice
+  fresh msgwindows && commit "$w\\Users\\alice" &&
+    unprinted "Windows home path in a message" \
+      "commit $(id): message: machine-specific home directory path" alice
+  # git commit refuses a NUL byte; a commit object written by hand can hold one.
+  fresh msgnul && {
+    nul=$({
+      git cat-file commit HEAD | sed '/^$/,$d'
+      printf '\nadd\000 %s/alice\n' "$u"
+    } | git hash-object -t commit -w --stdin --literally) &&
+      git reset -q --soft "$nul" || broken msgnul
+    unprinted "home path after a NUL byte in a message" \
+      "message: machine-specific home directory path" alice
+  }
+
+  # git decodes a message by its encoding header, so the bytes alone could hide
+  # an address: in UTF-7, "+AEA-" is an at sign.
+  fresh utf7 &&
+    git -c i18n.commitEncoding=UTF-7 commit -q --allow-empty \
+      -m 'contact alice+AEA-mail.com' &&
+    unprinted "message in another encoding" \
+      "commit $(id): encoding: not UTF-8" alice
+  # Larger than a pipe's buffer: no reader of the commit may stop early.
+  fresh longmsg && {
+    awk 'BEGIN { print "add\n"; for (i = 0; i < 20000; i++) print "filler line" }' |
+      git -c i18n.commitEncoding=ISO-8859-1 commit -q --allow-empty -F - ||
+      broken longmsg
+    expect 1 "other encoding on a long message" "encoding: not UTF-8"
+  }
+  # git writes no header for UTF-8, so these commit objects are written by hand.
+  encoded() { # encoded STATUS NAME ENCODING: one commit with this header
+    local object
+    n=$((n + 1))
+    fresh "case$n" && add fine && object=$({
+      git cat-file commit HEAD | sed '/^$/,$d'
+      printf 'encoding %s\n\nadd\n' "$3"
+    } | git hash-object -t commit -w --stdin) &&
+      git reset -q --soft "$object" || broken "$2"
+    expect "$1" "$2"
+  }
+  encoded 0 "UTF-8 encoding header" UTF-8
+  encoded 0 "utf8 encoding header" utf8
+  encoded 1 "other encoding header" ISO-8859-1
+  # Only a GitHub no-reply address passes as author or committer.
+  identity() { # identity STATUS NAME ADDRESS: one commit authored by ADDRESS
+    n=$((n + 1))
+    fresh "case$n" && GIT_AUTHOR_EMAIL=$3 commit add && expect "$1" "$2"
+  }
+  identity 0 "no-reply author with a clean message" "1+alice${at}users.noreply.github.com"
+  identity 0 "bot no-reply author" "1+some[bot]${at}users.noreply.github.com"
+  identity 0 "web no-reply author" "noreply${at}github.com"
+  identity 1 "reserved example address as author" "alice${at}example.com"
+  identity 1 "other github.com address as author" "alice${at}github.com"
+  identity 1 "look-alike of the no-reply domain" "alice${at}users.noreply.github.com.mail.io"
+  identity 1 "address before a no-reply one" "alice${at}mail.com,1${at}users.noreply.github.com"
+  identity 1 "author without an address" "alice"
+  fresh webmerge && GIT_COMMITTER_EMAIL="noreply${at}github.com" commit add &&
+    expect 0 "web no-reply committer"
+  t 0 "clean commit" "fine"
+  fresh msgexempt &&
+    commit $'add\n\nSigned-off-by: a <1+a'"${at}users.noreply.github.com>"$'\nCc: b'"${at}example.com" &&
+    expect 0 "exempt addresses in a message"
+
+  # Every commit in the range, merges included, and none of the base's.
+  fresh earlier && GIT_AUTHOR_EMAIL="alice${at}mail.com" commit add && add three &&
+    expect 1 "address in an earlier commit" "author email"
+  fresh oldmeta &&
+    GIT_AUTHOR_EMAIL="alice${at}mail.com" commit "see $u/alice" &&
+    git tag -f base >/dev/null && add three && expect 0 "commit already in the base"
+  merge_setup mergemsg fine && git commit -q -m "merge $u/alice" &&
+    unprinted "home path in a merge message" \
+      "commit $(id): message: machine-specific home directory path" alice
+  fresh allowmeta && commit "see $u/alice" && allow "file.txt # sample input" &&
+    expect 1 "allowlist does not exempt a message" "message: machine-specific"
 
   # CI runs the base commit's script and configuration. This runs the step from
   # the workflow against a head that rewrites both to pass everything.
