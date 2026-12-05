@@ -61,6 +61,32 @@ When in doubt, stop and ask.
   numbers, observing-site coordinates or machine-specific absolute paths, in
   code, documents, fixtures or logs.
 
+### The `repo` check
+
+The `repo` check reads the lines each commit of a pull request adds, and fails
+on:
+
+- a secret, found by [gitleaks](https://github.com/gitleaks/gitleaks) with
+  `.gitleaks.toml`;
+- a home directory path on macOS, Linux or Windows;
+- an email address, other than a GitHub no-reply address or an address under a
+  reserved example name: `example.com`, `example.net`, `example.org`,
+  `.test`, `.example`, `.invalid` or `.localhost`.
+
+Every commit counts: removing the line in a later commit does not clear the
+finding, so rewrite the branch's commits, and revoke any secret that was
+pushed. To run it locally, install gitleaks (`.github/workflows/ci.yml` pins
+the version), commit, and run `.github/scripts/check-repo.sh`, which checks
+`origin/main..HEAD`; pass a base and a head to check another range.
+`.github/scripts/check-repo.sh --self-test` tests the check itself.
+
+A file that has to contain such a path or address can be listed in
+`.github/repo-check-allow.txt` as `path # reason`. The entry must be
+committed. It does not exempt the file from gitleaks, whose own exemptions
+(`gitleaks:allow` comments and `.gitleaksignore`) still apply to secrets. The
+check does not cover device serial numbers, site coordinates, people's names or
+commit messages; those stay the author's and reviewer's job.
+
 ### Hardware claims
 
 A test against a fake or a simulator shows that the code and its assumptions

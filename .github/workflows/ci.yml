@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  repo:
+    name: repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the pull request's commits
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.0
+          # SHA-256 of the release archives, from the release's
+          # gitleaks_8.30.0_checksums.txt. Change them with VERSION.
+          SHA256_X64: 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e
+          SHA256_ARM64: b4cbbb6ddf7d1b2a603088cd03a4e3f7ce48ee7fd449b51f7de6ee2906f5fa2f
+        run: |
+          set -euo pipefail
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) arch=x64 sum=$SHA256_X64 ;;
+            Linux-aarch64 | Linux-arm64) arch=arm64 sum=$SHA256_ARM64 ;;
+            *) echo "No pinned gitleaks for this runner." >&2; exit 1 ;;
+          esac
+          dir=$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")
+          archive="$dir/gitleaks.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_$arch.tar.gz"
+          echo "$sum  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$dir" gitleaks
+          echo "$dir" >>"$GITHUB_PATH"
+      - name: Self-test the check
+        run: .github/scripts/check-repo.sh --self-test
+      - name: Check the added lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: .github/scripts/check-repo.sh "$BASE" "$HEAD"
