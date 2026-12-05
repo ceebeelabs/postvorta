@@ -1,6 +1,6 @@
 # 0031. HTTP commands, server-sent snapshots and a PNG preview
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
