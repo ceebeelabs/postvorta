@@ -47,7 +47,7 @@ repository, and `rustup toolchain install` installs it. The license check
 also needs cargo-deny:
 
 ```sh
-cargo install --locked cargo-deny --version 0.20.2
+cargo install --locked cargo-deny --version 0.22.3
 ```
 
 Then run what the `rust` job in CI runs:

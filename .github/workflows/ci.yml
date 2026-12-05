@@ -81,10 +81,28 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run the tests
         run: cargo test --locked
-      # Built from crates.io, with the dependency versions it was published
-      # with. Keep the version in step with CONTRIBUTING.md.
+      # Keep the version in step with CONTRIBUTING.md.
       - name: Install cargo-deny
-        run: cargo install --locked cargo-deny --version 0.20.2
+        env:
+          VERSION: 0.22.3
+          # SHA-256 of the release archives, matched against the release's
+          # own .sha256 files. Change them with VERSION.
+          SHA256_X64: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          SHA256_ARM64: 7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d
+        run: |
+          set -euo pipefail
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) arch=x86_64 sum=$SHA256_X64 ;;
+            Linux-aarch64 | Linux-arm64) arch=aarch64 sum=$SHA256_ARM64 ;;
+            *) echo "No pinned cargo-deny for this runner." >&2; exit 1 ;;
+          esac
+          name="cargo-deny-$VERSION-$arch-unknown-linux-musl"
+          dir=$(mktemp -d "$RUNNER_TEMP/cargo-deny.XXXXXX")
+          archive="$dir/$name.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$sum  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$dir" "$name/cargo-deny"
+          echo "$dir/$name" >>"$GITHUB_PATH"
       - name: Self-test the license check
         run: .github/scripts/check-licenses.sh --self-test
       - name: Check the dependency licenses
