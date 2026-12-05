@@ -59,3 +59,11 @@ jobs:
       - name: Self-test the pull request's copy of the check
         if: ${{ !cancelled() }}
         run: .github/scripts/check-repo.sh --self-test
+      - name: Lint the scripts
+        if: ${{ !cancelled() }}
+        run: shellcheck scripts/*.sh
+      # Offline: stand-ins replace git, CMake and the other tools. Covers
+      # --dry-run and the checks that stop a build.
+      - name: Test the INDI build script
+        if: ${{ !cancelled() }}
+        run: scripts/test-build-indi.sh
