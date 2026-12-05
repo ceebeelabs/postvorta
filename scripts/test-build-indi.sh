@@ -175,6 +175,9 @@ check "temporary files stay in --dir" logged "[TMPDIR=$work/tmp DESTDIR=]"
 check "no DESTDIR from the caller" not_logged "DESTDIR=$case_dir"
 check "never sudo" not_logged "sudo "
 check "never brew" not_logged "brew install"
+# jpeg is keg-only: CMake finds it only if its own directory is searched.
+check "searches the jpeg keg in all three trees" \
+  [ "$(grep -cF -- "-DCMAKE_PREFIX_PATH=$prefix;$brew/opt/jpeg;$brew " "$LOG")" = 3 ]
 
 new_case "relative directories"
 build -- --dir ./work --prefix prefix/ --dry-run

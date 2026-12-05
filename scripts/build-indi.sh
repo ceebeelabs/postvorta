@@ -201,12 +201,13 @@ fetch() {
 
 # build SOURCE BUILD OPTION...: configure, compile and install one tree, with
 # the options upstream's build scripts use and the prefix searched first.
+# Homebrew's jpeg is keg-only, so its own directory has to be searched too.
 build() {
   local source=$1 tree=$2
   shift 2
   run cmake -S "$source" -B "$tree" -G "Unix Makefiles" \
     "-DCMAKE_INSTALL_PREFIX=$prefix" \
-    "-DCMAKE_PREFIX_PATH=$prefix;$brew_prefix" \
+    "-DCMAKE_PREFIX_PATH=$prefix;$brew_prefix/opt/jpeg;$brew_prefix" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DFIX_WARNINGS=ON \
     "$@"
