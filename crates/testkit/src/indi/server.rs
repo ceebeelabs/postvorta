@@ -1,0 +1,688 @@
+//! The sockets, the device behavior and the scripted faults.
+//!
+//! All state is behind one lock. Nothing writes to a socket while holding it:
+//! each connection has a writer thread fed by a channel, so a client that
+//! stops reading stalls only itself.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::blob::{self, BlobFault};
+use super::property::{self, Kind, Property, State};
+use super::xml::{self, Element, Stop, escape};
+
+/// How long the filter wheel stays Busy.
+pub const FILTER_MOVE: Duration = Duration::from_millis(50);
+/// No command a client sends comes near this.
+const MAX_MESSAGE: usize = 1024 * 1024;
+
+/// One message from a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    /// Connections are numbered from 1 in the order they were accepted.
+    pub connection: u64,
+    pub element: Element,
+}
+
+/// A device, and one of its properties or all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scope {
+    device: String,
+    name: Option<String>,
+}
+
+impl Scope {
+    fn new(device: &str, name: Option<&str>) -> Self {
+        Self {
+            device: device.to_string(),
+            name: name.map(str::to_string),
+        }
+    }
+
+    fn covers(&self, device: &str, name: &str) -> bool {
+        self.device == device && self.name.as_deref().is_none_or(|n| n == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobMode {
+    Never,
+    Also,
+    Only,
+}
+
+enum Outgoing {
+    Bytes(Vec<u8>),
+    /// Close once everything queued before this is written.
+    Close,
+}
+
+struct Connection {
+    id: u64,
+    stream: TcpStream,
+    queue: Sender<Outgoing>,
+    /// What `getProperties` asked for: device and property, `None` for all.
+    interest: Vec<(Option<String>, Option<String>)>,
+    blobs: Vec<(Scope, BlobMode)>,
+}
+
+impl Connection {
+    /// `name` is `None` for a message about a whole device.
+    fn wants(&self, device: &str, name: Option<&str>) -> bool {
+        self.interest.iter().any(|(d, n)| {
+            d.as_deref().is_none_or(|d| d == device)
+                && n.as_deref()
+                    .is_none_or(|n| name.is_none_or(|name| n == name))
+        })
+    }
+
+    fn blob_mode(&self, device: &str, name: Option<&str>) -> BlobMode {
+        let find = |wanted: Option<&str>| {
+            self.blobs
+                .iter()
+                .find(|(s, _)| s.device == device && s.name.as_deref() == wanted)
+                .map(|(_, mode)| *mode)
+        };
+        find(name).or_else(|| find(None)).unwrap_or(BlobMode::Never)
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        // A closed connection is on its way out of the list.
+        let _ = self.queue.send(Outgoing::Bytes(bytes));
+    }
+
+    fn close_now(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.queue.send(Outgoing::Close);
+    }
+}
+
+enum Action {
+    ExposureDone,
+    FilterArrived(String),
+}
+
+struct Job {
+    due: Instant,
+    device: String,
+    name: String,
+    action: Action,
+}
+
+struct Inner {
+    properties: Vec<Property>,
+    connections: Vec<Connection>,
+    accepted: u64,
+    received: Vec<Received>,
+    malformed: Vec<(u64, &'static str)>,
+    jobs: Vec<Job>,
+    silenced: Vec<Scope>,
+    alerts: Vec<Scope>,
+    blob_fault: Option<BlobFault>,
+    image: Vec<u8>,
+    stopping: bool,
+}
+
+impl Inner {
+    fn find(&mut self, device: &str, name: &str) -> Option<&mut Property> {
+        self.properties
+            .iter_mut()
+            .find(|p| p.device == device && p.name == name)
+    }
+
+    fn is_silent(&self, device: &str, name: &str) -> bool {
+        self.silenced.iter().any(|s| s.covers(device, name))
+    }
+
+    /// Sends a message that is not a BLOB to everyone who asked for it.
+    fn publish(&self, device: &str, name: Option<&str>, bytes: &[u8]) {
+        for connection in &self.connections {
+            if connection.wants(device, name)
+                && connection.blob_mode(device, name) != BlobMode::Only
+            {
+                connection.send(bytes.to_vec());
+            }
+        }
+    }
+
+    fn define(&mut self, property: Property) {
+        let (device, name) = (property.device.clone(), property.name.clone());
+        let bytes = property.definition();
+        match self.find(&device, &name) {
+            Some(old) => *old = property,
+            None => self.properties.push(property),
+        }
+        if self.is_silent(&device, &name) {
+            return;
+        }
+        // A definition reaches a connection whatever its BLOB mode.
+        for connection in &self.connections {
+            if connection.wants(&device, Some(&name)) {
+                connection.send(bytes.clone());
+            }
+        }
+    }
+
+    fn update(&mut self, device: &str, name: &str, state: State, values: &[(&str, &str)]) {
+        let Some(property) = self.find(device, name) else {
+            return;
+        };
+        property.state = state;
+        for (member, value) in values {
+            property.set_value(member, value);
+        }
+        let bytes = property.update();
+        if property.kind != Kind::Blob && !self.is_silent(device, name) {
+            self.publish(device, Some(name), &bytes);
+        }
+    }
+
+    fn cancel(&mut self, device: &str, name: &str) {
+        self.jobs.retain(|j| j.device != device || j.name != name);
+    }
+
+    fn delete(&mut self, device: &str, name: Option<&str>) {
+        let scope = Scope::new(device, name);
+        let before = self.properties.len();
+        self.properties
+            .retain(|p| !scope.covers(&p.device, &p.name));
+        self.jobs.retain(|j| !scope.covers(&j.device, &j.name));
+        if self.properties.len() == before || self.is_silent(device, name.unwrap_or_default()) {
+            return;
+        }
+        let attribute = name.map_or_else(String::new, |n| format!(" name=\"{}\"", escape(n)));
+        let bytes = format!("<delProperty device=\"{}\"{attribute}/>\n", escape(device));
+        self.publish(device, name, bytes.as_bytes());
+    }
+
+    fn handle(&mut self, id: u64, element: &Element) {
+        let device = element.attribute("device");
+        let name = element.attribute("name");
+        match element.name.as_str() {
+            "getProperties" => self.get_properties(id, device, name),
+            "enableBLOB" => {
+                let mode = match element.text.as_str() {
+                    "Never" => BlobMode::Never,
+                    "Also" => BlobMode::Also,
+                    "Only" => BlobMode::Only,
+                    _ => return,
+                };
+                let (Some(device), Some(connection)) =
+                    (device, self.connections.iter_mut().find(|c| c.id == id))
+                else {
+                    return;
+                };
+                let scope = Scope::new(device, name);
+                connection.blobs.retain(|(s, _)| *s != scope);
+                connection.blobs.push((scope, mode));
+            }
+            "newTextVector" | "newNumberVector" | "newSwitchVector" => {
+                if let (Some(device), Some(name)) = (device, name) {
+                    self.command(device, name, element);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn get_properties(&mut self, id: u64, device: Option<&str>, name: Option<&str>) {
+        let Some(at) = self.connections.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let interest = (device.map(str::to_string), name.map(str::to_string));
+        self.connections[at].interest.push(interest);
+        for property in &self.properties {
+            if device.is_none_or(|d| d == property.device)
+                && name.is_none_or(|n| n == property.name)
+                && !self.is_silent(&property.device, &property.name)
+            {
+                self.connections[at].send(property.definition());
+            }
+        }
+    }
+
+    fn command(&mut self, device: &str, name: &str, element: &Element) {
+        if self.is_silent(device, name) {
+            return;
+        }
+        let tag = element.name.clone();
+        let Some(property) = self.find(device, name) else {
+            return;
+        };
+        let expected = match property.kind {
+            Kind::Text => "newTextVector",
+            Kind::Number => "newNumberVector",
+            Kind::Switch => "newSwitchVector",
+            Kind::Light | Kind::Blob => return,
+        };
+        if tag != expected || property.perm == "ro" {
+            return;
+        }
+        if let Some(at) = self.alerts.iter().position(|s| s.covers(device, name)) {
+            self.alerts.remove(at);
+            self.cancel(device, name);
+            self.update(device, name, State::Alert, &[]);
+            return;
+        }
+        let values: Vec<(&str, &str)> = element
+            .children
+            .iter()
+            .filter_map(|c| Some((c.attribute("name")?, c.text.as_str())))
+            .collect();
+        match name {
+            "CONNECTION" => self.connect(device, &values),
+            "CCD_EXPOSURE" => self.expose(device, &values),
+            "FILTER_SLOT" => self.move_filter(device, &values),
+            _ => {
+                // One of many: switching one on switches the others off.
+                if tag == "newSwitchVector" && values.iter().any(|(_, v)| *v == "On") {
+                    for member in self
+                        .find(device, name)
+                        .into_iter()
+                        .flat_map(|p| &mut p.members)
+                    {
+                        member.value = "Off".to_string();
+                    }
+                }
+                self.update(device, name, State::Ok, &values);
+            }
+        }
+    }
+
+    /// `value` as a number within the property's declared range.
+    fn in_range(&mut self, device: &str, name: &str, value: &str) -> Option<f64> {
+        let (min, max, _) = self.find(device, name)?.members.first()?.range;
+        value.parse().ok().filter(|v| (min..=max).contains(v))
+    }
+
+    fn connect(&mut self, device: &str, values: &[(&str, &str)]) {
+        let connect = values.contains(&("CONNECT", "On"));
+        if !connect && !values.contains(&("DISCONNECT", "On")) {
+            return;
+        }
+        let (on, off, state) = if connect {
+            ("CONNECT", "DISCONNECT", State::Ok)
+        } else {
+            ("DISCONNECT", "CONNECT", State::Idle)
+        };
+        if !connect {
+            for property in property::when_connected(device) {
+                self.delete(device, Some(&property.name));
+            }
+        }
+        self.update(device, "CONNECTION", state, &[(on, "On"), (off, "Off")]);
+        if connect {
+            for property in property::when_connected(device) {
+                if self.find(device, &property.name).is_none() {
+                    self.define(property);
+                }
+            }
+        }
+    }
+
+    fn expose(&mut self, device: &str, values: &[(&str, &str)]) {
+        let Some(&(member, value)) = values.first() else {
+            return;
+        };
+        let Some(seconds) = self.in_range(device, "CCD_EXPOSURE", value) else {
+            self.update(device, "CCD_EXPOSURE", State::Alert, &[]);
+            return;
+        };
+        self.cancel(device, "CCD_EXPOSURE");
+        self.update(device, "CCD_EXPOSURE", State::Busy, &[(member, value)]);
+        self.jobs.push(Job {
+            due: Instant::now() + Duration::from_secs_f64(seconds),
+            device: device.to_string(),
+            name: "CCD_EXPOSURE".to_string(),
+            action: Action::ExposureDone,
+        });
+    }
+
+    fn move_filter(&mut self, device: &str, values: &[(&str, &str)]) {
+        let Some(&(_, value)) = values.first() else {
+            return;
+        };
+        let slot = self
+            .in_range(device, "FILTER_SLOT", value)
+            .filter(|slot| slot.fract() == 0.0);
+        self.cancel(device, "FILTER_SLOT");
+        let Some(slot) = slot else {
+            self.update(device, "FILTER_SLOT", State::Alert, &[]);
+            return;
+        };
+        self.update(device, "FILTER_SLOT", State::Busy, &[]);
+        self.jobs.push(Job {
+            due: Instant::now() + FILTER_MOVE,
+            device: device.to_string(),
+            name: "FILTER_SLOT".to_string(),
+            action: Action::FilterArrived(slot.to_string()),
+        });
+    }
+
+    fn finish(&mut self, job: Job) {
+        match job.action {
+            Action::ExposureDone => {
+                // The image comes before Ok (docs/01-indi.md, "Order").
+                self.send_image(&job.device, "CCD1");
+                let values = [("CCD_EXPOSURE_VALUE", "0")];
+                self.update(&job.device, &job.name, State::Ok, &values);
+            }
+            Action::FilterArrived(slot) => {
+                let values = [("FILTER_SLOT_VALUE", slot.as_str())];
+                self.update(&job.device, &job.name, State::Ok, &values);
+            }
+        }
+    }
+
+    fn send_image(&mut self, device: &str, name: &str) {
+        if self.find(device, name).is_none() || self.is_silent(device, name) {
+            return;
+        }
+        let takers: Vec<&Connection> = self
+            .connections
+            .iter()
+            .filter(|c| {
+                c.wants(device, Some(name)) && c.blob_mode(device, Some(name)) != BlobMode::Never
+            })
+            .collect();
+        // A scripted fault waits for a delivery to spoil.
+        if takers.is_empty() {
+            return;
+        }
+        let fault = self.blob_fault;
+        let bytes = blob::message(device, name, &self.image, fault);
+        for connection in &takers {
+            connection.send(bytes.clone());
+        }
+        if matches!(fault, Some(BlobFault::Cut(_))) {
+            let cut: Vec<u64> = takers.iter().map(|c| c.id).collect();
+            // Closed once the partial element is written, and gone from now.
+            self.connections.retain(|c| {
+                if cut.contains(&c.id) {
+                    let _ = c.queue.send(Outgoing::Close);
+                }
+                !cut.contains(&c.id)
+            });
+        }
+        self.blob_fault = None;
+    }
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    /// Notified on every received message and every change to the jobs.
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic elsewhere has already failed the test.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A fake `indiserver` on a free loopback port. Dropping it closes everything.
+pub struct FakeIndiServer {
+    shared: Arc<Shared>,
+    address: SocketAddr,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl FakeIndiServer {
+    pub fn start() -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                properties: property::at_start(),
+                connections: Vec::new(),
+                accepted: 0,
+                received: Vec::new(),
+                malformed: Vec::new(),
+                jobs: Vec::new(),
+                silenced: Vec::new(),
+                alerts: Vec::new(),
+                blob_fault: None,
+                image: blob::tiny_fits(),
+                stopping: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let accepting = Arc::clone(&shared);
+        let timing = Arc::clone(&shared);
+        let threads = vec![
+            thread::spawn(move || accept(&listener, &accepting)),
+            thread::spawn(move || run_jobs(&timing)),
+        ];
+        Ok(Self {
+            shared,
+            address,
+            threads,
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn port(&self) -> u16 {
+        self.address.port()
+    }
+
+    /// Every message from every connection, in the order it was read.
+    pub fn received(&self) -> Vec<Received> {
+        self.shared.lock().received.clone()
+    }
+
+    /// Connections the fake closed because it could not read them, with why.
+    pub fn malformed(&self) -> Vec<(u64, &'static str)> {
+        self.shared.lock().malformed.clone()
+    }
+
+    /// Waits until `done` accepts the messages received; false on timeout.
+    pub fn wait_for(&self, timeout: Duration, done: impl Fn(&[Received]) -> bool) -> bool {
+        let (_inner, result) = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock(), timeout, |i| !done(&i.received))
+            .unwrap_or_else(PoisonError::into_inner);
+        !result.timed_out()
+    }
+
+    pub fn property(&self, device: &str, name: &str) -> Option<Property> {
+        self.shared.lock().find(device, name).cloned()
+    }
+
+    /// Adds or replaces a property and sends its definition.
+    pub fn define(&self, property: Property) {
+        self.shared.lock().define(property);
+    }
+
+    /// Changes a property and sends the update. Anything the property was
+    /// still doing is abandoned, so `State::Alert` is a failed operation.
+    pub fn update(&self, device: &str, name: &str, state: State, values: &[(&str, &str)]) {
+        let mut inner = self.shared.lock();
+        inner.cancel(device, name);
+        inner.update(device, name, state, values);
+    }
+
+    /// Sets the bytes later exposures deliver.
+    pub fn set_image(&self, bytes: Vec<u8>) {
+        self.shared.lock().image = bytes;
+    }
+
+    /// Fault: deletes a property, or the whole device when `name` is `None`,
+    /// and sends `delProperty`.
+    pub fn delete(&self, device: &str, name: Option<&str>) {
+        self.shared.lock().delete(device, name);
+    }
+
+    /// Fault: the next command to this property is answered with Alert and
+    /// changes no value.
+    pub fn alert_next(&self, device: &str, name: &str) {
+        let scope = Scope::new(device, Some(name));
+        self.shared.lock().alerts.push(scope);
+    }
+
+    /// Fault: from now on nothing is sent about this property, or this device
+    /// when `name` is `None`. Commands are still recorded, not acted on.
+    pub fn silence(&self, device: &str, name: Option<&str>) {
+        let mut inner = self.shared.lock();
+        let scope = Scope::new(device, name);
+        inner.jobs.retain(|j| !scope.covers(&j.device, &j.name));
+        inner.silenced.push(scope);
+    }
+
+    /// Fault: closes every connection. New ones are still accepted.
+    pub fn drop_connections(&self) {
+        for connection in self.shared.lock().connections.drain(..) {
+            connection.close_now();
+        }
+    }
+
+    /// Fault: closes one connection, by its number in [`Received`].
+    pub fn drop_connection(&self, id: u64) {
+        self.shared.lock().connections.retain(|c| {
+            if c.id == id {
+                c.close_now();
+            }
+            c.id != id
+        });
+    }
+
+    /// Fault: the next image delivered carries only `bytes` bytes, in an
+    /// element that closes properly and states the full `size`.
+    pub fn short_next_blob(&self, bytes: usize) {
+        self.shared.lock().blob_fault = Some(BlobFault::Short(bytes));
+    }
+
+    /// Fault: the next image stops after `bytes` bytes and its connection
+    /// closes inside the element.
+    pub fn cut_next_blob(&self, bytes: usize) {
+        self.shared.lock().blob_fault = Some(BlobFault::Cut(bytes));
+    }
+}
+
+impl Drop for FakeIndiServer {
+    fn drop(&mut self) {
+        self.shared.lock().stopping = true;
+        self.drop_connections();
+        self.shared.changed.notify_all();
+        // Wakes the accept loop. If this fails, leave the threads behind
+        // rather than wait for ever.
+        if TcpStream::connect(self.address).is_ok() {
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
+    for stream in listener.incoming() {
+        let mut inner = shared.lock();
+        if inner.stopping {
+            return;
+        }
+        let Ok(stream) = stream else { continue };
+        let (Ok(reading), Ok(mut writing)) = (stream.try_clone(), stream.try_clone()) else {
+            continue;
+        };
+        let (queue, queued) = mpsc::channel();
+        inner.accepted += 1;
+        let id = inner.accepted;
+        inner.connections.push(Connection {
+            id,
+            stream,
+            queue,
+            interest: Vec::new(),
+            blobs: Vec::new(),
+        });
+        thread::spawn(move || {
+            for outgoing in queued {
+                let Outgoing::Bytes(bytes) = outgoing else {
+                    break;
+                };
+                if writing.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+            let _ = writing.shutdown(Shutdown::Both);
+        });
+        let shared = Arc::clone(shared);
+        thread::spawn(move || read(id, reading, &shared));
+    }
+}
+
+fn read(id: u64, mut stream: TcpStream, shared: &Shared) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0; 4096];
+    'connection: while let Ok(n @ 1..) = stream.read(&mut chunk) {
+        buffer.extend_from_slice(&chunk[..n]);
+        loop {
+            let start = buffer.iter().position(|b| !b.is_ascii_whitespace());
+            buffer.drain(..start.unwrap_or(buffer.len()));
+            if buffer.is_empty() {
+                break;
+            }
+            let problem = match xml::parse(&buffer) {
+                Ok((element, used)) => {
+                    buffer.drain(..used);
+                    let mut inner = shared.lock();
+                    // Recorded before it is acted on.
+                    inner.received.push(Received {
+                        connection: id,
+                        element: element.clone(),
+                    });
+                    // A dropped connection commands nothing more.
+                    if inner.connections.iter().any(|c| c.id == id) {
+                        inner.handle(id, &element);
+                    }
+                    shared.changed.notify_all();
+                    continue;
+                }
+                Err(Stop::Incomplete) if buffer.len() <= MAX_MESSAGE => break,
+                Err(Stop::Incomplete) => "a message too long",
+                Err(Stop::Malformed(why)) => why,
+            };
+            shared.lock().malformed.push((id, problem));
+            break 'connection;
+        }
+    }
+    shared.lock().connections.retain(|c| {
+        if c.id == id {
+            c.close_now();
+        }
+        c.id != id
+    });
+}
+
+fn run_jobs(shared: &Shared) {
+    let mut inner = shared.lock();
+    while !inner.stopping {
+        let now = Instant::now();
+        if let Some(at) = inner.jobs.iter().position(|j| j.due <= now) {
+            let job = inner.jobs.remove(at);
+            inner.finish(job);
+            continue;
+        }
+        let next = inner.jobs.iter().map(|j| j.due - now).min();
+        inner = match next {
+            Some(wait) => {
+                shared
+                    .changed
+                    .wait_timeout(inner, wait)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => shared
+                .changed
+                .wait(inner)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+    }
+}
