@@ -165,7 +165,7 @@ If step 1 or 2 has not finished when `H` reaches `H_max`, the core still sends t
 6. Wait for `EQUATORIAL_EOD_COORD` to go Busy, then Ok, within a timeout.
 7. **Confirm all of:** pier side is exactly `PIER_EAST`; tracking state on; both `Initialized` lights Ok and `RARunning` Ok.
 8. Center again from a zero offset (pointing error differs between sides).
-9. Resume guiding (part D). Resume the sequence only after centering succeeds.
+9. Resume guiding (part D). Resume the sequence only after centering succeeds. A failed `guide` or `dither`, here or at any other time, pauses the sequence and does not by itself make the mount unknown ([ADR 0038](adr/0038-failed-guiding-keeps-mount-known.md)).
 
 A failure or timeout in steps 3 to 7, or a motion command that does not reach its expected end (a centering go-to in step 8 included), stops the sequence and makes the mount unknown. A solve that fails, times out or is canceled during step 8 does not: the `flip` step has already ended `done`, [ADR 0023](adr/0023-behavior-on-a-failed-solve.md) applies, the mount stays known, and guiding and the sequence do not resume ([ADR 0026](adr/0026-failed-solve-after-a-flip.md)). **No automatic retry of the flip.** A plate solve alone never confirms a flip, because both sides can point at the same sky.
 
@@ -295,7 +295,7 @@ If PPEC is on, the driver turns it off during east/west pulses. The alternative 
 
 ## Bench checks
 
-**Safety for all of them:** supervised, a hand on the mount's power switch, cables slack, start with no camera attached where possible, stop before any contact. Never record site coordinates or serial numbers. Record driver and INDI versions each time. The checks are filed as issues with the label `bench`: B1 is [#57](https://github.com/ceebeelabs/postvorta/issues/57), B2 is [#58](https://github.com/ceebeelabs/postvorta/issues/58), B3 is [#59](https://github.com/ceebeelabs/postvorta/issues/59), B4 is [#60](https://github.com/ceebeelabs/postvorta/issues/60), B5 is [#61](https://github.com/ceebeelabs/postvorta/issues/61), B6 is [#62](https://github.com/ceebeelabs/postvorta/issues/62), B7 is [#63](https://github.com/ceebeelabs/postvorta/issues/63), B8 is [#64](https://github.com/ceebeelabs/postvorta/issues/64), B9 is [#65](https://github.com/ceebeelabs/postvorta/issues/65).
+**Safety for all of them:** supervised, a hand on the mount's power switch, cables slack, start with no camera attached where possible, stop before any contact. Never record site coordinates or serial numbers. Record driver and INDI versions each time. The checks are filed as issues with the label `bench`: B1 is [#57](https://github.com/ceebeelabs/postvorta/issues/57), B2 is [#58](https://github.com/ceebeelabs/postvorta/issues/58), B3 is [#59](https://github.com/ceebeelabs/postvorta/issues/59), B4 is [#60](https://github.com/ceebeelabs/postvorta/issues/60), B5 is [#61](https://github.com/ceebeelabs/postvorta/issues/61), B6 is [#62](https://github.com/ceebeelabs/postvorta/issues/62), B7 is [#63](https://github.com/ceebeelabs/postvorta/issues/63), B8 is [#64](https://github.com/ceebeelabs/postvorta/issues/64), B9 is [#65](https://github.com/ceebeelabs/postvorta/issues/65), B10 is [#156](https://github.com/ceebeelabs/postvorta/issues/156).
 
 ### B1. `bench`: Connect the EQ6-R Pro by USB on the Mac
 Steps: identify the mount's port; connect `indi_eqmod_telescope` in serial mode; try 115200, then 9600. Disconnect once while tracking.
@@ -335,6 +335,28 @@ Record: star motion, pulse property states, PHD2 messages (especially for the re
 
 Stopping during a pulse, well away from any limit and with a hand on the power switch: send a pulse of several seconds west and turn tracking off halfway; repeat east; repeat both with Stop (abort). Then, while PHD2 is guiding, stop PHD2, wait until neither pulse property is Busy, and turn tracking off. Watch the axes for at least a minute each time.
 Record: whether RA stopped and whether it started again when the pulse timer ran out; tracking state, `Running` lights and pulse property states; how long PHD2 took to confirm it stopped and the pulses to drain (these set the cutoff lead `L`).
+
+### B10. `bench`: Measure the second-side tracking limit
+
+**Equipment:** the reference rig with the full imaging train, guide scope and cables as used in a session. Daylight, no solar pointing risk (caps on). A hand on the mount's power switch. Record driver and INDI versions. Record no site coordinates or serial numbers.
+
+**Measure**
+
+1. Do B2 first (pier side against the real mount). Start from home.
+2. Pick the declinations you will image, including the lowest, the highest and one between.
+3. At each, go to a target just west of the meridian and confirm `PIER_EAST`.
+4. Step west with go-tos in 15-minute hour-angle steps, watching tube, camera, wheel, guide scope, counterweight, tripod, pier and cables. Use smaller steps, or tracking, near any contact. Stop before contact.
+5. A go-to past the driver's RA limit is rejected and stops tracking (source reading, B6). Note it if it happens.
+6. Note also where your horizon or obstructions end useful imaging.
+
+**Record:** per declination, `H` (`TIME_LST` minus the reported RA) at the last acceptable position, what limited it, pier side, and any rejected go-to. Then the chosen `H_end`: the smallest value less a margin you choose, and the margin. Confirm `H_end − L` is later than `H_max`, with `L` from [#65](https://github.com/ceebeelabs/postvorta/issues/65).
+
+**Passes when** a value is chosen and every declination was checked up to it.
+
+**After [#137](https://github.com/ceebeelabs/postvorta/issues/137) is built** (add to the same issue or to #137's checks): far from any real limit, set `H_end` a few minutes ahead of the current `H`.
+
+- Let it expire while paused and idle, then again while guiding. Record when the axes stopped against `H_end`, both `Running` lights for at least a minute, and the messages shown.
+- Repeat with the core restarted and the mount unconfirmed. Nothing should be sent and the alert should show.
 
 ## Not verified
 
