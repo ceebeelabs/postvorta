@@ -39,5 +39,5 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0004](0004-device-identity-and-roles.md) | Identify devices by name and serial, and keep one owner per camera | Accepted |
 | [0005](0005-stream-image-data.md) | Stream image data over a separate INDI connection | Accepted |
 | [0014](0014-phd2-owns-the-guide-camera.md) | PHD2 owns the guide camera, in a profile the operator makes | Proposed |
-| [0015](0015-guider-loss-pauses-the-sequence.md) | Loss of the guider pauses the sequence for the operator | Proposed |
+| [0015](0015-guider-loss-pauses-the-sequence.md) | Loss of the guider pauses the sequence for the operator | Accepted |
 | [0016](0016-guiding-around-slews-and-flips.md) | Stop guiding around slews, and calibrate only on confirmation | Proposed |

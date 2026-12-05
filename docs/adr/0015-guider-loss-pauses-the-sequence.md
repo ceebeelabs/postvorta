@@ -1,6 +1,6 @@
 # 0015. Loss of the guider pauses the sequence for the operator
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
