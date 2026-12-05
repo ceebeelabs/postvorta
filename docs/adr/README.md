@@ -59,7 +59,7 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0024](0024-cutoff-without-a-journal-record.md) | Send the tracking cutoff even if it cannot be journaled | Accepted |
 | [0025](0025-no-automatic-driver-restart.md) | indiserver does not restart drivers | Accepted |
 | [0026](0026-failed-solve-after-a-flip.md) | A failed solve after a flip does not make the mount unknown | Accepted |
-| [0027](0027-crate-layout.md) | Crate layout and dependency rule | Proposed |
+| [0027](0027-crate-layout.md) | Crate layout and dependency rule | Accepted |
 | [0028](0028-device-interfaces-and-readings.md) | Small device traits and readings that are not values | Proposed |
 | [0029](0029-motion-gate.md) | One motion gate owns every command that moves the mount | Proposed |
 | [0030](0030-runtime-and-capture-independence.md) | Tokio, with capture independent of clients | Proposed |

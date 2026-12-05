@@ -1,6 +1,6 @@
 # 0027. Crate layout and dependency rule
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
