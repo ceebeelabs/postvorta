@@ -27,15 +27,15 @@ On directory durability, an Apple support engineer [answered on the developer fo
 
 ### The protocol
 
-Frame IDs are assigned when the sequence is planned and never reused. Each try at a planned frame has an attempt number. The temporary file is `<frame-id>.a<attempt>.part` and the final file is `<frame-id>.fits`, both in the session directory, so the rename stays within one directory. (Whether a user-facing name should differ is for part F.)
+Frame IDs are assigned when the sequence is planned and never reused. Each try at a planned frame has an attempt number. The temporary file is `<frame-id>.a<attempt>.part` and the final file is `<frame-id>.fits`, both in the frame's destination folder below the session directory ([docs/05-fits.md](05-fits.md#6-file-names-and-folders)), so the rename stays within one directory.
 
 1. Check free space (see "Full disk"). Append `step_intent` (exposure, frame ID, attempt) and sync. Then send the exposure.
-2. When the image starts to arrive, create the temporary file with [`create_new`](https://doc.rust-lang.org/std/fs/struct.File.html) and decode the BLOB into it incrementally ([ADR 0005](adr/0005-stream-image-data.md)). Go on only if the element closes and the decoded length equals the BLOB's `size` attribute ([INDI protocol 1.7](https://docs.indilib.org/protocol/INDI.pdf), `oneBLOB`; for compressed formats `size` is the uncompressed length). A file from a transfer that fails either test is kept, unverified, and the journal gets `frame_not_saved`.
-3. Apply the header rewrite, which removes site coordinates unless the operator opts in, then call `sync_all`. `docs/05-fits.md` is to settle the exact rewrite. The length and CRC32 in the steps below are those of the rewritten file.
-4. Validate: reopen and read back. Length and CRC32 match what was meant to be written. The header parses and ends with `END`. Dimensions and pixel type match the request. The data is complete: a header is followed by its data array, and each fills whole 2880-byte blocks ([FITS primer](https://fits.gsfc.nasa.gov/fits_primer.html)). The array holds `|BITPIX| / 8 × NAXIS1 × … × NAXISn` bytes, so the file length must equal the header blocks plus that number rounded up to the next multiple of 2880. A shorter file fails even if it matches the BLOB's `size`. So does a longer one: the alpha accepts a single uncompressed primary array and nothing after it.
-5. Append `commit_intent` (frame ID, attempt, both names, length, CRC32) and sync.
+2. As the image arrives, decode the BLOB incrementally ([ADR 0005](adr/0005-stream-image-data.md), amended by [ADR 0019](adr/0019-core-builds-fits-files.md)). Hold the delivered header in memory only; no byte of it is written to disk. Check it and build the new header ([docs/05-fits.md](05-fits.md#rebuilding-the-header-while-the-image-streams-in)). Then prepare the destination folder (see "Folders") and create the temporary file with [`create_new`](https://doc.rust-lang.org/std/fs/struct.File.html).
+3. Write the new header, then the data bytes as they arrive. Go on only if the element closes, the decoded length of the delivered file equals the BLOB's `size` attribute ([INDI protocol 1.7](https://docs.indilib.org/protocol/INDI.pdf), `oneBLOB`; for compressed formats `size` is the uncompressed length), and that length is the delivered header blocks plus the data array rounded up to the next multiple of 2880. A shorter delivery fails even if it matches `size`, and so does a longer one: the alpha accepts a single uncompressed primary array and nothing after it. A file from a transfer that fails is kept, unverified, and the journal gets `frame_not_saved`. Otherwise fill in `DATASUM` and call `sync_all`. The length and CRC32 in the steps below are those of the finished new file.
+4. Validate: reopen and read back. Length and CRC32 match what was meant to be written. The header parses and ends with `END`. Dimensions and pixel type match the request. The data is complete: a header is followed by its data array, and each fills whole 2880-byte blocks ([FITS primer](https://fits.gsfc.nasa.gov/fits_primer.html)). The array holds `|BITPIX| / 8 × NAXIS1 × … × NAXISn` bytes, so the file length must equal the header blocks plus that number rounded up to the next multiple of 2880.
+5. Append `commit_intent` (frame ID, attempt, both paths relative to the session directory, length, CRC32) and sync.
 6. `renameat_with(NOREPLACE)`. Any error stops the sequence. There is no fallback to a replacing rename.
-7. Open the session directory and call `sync_all`. An error stops the sequence.
+7. Open the destination folder and call `sync_all`. An error stops the sequence.
 8. Append `frame_saved` and sync. Only now is the frame reported as saved.
 
 The read-back in step 4 may be served from the operating system's cache. It checks what the kernel holds, not what is on the medium.
@@ -44,9 +44,19 @@ Any sync error stops the session. The core never retries a failed sync and then 
 
 At session start the core runs the same operations on a probe file (create, sync, no-replace rename, directory sync). If any fails, the session does not start. APFS is the only supported file system. The probe cannot detect every unsuitable volume, so do not put a session directory on a network volume or in a cloud-synced folder.
 
+### Folders
+
+This subsection and the next follow [ADR 0021](adr/0021-frame-file-names.md), which amends [ADR 0006](adr/0006-frame-commit-protocol.md).
+
+The first time a run uses a destination folder, and before any file is created in it, the core creates the missing levels one at a time and calls `sync_all` on the parent of every level, from the destination up to the data root, which the operator chose and which already exists. This includes the session directory's entry in the data root. Levels that already exist are synced too, because an earlier run may have stopped between creating a folder and syncing it. Any error stops the sequence. Reconcile applies the same rule before it finishes a commit.
+
+### Quarantined frames
+
+When a check on the delivered header fails but the pixels can be read, the core writes the rebuilt file to `quarantine/<frame-id>.a<attempt>.part`, preparing the folder as above. If the transfer passes the checks in step 3, it syncs the file, renames it without replacing to `<frame-id>.a<attempt>.fits`, and syncs `quarantine/`. It then appends `frame_not_saved` with the path and the failed checks, and stops the sequence. A quarantined file never gets `commit_intent` or `frame_saved`.
+
 ### Cost per frame
 
-A 16-megapixel frame at 16 bits is about 32 MB. Each frame costs one file write, one read-back, one rename and **five** full syncs (exposure intent, file, commit intent, directory, saved record). Apple gives no figure for `F_FULLFSYNC`, and [SQLite's documentation](https://www.sqlite.org/atomiccommit.html) (section 9.2) calls it "profoundly slow" and says it slows other disk I/O; that text may predate current hardware. The time is **unmeasured** (bench check 1). The core records each step's duration in the journal.
+A 16-megapixel frame at 16 bits is about 32 MB. Each frame costs one file write, one read-back, one rename and **five** full syncs (exposure intent, file, commit intent, directory, saved record), plus the folder syncs the first time a run uses a folder. Apple gives no figure for `F_FULLFSYNC`, and [SQLite's documentation](https://www.sqlite.org/atomiccommit.html) (section 9.2) calls it "profoundly slow" and says it slows other disk I/O; that text may predate current hardware. The time is **unmeasured** (bench check 1). The core records each step's duration in the journal.
 
 The commit runs in the core, off the async executor's threads, and never waits for a client.
 
@@ -68,9 +78,9 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | `run_started` | a core start that opened this session |
 | `step_intent` | step ID, kind, parameters, command ID if any |
 | `step_outcome` | step ID, `done`, `failed` or `unknown`, and what the device reported |
-| `commit_intent` | frame ID, attempt, names, length, CRC32, durations |
+| `commit_intent` | frame ID, attempt, relative paths, length, CRC32, durations |
 | `frame_saved` | frame ID, attempt, `recovered` flag, durations |
-| `frame_not_saved` | frame ID, attempt, reason |
+| `frame_not_saved` | frame ID, attempt, reason, relative path of any file kept |
 | `operator_resolved` | step ID, the operator's decision, command ID |
 | `session_ended` | reason |
 
@@ -98,16 +108,17 @@ CRC32 detects accidental damage only, not tampering.
 
 ## Reconciling on restart
 
-The core reads the journal, lists the session directory, and applies this table. It sends **no device command**. Reconciling can be repeated safely if the core stops during it.
+The core reads the journal and lists the session directory, its frame folders (`<target>/<filter>/lights/`, `dark_…/darks/`, `bias_…/biases/`), `quarantine/` and `unclaimed/`, and applies this table. Other folders, such as those a processing program adds, are not scanned. It sends **no device command**. Reconciling can be repeated safely if the core stops during it.
 
 | Crash point | On disk | Journal says | Core does | Operator sees |
 | --- | --- | --- | --- | --- |
 | 1. Before the exposure ends | nothing for this attempt | exposure intent, no outcome | records the outcome as `unknown` | "Frame not saved: interrupted." The camera's reported state, including busy. |
 | 2. During download | nothing, or an incomplete `.part` | same as 1 | no file: as 1. A file: as 3a | With no file, 1 and 2 cannot be told apart, and the message does not claim to. With a file, as 3a. |
-| 3a. After the transfer, while rewriting, syncing or validating the temporary file | `.part`, possibly incomplete | exposure intent, no `commit_intent` | keeps the file; `frame_not_saved` | "Unverified file kept. Frame not saved." |
+| 3a. While writing, syncing or validating the temporary file | `.part`, possibly incomplete | exposure intent, no `commit_intent` | keeps the file; `frame_not_saved` | "Unverified file kept. Frame not saved." |
 | 3b. After `commit_intent`, before rename | `.part` | `commit_intent` | if length and CRC match: steps 6 to 8 with `recovered` | "Saved (recovered)." On a mismatch, as 3a. |
 | 4. After rename, before `frame_saved` | final file (or, after power loss, possibly still `.part`) | `commit_intent` | if the final file matches: steps 7 and 8. If only `.part` exists: as 3b. | "Saved (recovered)." |
 | 4t. Torn `frame_saved` | final file | torn append after `commit_intent` | repairs the tail, then as 4 | "Saved (recovered)", and a note about the journal. |
+| 3q. While writing a quarantined file, before `frame_not_saved` | `.part` or `.fits` under `quarantine/` | exposure intent, no outcome | keeps the file; `frame_not_saved` | "Quarantined file kept. Frame not saved." |
 | 5. After `frame_saved` | final file | saved | checks that the file exists with the recorded length | "Saved." |
 
 States that no single crash should produce. In each the core changes no frame file and stops for the operator:
@@ -116,9 +127,9 @@ States that no single crash should produce. In each the core changes no frame fi
 | --- | --- |
 | `frame_saved`, but the file is missing or its length differs | "A saved frame is missing or changed." It is not retaken unless the operator asks. |
 | `commit_intent`, but neither file | "Frame lost after validation." This points to a file system or hardware fault, or manual deletion. |
-| A final file with no `commit_intent`, or a file that does not match it | "Unexplained file." It is listed and left alone. |
+| A final file in a frame folder or the session directory with no `commit_intent`, or a file that does not match it | "Unexplained file." It is listed and left alone. |
 
-An image that arrives with no open exposure intent in the current run (for example, from an exposure started before the restart) is never assigned a frame ID. It is written under `unclaimed/` and shown as such.
+An image that arrives with no open exposure intent in the current run (for example, from an exposure started before the restart) is never assigned a frame ID. It is written under `unclaimed/`, with its header rebuilt in the same way from the delivered values that pass their checks and no frame ID, target or other value from a request, and shown as such. It replaces no existing file.
 
 The core should not count on receiving the old image at all. In the [INDI protocol](https://docs.indilib.org/protocol/INDI.pdf), `enableBLOB` is `Never` on every new connection, a BLOB definition carries no value, and servers may drop BLOBs. What the real server and driver do is bench check 3.
 
@@ -182,14 +193,17 @@ The browser must make IDs with `crypto.getRandomValues`. [`crypto.randomUUID`](h
 
 ## How tests stop the core on each side of the commit
 
-**Named crash points:** `before_exposure_intent`, `after_exposure_intent`, `during_download`, `mid_temp_write`, `after_temp_sync`, `after_commit_intent`, `after_rename`, `after_dir_sync`, `mid_saved_append`, `after_saved`.
+**Named crash points:** `before_exposure_intent`, `after_exposure_intent`, `during_download`, `mid_temp_write`, `after_temp_sync`, `after_folder_create`, `after_quarantine_rename`, `after_commit_intent`, `after_rename`, `after_dir_sync`, `mid_saved_append`, `after_saved`.
 
 1. **Process death.** A test starts the core as a child, with a test-only build feature that calls [`std::process::abort`](https://doc.rust-lang.org/std/process/fn.abort.html) at a named point (no destructors or Rust buffers run). Then it restarts the core and checks the reconcile table. [`Child::kill`](https://doc.rust-lang.org/std/process/struct.Child.html) (SIGKILL on Unix) covers an external kill. The release build does not contain the hook.
 2. **Injected errors.** File operations go through a small trait, so a test can return `StorageFull` or a sync error at each step.
 3. **Torn and damaged bytes.** Cut a journal fixture at every byte of its last record: each unfinished record is repaired, and the cut that removes only the newline is refused. A wrong CRC on a final, newline-terminated dither intent, trailing zeros and damage in the middle are each refused, with the file unchanged and no message sent to the fake PHD2 or INDI server.
 4. **Short data.** A FITS payload one 2880-byte data block short, with a BLOB `size` that matches it, gets no `commit_intent` and is not reported saved. The complete payload is saved.
 5. **Never overwrite.** With the final name already present, the commit fails and the old bytes are unchanged.
-6. **Motion safety.** With a dangling intent for each confirmation-required step, restart against the fake INDI and PHD2 servers and assert they receive **no** state-changing message. With a confirmation, assert exactly one. A confirmation with an old `run_id` produces none.
+6. **Header privacy.** The input header carries invented site keywords. Stop the core inside the header and inside the data: no file under the data root contains them.
+7. **Retry.** After a stop during download, the next attempt saves the frame and the earlier `.part` is unchanged.
+8. **Folders and quarantine.** Stop at `after_folder_create` and at `after_quarantine_rename`, restart and check the table. An injected folder sync error leaves nothing reported as saved.
+9. **Motion safety.** With a dangling intent for each confirmation-required step, restart against the fake INDI and PHD2 servers and assert they receive **no** state-changing message. With a confirmation, assert exactly one. A confirmation with an old `run_id` produces none.
 
 A process kill leaves the operating system's cache intact. **These tests cannot show power-loss safety** and say nothing about whether a sync call was needed or honored.
 
@@ -272,3 +286,4 @@ Needs the API and the interface.
 - [ADR 0007: Append-only session journal](adr/0007-append-only-session-journal.md)
 - [ADR 0008: Steps needing confirmation after a crash](adr/0008-steps-needing-confirmation-after-a-crash.md)
 - [ADR 0009: Command identity](adr/0009-command-identity.md)
+- Amendments from part F: [ADR 0019](adr/0019-core-builds-fits-files.md) (header rebuilt while streaming) and [ADR 0021](adr/0021-frame-file-names.md) (folders, temporary names and recovery)
