@@ -69,3 +69,5 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0034](0034-fakes-and-test-strategy.md) | In-repository fakes, and a night that runs the real binary | Accepted |
 | [0035](0035-keep-awake-with-caffeinate.md) | Keep the Mac awake with caffeinate | Accepted |
 | [0036](0036-configuration-and-data-locations.md) | Configuration, data locations and IDs | Accepted |
+| [0037](0037-second-side-tracking-limit.md) | Stop tracking at an operator-set limit on the second side of the pier | Proposed |
+| [0038](0038-failed-guiding-keeps-mount-known.md) | A failed guide or dither pauses the sequence and does not by itself make the mount unknown | Proposed |
