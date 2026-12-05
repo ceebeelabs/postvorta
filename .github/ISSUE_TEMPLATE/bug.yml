@@ -1,0 +1,56 @@
+name: Bug report
+description: Something Postvorta did wrong.
+labels: ["type: bug", "status: triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. **Remove device serial numbers and observing-site coordinates** from everything you paste or attach, including logs and FITS files.
+
+        Don't report a security problem here: use **Report a vulnerability** in the repository's Security tab. That includes anything that commands the equipment without your permission, moves the mount from an unknown state, or loses or overwrites saved frames.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: equipment
+    attributes:
+      label: Equipment
+      description: Mount, cameras, filter wheel, how they are connected, and the computer. Say if it was a simulator or a fake.
+    validations:
+      required: true
+  - type: textarea
+    id: driver
+    attributes:
+      label: INDI driver and version
+      description: Each driver involved, with its version. If you don't know a version, say so.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+    validations:
+      required: true
+  - type: input
+    id: postvorta
+    attributes:
+      label: Postvorta version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Session log
+      description: The relevant part of the session log, with device serial numbers and site coordinates removed. If there is no log, say so.
+      render: text
+    validations:
+      required: true
