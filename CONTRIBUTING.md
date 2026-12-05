@@ -104,12 +104,42 @@ committed, and it is read from the pull request, so the diff shows each
 exemption with its reason. It does not exempt the file from gitleaks, and
 nothing exempts a commit message or an author field.
 `gitleaks:allow` comments are ignored, and the check fails if the repository
-root has a `.gitleaksignore`. gitleaks' default rules still skip some paths,
-among them files named `gitleaks.toml` or `.gitleaks.toml` and some binary
-types such as PDF, so look for secrets in those yourself. The check does not
-cover device serial numbers, site coordinates or people's names, the author and
-committer names included, and it does not look for secrets in commit messages;
-those stay the author's and reviewer's job.
+root has a `.gitleaksignore`. The check does not cover device serial numbers,
+site coordinates or people's names, the author and committer names included,
+and it does not look for secrets in commit messages; those stay the author's
+and reviewer's job.
+
+gitleaks' default rules skip some paths, and `.gitleaks.toml` cannot undo that
+while it uses those rules, so look for secrets in these yourself. As of
+gitleaks 8.30.0 (check again when the pinned version changes); the first and
+last entries are case-sensitive, the others match in any case:
+
+- its own configuration: any path containing `gitleaks.toml`, `.gitleaks.toml`
+  included;
+- image, font, document and binary files, by extension: `.bmp`, `.gif`,
+  `.jpg`, `.jpeg`, `.png`, `.svg`, `.tif`, `.tiff`, `.eot`, `.otf`, `.ttf`,
+  `.woff`, `.woff2`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.pdf`, `.bin`, `.exe`,
+  `.pdb`, `.gltf`, `.socket`, `.vsidx`, `.v2`, `.suo` and `.wsuo`, and also
+  `.gem` packages;
+- some lock and module files: `package-lock.json`, `npm-shrinkwrap.json`,
+  `pnpm-lock.yaml`, `yarn.lock`, `deno.lock`, `Pipfile.lock`, `poetry.lock`,
+  `gradle.lockfile`, `go.mod`, `go.sum`, `go.work` and `go.work.sum`
+  (`Cargo.lock` is scanned);
+- some vendored and installed dependencies: `node_modules/`,
+  `bower_components/`, `vendor/bundle/`, `vendor/ruby/`, `vendor/modules.txt`,
+  Go modules under `vendor/` (such as `vendor/github.com/`), Python library
+  directories (such as `venv/lib/` or `lib/python3.12/`) and `.dist-info`
+  directories. Other files under `vendor/` are scanned;
+- a few other files: the Gradle and Maven wrappers, JavaScript files and source
+  maps named like common libraries (such as `jquery.min.js` or
+  `bootstrap.js`), `javascript.json`, `verification-metadata.xml` and
+  `Database.refactorlog`;
+- for the GitHub token rules only, `@octokit/auth-token/README.md`.
+
+The home directory path and email rules do not use that list: they still read
+the added lines of these files, unless `.github/repo-check-allow.txt` exempts
+one. They match the bytes as committed, so they do not see text that a file
+holds compressed or encoded.
 
 ### Hardware claims
 
