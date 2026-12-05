@@ -29,6 +29,7 @@ use crate::fs::{Disk, FileSystem, StoreFile};
 pub use format::Damage;
 pub use record::*;
 pub use reply::Written;
+pub use time::utc;
 
 const FILE_NAME: &str = "journal.jsonl";
 

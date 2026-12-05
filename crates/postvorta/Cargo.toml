@@ -11,5 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-serde.workspace = true
+postvorta-model = { path = "../model" }
+postvorta-store = { path = "../store" }
 toml.workspace = true

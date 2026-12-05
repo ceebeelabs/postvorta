@@ -242,7 +242,7 @@ Apple describes [`Application Support` and `Logs`](https://developer.apple.com/l
 
 - **The data root has no default.** The operator creates and chooses it.
 - The configuration holds device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)), server addresses (INDI and PHD2 default to loopback), the PHD2 profile name and frame size, settle values, solver paths and field, `H_min`, `H_max`, cutoff lead, and listen address. No site coordinates. `H_max` has no default.
-- An unknown key or unreadable value stops startup with its name.
+- An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml).
 - The instance lock stops a second core for the same user from commanding the same equipment, in addition to the data lock of [06](06-session-journal.md#form).
 - **IDs (design):** session `s<UTC as YYYYMMDDTHHMMSSZ>-<6 random hex>`; frame `<session-id>-<4 digits or more>`, in planned order. This meets [05's requirement](05-fits.md#6-file-names-and-folders).
 - Logs never hold serials, the token, FITS header values, site coordinates or raw protocol messages.
