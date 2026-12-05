@@ -1,0 +1,8 @@
+[package]
+name = "postvorta-indi"
+
+[lints]
+workspace = true
+
+[dependencies]
+postvorta-model = { path = "../model" }
