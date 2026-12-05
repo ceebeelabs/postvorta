@@ -83,6 +83,10 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 [[package]]
 name = "postvorta"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "toml",
+]
 
 [[package]]
 name = "postvorta-astap"
