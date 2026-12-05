@@ -278,14 +278,20 @@ fn a_record_is_not_reported_before_its_sync_returns() {
 #[test]
 fn a_failed_create_reports_no_journal() {
     // Every call `create` makes, in order, by kind and how many precede it.
+    // The first five are the probe's.
     let calls = [
-        (Op::CreateDir, 0),
-        (Op::SyncDir, 0),
-        (Op::CreateNew, 0),
+        (Op::CreateFrame, 0),
         (Op::Sync, 0),
+        (Op::Rename, 0),
+        (Op::SyncDir, 0),
+        (Op::Remove, 0),
+        (Op::CreateDir, 0),
         (Op::SyncDir, 1),
-        (Op::Append, 0),
+        (Op::CreateNew, 0),
         (Op::Sync, 1),
+        (Op::SyncDir, 2),
+        (Op::Append, 0),
+        (Op::Sync, 2),
     ];
     for (op, after) in calls {
         let root = TempRoot::new();

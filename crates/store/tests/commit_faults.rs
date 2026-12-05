@@ -26,8 +26,8 @@ fn an_error_at_any_step_leaves_nothing_reported_as_saved() {
         let root = TempRoot::new();
         let faults = Faulty::default();
         let frames = faulty(&root, &faults);
-        faults.fail_nth(calls);
         let (mut sink, result) = receive(&frames, 1, 1);
+        faults.fail_nth(calls);
         let delivered = deliver(&mut sink, &delivery(), 1000);
         let result = result.wait();
         drop((sink, frames));

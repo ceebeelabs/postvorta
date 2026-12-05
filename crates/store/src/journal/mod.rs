@@ -26,6 +26,7 @@ use serde_json::Value;
 use crate::DataLock;
 use crate::crash::{self, CrashPoint};
 use crate::fs::{Disk, FileSystem, StoreFile};
+use crate::probe::{ProbeError, probe};
 
 pub use format::Damage;
 pub use record::*;
@@ -93,6 +94,8 @@ pub enum OpenError {
         path: PathBuf,
         error: io::Error,
     },
+    /// The data root failed the start-up probe: the session does not start.
+    Probe(ProbeError),
     /// The first record of a new journal could not be written.
     Write {
         path: PathBuf,
@@ -124,6 +127,7 @@ impl fmt::Display for OpenError {
                 }
             }
             Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::Probe(error) => error.fmt(f),
             Self::Write { path, error } => write!(f, "{}: {error}", path.display()),
         }
     }
@@ -152,8 +156,9 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Makes `<data root>/<session>/journal.jsonl` and writes
-    /// `session_started`. It fails if the session already has a journal.
+    /// Probes the data root, makes `<data root>/<session>/journal.jsonl` and
+    /// writes `session_started`. It fails if the session already has a
+    /// journal.
     ///
     /// This and `open` block; call them off the async executor's threads.
     pub fn create(
@@ -166,6 +171,8 @@ impl Journal {
         let Environment { files, clock } = environment;
         let directory = lock.root().join(session.to_string());
         let path = directory.join(FILE_NAME);
+        // First, so that a refused session leaves no folder.
+        probe(files.as_ref(), lock.root(), session).map_err(OpenError::Probe)?;
         match files.create_dir(&directory) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => {
                 return Err(at(&directory)(error));
