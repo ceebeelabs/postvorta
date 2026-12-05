@@ -1,7 +1,7 @@
 # Contributing to Postvorta
 
-Thanks for your interest. Postvorta is pre-alpha and in its research phase:
-there is no code yet. The plan is in [docs/charter.md](docs/charter.md).
+Thanks for your interest. Postvorta is pre-alpha: its crates are empty and
+nothing works yet. The plan is in [docs/charter.md](docs/charter.md).
 Issues, discussion and pull requests are welcome.
 
 ## The rules every change keeps
@@ -36,6 +36,30 @@ When in doubt, stop and ask.
   macOS version, and what the session log shows. Remove device serial numbers
   and site coordinates before attaching a log or a FITS file.
 
+## Before asking for review
+
+The toolchain is pinned in `rust-toolchain.toml`;
+[rustup](https://rustup.rs/) uses it for every cargo command run in the
+repository, and `rustup toolchain install` installs it. The license check
+also needs cargo-deny:
+
+```sh
+cargo install --locked cargo-deny --version 0.20.2
+```
+
+Then run what the `rust` job in CI runs:
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+.github/scripts/check-licenses.sh --self-test
+.github/scripts/check-licenses.sh
+```
+
+Every crate takes the workspace lints (`[lints] workspace = true` in its
+`Cargo.toml`), which forbid `unsafe` code.
+
 ## Pull requests
 
 - Every change has an issue and a pull request. Say "Fixes #N" when the PR
@@ -64,8 +88,8 @@ When in doubt, stop and ask.
 ### The `repo` check
 
 The `repo` check reads each commit of a pull request: the lines it adds, its
-message and its author and committer email addresses. In the added lines it
-fails on:
+message and its author and committer names and email addresses. In the added
+lines it fails on:
 
 - a secret, found by [gitleaks](https://github.com/gitleaks/gitleaks) with
   `.gitleaks.toml`;
@@ -75,15 +99,27 @@ fails on:
   `.test`, `.example`, `.invalid` or `.localhost`.
 
 In a commit message, trailers such as `Signed-off-by` included, it fails on the
-same home directory paths and email addresses. A commit with an `encoding`
-header other than UTF-8 fails, because git would decode its message into text
-the check did not read. The author and committer email
-addresses must each be a GitHub no-reply address (`noreply@github.com` or an
-address at `users.noreply.github.com`); any other fails, a reserved example name
-too, so set `git config user.email` to yours before committing. A finding names
-the commit and the field, not the matched text. The squash commit GitHub writes
-on merge is outside a pull request's range, so its message and author fields are
-not checked: look at them when merging.
+same secrets, found by gitleaks with the same rules, and the same home
+directory paths and email addresses. A commit with an `encoding` header other
+than UTF-8 fails, because git would decode its message into text the check did
+not read. A message longer than 50,000 bytes fails too: gitleaks reads long
+input in pieces and can miss a secret split between two.
+
+The author and committer email addresses must each be a GitHub no-reply address
+(`noreply@github.com` or an address at `users.noreply.github.com`); any other
+fails, a reserved example name too. The author and committer names must each be
+the login in that field's address: the part after the `+`, or the whole part
+before the `@` when there is no `+`, written exactly, case included. A bot's
+login includes `[bot]`. The one exception is a committer with
+`noreply@github.com`, whose name must be `GitHub`; an author with that address
+fails. So set `git config user.email` to your no-reply address and
+`git config user.name` to your login before committing.
+
+A finding names the commit and the field, not the matched text. The squash
+commit GitHub writes on merge is outside a pull request's range, so its message
+and author fields are not checked: look at them when merging. Annotated tags are
+not checked either, since a pull request does not push them: look at a tag's
+message and tagger before pushing it.
 
 Every commit counts: removing the line in a later commit does not clear the
 finding, so rewrite the branch's commits, and revoke any secret that was
@@ -102,12 +138,11 @@ A file that has to contain such a path or address can be listed in
 `.github/repo-check-allow.txt` as `path # reason`. The entry must be
 committed, and it is read from the pull request, so the diff shows each
 exemption with its reason. It does not exempt the file from gitleaks, and
-nothing exempts a commit message or an author field.
+nothing exempts a commit message or an author or committer field.
 `gitleaks:allow` comments are ignored, and the check fails if the repository
 root has a `.gitleaksignore`. The check does not cover device serial numbers,
-site coordinates or people's names, the author and committer names included,
-and it does not look for secrets in commit messages; those stay the author's
-and reviewer's job.
+site coordinates or people's names in added lines or commit messages; those
+stay the author's and reviewer's job.
 
 gitleaks' default rules skip some paths, and `.gitleaks.toml` cannot undo that
 while it uses those rules, so look for secrets in these yourself. As of
@@ -161,6 +196,13 @@ needed, and its license. The license must be compatible with
 MIT OR Apache-2.0 (for example MIT, Apache-2.0, BSD, ISC, Zlib or
 Unicode-3.0). No GPL or LGPL code is linked, and no vendor SDK is included:
 INDI drivers, PHD2 and ASTAP stay separate programs.
+
+`.github/scripts/check-licenses.sh` runs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+on every dependency, dev and build dependencies included, and fails on a
+license that `deny.toml` does not list, or a missing one. `--self-test` checks
+the check against generated packages. CI uses the pull request's own copy of
+the script and of `deny.toml`, so a change to either is reviewed as part of the
+diff.
 
 ## Decisions
 

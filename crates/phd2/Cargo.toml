@@ -1,0 +1,11 @@
+[package]
+name = "postvorta-phd2"
+description = "PHD2 client and guider adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
