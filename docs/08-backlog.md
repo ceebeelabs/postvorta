@@ -10,8 +10,8 @@ Charter section "Backlog". Repository documents and the issue tracker were read 
 - **Sizes:** every new issue is S or M. The large pieces of [07](07-architecture.md#good--better--best) (store, INDI client, mount and gate, cutoff and flip, sequence and API) are split.
 - **Motion:** every issue that adds a mount or guider command tests the allowed case and the unknown-state refusal, in which the fake receives nothing.
 - **Frames:** every issue on the commit path stops the core on each side of the commit.
-- **Bench:** 53 filed checks are placed by milestone ([Bench checks](#bench-checks)). Code issues do not wait for them unless said; milestones do.
-- **One new bench issue** is written here (P45, the clear night). A second, for the second-side tracking limit, comes with #91's ADR.
+- **Bench:** 54 filed checks are placed by milestone ([Bench checks](#bench-checks)). Code issues do not wait for them unless said; milestones do.
+- **One new bench issue** is written here (P45, the clear night). The check for the second-side tracking limit, [02](02-mount.md#bench-checks) B10, is filed as [#156](https://github.com/ceebeelabs/postvorta/issues/156).
 - **No new ADR here.** This document orders work that ADRs 0001 to 0036 already decide. The owner's [decisions](#decisions) settle the behavior listed there; the cooling rule gets its ADR with P31.
 
 ### Good / Better / Best
@@ -479,10 +479,10 @@ M4. After: nothing. Blocks P34 and P35.
 
 Narrowed to the ADR and its bench check; the build points are in P34.
 
-Done when the ADR is accepted. It proposes the bench check that measures the limit; file that check in M4.
+Done when the ADR is accepted. It proposes the bench check that measures the limit, filed as [#156](https://github.com/ceebeelabs/postvorta/issues/156).
 
 ### P34. Limit tracking on the second side of the pier
-M4. `type: feature`, `size: m`, `prio: p1`. After: #91's ADR accepted, P33. Bench: the check that ADR proposes (**not yet filed**).
+M4. `type: feature`, `size: m`, `prio: p1`. After: #91's ADR accepted, P33. Bench: [#156](https://github.com/ceebeelabs/postvorta/issues/156).
 
 Done when:
 - The sequence refuses to start until the operator sets the limit.
@@ -658,7 +658,7 @@ M5. `bench`, `prio: p2`. After: P44 and the bench checks of M1 to M4. **New issu
 5. P35 (P32, P33, P34); P40 (P05, P39).
 6. P42 (P35, P38, P40, P41), then P43 (P18, P42).
 
-**Must pass:** [#56](https://github.com/ceebeelabs/postvorta/issues/56), [#63](https://github.com/ceebeelabs/postvorta/issues/63), [#72](https://github.com/ceebeelabs/postvorta/issues/72), [#95](https://github.com/ceebeelabs/postvorta/issues/95), [#96](https://github.com/ceebeelabs/postvorta/issues/96), [#98](https://github.com/ceebeelabs/postvorta/issues/98), and the second-side limit check (to be filed with #91).
+**Must pass:** [#56](https://github.com/ceebeelabs/postvorta/issues/56), [#63](https://github.com/ceebeelabs/postvorta/issues/63), [#72](https://github.com/ceebeelabs/postvorta/issues/72), [#95](https://github.com/ceebeelabs/postvorta/issues/95), [#96](https://github.com/ceebeelabs/postvorta/issues/96), [#98](https://github.com/ceebeelabs/postvorta/issues/98), and [#156](https://github.com/ceebeelabs/postvorta/issues/156).
 
 ### Tracking M5: alpha
 **Exit test:** every bench check passed, one clear night on the reference rig, and a small real dataset processed in Siril.
@@ -671,7 +671,7 @@ M5. `bench`, `prio: p2`. After: P44 and the bench checks of M1 to M4. **New issu
 
 ## Bench checks
 
-All **not checked on hardware**. Steps and records are in the filed issues. Each of the 53 appears once, under the milestone it should pass by. On 2026-12-05 the tracker showed all of them in M5 Alpha except #18 (Research); they move to the milestones below ([decision 2](#decisions)).
+All **not checked on hardware**. Steps and records are in the filed issues. Each of the 54 appears once, under the milestone it should pass by. On 2026-12-05 the tracker showed all of them but #156, which this does not cover, in M5 Alpha except #18 (Research); they move to the milestones below ([decision 2](#decisions)).
 
 | By | Source | Issues | Needs code first |
 | --- | --- | --- | --- |
@@ -685,6 +685,7 @@ All **not checked on hardware**. Steps and records are in the filed issues. Each
 | M3 | [04](04-plate-solving.md#bench-checks) 1 to 5 | #73 to #77 | no |
 | M3 | [07](07-architecture.md#bench-checks) A3 | #97 | no |
 | M4 | 02 B7; 03 G7 | #63, #72 | no |
+| M4 | 02 B10 | #156 | no |
 | M4 | 06 check 6; 07 A1, A2, A4 | #56, #95, #96, #98 | P37, P39, P40, P41 |
 | M5 | [00](00-prior-art.md#bench-checks); #18 | #18, #20 to #23 | no |
 | M5 | 05 check 5 | #82 | all |
@@ -697,7 +698,7 @@ Not filed as a bench issue: the maintainer step with Siril's Bayer test images (
 
 - That any issue fits its size. Sizes are estimates; no code exists. P08, P24, P33, P35 and P39 are the likeliest to need a further split.
 - Issue titles, labels, milestones and the contents of #12, #18, #42, #91 and #99 were read from public tracker pages through a summarizing fetch tool, not as raw text.
-- The bodies of the 53 bench issues were not re-read. Their numbering is matched to the documents by the documents' own lists and the issue titles; where a document gives no list (06, 07), by title and order.
+- The bodies of the 54 bench issues were not re-read. Their numbering is matched to the documents by the documents' own lists and the issue titles; where a document gives no list (06, 07), by title and order.
 - "Needs code first" rests on the documents' own statements and the steps they give.
 - That a CI runner or a worker can obtain Siril 1.4.5 (P19).
 - A suitable coordinate library (P22), and an XML crate that streams (P10).

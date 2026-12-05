@@ -141,7 +141,7 @@ If the camera reports busy after a restart, the core starts no exposure. The ope
 
 [INDI "does not have the notion of query and response"](https://docs.indilib.org/protocol/INDI.pdf), so after a reconnect the core cannot ask whether a particular command was carried out. [PHD2's event server](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring) reports the end of a dither as a `SettleDone` event; I found no documented way to learn the result of one that ended while disconnected.
 
-**The rule:** write and sync `step_intent` before sending a command. If that fails, do not send it. A step with no `done` outcome is unknown. At restart the core appends `step_outcome: unknown`. A timeout, a lost connection or a device error on a motion command is also unknown for gating purposes.
+**The rule:** write and sync `step_intent` before sending a command. If that fails, do not send it. A step with no `done` outcome is unknown. At restart the core appends `step_outcome: unknown`. A timeout, a lost connection or a device error on a motion command is also unknown for gating purposes. For `guide` and `dither`, [ADR 0038](adr/0038-failed-guiding-keeps-mount-known.md) applies instead: the failure pauses the sequence and does not by itself make the mount unknown.
 
 | Step | After a crash or unknown outcome |
 | --- | --- |
