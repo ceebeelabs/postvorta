@@ -1,26 +1,60 @@
-//! A fake INDI server with a camera and a filter wheel (ADR 0034;
-//! docs/07-architecture.md, section 8).
+//! A fake INDI server with a camera, a filter wheel and an EQMod mount
+//! (ADR 0034; docs/07-architecture.md, section 8).
 //!
-//! It encodes our assumptions and shows nothing about real drivers. Property
-//! and member names follow captured INDI simulator traffic published as test
-//! data in the third-party `indi` crate 5.1.1; the connection states, image
-//! framing and two-connection use follow docs/01-indi.md. These rules are the
-//! fake's own and are not confirmed against `indiserver` or a driver:
+//! It encodes our assumptions and shows nothing about real drivers or
+//! hardware. Camera and wheel names follow captured INDI simulator traffic
+//! published as test data in the third-party `indi` crate 5.1.1; the
+//! connection states, image framing and two-connection use follow
+//! docs/01-indi.md.
 //!
-//! - nothing is sent to a connection before its `getProperties` asks for it;
-//! - an `enableBLOB` for a property overrides the one for its device, and
-//!   `Only` withholds the other updates within the scope it names;
-//! - a filter move takes [`FILTER_MOVE`];
+//! These follow a reading of the INDI sources at v2.2.6 (`indiserver`, the
+//! telescope, guider and filter base classes, the CCD base class) and of
+//! indi-eqmod at the v2.2.6 release of indi-3rdparty, none of it run:
+//!
+//! - a connection gets nothing about a device it has not named, unless it sent
+//!   a `getProperties` naming none; any message that names a device
+//!   subscribes to it;
+//! - an `enableBLOB` without a name sets the mode of the whole connection,
+//!   whatever device it names; one with a name sets that property's. Only the
+//!   connection's `Only` withholds other messages;
 //! - an exposure time or filter slot outside the declared range is answered
-//!   with Alert;
+//!   with Alert, a fractional slot being cut to a whole one first;
+//! - the mount: light polarity; tracking read off during a go-to; the pier
+//!   side chosen from the target's hour angle at each go-to; tracking read
+//!   Idle after any connect, whatever the motors do; a repeated `TRACK_OFF`
+//!   sending the motors nothing; pulses dropped as Idle without tracking; a
+//!   timed pulse restarting its motor when it ends, even after tracking off or
+//!   a stop, and holding up the status reports until then; a requested
+//!   disconnect stopping both axes; a link error leaving the motors running
+//!   and the driver reconnecting after [`RECONNECT`]; home written after the
+//!   mount lost power; coordinates out of range ignored.
+//!
+//! These are the fake's own and are not confirmed against a driver or a mount:
+//!
+//! - a filter move takes [`FILTER_MOVE`];
 //! - a new exposure replaces a running one;
-//! - any other writable property takes the values sent and answers Ok.
+//! - any other writable property takes the values sent and answers Ok;
+//! - the mount polls every [`MOUNT_POLL`] and every go-to takes
+//!   [`GOTO_TIME`], during which the position and pier side stay as they were
+//!   and then change at once, with no second correcting slew;
+//! - sync, park, a track change during a go-to and a guide time out of range
+//!   are answered with Alert and move nothing;
+//! - every connect of the mount defines its settings at their defaults.
+//!
+//! Not modeled: the southern hemisphere, the driver's RA and horizon limits,
+//! manual motion, sync data, track modes and rates, guide rates as
+//! properties, and saved driver settings. Nor is `indiserver` passing one
+//! client's commands, or the definitions it asked for, on to the others. A
+//! value a test writes to a property the mount reports is replaced by its next
+//! report.
 
 mod blob;
 mod property;
 mod server;
 mod xml;
 
-pub use property::{CAMERA, FILTER_WHEEL, Kind, Member, Property, State};
-pub use server::{FILTER_MOVE, FakeIndiServer, Received};
+pub use property::{CAMERA, FILTER_WHEEL, Kind, MOUNT, Member, Property, State};
+pub use server::{
+    FILTER_MOVE, FakeIndiServer, GOTO_TIME, MOUNT_POLL, PULSE_TIMER_LIMIT_MS, RECONNECT, Received,
+};
 pub use xml::Element;
