@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fails when the commits between two revisions add a secret, a home directory
-# path or an email address, or carry one in their message or author fields.
+# path or an email address, carry one of these in their message, or break the
+# rules for the author and committer fields.
 #
 # Every commit is checked on its own, so something added by one commit and
 # removed by a later one is still found. A merge commit is checked for what it
@@ -14,17 +15,18 @@
 #   reserved example name (RFC 2606): example.com, example.net, example.org,
 #   .test, .example, .invalid or .localhost.
 #
-# The path and email rules also apply to each commit's message, trailers
-# included, and a message in an encoding other than UTF-8 fails. Its author and
-# committer addresses must be GitHub no-reply addresses; no other passes. Names are not checked, and gitleaks does not read
-# messages.
+# All three rules also apply to each commit's message, trailers included, and a
+# message in an encoding other than UTF-8 fails. Its author and committer
+# addresses must be GitHub no-reply addresses; no other passes. Each name must
+# be the login in that field's address, or "GitHub" for a committer with
+# GitHub's web no-reply address. Annotated tags are not read.
 #
 # CI runs the base commit's copy of this script and of .gitleaks.toml (see
 # .github/workflows/ci.yml), so a pull request cannot change them for itself.
 #
 # .github/repo-check-allow.txt, as committed in HEAD, exempts a file from the
 # path and email rules. It does not exempt it from gitleaks, and it exempts
-# nothing in a commit's message or author fields.
+# nothing in a commit's message, author or committer.
 #
 # Usage:
 #   check-repo.sh [BASE [HEAD]]  check BASE..HEAD (default origin/main..HEAD)
@@ -35,6 +37,8 @@ set -u -o pipefail
 export LC_ALL=C
 
 ALLOW_FILE=.github/repo-check-allow.txt
+# A line of gitleaks' log that reports an error.
+GITLEAKS_ERROR_RE='^[0-9]{1,2}:[0-9]{2}[AP]M (ERR|FTL) '
 # Resolved before anything changes directory.
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 2
 
@@ -94,6 +98,23 @@ noreply_email() {
     rc=0
   shopt -u nocasematch
   return $rc
+}
+
+# Whether NAME is the one that goes with ADDRESS: the login in a GitHub
+# no-reply address, or "GitHub" for a committer with the web no-reply address.
+# expected_name ROLE ADDRESS NAME
+expected_name() {
+  local login=
+  noreply_email "$2" || return 1
+  shopt -s nocasematch
+  if [[ $2 =~ ^${WEB_NOREPLY}$ ]]; then
+    [ "$1" != committer ] || login=GitHub
+  else
+    login=${2%@*}
+    login=${login#*+}
+  fi
+  shopt -u nocasematch
+  [ -n "$login" ] && [ "$3" = "$login" ]
 }
 
 has_email() {
@@ -199,19 +220,46 @@ check_lines() {
   return $found
 }
 
+# Scans one commit message with gitleaks. 0 clean, 1 a secret, 2 not scanned.
+message_secret() {
+  local pad out rc=0
+  # gitleaks skips input that starts like a binary file, such as "MZ" or
+  # "%PDF", or has such a mark further in. The marks sit at fixed offsets, so
+  # the message is put after more blanks than the largest of them.
+  printf -v pad '%40000s' ''
+  # The output is not shown: it may repeat the message.
+  out=$(gitleaks stdin --no-banner --no-color --redact --exit-code 3 \
+    --config "$SELF_DIR/../../.gitleaks.toml" --ignore-gitleaks-allow \
+    <<<"$pad"$'\n\n'"$1" 2>&1) || rc=$?
+  if { [ "$rc" != 0 ] && [ "$rc" != 3 ]; } ||
+    printf '%s\n' "$out" | grep -aE "$GITLEAKS_ERROR_RE" >/dev/null; then
+    echo "gitleaks reported an error; the secret scan is not complete." >&2
+    return 2
+  fi
+  [ "$rc" = 0 ] || return 1
+}
+
 # check_commits BASE HEAD: each commit's encoding, message and author and
-# committer addresses. Findings name the commit and the field, never the matched text.
+# committer. Findings name the commit and the field, never the matched text.
 check_commits() {
-  local commits commit field address object headers message text
-  local path email found=0
+  local commits commit field role address name object headers message text
+  local path email secret_rc found=0
   commits=$(git rev-list "$1..$2" --) || return 2
   for commit in $commits; do
-    for field in author:%ae committer:%ce; do
-      address=$(git log -1 --no-show-signature --format="${field#*:}" "$commit" --) ||
+    for field in author:a committer:c; do
+      role=${field%:*}
+      address=$(git log -1 --no-show-signature --format="%${field#*:}e" "$commit" --) ||
         return 2
-      noreply_email "$address" && continue
-      echo "commit ${commit:0:12}: ${field%:*} email: not a GitHub no-reply address"
-      found=1
+      name=$(git log -1 --no-show-signature --format="%${field#*:}n" "$commit" --) ||
+        return 2
+      if ! noreply_email "$address"; then
+        echo "commit ${commit:0:12}: $role email: not a GitHub no-reply address"
+        found=1
+      fi
+      if ! expected_name "$role" "$address" "$name"; then
+        echo "commit ${commit:0:12}: $role name: not the login in the no-reply address"
+        found=1
+      fi
     done
     # The raw object, so that a NUL byte does not cut the message short. The
     # headers end at the first empty line.
@@ -240,6 +288,13 @@ check_commits() {
       echo "commit ${commit:0:12}: message: email address"
       found=1
     fi
+    secret_rc=0
+    message_secret "$message" || secret_rc=$?
+    [ "$secret_rc" -le 1 ] || return 2
+    if [ "$secret_rc" = 1 ]; then
+      echo "commit ${commit:0:12}: message: secret"
+      found=1
+    fi
   done
   return $found
 }
@@ -265,7 +320,7 @@ check_secrets() {
   # Author and Email are dropped from the report for the same reason.
   printf '%s\n' "$out" | sed -E '/^(Author|Email):/d'
   # gitleaks exits 0 when its git command fails; only its log says so.
-  if printf '%s\n' "$out" | grep -aqE '^[0-9]{1,2}:[0-9]{2}[AP]M (ERR|FTL) '; then
+  if printf '%s\n' "$out" | grep -aqE "$GITLEAKS_ERROR_RE"; then
     echo "gitleaks reported an error; the secret scan is not complete." >&2
     return 2
   fi
@@ -495,7 +550,7 @@ self_test() {
   fresh headignore && : >.gitleaksignore && commit ignore && rm .gitleaksignore &&
     expect 1 ".gitleaksignore in HEAD but not on disk" ".gitleaksignore: not allowed"
 
-  # Commit messages and the author and committer addresses.
+  # Commit messages and the author and committer fields.
   unprinted() { # unprinted NAME FINDING MATCH: fails without printing MATCH
     local out rc=0
     out=$(check base HEAD 2>&1) || rc=$?
@@ -568,20 +623,105 @@ self_test() {
   encoded 0 "utf8 encoding header" utf8
   encoded 1 "other encoding header" ISO-8859-1
   # Only a GitHub no-reply address passes as author or committer.
-  identity() { # identity STATUS NAME ADDRESS: one commit authored by ADDRESS
+  identity() { # identity STATUS NAME ADDRESS [AUTHOR-NAME [OUTPUT-SUBSTRING]]
     n=$((n + 1))
-    fresh "case$n" && GIT_AUTHOR_EMAIL=$3 commit add && expect "$1" "$2"
+    fresh "case$n" && GIT_AUTHOR_NAME=${4-test} GIT_AUTHOR_EMAIL=$3 commit add &&
+      expect "$1" "$2" "${5:-}"
   }
-  identity 0 "no-reply author with a clean message" "1+alice${at}users.noreply.github.com"
-  identity 0 "bot no-reply author" "1+some[bot]${at}users.noreply.github.com"
-  identity 0 "web no-reply author" "noreply${at}github.com"
-  identity 1 "reserved example address as author" "alice${at}example.com"
-  identity 1 "other github.com address as author" "alice${at}github.com"
-  identity 1 "look-alike of the no-reply domain" "alice${at}users.noreply.github.com.mail.io"
-  identity 1 "address before a no-reply one" "alice${at}mail.com,1${at}users.noreply.github.com"
-  identity 1 "author without an address" "alice"
-  fresh webmerge && GIT_COMMITTER_EMAIL="noreply${at}github.com" commit add &&
-    expect 0 "web no-reply committer"
+  identity 0 "no-reply author with a clean message" "1+alice${at}users.noreply.github.com" alice
+  identity 0 "no-reply author without an ID" "alice${at}users.noreply.github.com" alice
+  identity 0 "no-reply domain in another case" "1+alice${at}Users.NoReply.GitHub.com" alice
+  identity 1 "reserved example address as author" "alice${at}example.com" alice "author email"
+  identity 1 "other github.com address as author" "alice${at}github.com" alice "author email"
+  identity 1 "look-alike of the no-reply domain" \
+    "alice${at}users.noreply.github.com.mail.io" alice "author email"
+  identity 1 "address before a no-reply one" \
+    "alice${at}mail.com,1${at}users.noreply.github.com" alice "author email"
+  identity 1 "author without an address" "alice" alice "author email"
+
+  # The name must be the login in the no-reply address. The names that fail
+  # here stand for a person's name, which must not be printed.
+  misnamed() { # misnamed NAME FIELD ROLE-NAME ADDRESS: ROLE is AUTHOR or COMMITTER
+    local role
+    role=$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')
+    n=$((n + 1))
+    fresh "case$n" &&
+      export "GIT_${role}_NAME=$3" "GIT_${role}_EMAIL=$4" && commit add &&
+      unprinted "$1" "commit $(id): $2 name: not the login" "$3"
+    export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@users.noreply.github.com
+    export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@users.noreply.github.com
+  }
+  for role in author committer; do
+    misnamed "$role name that is not the login" "$role" "Alice Liddell" \
+      "1+alice${at}users.noreply.github.com"
+    misnamed "$role name, address without an ID" "$role" "Alice Liddell" \
+      "alice${at}users.noreply.github.com"
+    misnamed "$role name that differs from the login in case" "$role" "Alice" \
+      "1+alice${at}users.noreply.github.com"
+    misnamed "$role name that holds the login" "$role" "alice Liddell" \
+      "1+alice${at}users.noreply.github.com"
+    misnamed "$role name that is the whole local part" "$role" "1+alice" \
+      "1+alice${at}users.noreply.github.com"
+    misnamed "$role name GitHub with a user's address" "$role" "GitHub" \
+      "1+alice${at}users.noreply.github.com"
+    misnamed "$role name noreply with the web address" "$role" "noreply" \
+      "noreply${at}github.com"
+  done
+  misnamed "author name GitHub with the web address" author "GitHub" "noreply${at}github.com"
+  misnamed "other committer name with the web address" committer "Alice Liddell" \
+    "noreply${at}github.com"
+  # A pattern in the login is compared as text.
+  misnamed "name matching the login only as a pattern" author "someb" \
+    "1+some[bot]${at}users.noreply.github.com"
+
+  bot="1+some[bot]${at}users.noreply.github.com"
+  fresh botcommit &&
+    GIT_AUTHOR_NAME='some[bot]' GIT_AUTHOR_EMAIL=$bot \
+      GIT_COMMITTER_NAME='some[bot]' GIT_COMMITTER_EMAIL=$bot commit add &&
+    expect 0 "bot account with its no-reply address"
+  fresh webmerge &&
+    GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL="noreply${at}github.com" commit add &&
+    expect 0 "web no-reply committer named GitHub"
+  fresh oldname && GIT_AUTHOR_NAME="Alice Liddell" commit add && git tag -f base >/dev/null &&
+    add three && expect 0 "name in a commit already in the base"
+
+  # Secrets in messages, found with the rules used on added lines.
+  secret_message() { # secret_message NAME MESSAGE
+    n=$((n + 1))
+    fresh "case$n" && commit "$2" &&
+      unprinted "$1" "commit $(id): message: secret" "$token"
+  }
+  secret_message "secret in a message subject" "use $token"
+  secret_message "secret in a message body" $'add\n\nvalue '"$token"
+  secret_message "secret in a message with a gitleaks:allow comment" \
+    "value $token # gitleaks:allow"
+  # gitleaks skips input that starts like a binary file.
+  secret_message "secret in a message starting like a program" "MZ $token"
+  secret_message "secret in a message starting like a PDF" "%PDF $token"
+  secret_message "secret in a message looking like a tar archive" \
+    "$(printf '%0257d' 0)ustar"$'\n\n'"$token"
+  # The furthest mark found: a disc image's, 32769 bytes in.
+  secret_message "secret in a message looking like a disc image" \
+    "$(printf '%032769d' 0)CD001"$'\n\n'"$token"
+  fresh msgearlier && commit "use $token" && add three &&
+    expect 1 "secret in an earlier commit's message" "message: secret"
+  fresh msgold && commit "use $token" && git tag -f base >/dev/null && add three &&
+    expect 0 "secret in a message already in the base"
+  fresh msgprefix && commit "the ghp_ prefix alone" &&
+    expect 0 "token prefix alone in a message"
+  fresh msgallow && commit "use $token" && allow "file.txt # sample input" &&
+    expect 1 "allowlist does not exempt a secret in a message" "message: secret"
+  fresh msgerror && commit fine && {
+    rc=0
+    (SELF_DIR=$root/nosuch/a/b && check_commits base HEAD) >/dev/null 2>&1 || rc=$?
+    if [ "$rc" = 2 ]; then
+      echo "ok:   gitleaks failure during the message scan"
+    else
+      echo "FAIL: gitleaks failure during the message scan (exit $rc, wanted 2)"
+      fails=$((fails + 1))
+    fi
+  }
+
   t 0 "clean commit" "fine"
   fresh msgexempt &&
     commit $'add\n\nSigned-off-by: a <1+a'"${at}users.noreply.github.com>"$'\nCc: b'"${at}example.com" &&
@@ -602,7 +742,7 @@ self_test() {
   # CI runs the base commit's script and configuration. This runs the step from
   # the workflow against a head that rewrites both to pass everything.
   step=$(awk '
-    /^      - / { named = /name: Check the added lines$/; run = 0 }
+    /^      - / { named = /name: Check added lines, commit messages and author fields$/; run = 0 }
     named && /^        run: \|$/ { run = 1; next }
     run && /^          / { print substr($0, 11) }
   ' "$SELF_DIR/../workflows/ci.yml")

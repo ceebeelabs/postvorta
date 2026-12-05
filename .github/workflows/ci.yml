@@ -45,7 +45,7 @@ jobs:
       # pull request cannot weaken the check for itself. This step comes before
       # the self-test, which runs the pull request's code. The self-test runs
       # this step's commands, so keep them in one "run: |" block.
-      - name: Check the added lines
+      - name: Check added lines, commit messages and author fields
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
