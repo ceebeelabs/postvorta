@@ -116,6 +116,24 @@ pub enum BayerPattern {
     Gbrg,
 }
 
+impl BayerPattern {
+    /// The pattern with this name, spelled in capitals as `BAYERPAT` holds it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Rggb, Self::Bggr, Self::Grbg, Self::Gbrg]
+            .into_iter()
+            .find(|pattern| pattern.name() == name)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rggb => "RGGB",
+            Self::Bggr => "BGGR",
+            Self::Grbg => "GRBG",
+            Self::Gbrg => "GBRG",
+        }
+    }
+}
+
 /// The color filter array of a color camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bayer {
@@ -245,13 +263,7 @@ impl Header {
         cards.optional_real("FOCALLEN", self.focal_length_mm)?;
         cards.string("ROWORDER", "TOP-DOWN");
         if let Some(bayer) = self.bayer {
-            let pattern = match bayer.pattern {
-                BayerPattern::Rggb => "RGGB",
-                BayerPattern::Bggr => "BGGR",
-                BayerPattern::Grbg => "GRBG",
-                BayerPattern::Gbrg => "GBRG",
-            };
-            cards.string("BAYERPAT", pattern);
+            cards.string("BAYERPAT", bayer.pattern.name());
             cards.integer("XBAYROFF", bayer.x_offset);
             cards.integer("YBAYROFF", bayer.y_offset);
         }
