@@ -1,6 +1,6 @@
 # 0018. FITS row order and Bayer handling
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
