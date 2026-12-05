@@ -1,0 +1,82 @@
+//! The default image and the `setBLOBVector` that carries one.
+
+use super::xml::escape;
+
+/// Characters per line, as the driver writes them (docs/01-indi.md, "Image
+/// data").
+const LINE: usize = 72;
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let mut word = [0; 4];
+        word[1..=group.len()].copy_from_slice(group);
+        let word = u32::from_be_bytes(word);
+        for i in 0..4 {
+            if i <= group.len() {
+                let index = (word >> (18 - 6 * i)) & 0x3f;
+                out.push(char::from(ALPHABET[index as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// What is wrong with one delivery.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BlobFault {
+    /// Only this many bytes of content, in an element that closes properly.
+    Short(usize),
+    /// The element stops after this many bytes of content.
+    Cut(usize),
+}
+
+/// `size` and `enclen` always describe the whole image, whatever the fault.
+pub(super) fn message(device: &str, name: &str, image: &[u8], fault: Option<BlobFault>) -> Vec<u8> {
+    let size = image.len();
+    let encoded_length = size.div_ceil(3) * 4;
+    let sent = match fault {
+        Some(BlobFault::Short(n) | BlobFault::Cut(n)) => &image[..n.min(size)],
+        None => image,
+    };
+    let (device, name) = (escape(device), escape(name));
+    let mut out = format!(
+        "<setBLOBVector device=\"{device}\" name=\"{name}\" state=\"Ok\">\n  \
+         <oneBLOB name=\"{name}\" size=\"{size}\" enclen=\"{encoded_length}\" format=\".fits\">\n"
+    );
+    let encoded = base64(sent);
+    for line in encoded.as_bytes().chunks(LINE) {
+        out.extend(line.iter().map(|&b| char::from(b)));
+        out.push('\n');
+    }
+    if !matches!(fault, Some(BlobFault::Cut(_))) {
+        out.push_str("  </oneBLOB>\n</setBLOBVector>\n");
+    }
+    out.into_bytes()
+}
+
+/// A 4 by 4 image of 16-bit unsigned pixels with the values 0 to 15: one
+/// header block and one data block. Generated here, from no camera.
+pub(super) fn tiny_fits() -> Vec<u8> {
+    let cards = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                   16",
+        "NAXIS   =                    2",
+        "NAXIS1  =                    4",
+        "NAXIS2  =                    4",
+        "BZERO   =                32768",
+        "BSCALE  =                    1",
+        "END",
+    ];
+    let header: String = cards.iter().map(|card| format!("{card:<80}")).collect();
+    let mut fits = format!("{header:<2880}").into_bytes();
+    for pixel in 0..16_u16 {
+        // Stored signed: the value minus BZERO.
+        fits.extend((pixel ^ 0x8000).to_be_bytes());
+    }
+    fits.resize(5760, 0);
+    fits
+}

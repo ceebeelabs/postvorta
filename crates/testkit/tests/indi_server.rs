@@ -1,0 +1,553 @@
+//! The fake INDI server, driven over its socket by a client that only matches
+//! strings, so these tests share no parsing with the fake.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use postvorta_testkit::indi::{
+    CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, Member, Property, State,
+};
+
+const DEADLINE: Duration = Duration::from_secs(10);
+/// How long a test listens before it concludes that nothing is coming.
+const QUIET: Duration = Duration::from_millis(300);
+
+struct Client {
+    stream: TcpStream,
+    unread: String,
+}
+
+impl Client {
+    fn open(server: &FakeIndiServer) -> Self {
+        let stream = TcpStream::connect(server.address()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        Self {
+            stream,
+            unread: String::new(),
+        }
+    }
+
+    fn send(&mut self, xml: &str) {
+        self.stream.write_all(xml.as_bytes()).unwrap();
+    }
+
+    /// Reads once; false when the server closed the connection.
+    fn fill(&mut self) -> bool {
+        let mut chunk = [0; 4096];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => false,
+            Ok(n) => {
+                self.unread
+                    .push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+                true
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => false,
+            Err(e) => panic!("read failed: {e}"),
+        }
+    }
+
+    /// The next whole top-level element named `tag`, skipping others.
+    fn expect(&mut self, tag: &str) -> String {
+        let start = Instant::now();
+        loop {
+            while let Some(element) = self.take() {
+                if element.starts_with(&format!("<{tag} ")) {
+                    return element;
+                }
+            }
+            assert!(start.elapsed() < DEADLINE, "no <{tag}>: {}", self.unread);
+            assert!(self.fill(), "closed before <{tag}>: {}", self.unread);
+        }
+    }
+
+    /// The fake ends each top-level element with a newline and indents
+    /// everything inside it.
+    fn take(&mut self) -> Option<String> {
+        let mut end = 0;
+        for line in self.unread.split_inclusive('\n') {
+            end += line.len();
+            let top_level_end = line.starts_with("</") || line.trim_end().ends_with("/>");
+            if top_level_end && !line.starts_with(' ') && line.ends_with('\n') {
+                let element = self.unread[..end].to_string();
+                self.unread.drain(..end);
+                return Some(element);
+            }
+        }
+        None
+    }
+
+    fn assert_quiet(&mut self) {
+        let start = Instant::now();
+        while start.elapsed() < QUIET {
+            assert!(self.fill(), "the connection closed");
+        }
+        assert_eq!(self.unread, "");
+    }
+
+    fn assert_closed(&mut self) {
+        let start = Instant::now();
+        while self.fill() {
+            assert!(start.elapsed() < DEADLINE, "still open");
+        }
+    }
+
+    fn get_properties(&mut self) {
+        self.send(r#"<getProperties version="1.7"/>"#);
+    }
+
+    fn connect(&mut self, device: &str) {
+        self.send(&format!(
+            r#"<newSwitchVector device="{device}" name="CONNECTION"><oneSwitch name="CONNECT">On</oneSwitch></newSwitchVector>"#
+        ));
+        let set = self.expect("setSwitchVector");
+        assert!(set.contains(r#"state="Ok""#), "{set}");
+    }
+
+    fn expose(&mut self, seconds: &str) {
+        self.send(&format!(
+            r#"<newNumberVector device="Fake Camera" name="CCD_EXPOSURE"><oneNumber name="CCD_EXPOSURE_VALUE">{seconds}</oneNumber></newNumberVector>"#
+        ));
+    }
+
+    fn select(&mut self, slot: u32) {
+        self.send(&format!(
+            r#"<newNumberVector device="Fake Filter Wheel" name="FILTER_SLOT"><oneNumber name="FILTER_SLOT_VALUE">{slot}</oneNumber></newNumberVector>"#
+        ));
+    }
+}
+
+/// A control connection with both devices connected, and an image connection
+/// with the camera's BLOBs enabled, as ADR 0005 has them.
+fn session(server: &FakeIndiServer) -> (Client, Client) {
+    let mut control = Client::open(server);
+    control.get_properties();
+    control.connect(CAMERA);
+    control.connect(FILTER_WHEEL);
+    // The wheel's names are the last definition.
+    control.expect("defTextVector");
+    let mut image = Client::open(server);
+    image.send(r#"<getProperties version="1.7" device="Fake Camera"/>"#);
+    image.expect("defBLOBVector");
+    image.send(r#"<enableBLOB device="Fake Camera" name="CCD1">Only</enableBLOB>"#);
+    assert!(server.wait_for(DEADLINE, |log| {
+        log.iter().any(|m| m.element.name == "enableBLOB")
+    }));
+    image.fill();
+    image.unread.clear();
+    control.unread.clear();
+    (control, image)
+}
+
+/// A second implementation of base64, so the fake's encoder is checked.
+fn decode(text: &str) -> Vec<u8> {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut bits, mut have, mut out) = (0_u32, 0, Vec::new());
+    for c in text.chars().filter(|c| !c.is_whitespace() && *c != '=') {
+        bits = (bits << 6) | alphabet.find(c).unwrap() as u32;
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+        }
+    }
+    out
+}
+
+fn blob_content(element: &str) -> Vec<u8> {
+    let one = element.find("<oneBLOB").unwrap();
+    let start = one + element[one..].find('>').unwrap() + 1;
+    decode(&element[start..element.find("</oneBLOB>").unwrap()])
+}
+
+#[test]
+fn binds_a_free_loopback_port_and_records_every_message() {
+    let first = FakeIndiServer::start().unwrap();
+    let second = FakeIndiServer::start().unwrap();
+    assert!(first.address().ip().is_loopback());
+    assert_ne!(first.port(), 0);
+    assert_ne!(first.port(), second.port());
+
+    let mut client = Client::open(&first);
+    // Split across writes, and with an element the fake does not know.
+    client.send("<?xml version='1.0'?>\n<getPro");
+    client.send("perties version='1.7'/><unheardOf a='1 &amp; 2'>x &lt; y</unheardOf>");
+    assert!(first.wait_for(DEADLINE, |log| log.len() == 2));
+    let log = first.received();
+    assert_eq!(log[0].element.name, "getProperties");
+    assert_eq!(log[0].element.attribute("version"), Some("1.7"));
+    assert_eq!(log[1].element.name, "unheardOf");
+    assert_eq!(log[1].element.attribute("a"), Some("1 & 2"));
+    assert_eq!(log[1].element.text, "x < y");
+    assert!(second.received().is_empty());
+}
+
+#[test]
+fn drops_and_reports_a_client_that_sends_something_other_than_xml() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = Client::open(&server);
+    client.send("not xml");
+    client.assert_closed();
+    assert_eq!(server.malformed().len(), 1);
+    assert!(server.received().is_empty());
+}
+
+#[test]
+fn sends_nothing_before_get_properties_and_then_defines_by_connection_state() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = Client::open(&server);
+    client.assert_quiet();
+    client.send(r#"<getProperties version="1.7" device="Fake Camera"/>"#);
+    let def = client.expect("defSwitchVector");
+    assert!(
+        def.contains(r#"device="Fake Camera" name="CONNECTION""#),
+        "{def}"
+    );
+    assert!(def.contains(r#"state="Idle""#), "{def}");
+    client.assert_quiet();
+
+    client.connect(CAMERA);
+    let exposure = client.expect("defNumberVector");
+    assert!(exposure.contains(r#"name="CCD_EXPOSURE""#), "{exposure}");
+    let image = client.expect("defBLOBVector");
+    assert!(image.contains(r#"<defBLOB name="CCD1""#), "{image}");
+}
+
+#[test]
+fn disconnecting_a_device_deletes_what_connecting_defined() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, _image) = session(&server);
+    control.send(
+        r#"<newSwitchVector device="Fake Filter Wheel" name="CONNECTION"><oneSwitch name="DISCONNECT">On</oneSwitch></newSwitchVector>"#,
+    );
+    let first = control.expect("delProperty");
+    assert!(first.contains(r#"name="FILTER_SLOT""#), "{first}");
+    let second = control.expect("delProperty");
+    assert!(second.contains(r#"name="FILTER_NAME""#), "{second}");
+    let set = control.expect("setSwitchVector");
+    assert!(set.contains(r#"state="Idle""#), "{set}");
+    assert!(server.property(FILTER_WHEEL, "FILTER_SLOT").is_none());
+}
+
+#[test]
+fn a_filter_change_is_busy_and_then_ok() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, _image) = session(&server);
+    control.select(2);
+    let busy = control.expect("setNumberVector");
+    assert!(busy.contains(r#"state="Busy""#), "{busy}");
+    assert!(busy.contains("\n1\n"), "{busy}");
+    let ok = control.expect("setNumberVector");
+    assert!(ok.contains(r#"state="Ok""#), "{ok}");
+    assert!(ok.contains("\n2\n"), "{ok}");
+
+    control.select(9);
+    let refused = control.expect("setNumberVector");
+    assert!(refused.contains(r#"state="Alert""#), "{refused}");
+    assert!(refused.contains("\n2\n"), "{refused}");
+}
+
+#[test]
+fn an_exposure_puts_the_fits_on_the_image_connection_only() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    control.expose("0.05");
+    let busy = control.expect("setNumberVector");
+    assert!(busy.contains(r#"state="Busy""#), "{busy}");
+    let ok = control.expect("setNumberVector");
+    assert!(ok.contains(r#"state="Ok""#), "{ok}");
+    control.assert_quiet();
+
+    let blob = image.expect("setBLOBVector");
+    let fits = blob_content(&blob);
+    assert!(blob.contains(r#"format=".fits""#));
+    assert!(blob.contains(&format!(r#"size="{}""#, fits.len())));
+    let encoded: usize = blob
+        .lines()
+        .filter(|l| !l.contains('<'))
+        .map(str::len)
+        .sum();
+    assert!(blob.contains(&format!(r#"enclen="{encoded}""#)));
+    assert_eq!(fits.len(), 5760);
+    assert!(fits.starts_with(b"SIMPLE  =                    T"));
+}
+
+#[test]
+fn a_test_can_choose_the_image() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    // Every length of the last base64 group.
+    for length in [1, 2, 3, 100_000] {
+        let bytes: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+        server.set_image(bytes.clone());
+        control.expose("0.01");
+        assert_eq!(blob_content(&image.expect("setBLOBVector")), bytes);
+    }
+}
+
+#[test]
+fn blobs_follow_enable_blob() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    image.send(r#"<enableBLOB device="Fake Camera" name="CCD1">Never</enableBLOB>"#);
+    control.send(r#"<enableBLOB device="Fake Camera">Also</enableBLOB>"#);
+    assert!(server.wait_for(DEADLINE, |log| {
+        log.iter()
+            .filter(|m| m.element.name == "enableBLOB")
+            .count()
+            == 3
+    }));
+    control.expose("0.01");
+    control.expect("setBLOBVector");
+    let ok = control.expect("setNumberVector");
+    assert!(ok.contains(r#"state="Ok""#), "{ok}");
+    // The image connection still gets other updates, but no BLOB.
+    while !image.unread.contains(r#"state="Ok""#) {
+        assert!(image.fill());
+    }
+    assert!(!image.unread.contains("BLOB"), "{}", image.unread);
+}
+
+#[test]
+fn only_for_a_whole_device_withholds_its_other_updates() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    image.send(r#"<enableBLOB device="Fake Camera">Only</enableBLOB>"#);
+    image.send(r#"<enableBLOB device="Fake Camera" name="CCD1">Only</enableBLOB>"#);
+    assert!(server.wait_for(DEADLINE, |log| {
+        log.iter()
+            .filter(|m| m.element.name == "enableBLOB")
+            .count()
+            == 3
+    }));
+    control.expose("0.01");
+    let start = Instant::now();
+    let first = loop {
+        if let Some(element) = image.take() {
+            break element;
+        }
+        assert!(start.elapsed() < DEADLINE, "nothing came");
+        assert!(image.fill());
+    };
+    assert!(first.starts_with("<setBLOBVector "), "{first}");
+}
+
+#[test]
+fn a_test_can_define_and_update_its_own_property() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = Client::open(&server);
+    client.get_properties();
+    client.expect("defSwitchVector");
+    server.define(Property::new(
+        CAMERA,
+        "Serial Number",
+        Kind::Text,
+        "ro",
+        vec![Member::new("SN", "<fake>")],
+    ));
+    let def = client.expect("defTextVector");
+    assert!(def.contains("&lt;fake&gt;"), "{def}");
+    server.update(CAMERA, "Serial Number", State::Busy, &[("SN", "other")]);
+    let set = client.expect("setTextVector");
+    assert!(
+        set.contains(r#"state="Busy""#) && set.contains("\nother\n"),
+        "{set}"
+    );
+}
+
+#[test]
+fn fault_del_property_removes_a_property_or_a_device() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, _image) = session(&server);
+    control.expose("60");
+    control.expect("setNumberVector");
+
+    server.delete(CAMERA, Some("CCD_EXPOSURE"));
+    let one = control.expect("delProperty");
+    assert!(
+        one.contains(r#"device="Fake Camera" name="CCD_EXPOSURE""#),
+        "{one}"
+    );
+    assert!(server.property(CAMERA, "CCD_EXPOSURE").is_none());
+
+    server.delete(FILTER_WHEEL, None);
+    let device = control.expect("delProperty");
+    assert!(device.contains(r#"device="Fake Filter Wheel""#), "{device}");
+    assert!(!device.contains("name="), "{device}");
+    control.select(2);
+    control.get_properties();
+    let def = control.expect("defSwitchVector");
+    assert!(def.contains(r#"device="Fake Camera""#), "{def}");
+    assert!(!control.unread.contains("Filter Wheel"));
+}
+
+#[test]
+fn fault_alert_answers_the_next_command_only() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, _image) = session(&server);
+    server.alert_next(FILTER_WHEEL, "FILTER_SLOT");
+    control.select(2);
+    let alert = control.expect("setNumberVector");
+    assert!(alert.contains(r#"state="Alert""#), "{alert}");
+    assert!(alert.contains("\n1\n"), "{alert}");
+    control.assert_quiet();
+
+    control.select(2);
+    let busy = control.expect("setNumberVector");
+    assert!(busy.contains(r#"state="Busy""#), "{busy}");
+}
+
+#[test]
+fn fault_alert_can_end_an_exposure_without_an_image() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    control.expose("0.25");
+    control.expect("setNumberVector");
+    server.update(CAMERA, "CCD_EXPOSURE", State::Alert, &[]);
+    let alert = control.expect("setNumberVector");
+    assert!(alert.contains(r#"state="Alert""#), "{alert}");
+    control.assert_quiet();
+    assert!(!image.unread.contains("BLOB"));
+    image.fill();
+    assert!(!image.unread.contains("BLOB"));
+}
+
+#[test]
+fn fault_silence_records_commands_and_never_answers() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    // An exposure already running never completes either.
+    control.expose("0.25");
+    control.expect("setNumberVector");
+    image.expect("setNumberVector");
+    server.silence(CAMERA, None);
+    control.expose("0.01");
+    assert!(server.wait_for(DEADLINE, |log| {
+        log.iter()
+            .filter(|m| m.element.attribute("name") == Some("CCD_EXPOSURE"))
+            .count()
+            == 2
+    }));
+    control.assert_quiet();
+    image.assert_quiet();
+    // Other devices still answer.
+    control.select(2);
+    control.expect("setNumberVector");
+}
+
+#[test]
+fn fault_dropped_connections_can_be_reopened() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    control.expose("0.1");
+    control.expect("setNumberVector");
+    server.drop_connections();
+    control.assert_closed();
+    image.assert_closed();
+
+    let mut again = Client::open(&server);
+    again.get_properties();
+    assert!(again.expect("defSwitchVector").contains("CONNECTION"));
+}
+
+#[test]
+fn fault_one_connection_can_be_dropped_alone() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    let id = server
+        .received()
+        .iter()
+        .find(|m| m.element.name == "enableBLOB")
+        .unwrap()
+        .connection;
+    server.drop_connection(id);
+    image.assert_closed();
+    control.select(2);
+    control.expect("setNumberVector");
+}
+
+#[test]
+fn fault_short_blob_closes_properly_with_fewer_bytes_than_size() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    server.short_next_blob(3000);
+    control.expose("0.01");
+    let short = image.expect("setBLOBVector");
+    assert!(short.contains(r#"size="5760""#));
+    assert_eq!(blob_content(&short).len(), 3000);
+
+    control.expose("0.01");
+    assert_eq!(blob_content(&image.expect("setBLOBVector")).len(), 5760);
+}
+
+#[test]
+fn fault_cut_blob_drops_the_image_connection_inside_the_element() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    server.cut_next_blob(3000);
+    control.expose("0.01");
+    image.assert_closed();
+    assert!(image.unread.contains(r#"size="5760""#));
+    assert!(!image.unread.contains("</oneBLOB>"));
+    let start = image.unread.find(".fits\">\n").unwrap() + 8;
+    assert_eq!(decode(&image.unread[start..]).len(), 3000);
+    // The control connection stays.
+    control.expect("setNumberVector");
+    control.expect("setNumberVector");
+}
+
+#[test]
+fn a_client_that_stops_reading_does_not_stall_the_others() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, _unread_image) = session(&server);
+    server.set_image(vec![0; 16 * 1024 * 1024]);
+    control.expose("0.01");
+    control.expect("setNumberVector");
+    let ok = control.expect("setNumberVector");
+    assert!(ok.contains(r#"state="Ok""#), "{ok}");
+}
+
+#[test]
+fn numbers_are_read_as_numbers_and_held_to_their_range() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, _image) = session(&server);
+    control.send(
+        r#"<newNumberVector device="Fake Filter Wheel" name="FILTER_SLOT"><oneNumber name="FILTER_SLOT_VALUE">3.0</oneNumber></newNumberVector>"#,
+    );
+    control.expect("setNumberVector");
+    let ok = control.expect("setNumberVector");
+    assert!(ok.contains(r#"state="Ok""#) && ok.contains("\n3\n"), "{ok}");
+
+    for seconds in ["0", "-1", "3601", "NaN", "soon"] {
+        control.expose(seconds);
+        let refused = control.expect("setNumberVector");
+        assert!(refused.contains(r#"state="Alert""#), "{seconds}: {refused}");
+    }
+}
+
+#[test]
+fn writing_a_switch_turns_the_others_off() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = Client::open(&server);
+    client.get_properties();
+    server.define(Property::new(
+        CAMERA,
+        "UPLOAD_MODE",
+        Kind::Switch,
+        "rw",
+        vec![
+            Member::new("UPLOAD_CLIENT", "On"),
+            Member::new("UPLOAD_LOCAL", "Off"),
+        ],
+    ));
+    client.send(
+        r#"<newSwitchVector device="Fake Camera" name="UPLOAD_MODE"><oneSwitch name="UPLOAD_LOCAL">On</oneSwitch></newSwitchVector>"#,
+    );
+    assert!(server.wait_for(DEADLINE, |log| log.len() == 2));
+    let property = server.property(CAMERA, "UPLOAD_MODE").unwrap();
+    let values: Vec<&str> = property.members.iter().map(|m| m.value.as_str()).collect();
+    assert_eq!(values, ["Off", "On"]);
+}
