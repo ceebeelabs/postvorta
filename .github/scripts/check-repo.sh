@@ -25,29 +25,43 @@ export LC_ALL=C
 
 ALLOW_FILE=.github/repo-check-allow.txt
 
+# A user name starts with an ASCII letter, digit or underscore, or any byte of
+# a non-ASCII character (the C locale matches bytes). Placeholders such as
+# <name>, $USER and %USERNAME% start with none of these.
+NAME=$'A-Za-z0-9_\x80-\xff'
+# The one non-ASCII placeholder: an ellipsis.
+ELLIPSIS=$'\xe2\x80\xa6'
 # A path starts a word, or follows a one-letter compiler flag such as -I. This
 # keeps the "home" in a web address or a relative path from matching.
 START='(^|[^A-Za-z0-9_.~-]|(^|[[:space:]])-[A-Za-z])'
-UNIX_HOME_RE="${START}(/(Users|home)/[A-Za-z0-9_]|/root/[A-Za-z0-9_.])"
+UNIX_HOME_RE="${START}(/(Users|home)/[${NAME}]|/root/[.${NAME}])"
 # Git Bash and WSL spellings of a Windows home directory.
-MOUNTED_HOME_RE="${START}(/mnt)?/[a-z]/[Uu]sers/[A-Za-z0-9_]"
+MOUNTED_HOME_RE="${START}(/mnt)?/[a-z]/[Uu]sers/[${NAME}]"
 # Matched without regard to case; separators may be escaped (doubled).
-WINDOWS_HOME_RE='(^|[^A-Za-z0-9])[a-z]:[\/]+(users|documents and settings)[\/]+[a-z0-9_]'
-EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+WINDOWS_HOME_RE="(^|[^A-Za-z0-9])[a-z]:[\\/]+(users|documents and settings)[\\/]+[${NAME}]"
+# RFC 5322 local parts: a dot-atom, or a quoted string. The quote that opens
+# one must not follow a letter, digit, dot or quote, which keeps the text
+# between two strings, as in {"a": "@scope.name"}, from matching.
+DOMAIN='[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+EMAIL_RE="[A-Za-z0-9.!#\$%&'*+/=?^_\`{|}~-]+@${DOMAIN}"
+QUOTED_EMAIL_RE="(^|[^A-Za-z0-9_.\"])(\"([^\"\\]|\\\\.)+\"@${DOMAIN})"
 
 has_home_path() {
-  local rc=1
-  [[ $1 =~ $UNIX_HOME_RE || $1 =~ $MOUNTED_HOME_RE ]] && return 0
+  local rc=1 text=${1//"$ELLIPSIS"/<}
+  [[ $text =~ $UNIX_HOME_RE || $text =~ $MOUNTED_HOME_RE ]] && return 0
   shopt -s nocasematch
-  [[ $1 =~ $WINDOWS_HOME_RE ]] && rc=0
+  [[ $text =~ $WINDOWS_HOME_RE ]] && rc=0
   shopt -u nocasematch
   return $rc
 }
 
 allowed_email() {
   local rc=1
+  # GitHub's web no-reply address, possibly after an opening quote or "key=",
+  # which are also valid local-part characters.
+  local web_re="^(.*=)?['\`{|*]*noreply@github\\.com\$"
   shopt -s nocasematch
-  if [[ $1 == noreply@github.com || $1 == *@users.noreply.github.com ||
+  if [[ $1 =~ $web_re || $1 == *@users.noreply.github.com ||
     $1 =~ [@.]example\.(com|net|org)$ ||
     $1 =~ [@.](test|example|invalid|localhost)$ ]]; then
     rc=0
@@ -58,6 +72,13 @@ allowed_email() {
 
 has_email() {
   local rest=$1 found
+  # Quoted local parts first: one may itself contain something shaped like an
+  # address, and its domain is the one after the closing quote.
+  while [[ $rest =~ $QUOTED_EMAIL_RE ]]; do
+    found=${BASH_REMATCH[2]}
+    allowed_email "$found" || return 0
+    rest=${rest/"$found"/ }
+  done
   while [[ $rest =~ $EMAIL_RE ]]; do
     found=${BASH_REMATCH[0]}
     allowed_email "$found" || return 0
@@ -260,6 +281,16 @@ self_test() {
   t 1 "Windows home, forward slashes" "$w/Users/alice"
   t 1 "Git Bash home" "cd /$d$u/alice"
   t 1 "WSL home" "cd /mnt/$d$u/alice"
+  # Non-ASCII user names. "…" stands for a left-out name.
+  t 1 "macOS home, non-ASCII name" "see $u/测试/data"
+  t 1 "Linux home, non-ASCII name" "dir=$h/élodie"
+  t 1 "root home, non-ASCII entry" "key in $r/测试"
+  t 1 "Windows home, non-ASCII name" "$w\\Users\\测试\\Pictures\\frame.fits"
+  t 1 "Git Bash home, non-ASCII name" "cd /$d$u/测试"
+  t 1 "WSL home, non-ASCII name" "cd /mnt/$d$u/Élodie"
+  t 0 "ellipsis placeholders" "$u/… $h/… $r/… $w\\Users\\… /mnt/$d$u/…"
+  t 0 "non-ASCII name in a relative path" "src$h/测试"
+  t 0 "Windows placeholder" "$w\\Users\\<名前> and $w\\Users\\%USERNAME%"
 
   # Email addresses.
   t 1 "email address" "mail alice${at}mail.com"
@@ -274,6 +305,20 @@ self_test() {
   t 1 "look-alike of an example domain" "alice${at}myexample.com"
   t 1 "example domain as a prefix" "alice${at}example.com.mail.io"
   t 1 "real address after an example one" "a${at}example.com, alice${at}mail.com"
+  # RFC 5322 local parts: punctuation and quoted strings.
+  for c in '!' '#' '$' '%' '&' "'" '*' '+' '-' '/' '=' '?' '^' '_' '`' '{' '|' '}' '~' '.'; do
+    t 1 "local part ending in $c" "ops$c${at}mail.com"
+  done
+  t 0 "punctuated local parts, reserved domain" "ops!${at}example.com a{b}~${at}host.test"
+  t 1 "quoted local part" "\"contact\"${at}mail.com"
+  t 1 "quoted local part with a space and an escape" "to <\"a \\\" b\"${at}mail.com>"
+  t 0 "quoted local part, reserved domain" "\"contact\"${at}example.com"
+  t 0 "quoted local part with an escape, reserved domain" "<\"a \\\" b\"${at}example.com>"
+  t 0 "at sign inside a quoted local part, reserved domain" "\"a${at}mail.com\"${at}example.com"
+  t 1 "quoted address after an exempt one" "\"a\"${at}example.com, \"b\"${at}mail.com"
+  t 0 "quoted strings around a scoped name" "{\"a\": \"${at}babel.core\"}"
+  t 0 "quoted GitHub web no-reply" "email='noreply${at}github.com' \`noreply${at}github.com\`"
+  t 1 "longer local part ending in noreply" "ops!noreply${at}github.com"
 
   # Where the finding is reported.
   fresh where && add "x $u/alice" &&
