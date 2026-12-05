@@ -1,0 +1,3 @@
+# A fixture of dependency_rule.rs, written by hand: manifests only.
+[workspace]
+members = ["crates/*"]

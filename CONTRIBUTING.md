@@ -48,7 +48,7 @@ repository, and `rustup toolchain install` installs it. The license check
 also needs cargo-deny:
 
 ```sh
-cargo install --locked cargo-deny --version 0.20.2
+cargo install --locked cargo-deny --version 0.22.3
 ```
 
 Then run what the `rust` job in CI runs (it also checks that a release build
@@ -64,7 +64,13 @@ cargo test --locked
 ```
 
 Every crate takes the workspace lints (`[lints] workspace = true` in its
-`Cargo.toml`), which forbid `unsafe` code.
+`Cargo.toml`), which forbid `unsafe` code. Which of our crates each may depend
+on is the table in
+[docs/07-architecture.md](docs/07-architecture.md#1-crate-layout). The test
+`crates/testkit/tests/dependency_rule.rs` reads the manifests and fails on any
+other edge or on a crate without the lints (a crate's dev-dependency on
+itself, which turns on a feature for its own tests, is not an edge); a new crate, or a change to the
+table, changes the test too.
 
 ## Pull requests
 
