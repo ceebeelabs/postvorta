@@ -1,10 +1,12 @@
-//! The file operations the journal uses, behind a trait, so that a test can
+//! The file operations the journal and the frame commit use, behind a trait, so that a test can
 //! return an error at each step (docs/06-session-journal.md, "How tests stop
 //! the core on each side of the commit").
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 
 pub trait FileSystem: Send + Sync {
     /// Creates one level. The error is `AlreadyExists` if it is there.
@@ -15,6 +17,19 @@ pub trait FileSystem: Send + Sync {
     fn open(&self, path: &Path) -> io::Result<Box<dyn StoreFile>>;
     /// Syncs a directory, so that the names in it are durable.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
+    /// Creates a frame file for writing at any position; never replaces one.
+    fn create_frame(&self, path: &Path) -> io::Result<Box<dyn FrameFile>>;
+    /// Opens a file to read it back from the start.
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
+    /// Gives `from` the name `to`. It never replaces: the error is
+    /// `AlreadyExists` if `to` is there, and an error where the file system
+    /// cannot promise that.
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()>;
+}
+
+pub trait FrameFile: Write + Seek + Send {
+    /// As [`StoreFile::sync`].
+    fn sync(&mut self) -> io::Result<()>;
 }
 
 pub trait StoreFile: Send {
@@ -52,6 +67,28 @@ impl FileSystem for Disk {
 
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         File::open(path)?.sync_all()
+    }
+
+    fn create_frame(&self, path: &Path) -> io::Result<Box<dyn FrameFile>> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Ok(Box::new(file))
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(File::open(path)?))
+    }
+
+    /// `renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with
+    /// `RENAME_NOREPLACE` on Linux (ADR 0006).
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+}
+
+impl FrameFile for File {
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_all()
     }
 }
 
