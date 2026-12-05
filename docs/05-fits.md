@@ -262,7 +262,7 @@ The alpha claims Siril only. To claim WBPP, someone with a PixInsight license wo
 
 ## Bench checks
 
-None of these has been run. A simulator cannot settle them.
+None of these has been run. A simulator cannot settle them. The checks are filed as issues with the label `bench`: check 1 is [#78](https://github.com/ceebeelabs/postvorta/issues/78), 2 is [#79](https://github.com/ceebeelabs/postvorta/issues/79), 3 is [#80](https://github.com/ceebeelabs/postvorta/issues/80), 4 is [#81](https://github.com/ceebeelabs/postvorta/issues/81), and 5 is [#82](https://github.com/ceebeelabs/postvorta/issues/82).
 
 1. **Row order and Bayer pattern.** Equipment: the ZWO color camera with a lens or telescope. Image a daylight target with an asymmetric shape and distinct red and blue patches, 16-bit raw, flip off. Record camera model, driver version, `ROWORDER`, `BAYERPAT`, offsets, whether Siril's debayered colors are right, and which way up it appears. Repeat once with vertical flip on and record what happens.
 2. **Raw values.** Equipment: ASI1600MM Pro and the color camera, capped. Take bias frames; record minimum, maximum, whether all values are multiples of 16, and the median as offset changes. With a fixed, stable light source (and capped), change gamma, then white balance red and blue (color), and record whether pixel statistics change beyond noise.
