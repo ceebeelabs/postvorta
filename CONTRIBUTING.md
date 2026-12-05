@@ -1,8 +1,9 @@
 # Contributing to Postvorta
 
-Thanks for your interest. Postvorta is pre-alpha: only test fakes are being
-written and nothing works yet. The plan is in [docs/charter.md](docs/charter.md).
-Issues, discussion and pull requests are welcome.
+Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
+types and interfaces, testkit holds test fakes, the other crates are empty and
+nothing works yet. The plan is in [docs/charter.md](docs/charter.md). Issues,
+discussion and pull requests are welcome.
 
 ## The rules every change keeps
 
