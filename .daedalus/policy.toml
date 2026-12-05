@@ -55,7 +55,8 @@ ci_wait_minutes = 20
 
 # Changes to how Postvorta is built or checked, to its rules, or to the
 # policy itself go to the strong reviewer, as do changes to the crates that
-# command the mount and commit frames (docs/07-architecture.md, section 1).
+# command the mount or build and commit frames (docs/07-architecture.md,
+# section 1).
 [review.risky]
 paths = [
     ".github/**",
@@ -65,6 +66,9 @@ paths = [
     "deny.toml",
     "crates/motion/**",
     "crates/store/**",
+    "crates/indi/**",
+    "crates/phd2/**",
+    "crates/fits/**",
     "docs/charter.md",
     ".daedalus/**",
     ".gitattributes",
