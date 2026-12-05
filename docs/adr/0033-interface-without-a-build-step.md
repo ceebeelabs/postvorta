@@ -1,6 +1,6 @@
 # 0033. A static interface with no JavaScript toolchain
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
