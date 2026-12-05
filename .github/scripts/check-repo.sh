@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+# Fails when the commits between two revisions add a secret, a home directory
+# path or an email address.
+#
+# Every commit is checked on its own, so something added by one commit and
+# removed by a later one is still found. A merge commit is checked for what it
+# adds on top of git's automatic merge. Only added lines are read.
+#
+# - Secrets: gitleaks with .gitleaks.toml (gitleaks must be on PATH).
+# - Paths: a home directory on macOS, Linux or Windows.
+# - Email addresses: any but a GitHub no-reply address or an address under a
+#   reserved example name (RFC 2606): example.com, example.net, example.org,
+#   .test, .example, .invalid or .localhost.
+#
+# .github/repo-check-allow.txt, as committed in HEAD, exempts a file from the
+# path and email rules. It does not exempt it from gitleaks.
+#
+# Usage:
+#   check-repo.sh [BASE [HEAD]]  check BASE..HEAD (default origin/main..HEAD)
+#   check-repo.sh --self-test    offline test against generated repositories
+#
+# Exit status: 0 clean, 1 findings, 2 the check could not run.
+set -u -o pipefail
+export LC_ALL=C
+
+ALLOW_FILE=.github/repo-check-allow.txt
+
+# A user name starts with an ASCII letter, digit or underscore, or any byte of
+# a non-ASCII character (the C locale matches bytes). Placeholders such as
+# <name>, $USER and %USERNAME% start with none of these.
+NAME=$'A-Za-z0-9_\x80-\xff'
+# The one non-ASCII placeholder: an ellipsis.
+ELLIPSIS=$'\xe2\x80\xa6'
+# A path starts a word, or follows a one-letter compiler flag such as -I. This
+# keeps the "home" in a web address or a relative path from matching.
+START='(^|[^A-Za-z0-9_.~-]|(^|[[:space:]])-[A-Za-z])'
+UNIX_HOME_RE="${START}(/(Users|home)/[${NAME}]|/root/[.${NAME}])"
+# Git Bash and WSL spellings of a Windows home directory.
+MOUNTED_HOME_RE="${START}(/mnt)?/[a-z]/[Uu]sers/[${NAME}]"
+# Matched without regard to case; separators may be escaped (doubled).
+WINDOWS_HOME_RE="(^|[^A-Za-z0-9])[a-z]:[\\/]+(users|documents and settings)[\\/]+[${NAME}]"
+# RFC 5322 local parts: a dot-atom, or a quoted string. The quote that opens
+# one must not follow a letter, digit, dot or quote, which keeps the text
+# between two strings, as in {"a": "@scope.name"}, from matching.
+DOMAIN='[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+ATEXT="A-Za-z0-9.!#\$%&'*+/=?^_\`{|}~-"
+EMAIL_RE="[${ATEXT}]+@${DOMAIN}"
+QUOTED_EMAIL_RE="(^|[^A-Za-z0-9_.\"])(\"([^\"\\]|\\\\.)+\"@${DOMAIN})"
+# GitHub's web no-reply address between a pair of ' or `. Both are also
+# local-part characters, so they count as quoting only as a pair, opened at the
+# start of a word or after "=".
+WEB_NOREPLY='noreply@github\.com'
+QUOTED_NOREPLY_RE="(^|=|[^${ATEXT}])('${WEB_NOREPLY}'|\`${WEB_NOREPLY}\`)"
+
+has_home_path() {
+  local rc=1 text=${1//"$ELLIPSIS"/<}
+  [[ $text =~ $UNIX_HOME_RE || $text =~ $MOUNTED_HOME_RE ]] && return 0
+  shopt -s nocasematch
+  [[ $text =~ $WINDOWS_HOME_RE ]] && rc=0
+  shopt -u nocasematch
+  return $rc
+}
+
+allowed_email() {
+  local rc=1
+  shopt -s nocasematch
+  if [[ $1 == noreply@github.com || $1 == *@users.noreply.github.com ||
+    $1 =~ [@.]example\.(com|net|org)$ ||
+    $1 =~ [@.](test|example|invalid|localhost)$ ]]; then
+    rc=0
+  fi
+  shopt -u nocasematch
+  return $rc
+}
+
+has_email() {
+  local rest=$1 found
+  # Quoted local parts first: one may itself contain something shaped like an
+  # address, and its domain is the one after the closing quote.
+  while [[ $rest =~ $QUOTED_EMAIL_RE ]]; do
+    found=${BASH_REMATCH[2]}
+    allowed_email "$found" || return 0
+    rest=${rest/"$found"/ }
+  done
+  # Blank out the quoted no-reply address: its opening quote would otherwise be
+  # read as part of the local part.
+  shopt -s nocasematch
+  while [[ $rest =~ $QUOTED_NOREPLY_RE ]]; do
+    rest=${rest/"${BASH_REMATCH[0]}"/ }
+  done
+  shopt -u nocasematch
+  while [[ $rest =~ $EMAIL_RE ]]; do
+    found=${BASH_REMATCH[0]}
+    allowed_email "$found" || return 0
+    rest=${rest#*"$found"}
+  done
+  return 1
+}
+
+# Prints "commit<TAB>file<TAB>line<TAB>text" for every line added in range $1.
+added_lines() {
+  git -c core.quotePath=false log --format='%x01%H' -p -U0 --text \
+    --no-color --no-ext-diff --no-textconv --no-renames \
+    --src-prefix=a/ --dst-prefix=b/ --diff-merges=remerge "$1" -- |
+    tr '\000' ' ' |
+    awk '
+      /^\001/ { commit = substr($0, 2, 12); hunk = 0; next }
+      /^diff / { hunk = 0; file = ""; next }
+      /^@@ / {
+        split($3, range, ",")
+        line = substr(range[1], 2) + 0
+        hunk = 1
+        next
+      }
+      !hunk && /^\+\+\+ / {
+        file = substr($0, 5)
+        sub(/\t$/, "", file)
+        gsub(/^"|"$/, "", file)
+        sub(/^b\//, "", file)
+        next
+      }
+      hunk && /^\+/ {
+        printf "%s\t%s\t%d\t%s\n", commit, file, line, substr($0, 2)
+        line++
+      }
+    '
+}
+
+# Prints the exempted paths, one per line. Fails on an entry with no reason,
+# naming its line but not its text, which may be a secret.
+allowed_paths() {
+  local head=$1 entry number=0 bad=0
+  local entry_re='^(.*[^[:space:]])[[:space:]]+#[[:space:]]*[^[:space:]]'
+  git cat-file -e "$head:$ALLOW_FILE" 2>/dev/null || return 0
+  while IFS= read -r entry || [ -n "$entry" ]; do
+    number=$((number + 1))
+    [[ $entry =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ $entry =~ $entry_re ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+    else
+      echo "$ALLOW_FILE:$number: the entry needs a reason: 'path # reason'." >&2
+      bad=1
+    fi
+  done < <(git show "$head:$ALLOW_FILE")
+  return $bad
+}
+
+# check_lines BASE HEAD: the path and email rules.
+check_lines() {
+  local base=$1 head=$2 allowed lines commit file line text found=0 rc
+  allowed=$(allowed_paths "$head") || return 2
+  lines=$(added_lines "$base..$head") || return 2
+  # Narrow to candidate lines first: matching line by line in bash is slow.
+  lines=$(printf '%s\n' "$lines" | grep -aiE '@|users|home|root|documents and settings')
+  rc=$?
+  [ "$rc" -le 1 ] || return 2
+  while IFS= read -r text; do
+    [ -n "$text" ] || continue
+    commit=${text%%$'\t'*}
+    text=${text#*$'\t'}
+    file=${text%%$'\t'*}
+    text=${text#*$'\t'}
+    line=${text%%$'\t'*}
+    text=${text#*$'\t'}
+    printf '%s\n' "$allowed" | grep -qxF -- "$file" && continue
+    # The matched text is not printed, so a log does not repeat it.
+    if has_home_path "$text"; then
+      echo "$file:$line: machine-specific home directory path (commit $commit)"
+      found=1
+    fi
+    if has_email "$text"; then
+      echo "$file:$line: email address (commit $commit)"
+      found=1
+    fi
+  done <<<"$lines"
+  return $found
+}
+
+# check_secrets BASE HEAD
+check_secrets() {
+  local out rc=0
+  # --text: without it git, and so gitleaks, skips binary files and files
+  # marked -diff.
+  out=$(gitleaks git --no-banner --no-color --redact --verbose \
+    --config .gitleaks.toml \
+    --log-opts="--diff-merges=remerge --text $1..$2" . 2>&1) || rc=1
+  # Author and Email are dropped from the report for the same reason.
+  printf '%s\n' "$out" | sed -E '/^(Author|Email):/d'
+  # gitleaks exits 0 when its git command fails; only its log says so.
+  if printf '%s\n' "$out" | grep -aqE '^[0-9]{1,2}:[0-9]{2}[AP]M (ERR|FTL) '; then
+    echo "gitleaks reported an error; the secret scan is not complete." >&2
+    return 2
+  fi
+  return $rc
+}
+
+check() {
+  local base head top octopus secrets_rc=0 lines_rc=0
+  top=$(git rev-parse --show-toplevel) || return 2
+  cd "$top" || return 2
+  # Resolve first: gitleaks must never be handed a range git cannot read.
+  base=$(git rev-parse --verify --quiet "$1^{commit}") || {
+    echo "Unknown base revision '$1'." >&2
+    return 2
+  }
+  head=$(git rev-parse --verify --quiet "$2^{commit}") || {
+    echo "Unknown head revision '$2'." >&2
+    return 2
+  }
+  # git shows no remerge diff for a merge of more than two parents.
+  octopus=$(git rev-list --min-parents=3 "$base..$head") || return 2
+  if [ -n "$octopus" ]; then
+    echo "Cannot check a merge of more than two parents: $octopus" >&2
+    return 2
+  fi
+  if ! command -v gitleaks >/dev/null; then
+    echo "gitleaks is not on PATH; see CONTRIBUTING.md." >&2
+    return 2
+  fi
+  check_lines "$base" "$head" || lines_rc=$?
+  [ "$lines_rc" -le 1 ] || return 2
+  check_secrets "$base" "$head" || secrets_rc=$?
+  [ "$secrets_rc" -le 1 ] || return 2
+  if [ "$secrets_rc" != 0 ] || [ "$lines_rc" != 0 ]; then
+    echo "Remove it from every commit of the branch (a later commit does not remove it from history)."
+    echo "A secret that was pushed must also be revoked."
+    return 1
+  fi
+  echo "Repo check passed."
+}
+
+self_test() {
+  local config fails=0 u h r d w lw at token
+  config=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/.gitleaks.toml
+  command -v gitleaks >/dev/null || {
+    echo "The self-test needs gitleaks on PATH; see CONTRIBUTING.md." >&2
+    return 2
+  }
+  root=$(mktemp -d "${TMPDIR:-/tmp}/check-repo.XXXXXX") || return 2
+  trap 'rm -rf "$root"' EXIT
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+  export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+  # Assembled here so that this file does not trip the check.
+  u=/Users h=/home r=/root d=c w='C:' lw='c:' at=@
+  token=ghp_
+  token+=aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6
+
+  fresh() { # a repository with one base commit, tagged "base"
+    cd "$root" && mkdir "$1" && cd "$1" && git init -q -b main . &&
+      cp "$config" .gitleaks.toml && printf 'one\ntwo\n' >file.txt &&
+      commit base && git tag base || broken "$1"
+  }
+  broken() { echo "FAIL: could not set up $1" >&2 && exit 2; }
+  commit() { git add -A && git commit -q --allow-empty -m "$1" || broken "$1"; }
+  add() { printf '%s\n' "$1" >>file.txt && commit add; }
+  expect() { # expect STATUS NAME [OUTPUT-SUBSTRING] [BASE]
+    local out rc=0
+    out=$(check "${4:-base}" HEAD 2>&1) || rc=$?
+    if [ "$rc" != "$1" ] || [[ $out != *"${3:-}"* ]]; then
+      echo "FAIL: $2 (exit $rc, wanted $1)"
+      printf '%s\n' "$out" | sed 's/^/    /'
+      fails=$((fails + 1))
+    else
+      echo "ok:   $2"
+    fi
+  }
+  n=0
+  t() { # t STATUS NAME LINE: one commit appending LINE
+    n=$((n + 1))
+    fresh "case$n" && add "$3" && expect "$1" "$2"
+  }
+
+  # Secrets.
+  t 1 "secret" "value $token"
+  t 0 "token prefix alone is not a secret" "value ghp_example"
+
+  # Home directory paths.
+  t 1 "macOS home" "see $u/alice/data"
+  t 0 "macOS placeholder" "see $u/<name>/data"
+  t 1 "Linux home" "dir=$h/alice"
+  t 0 "variable home" "dir=\$HOME/data and ~/data"
+  t 0 "home in a web address" "https://example.com$h/alice"
+  t 0 "home in a relative path" "src$h/alice"
+  t 1 "file URL" "file://$h/alice/x"
+  t 1 "compiler flag" "cc -I$h/alice/include"
+  t 1 "root home" "key in $r/.config"
+  t 0 "root as a directory name" "the /rootfs/etc tree"
+  t 1 "Windows home" "$w\\Users\\alice\\data"
+  t 0 "Windows system directory" "$w\\Windows\\System32"
+  t 1 "Windows home, escaped, lower case" "\"$lw\\\\users\\\\alice\""
+  t 1 "Windows home, forward slashes" "$w/Users/alice"
+  t 1 "Git Bash home" "cd /$d$u/alice"
+  t 1 "WSL home" "cd /mnt/$d$u/alice"
+  # Non-ASCII user names. "…" stands for a left-out name.
+  t 1 "macOS home, non-ASCII name" "see $u/测试/data"
+  t 1 "Linux home, non-ASCII name" "dir=$h/élodie"
+  t 1 "root home, non-ASCII entry" "key in $r/测试"
+  t 1 "Windows home, non-ASCII name" "$w\\Users\\测试\\Pictures\\frame.fits"
+  t 1 "Git Bash home, non-ASCII name" "cd /$d$u/测试"
+  t 1 "WSL home, non-ASCII name" "cd /mnt/$d$u/Élodie"
+  t 0 "ellipsis placeholders" "$u/… $h/… $r/… $w\\Users\\… /mnt/$d$u/…"
+  t 0 "non-ASCII name in a relative path" "src$h/测试"
+  t 0 "Windows placeholder" "$w\\Users\\<名前> and $w\\Users\\%USERNAME%"
+
+  # Email addresses.
+  t 1 "email address" "mail alice${at}mail.com"
+  t 0 "at sign without an address" "uses: actions/checkout${at}v4.2.2"
+  t 0 "GitHub no-reply" "1+alice${at}users.noreply.github.com"
+  t 0 "GitHub web no-reply" "noreply${at}github.com"
+  t 1 "other github.com address" "alice${at}github.com"
+  t 0 "example domains" "a${at}example.com b${at}mail.example.org c${at}EXAMPLE.NET d${at}host.example"
+  t 0 "reserved top-level domains" "a${at}host.test b${at}host.invalid c${at}host.localhost"
+  t 1 "look-alike of a reserved top-level domain" "alice${at}host.testing"
+  t 1 "reserved name before a real domain" "alice${at}test.mail.io"
+  t 1 "look-alike of an example domain" "alice${at}myexample.com"
+  t 1 "example domain as a prefix" "alice${at}example.com.mail.io"
+  t 1 "real address after an example one" "a${at}example.com, alice${at}mail.com"
+  # RFC 5322 local parts: punctuation and quoted strings.
+  for c in '!' '#' '$' '%' '&' "'" '*' '+' '-' '/' '=' '?' '^' '_' '`' '{' '|' '}' '~' '.'; do
+    t 1 "local part ending in $c" "ops$c${at}mail.com"
+  done
+  t 0 "punctuated local parts, reserved domain" "ops!${at}example.com a{b}~${at}host.test"
+  t 1 "quoted local part" "\"contact\"${at}mail.com"
+  t 1 "quoted local part with a space and an escape" "to <\"a \\\" b\"${at}mail.com>"
+  t 0 "quoted local part, reserved domain" "\"contact\"${at}example.com"
+  t 0 "quoted local part with an escape, reserved domain" "<\"a \\\" b\"${at}example.com>"
+  t 0 "at sign inside a quoted local part, reserved domain" "\"a${at}mail.com\"${at}example.com"
+  t 1 "quoted address after an exempt one" "\"a\"${at}example.com, \"b\"${at}mail.com"
+  t 0 "quoted strings around a scoped name" "{\"a\": \"${at}babel.core\"}"
+  t 0 "quoted GitHub web no-reply" "email='noreply${at}github.com' \`noreply${at}github.com\`"
+  t 1 "longer local part ending in noreply" "ops!noreply${at}github.com"
+  t 1 "noreply after = is another mailbox" "ops=noreply${at}github.com"
+  t 1 "noreply after * is another mailbox" "*noreply${at}github.com"
+  t 1 "unpaired quote before noreply" "'noreply${at}github.com"
+  t 1 "quotes inside a longer local part" "ops'noreply${at}github.com'"
+  t 1 "longer local part before a quoted no-reply" "ops'noreply${at}github.com' 'noreply${at}github.com'"
+  t 0 "delimited GitHub web no-reply" "<noreply${at}github.com> mailto:noreply${at}github.com \"noreply${at}github.com\" ('NoReply${at}GitHub.com')"
+
+  # Where the finding is reported.
+  fresh where && add "x $u/alice" &&
+    expect 1 "file and line are printed" "file.txt:3: machine-specific"
+  fresh spaces && mkdir "a dir" && echo "alice${at}mail.com" >"a dir/b.txt" && commit add &&
+    expect 1 "path with a space" "a dir/b.txt:1: email"
+  fresh plus && add "++ $u/alice" && expect 1 "added line that looks like a header"
+  fresh binary && printf 'a\000b %s/alice\n' "$u" >image.fits && commit add &&
+    expect 1 "binary file" "image.fits:1:"
+
+  # Only added lines, in every commit.
+  fresh old && add "x $u/alice" && git tag -f base >/dev/null && add three &&
+    expect 0 "line already in the base"
+  fresh removed && add "x $u/alice" && git tag -f base >/dev/null &&
+    printf 'one\ntwo\n' >file.txt && commit remove && expect 0 "removed line"
+  fresh history && add "x $u/alice" && printf 'one\ntwo\n' >file.txt && commit remove &&
+    expect 1 "path added, then removed" "file.txt:3:"
+  fresh leaked && add "value $token" && printf 'one\ntwo\n' >file.txt && commit remove &&
+    expect 1 "secret added, then removed"
+
+  fresh binsecret && printf 'a\000b\nvalue %s\n' "$token" >image.fits && commit add &&
+    expect 1 "secret in a binary file"
+  fresh nodiff && echo '*.dat -diff' >.gitattributes && echo "value $token" >x.dat &&
+    commit add && expect 1 "secret in a file marked -diff"
+
+  # Merges: only what the merge itself adds.
+  merge_setup() { # main gains a line the branch does not have
+    fresh "$1" && git checkout -q -b topic && echo topic >topic.txt && commit topic &&
+      git checkout -q main && echo "$2" >main.txt && commit main &&
+      git tag -f base >/dev/null && git checkout -q topic &&
+      git merge -q --no-ff --no-commit main >/dev/null 2>&1 || broken "$1"
+  }
+  merge_setup clean "x $u/alice" && git commit -q -m merge &&
+    expect 0 "merging the base adds nothing"
+  merge_setup evil fine && echo "x $u/alice" >>topic.txt && commit merge &&
+    expect 1 "path added in a merge commit" "topic.txt:2:"
+  merge_setup evilsecret fine && echo "value $token" >>topic.txt && commit merge &&
+    expect 1 "secret added in a merge commit"
+
+  # Allowlist.
+  allow() { mkdir -p .github && printf '%s\n' "$1" >"$ALLOW_FILE" && commit allow; }
+  fresh allowed && add "x $u/alice" && allow "file.txt # sample input" &&
+    expect 0 "allowlisted path"
+  fresh other && add "x $u/alice" && allow "file.tx # sample input" &&
+    expect 1 "allowlist matches whole paths only"
+  fresh noreason && add fine && allow "file.txt" && expect 2 "allowlist entry without a reason"
+  fresh emptyreason && add fine && allow "file.txt #" && expect 2 "allowlist entry with an empty reason"
+  # A rejected entry may itself be a secret, so it is named by line only.
+  fresh noecho && add fine && allow $'# comment\n\n'"$token" && {
+    rc=0
+    out=$(check base HEAD 2>&1) || rc=$?
+    if [ "$rc" = 2 ] && [[ $out == *"$ALLOW_FILE:3: "* && $out != *"$token"* ]]; then
+      echo "ok:   rejected allowlist entry is not echoed"
+    else
+      # The output is left out: it may hold the entry.
+      echo "FAIL: rejected allowlist entry is not echoed (exit $rc, wanted 2)"
+      fails=$((fails + 1))
+    fi
+  }
+  fresh stillsecret && add "value $token" && allow "file.txt # sample input" &&
+    expect 1 "allowlist does not exempt a secret"
+
+  # The check fails closed.
+  fresh badbase && expect 2 "unknown base" "Unknown base" nosuch
+  # gitleaks exits 0 when its git command fails, here on an unreadable range.
+  fresh giterror && {
+    rc=0
+    check_secrets nosuch HEAD >/dev/null 2>&1 || rc=$?
+    if [ "$rc" = 2 ]; then
+      echo "ok:   git failure during the secret scan"
+    else
+      echo "FAIL: git failure during the secret scan (exit $rc, wanted 2)"
+      fails=$((fails + 1))
+    fi
+  }
+
+  if [ "$fails" != 0 ]; then
+    echo "$fails self-test case(s) failed."
+    return 1
+  fi
+  echo "All self-test cases passed."
+}
+
+case ${1:-} in
+  --self-test) self_test ;;
+  *) check "${1:-origin/main}" "${2:-HEAD}" ;;
+esac

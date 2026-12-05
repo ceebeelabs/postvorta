@@ -34,7 +34,7 @@ Postvorta will move real equipment. When it exists, the alpha will be a
   mount. A laptop must stay open and on mains power.
 - Output will be verified with Siril only at first.
 - Only equipment that someone has run on real hardware will be listed as
-  supported.
+  supported, in the [hardware table](docs/hardware.md).
 
 The software is provided without warranty of any kind; see the licenses.
 
