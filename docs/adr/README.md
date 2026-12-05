@@ -46,6 +46,9 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0011](0011-confirmed-meridian-flip.md) | The meridian flip step and its confirmation | Accepted |
 | [0012](0012-center-by-offset.md) | Center by offset, without sync | Accepted |
 | [0013](0013-coordinate-frames.md) | Coordinate frames and where they are converted | Accepted |
+| [0014](0014-phd2-owns-the-guide-camera.md) | PHD2 owns the guide camera, in a profile the operator makes | Accepted |
+| [0015](0015-guider-loss-pauses-the-sequence.md) | Loss of the guider pauses the sequence for the operator | Accepted |
+| [0016](0016-guiding-around-slews-and-flips.md) | Stop guiding around slews, and calibrate only on confirmation | Accepted |
 | [0017](0017-fits-header-set.md) | FITS header set | Accepted |
 | [0018](0018-fits-row-order-and-bayer.md) | FITS row order and Bayer handling | Accepted |
 | [0019](0019-core-builds-fits-files.md) | The core builds each FITS file | Accepted |
