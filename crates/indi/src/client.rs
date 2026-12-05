@@ -8,16 +8,17 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use postvorta_model::Outcome;
+use postvorta_model::{DeviceEvent, Outcome};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::command::Command;
-use crate::element::Elements;
+use crate::command::{Command, escape};
+use crate::element::{Element, Elements};
+use crate::events::DeviceWatch;
 use crate::state::{Change, LightState, Link, Pending, Snapshot};
 
 /// The version of the protocol the client asks for.
@@ -73,9 +74,34 @@ struct Inner {
     state: Snapshot,
     /// By device and property.
     waiting: HashMap<(String, String), Waiter>,
+    /// Whoever listens for devices coming and going on this connection.
+    watchers: Vec<mpsc::UnboundedSender<DeviceEvent>>,
 }
 
 impl Inner {
+    /// Takes in one element from the server.
+    fn take(&mut self, element: &Element) {
+        let device = element.attribute("device").unwrap_or_default();
+        let had = self.state.has_device(device);
+        let change = self.state.apply(element);
+        let device = device.to_string();
+        let whole = element.name == "delProperty" && element.attribute("name").is_none();
+        if had && whole {
+            self.tell(DeviceEvent::Removed { device });
+        } else if !had && self.state.has_device(&device) {
+            self.tell(DeviceEvent::Appeared { device });
+        }
+        if let Some(change) = change {
+            self.apply(change);
+        }
+    }
+
+    /// Never waits: each watcher has a queue of its own.
+    fn tell(&mut self, event: DeviceEvent) {
+        self.watchers
+            .retain(|watcher| watcher.send(event.clone()).is_ok());
+    }
+
     fn apply(&mut self, change: Change) {
         match change {
             Change::Set {
@@ -128,6 +154,8 @@ impl Inner {
 struct Shared {
     server: SocketAddr,
     inner: Mutex<Inner>,
+    /// Marked after every change to what the snapshot says.
+    changed: watch::Sender<()>,
 }
 
 impl Shared {
@@ -148,10 +176,16 @@ impl Shared {
         }
         inner.connection = None;
         inner.state = Snapshot::new(Link::Lost(why.to_string()));
+        inner.tell(DeviceEvent::Lost {
+            reason: why.to_string(),
+        });
+        inner.watchers.clear();
         for (_, waiter) in inner.waiting.drain() {
             let outcome = Outcome::Unknown(format!("the connection was lost: {why}"));
             let _ = waiter.outcome.send(outcome);
         }
+        drop(inner);
+        self.changed.send_replace(());
     }
 }
 
@@ -174,7 +208,9 @@ impl Client {
                     generations: 0,
                     state: Snapshot::new(Link::NeverConnected),
                     waiting: HashMap::new(),
+                    watchers: Vec::new(),
                 }),
+                changed: watch::Sender::new(()),
             }),
         };
         let claims = Claims {
@@ -227,12 +263,58 @@ impl Client {
             queue,
             tasks: vec![reader.abort_handle(), writer.abort_handle()],
         });
+        drop(inner);
+        self.shared.changed.send_replace(());
         Ok(())
     }
 
     /// What the server has reported, as it is now. It does not wait.
     pub fn snapshot(&self) -> Snapshot {
         self.shared.lock().state.clone()
+    }
+
+    /// Marked each time what a snapshot says may have changed, so that a
+    /// caller can wait for it instead of polling. A reading that changes only
+    /// because a deadline passed is not marked.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.shared.changed.subscribe()
+    }
+
+    /// The devices that are removed and that appear from this call on, until
+    /// this connection ends. Without a connection the one event is
+    /// [`DeviceEvent::Lost`].
+    ///
+    /// A device the server has not yet listed when this is called appears.
+    pub fn device_events(&self) -> DeviceWatch {
+        let (sender, events) = mpsc::unbounded_channel();
+        let mut inner = self.shared.lock();
+        if inner.connection.is_some() {
+            inner.watchers.push(sender);
+        } else {
+            let _ = sender.send(DeviceEvent::Lost {
+                reason: "not connected to the server".to_string(),
+            });
+        }
+        DeviceWatch::new(events)
+    }
+
+    /// Asks the server to define one device's properties again.
+    fn ask_again(&self, device: &str, within: Duration) -> bool {
+        let message = format!(
+            "<getProperties version='1.7' device='{}'/>\n",
+            escape(device)
+        );
+        let Some(deadline) = Instant::now().checked_add(within) else {
+            return false;
+        };
+        let inner = self.shared.lock();
+        inner.connection.as_ref().is_some_and(|connection| {
+            let outgoing = Outgoing {
+                bytes: message.into_bytes(),
+                deadline,
+            };
+            connection.queue.send(outgoing).is_ok()
+        })
     }
 
     /// Checks and queues a command; the future waits for the answer.
@@ -315,6 +397,9 @@ impl Client {
             };
             waiting.insert(key, waiter);
         }
+        drop(inner);
+        // The property reads busy from now.
+        self.shared.changed.send_replace(());
         Ok((answer, deadline))
     }
 }
@@ -338,9 +423,9 @@ async fn read(stream: OwnedReadHalf, shared: Weak<Shared>, generation: u64) {
         {
             return;
         }
-        if let Some(change) = inner.state.apply(&element) {
-            inner.apply(change);
-        }
+        inner.take(&element);
+        drop(inner);
+        shared.changed.send_replace(());
     };
     if let Some(shared) = shared.upgrade() {
         shared.lose(generation, &why);
@@ -409,6 +494,16 @@ pub struct DeviceHandle {
 impl DeviceHandle {
     pub fn device(&self) -> &str {
         &self.device
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Sends `getProperties` for this device, which commands nothing. False if
+    /// it could not be queued.
+    pub(crate) fn ask_again(&self, within: Duration) -> bool {
+        self.client.ask_again(&self.device, within)
     }
 
     /// Sends a command once and waits up to `within` for the device's answer.

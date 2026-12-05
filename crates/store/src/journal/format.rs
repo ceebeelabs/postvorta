@@ -6,9 +6,23 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::record::{Entry, Record, TYPES};
+use super::record::{Entry, Record, RecordedStep, TYPES};
 
-const VERSION: u64 = 1;
+/// A line carries the lowest version that has its content, so a reader that
+/// knows only version 1 refuses exactly what it cannot read.
+const FIRST_VERSION: u64 = 1;
+/// Adds the `disconnect` step.
+const DISCONNECT_VERSION: u64 = 2;
+
+fn version(entry: &Entry) -> u64 {
+    match entry {
+        Entry::StepIntent {
+            command: RecordedStep::Disconnect { .. },
+            ..
+        } => DISCONNECT_VERSION,
+        _ => FIRST_VERSION,
+    }
+}
 
 /// Why a journal is refused. No variant carries a record's content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +68,7 @@ pub(super) fn encode(record: &Record) -> Option<Vec<u8>> {
         entry: &'a Entry,
     }
     let json = serde_json::to_vec(&Line {
-        v: VERSION,
+        v: version(&record.entry),
         seq: record.seq,
         at: &record.at,
         run: &record.run,
@@ -87,11 +101,11 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
     let Ok(Value::Object(mut fields)) = serde_json::from_slice(json) else {
         return Err(Damage::NotARecord);
     };
-    match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(VERSION) => {}
+    let v = match fields.remove("v").and_then(|v| v.as_u64()) {
+        Some(v @ (FIRST_VERSION | DISCONNECT_VERSION)) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
-    }
+    };
     match fields.get("type").and_then(Value::as_str) {
         Some(name) if TYPES.contains(&name) => {}
         Some(_) => return Err(Damage::UnknownType),
@@ -106,6 +120,9 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let entry = serde_json::from_value(Value::Object(fields)).map_err(|_| Damage::NotARecord)?;
+    if v < version(&entry) {
+        return Err(Damage::NotARecord);
+    }
     Ok(Record {
         seq,
         at,

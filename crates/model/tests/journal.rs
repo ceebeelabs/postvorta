@@ -1,7 +1,7 @@
 //! The step kinds of docs/06-session-journal.md, "Form".
 
 use postvorta_model::{CoolerSetting, Degrees, DeviceRole, ExposureRequest, FrameId};
-use postvorta_model::{FrameType, Hours, OfDate, SessionId, Settle, Step, UtcSecond};
+use postvorta_model::{FrameType, Hours, ImagingRole, OfDate, SessionId, Settle, Step, UtcSecond};
 
 #[test]
 fn every_step_has_the_journal_kind() {
@@ -14,6 +14,7 @@ fn every_step_has_the_journal_kind() {
     };
     let steps = [
         (Step::Connect(DeviceRole::Mount), "connect"),
+        (Step::Disconnect(ImagingRole::Camera), "disconnect"),
         (Step::Cooler(CoolerSetting::Off), "cooler"),
         (Step::Filter { slot: 1 }, "filter"),
         (

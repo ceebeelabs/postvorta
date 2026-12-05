@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::blob::{self, BlobFault};
-use super::property::{self, Kind, MOUNT, Property, State};
+use super::property::{self, Class, Device, Kind, MOUNT, Property, State};
 use super::xml::{self, Element, Stop, escape};
 
 mod mount;
@@ -167,6 +167,14 @@ struct Job {
 }
 
 struct Inner {
+    devices: Vec<Device>,
+    /// Devices whose connect holds its definitions back until the next
+    /// `getProperties` that names them.
+    slow: Vec<String>,
+    /// Wheels whose next move ends where it started.
+    stuck: Vec<String>,
+    /// What those devices still have to define.
+    held: Vec<Property>,
     properties: Vec<Property>,
     connections: Vec<Connection>,
     accepted: u64,
@@ -249,6 +257,18 @@ impl Inner {
     fn handle(&mut self, id: u64, element: &Element) {
         let device = element.attribute("device");
         let name = element.attribute("name");
+        // `indiserver` passes one client's commands on to the others
+        // (`ClInfo::onMessage` at v2.2.6).
+        if element.name.starts_with("new")
+            && let Some(device) = device
+        {
+            let bytes = element.to_bytes();
+            for other in self.connections.iter().filter(|c| c.id != id) {
+                if other.wants(device, name) && other.takes_other_messages() {
+                    other.send(bytes.clone());
+                }
+            }
+        }
         let Some(connection) = self.connections.iter_mut().find(|c| c.id == id) else {
             return;
         };
@@ -277,19 +297,30 @@ impl Inner {
         }
     }
 
+    /// The one asking gets the definitions, and `indiserver` hands each one to
+    /// every other client that wants it too.
     fn get_properties(&mut self, id: u64, device: Option<&str>, name: Option<&str>) {
-        let Some(connection) = self.connections.iter().find(|c| c.id == id) else {
-            return;
-        };
-        if !connection.takes_other_messages() {
-            return;
+        // A driver gets to a request after the connect it is busy with.
+        let (due, held): (Vec<Property>, Vec<Property>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|p| device == Some(p.device.as_str()));
+        self.held = held;
+        for property in due {
+            self.define(property);
         }
         for property in &self.properties {
-            if device.is_none_or(|d| d == property.device)
-                && name.is_none_or(|n| n == property.name)
-                && !self.is_silent(&property.device, &property.name)
+            if device.is_some_and(|d| d != property.device)
+                || name.is_some_and(|n| n != property.name)
+                || self.is_silent(&property.device, &property.name)
             {
-                connection.send(property.definition());
+                continue;
+            }
+            for connection in &self.connections {
+                let wanted =
+                    connection.id == id || connection.wants(&property.device, Some(&property.name));
+                if wanted && connection.takes_other_messages() {
+                    connection.send(property.definition());
+                }
             }
         }
     }
@@ -367,21 +398,59 @@ impl Inner {
         if device == MOUNT && !connect && was_connected {
             self.mount_disconnected();
         }
+        let Some(known) = self.devices.iter().find(|d| d.name == device).cloned() else {
+            return;
+        };
         if !connect {
-            for property in property::when_connected(device) {
-                self.delete(device, Some(&property.name));
+            self.held.retain(|p| p.device != device);
+            let defined: Vec<String> = self
+                .properties
+                .iter()
+                .filter(|p| p.device == device)
+                .map(|p| p.name.clone())
+                .filter(|name| name != "CONNECTION" && name != "DRIVER_INFO")
+                .collect();
+            for name in defined {
+                self.delete(device, Some(&name));
             }
         }
         self.update(device, "CONNECTION", state, &[(on, "On"), (off, "Off")]);
         if connect {
-            for property in property::when_connected(device) {
-                if self.find(device, &property.name).is_none() {
+            for property in property::when_connected(&known) {
+                if self.find(device, &property.name).is_some() {
+                    continue;
+                }
+                if self.slow.iter().any(|d| d == device) {
+                    self.held.push(property);
+                } else {
                     self.define(property);
                 }
+            }
+            if known.class == Class::FilterWheel && !was_connected {
+                self.home_filter(device);
             }
         }
         if device == MOUNT && connect && !was_connected {
             self.mount_connected();
+        }
+    }
+
+    /// The wheel's driver answers Ok for the slot once it has read where the
+    /// wheel is (`asi_wheel.cpp`, `TimerHit`).
+    fn home_filter(&mut self, device: &str) {
+        self.jobs.push(Job {
+            due: Instant::now() + FILTER_MOVE,
+            device: device.to_string(),
+            name: "FILTER_SLOT".to_string(),
+            action: Action::FilterArrived("1".to_string()),
+        });
+    }
+
+    fn add(&mut self, device: Device) {
+        let properties = device.at_start();
+        self.devices.push(device);
+        for property in properties {
+            self.define(property);
         }
     }
 
@@ -418,11 +487,18 @@ impl Inner {
             return;
         };
         self.update(device, "FILTER_SLOT", State::Busy, &[]);
+        let mut slot = slot.to_string();
+        if let Some(at) = self.stuck.iter().position(|d| d == device) {
+            self.stuck.remove(at);
+            if let Some(property) = self.find(device, "FILTER_SLOT") {
+                slot = property.members[0].value.clone();
+            }
+        }
         self.jobs.push(Job {
             due: Instant::now() + FILTER_MOVE,
             device: device.to_string(),
             name: "FILTER_SLOT".to_string(),
-            action: Action::FilterArrived(slot.to_string()),
+            action: Action::FilterArrived(slot),
         });
     }
 
@@ -499,7 +575,14 @@ impl FakeIndiServer {
         let address = listener.local_addr()?;
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
-                properties: property::at_start(),
+                properties: property::devices_at_start()
+                    .iter()
+                    .flat_map(Device::at_start)
+                    .collect(),
+                devices: property::devices_at_start(),
+                slow: Vec::new(),
+                stuck: Vec::new(),
+                held: Vec::new(),
                 connections: Vec::new(),
                 accepted: 0,
                 received: Vec::new(),
@@ -557,6 +640,58 @@ impl FakeIndiServer {
 
     pub fn property(&self, device: &str, name: &str) -> Option<Property> {
         self.shared.lock().find(device, name).cloned()
+    }
+
+    /// Adds another camera, as hot-plugging one does.
+    pub fn add_camera(&self, name: &str) {
+        self.shared.lock().add(Device::new(name, Class::Camera));
+        self.shared.changed.notify_all();
+    }
+
+    /// Adds another filter wheel.
+    pub fn add_filter_wheel(&self, name: &str) {
+        self.shared
+            .lock()
+            .add(Device::new(name, Class::FilterWheel));
+        self.shared.changed.notify_all();
+    }
+
+    /// The serial `device` publishes from its next connect on; `None` for
+    /// none, which is how every device starts.
+    pub fn set_serial(&self, device: &str, serial: Option<&str>) {
+        let mut inner = self.shared.lock();
+        if let Some(found) = inner.devices.iter_mut().find(|d| d.name == device) {
+            found.serial = serial.map(str::to_string);
+        }
+    }
+
+    /// Fault: the device goes away, with a `delProperty` naming no property,
+    /// as when its driver dies or it is unplugged.
+    pub fn remove_device(&self, device: &str) {
+        self.shared.lock().delete(device, None);
+        self.shared.changed.notify_all();
+    }
+
+    /// A removed device is back, not connected.
+    pub fn restore_device(&self, device: &str) {
+        let mut inner = self.shared.lock();
+        if let Some(found) = inner.devices.iter().find(|d| d.name == device) {
+            for property in found.at_start() {
+                inner.define(property);
+            }
+        }
+    }
+
+    /// Fault: from now on a connect of `device` answers Ok and defines the
+    /// device's other properties only when the driver is next asked for them,
+    /// as late as a real driver's can arrive.
+    pub fn define_late(&self, device: &str) {
+        self.shared.lock().slow.push(device.to_string());
+    }
+
+    /// Fault: the wheel's next move ends Ok at the slot it started from.
+    pub fn stick_filter(&self, device: &str) {
+        self.shared.lock().stuck.push(device.to_string());
     }
 
     /// Adds or replaces a property and sends its definition.

@@ -46,8 +46,10 @@ fn session(server: &FakeIndiServer) -> (Client, Client) {
     control.get_properties();
     control.connect(CAMERA);
     control.connect(FILTER_WHEEL);
-    // The wheel's names are the last definition.
-    control.expect("defTextVector");
+    // The wheel's names are the last definition, and its first report of the
+    // slot follows them.
+    control.expect_property("defTextVector", "FILTER_NAME");
+    control.expect_property("setNumberVector", "FILTER_SLOT");
     let mut image = Client::open(server);
     image.send(r#"<getProperties version="1.7" device="Fake Camera"/>"#);
     image.expect("defBLOBVector");
@@ -126,6 +128,8 @@ fn sends_nothing_before_get_properties_and_then_defines_by_connection_state() {
         "{def}"
     );
     assert!(def.contains(r#"state="Idle""#), "{def}");
+    let info = client.expect_property("defTextVector", "DRIVER_INFO");
+    assert!(info.contains(r#"device="Fake Camera""#), "{info}");
     client.assert_quiet();
 
     client.connect(CAMERA);
@@ -267,7 +271,7 @@ fn a_test_can_define_and_update_its_own_property() {
         "ro",
         vec![Member::new("SN", "<fake>")],
     ));
-    let def = client.expect("defTextVector");
+    let def = client.expect_property("defTextVector", "Serial Number");
     assert!(def.contains("&lt;fake&gt;"), "{def}");
     server.update(CAMERA, "Serial Number", State::Busy, &[("SN", "other")]);
     let set = client.expect("setTextVector");
@@ -351,6 +355,8 @@ fn fault_silence_records_commands_and_never_answers() {
             == 2
     }));
     control.assert_quiet();
+    // The server, not the driver, passes the command on to the other client.
+    image.expect("newNumberVector");
     image.assert_quiet();
     // Other devices still answer.
     control.select(2);
@@ -478,8 +484,7 @@ fn naming_a_device_subscribes_without_get_properties() {
     client.connect(FILTER_WHEEL);
     // A later request for everything does not widen what was named.
     client.get_properties();
-    let names = client.expect("defTextVector");
-    assert!(names.contains("FILTER_NAME"), "{names}");
+    client.expect_property("defTextVector", "FILTER_NAME");
     client.unread.clear();
     client.assert_quiet();
     server.update(CAMERA, "CONNECTION", State::Ok, &[]);
@@ -503,7 +508,8 @@ fn only_without_a_name_withholds_every_other_message_of_the_connection() {
     let mut client = Client::open(&server);
     client.get_properties();
     client.connect(FILTER_WHEEL);
-    client.expect("defTextVector");
+    client.expect_property("defTextVector", "FILTER_NAME");
+    client.expect_property("setNumberVector", "FILTER_SLOT");
     client.send(r#"<enableBLOB device="Fake Camera">Only</enableBLOB>"#);
     assert!(server.wait_for(DEADLINE, |log| log.len() == 3));
     client.unread.clear();
@@ -530,4 +536,36 @@ fn a_fractional_filter_slot_is_cut_to_a_whole_one_before_the_range_check() {
     send(&mut control, "0.9");
     let refused = control.expect("setNumberVector");
     assert!(refused.contains(r#"state="Alert""#), "{refused}");
+}
+
+#[test]
+fn one_clients_commands_and_requests_reach_the_others() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut watching = Client::open(&server);
+    watching.get_properties();
+    watching.expect_property("defTextVector", "DRIVER_INFO");
+    assert!(server.wait_for(DEADLINE, |log| log.len() == 1));
+    watching.unread.clear();
+    watching.assert_quiet();
+
+    let mut other = Client::open(&server);
+    other.send(r#"<getProperties version="1.7" device="Fake Camera"/>"#);
+    other.expect_property("defTextVector", "DRIVER_INFO");
+    // What the other client asked for is defined to this one too.
+    watching.expect_property("defSwitchVector", "CONNECTION");
+    watching.expect_property("defTextVector", "DRIVER_INFO");
+
+    other.connect(CAMERA);
+    let command = watching.expect("newSwitchVector");
+    assert!(
+        command.contains(r#"device="Fake Camera""#) && command.contains("\nOn\n"),
+        "{command}"
+    );
+    watching.expect("setSwitchVector");
+    // Its own commands do not come back to it.
+    assert!(
+        !other.unread.contains("newSwitchVector"),
+        "{}",
+        other.unread
+    );
 }

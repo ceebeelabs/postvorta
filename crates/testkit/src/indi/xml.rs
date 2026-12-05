@@ -15,6 +15,29 @@ pub struct Element {
 }
 
 impl Element {
+    /// The element written out again, to be passed on to another client.
+    pub(super) fn to_bytes(&self) -> Vec<u8> {
+        let mut out = String::new();
+        self.write(&mut out, "");
+        out.into_bytes()
+    }
+
+    fn write(&self, out: &mut String, indent: &str) {
+        out.push_str(&format!("{indent}<{}", self.name));
+        for (name, value) in &self.attributes {
+            out.push_str(&format!(" {name}=\"{}\"", escape(value)));
+        }
+        out.push_str(">\n");
+        if !self.text.is_empty() {
+            out.push_str(&escape(&self.text));
+            out.push('\n');
+        }
+        for child in &self.children {
+            child.write(out, &format!("{indent}  "));
+        }
+        out.push_str(&format!("{indent}</{}>\n", self.name));
+    }
+
     pub fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes
             .iter()

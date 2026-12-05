@@ -7,6 +7,7 @@ mod common;
 use std::fs;
 
 use common::*;
+use postvorta_model::{ImagingRole, Intent, IntentJournal, Step};
 use postvorta_store::journal::{Damage, Entry, OpenError};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/journal.jsonl");
@@ -55,7 +56,7 @@ fn refused(bytes: &[u8], at_line: usize, expected: Damage) {
 
 #[test]
 fn the_writer_makes_the_fixture() {
-    use postvorta_model::{Intent, IntentJournal, Step, StepResult};
+    use postvorta_model::StepResult;
 
     let root = TempRoot::new();
     let journal = root.create(disk()).unwrap();
@@ -192,13 +193,61 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":2");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":3");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
     refused(&bytes, 5, Damage::UnknownType);
     let bytes = rewritten(2, "run_started", "run_resumed");
     refused(&bytes, 2, Damage::UnknownType);
+}
+
+/// The fixture, version 1, with a disconnect appended by the writer.
+fn with_a_disconnect(role: ImagingRole) -> (TempRoot, Vec<u8>) {
+    let root = TempRoot::new();
+    root.put(FIXTURE);
+    let opened = root.open(disk()).unwrap();
+    let (_, written) = opened.journal.step_intent(Intent {
+        step: Step::Disconnect(role),
+        command_id: None,
+        cutoff: false,
+    });
+    wait(written).unwrap();
+    drop(opened.journal);
+    let bytes = root.bytes();
+    (root, bytes)
+}
+
+#[test]
+fn a_disconnect_is_a_version_2_record_in_a_version_1_journal() {
+    for (role, name) in [
+        (ImagingRole::Camera, "camera"),
+        (ImagingRole::FilterWheel, "filter_wheel"),
+    ] {
+        let (root, bytes) = with_a_disconnect(role);
+        assert_eq!(&bytes[..FIXTURE.len()], FIXTURE, "version 1 was rewritten");
+        let added = String::from_utf8(bytes[FIXTURE.len()..].to_vec()).unwrap();
+        assert!(added[9..].starts_with("{\"v\":2,\"seq\":6,"), "{added}");
+        let command = format!("\"command\":{{\"kind\":\"disconnect\",\"role\":\"{name}\"}}");
+        assert!(added.contains(&command), "{added}");
+        assert_eq!(root.open(disk()).unwrap().records.len(), 6);
+    }
+}
+
+#[test]
+fn a_disconnect_under_version_1_or_of_the_mount_is_refused() {
+    let (_root, bytes) = with_a_disconnect(ImagingRole::Camera);
+    let added = String::from_utf8(bytes[FIXTURE.len()..].to_vec()).unwrap();
+    let json = &added[9..added.len() - 1];
+    for (from, to) in [
+        ("\"v\":2", "\"v\":1"),
+        ("\"camera\"", "\"mount\""),
+        ("\"camera\"", "\"guider\""),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&json.replacen(from, to, 1)));
+        refused(&changed, 6, Damage::NotARecord);
+    }
 }
 
 #[test]

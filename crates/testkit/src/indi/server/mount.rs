@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use super::{FakeIndiServer, Inner};
-use crate::indi::property::{self, MOUNT, State};
+use crate::indi::property::{self, Class, Device, MOUNT, State};
 
 /// How often the driver reads the controller.
 pub const MOUNT_POLL: Duration = Duration::from_millis(100);
@@ -464,7 +464,7 @@ impl Inner {
         self.mount.reconnect = Some(Instant::now() + RECONNECT);
         let values = [("CONNECT", "Off"), ("DISCONNECT", "On")];
         self.update(MOUNT, "CONNECTION", State::Idle, &values);
-        for property in property::when_connected(MOUNT) {
+        for property in property::when_connected(&Device::new(MOUNT, Class::Mount)) {
             self.delete(MOUNT, Some(&property.name));
         }
     }
@@ -591,7 +591,9 @@ impl FakeIndiServer {
         inner.mount.driver = Driver::new();
         inner.mount.reconnect = None;
         inner.delete(MOUNT, None);
-        inner.define(property::connection(MOUNT));
+        for property in Device::new(MOUNT, Class::Mount).at_start() {
+            inner.define(property);
+        }
     }
 
     /// Fault: a connected mount driver loses its link to the controller. It

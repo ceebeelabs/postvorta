@@ -2,7 +2,8 @@
 
 Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
 types and interfaces, the FITS crate has the header model, writer and reader,
-the INDI crate has the client's control connection, store holds the session
+the INDI crate has the client's control connection, the camera and filter wheel
+role checks and the filter wheel adapter, store holds the session
 journal, testkit holds test fakes, the binary loads its configuration, takes the
 instance lock and logs, the other crates are empty and nothing works end to end
 yet. The plan is in

@@ -1,8 +1,9 @@
 //! What the server reported, and what that makes readable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use postvorta_model::{IdleOrOk, Reading, Shown, Why};
+use postvorta_model::{IdleOrOk, Link as DeviceLink, Reading, Shown, Why};
 use tokio::time::Instant;
 
 use crate::element::{Child, Element};
@@ -81,12 +82,24 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Value {
     Text(String),
     Number(f64),
     Switch(bool),
     Light(LightState),
+}
+
+/// Text is left out: it can be a serial number, which no log may hold.
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(_) => f.write_str("Text(..)"),
+            Self::Number(number) => write!(f, "Number({number})"),
+            Self::Switch(on) => write!(f, "Switch({on})"),
+            Self::Light(state) => write!(f, "Light({state:?})"),
+        }
+    }
 }
 
 /// A command the device has not answered with a final state.
@@ -108,11 +121,18 @@ pub(crate) struct Property {
     /// a form that cannot be read.
     pub members: Vec<(String, Option<Value>)>,
     pub pending: Option<Pending>,
+    /// Which definition of the snapshot this property's latest one was.
+    pub defined: u64,
 }
 
 impl Property {
     pub fn has_member(&self, name: &str) -> bool {
         self.members.iter().any(|(n, _)| n == name)
+    }
+
+    pub fn value(&self, member: &str) -> Option<&Value> {
+        let (_, value) = self.members.iter().find(|(n, _)| n == member)?;
+        value.as_ref()
     }
 }
 
@@ -153,6 +173,8 @@ pub struct Snapshot {
     /// Properties with a command that may still be answered at any time, so
     /// that no answer can be attributed. Only a new connection clears it.
     pub(crate) unattributable: BTreeSet<(String, String)>,
+    /// How many definitions have been taken in.
+    pub(crate) definitions: u64,
 }
 
 impl Snapshot {
@@ -162,6 +184,7 @@ impl Snapshot {
             properties: BTreeMap::new(),
             deleted: BTreeSet::new(),
             unattributable: BTreeSet::new(),
+            definitions: 0,
         }
     }
 
@@ -219,7 +242,51 @@ impl Snapshot {
         }
     }
 
-    fn property(&self, device: &str, name: &str) -> Result<&Property, Why> {
+    /// The names of the devices the server has a property of, in name order.
+    /// The protocol does not say when the list is complete.
+    pub fn devices(&self) -> Result<Vec<String>, Why> {
+        match self.link {
+            Link::NeverConnected => Err(Why::NeverReported),
+            Link::Lost(_) => Err(Why::ConnectionLost),
+            Link::Connected => {
+                let mut names: Vec<String> =
+                    self.properties.keys().map(|(d, _)| d.clone()).collect();
+                names.dedup();
+                Ok(names)
+            }
+        }
+    }
+
+    pub(crate) fn has_device(&self, device: &str) -> bool {
+        self.properties.keys().any(|(d, _)| d == device)
+    }
+
+    /// Whether a device is connected: the `CONNECT` switch on in an Ok
+    /// property, or off (docs/01-indi.md, "What the camera reports").
+    pub(crate) fn device_link(&self, device: &str) -> Reading<DeviceLink> {
+        self.whole(device, "CONNECTION", |property| {
+            match (property.value("CONNECT")?, property.state?) {
+                (Value::Switch(true), LightState::Ok) => Some(DeviceLink::Connected),
+                (Value::Switch(false), _) => Some(DeviceLink::Disconnected),
+                _ => None,
+            }
+        })
+    }
+
+    /// One value made of a whole property.
+    pub(crate) fn whole<T>(
+        &self,
+        device: &str,
+        property: &str,
+        pick: impl FnOnce(&Property) -> Option<T>,
+    ) -> Reading<T> {
+        match self.property(device, property) {
+            Ok(found) => read(found, pick(found)),
+            Err(why) => Reading::Unknown(why),
+        }
+    }
+
+    pub(crate) fn property(&self, device: &str, name: &str) -> Result<&Property, Why> {
         match self.link {
             Link::NeverConnected => return Err(Why::NeverReported),
             Link::Lost(_) => return Err(Why::ConnectionLost),
@@ -237,7 +304,7 @@ impl Snapshot {
         })
     }
 
-    fn member<T>(
+    pub(crate) fn member<T>(
         &self,
         device: &str,
         property: &str,
@@ -293,7 +360,9 @@ impl Snapshot {
             pending.reported |= Instant::now() >= pending.deadline;
         }
         self.deleted.remove(&(key.0.clone(), Some(key.1.clone())));
+        self.definitions += 1;
         let property = Property {
+            defined: self.definitions,
             kind,
             writable: matches!(element.attribute("perm"), Some("rw" | "wo")),
             state: element.attribute("state").and_then(light),
