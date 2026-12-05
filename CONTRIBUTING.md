@@ -46,9 +46,11 @@ When in doubt, stop and ask.
   belongs to another repository does not count. To fix a failure, correct the
   reference in the description; editing it re-runs the check. To test the
   logic locally, run `.github/scripts/check-issue-link.sh --self-test`. The
-  check runs the default branch's copy of the workflow and script, so a change
-  to either takes effect after it merges; a separate `issue link self-test`
-  workflow runs the pull request's copy of the script with `--self-test`.
+  check runs the base branch's copy of the script, so a change to the script
+  takes effect after it merges; a separate `issue link self-test` workflow
+  runs the pull request's copy of the script with `--self-test`. The workflow
+  file itself is the pull request's copy, because GitHub blocks
+  `pull_request_target` on public repositories by default.
 - Fill in the pull request template: what changed and why, the commands you
   ran and their results, what was not checked on hardware, and anything left
   for later.
