@@ -32,7 +32,7 @@ Frame IDs are assigned when the sequence is planned and never reused. Each try a
 1. Check free space (see "Full disk"). Append `step_intent` (exposure, frame ID, attempt) and sync. Then send the exposure.
 2. Receive the image. Check that the decoded length equals the BLOB's `size` attribute ([INDI protocol 1.7](https://docs.indilib.org/protocol/INDI.pdf), `oneBLOB`; for compressed formats `size` is the uncompressed length).
 3. Create the temporary file with [`create_new`](https://doc.rust-lang.org/std/fs/struct.File.html), write it, call `sync_all`.
-4. Validate: reopen and read back. Length and CRC32 match what was meant to be written. The header parses and ends with `END`. The file is a multiple of 2880 bytes ([FITS primer](https://fits.gsfc.nasa.gov/fits_primer.html)). Dimensions and pixel type match the request.
+4. Validate: reopen and read back. Length and CRC32 match what was meant to be written. The header parses and ends with `END`. Dimensions and pixel type match the request. The data is complete: a header is followed by its data array, and each fills whole 2880-byte blocks ([FITS primer](https://fits.gsfc.nasa.gov/fits_primer.html)). The array holds `|BITPIX| / 8 × NAXIS1 × … × NAXISn` bytes, so the file length must equal the header blocks plus that number rounded up to the next multiple of 2880. A shorter file fails even if it matches the BLOB's `size`. So does a longer one: the alpha accepts a single uncompressed primary array and nothing after it.
 5. Append `commit_intent` (frame ID, attempt, both names, length, CRC32) and sync.
 6. `renameat_with(NOREPLACE)`. Any error stops the sequence. There is no fallback to a replacing rename.
 7. Open the session directory and call `sync_all`. An error stops the sequence.
@@ -80,11 +80,11 @@ The journal records no site coordinates and no device serial numbers. A new jour
 
 A line is valid if it ends in `\n`, its CRC matches, it parses, and `seq` follows the previous line.
 
-- **Invalid bytes at the end, with no valid record after them:** a torn append. The core copies them to `journal.torn-<n>`, syncs the copy, truncates to the last valid record and syncs.
-- **An invalid line with valid records after it, or a `seq` gap:** damage. The core changes nothing, shows the problem and the files, and refuses to continue that session.
+- **Torn append:** every earlier line is valid, and the bytes after the last `\n` are an unfinished record: they hold no zero byte, and they are not a whole record (a CRC that matches its JSON) missing only its newline. The core copies them to `journal.torn-<n>`, syncs the copy, truncates to the last valid record, syncs, and tells the operator.
+- **Anything else that is invalid:** damage. This includes a final line that ends in `\n` but fails its CRC or does not parse, a whole record without its newline, zero bytes at the end, an invalid line with valid records after it, and a `seq` gap. Any of these could be a synced intent whose command was sent. The core changes nothing, shows the problem and the files, refuses to continue that session and sends no device command for it.
 - **An unknown `v` or `type`:** refuse the session.
 
-A torn record never authorized anything: the core acts only after the sync of the intent succeeds.
+A torn append never authorized anything, because the core acts only after the sync of the intent succeeds. This assumes that bytes whose sync succeeded are not later changed or cut off. The rules above refuse the signs of damage they can see, but cannot detect every violation of that assumption: a journal cut exactly after an earlier record looks complete.
 
 CRC32 detects accidental damage only, not tampering.
 
@@ -107,7 +107,7 @@ The core reads the journal, lists the session directory, and applies this table.
 | 3a. While writing or validating the temporary file | `.part`, possibly incomplete | exposure intent, no `commit_intent` | keeps the file; `frame_not_saved` | "Unverified file kept. Frame not saved." |
 | 3b. After `commit_intent`, before rename | `.part` | `commit_intent` | if length and CRC match: steps 6 to 8 with `recovered` | "Saved (recovered)." On a mismatch, as 3a. |
 | 4. After rename, before `frame_saved` | final file (or, after power loss, possibly still `.part`) | `commit_intent` | if the final file matches: steps 7 and 8. If only `.part` exists: as 3b. | "Saved (recovered)." |
-| 4t. Torn `frame_saved` | final file | damaged tail after `commit_intent` | repairs the tail, then as 4 | "Saved (recovered)", and a note about the journal. |
+| 4t. Torn `frame_saved` | final file | torn append after `commit_intent` | repairs the tail, then as 4 | "Saved (recovered)", and a note about the journal. |
 | 5. After `frame_saved` | final file | saved | checks that the file exists with the recorded length | "Saved." |
 
 States that no single crash should produce. In each the core changes no frame file and stops for the operator:
@@ -155,7 +155,7 @@ A confirmation never replays the old message. The core first reads the current s
 
 **When a write fails:** stop the sequence. The frame is not saved. The process removes the partial `.part` file **it has just created**, which was never committed. If removal fails, the file stays and is listed. A `.part` file found at restart is never removed. If a `commit_intent` was already written, the verified `.part` file is kept for reconcile.
 
-**When the journal append fails:** truncate back to the last good length. If that also fails, the torn-tail rule handles it at the next start. Either way the session stops, and the interface reports the error from memory. If the disk is too full to record the failure, the dangling intent leads to "unknown" at restart.
+**When the journal append fails:** truncate back to the last good length. If that also fails, the next start applies the rules in "Torn and damaged records". Either way the session stops, and the interface reports the error from memory. If the disk is too full to record the failure, the dangling intent leads to "unknown" at restart.
 
 What is left behind: all committed frames, the journal up to its last synced record, and at most one uncommitted `.part` file for the failed attempt.
 
@@ -186,9 +186,10 @@ The browser must make IDs with `crypto.getRandomValues`. [`crypto.randomUUID`](h
 
 1. **Process death.** A test starts the core as a child, with a test-only build feature that calls [`std::process::abort`](https://doc.rust-lang.org/std/process/fn.abort.html) at a named point (no destructors or Rust buffers run). Then it restarts the core and checks the reconcile table. [`Child::kill`](https://doc.rust-lang.org/std/process/struct.Child.html) (SIGKILL on Unix) covers an external kill. The release build does not contain the hook.
 2. **Injected errors.** File operations go through a small trait, so a test can return `StorageFull` or a sync error at each step.
-3. **Torn bytes.** Cut a journal fixture at every byte of its last record; add a wrong CRC, trailing zeros and damage in the middle.
-4. **Never overwrite.** With the final name already present, the commit fails and the old bytes are unchanged.
-5. **Motion safety.** With a dangling intent for each confirmation-required step, restart against the fake INDI and PHD2 servers and assert they receive **no** state-changing message. With a confirmation, assert exactly one. A confirmation with an old `run_id` produces none.
+3. **Torn and damaged bytes.** Cut a journal fixture at every byte of its last record: each unfinished record is repaired, and the cut that removes only the newline is refused. A wrong CRC on a final, newline-terminated dither intent, trailing zeros and damage in the middle are each refused, with the file unchanged and no message sent to the fake PHD2 or INDI server.
+4. **Short data.** A FITS payload one 2880-byte data block short, with a BLOB `size` that matches it, gets no `commit_intent` and is not reported saved. The complete payload is saved.
+5. **Never overwrite.** With the final name already present, the commit fails and the old bytes are unchanged.
+6. **Motion safety.** With a dangling intent for each confirmation-required step, restart against the fake INDI and PHD2 servers and assert they receive **no** state-changing message. With a confirmation, assert exactly one. A confirmation with an old `run_id` produces none.
 
 A process kill leaves the operating system's cache intact. **These tests cannot show power-loss safety** and say nothing about whether a sync call was needed or honored.
 
@@ -203,7 +204,51 @@ A process kill leaves the operating system's cache intact. **These tests cannot 
 | 5 | Saved frames survive a forced power-off (a smoke test only) |
 | 6 | The tablet's browser can make command IDs over plain HTTP |
 
-The steps are in the `bench` issues.
+Each check is to be filed as an issue labeled `bench`, with these steps.
+
+### 1. Time per frame of the frame commit
+
+Needs the frame commit code.
+
+- **Equipment:** the reference Mac laptop on mains power; the volume intended for sessions.
+- **Steps:** commit 100 frames of the ASI1600MM Pro's size (from the camera or the fake) to the internal disk. Repeat on any external APFS drive you would use.
+- **Record:** Mac model, macOS version, drive type; median and maximum time for each step from the journal; whether the start-up probe passed.
+
+### 2. Full APFS volume during a commit
+
+Needs the frame commit code. No astronomy equipment.
+
+- **Steps:** create and mount a small APFS disk image (about 200 MB; check the options in `man hdiutil`). Run a session on it with the fake camera. Fill it (a) before an exposure and (b) while a frame is being written, with the free-space preflight disabled by its test setting.
+- **Record:** which call returned the error, the error code, the files left, the last journal record, the message shown, and the reconcile result after freeing space and restarting.
+
+### 3. Client dies during an exposure or download
+
+- **Equipment:** reference Mac, ASI1600MM Pro, INDI server and ZWO driver.
+- **Steps:** start a 120 s exposure from a client with BLOBs enabled. Kill the client at 30 s. Reconnect, read `CCD_EXPOSURE` (for example with `indi_getprop`), then enable BLOBs and wait past the end. Repeat, killing the client as the image starts to arrive. Repeat with no reconnect until after the exposure ends.
+- **Record:** driver and server versions; the property's state and value after reconnect; whether any image arrives; whether the server or driver logs errors or stops; whether the next exposure works without restarting anything. Also whether a received image is a single uncompressed primary array of the length the frame commit requires.
+
+### 4. Reconnect during a slew, filter change and dither
+
+- **Equipment:** EQ6-R Pro, filter wheel, ASI120MM with PHD2, reference Mac.
+- **Safety:** attended, a short slew far from any limit or collision, with the mount's power switch in reach.
+- **Steps:** during a slew, kill the client and reconnect. Do the same during a filter change and during a PHD2 dither's settling.
+- **Record:** whether each action continued; the states and values reported on reconnect (coordinates, track state, pier side, filter slot); the events PHD2 sends on reconnect; anything reported as unknown or stale.
+
+### 5. Forced power-off smoke test
+
+Needs the frame commit code.
+
+- **Steps:** with nothing else open, run a fake-camera capture loop, then force the Mac off by holding the power button. Restart and reconcile. Repeat 10 times. If an external APFS drive is used for sessions, repeat by unplugging it.
+- **Record:** the last frame reported as saved before each stop; whether every saved frame exists with a matching CRC; every reconcile finding; any torn or damaged journal tail.
+- **Note:** passing does not prove power-loss safety. A battery-powered Mac's forced shutdown may not cut power to the drive the way a failure would.
+
+### 6. Command IDs from the tablet over plain HTTP
+
+Needs the API and the interface.
+
+- **Equipment:** reference Mac and the tablet, wider access switched on.
+- **Steps:** start a session from the tablet. Turn its network off while sending a command, turn it on and let it retry. Restart the core and retry a confirmation left open on the tablet.
+- **Record:** browser and version; that IDs were created; that the command ran once; that the stale confirmation was refused.
 
 ## Not verified
 
@@ -218,3 +263,12 @@ The steps are in the `bench` issues.
 - Behavior of any specific INDI server or driver on disconnect, including `UPLOAD_MODE` ([listed property](https://docs.indilib.org/drivers/standard-properties/)).
 - Whether connecting a mount driver itself changes tracking or park state (part C).
 - Network, cloud-synced and non-APFS volumes.
+- Whether the camera's driver delivers a single uncompressed primary array with nothing after it (bench check 3).
+- What a journal tail looks like after a power loss. A tail the rules call damage stops the session even if it was only a torn append.
+
+## Decisions
+
+- [ADR 0006: Frame commit protocol](adr/0006-frame-commit-protocol.md)
+- [ADR 0007: Append-only session journal](adr/0007-append-only-session-journal.md)
+- [ADR 0008: Steps needing confirmation after a crash](adr/0008-steps-needing-confirmation-after-a-crash.md)
+- [ADR 0009: Command identity](adr/0009-command-identity.md)

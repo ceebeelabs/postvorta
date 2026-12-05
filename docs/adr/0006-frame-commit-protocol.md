@@ -9,7 +9,7 @@ A frame must be durably committed before anything calls it saved, and a committe
 
 ## Decision
 
-We will write a `.part` file in the session directory, sync it, read it back and validate it, journal its length and CRC32 (`commit_intent`), rename it with `RENAME_EXCL` semantics, sync the directory, and journal `frame_saved`. Any error stops the sequence. Restart finishes a commit only when a file matches its `commit_intent`. We will support APFS only and probe these operations at session start. A partial file is removed only by the process that just created it and failed to write it.
+We will write a `.part` file in the session directory, sync it, read it back and validate it (including that the data array its header implies is complete), journal its length and CRC32 (`commit_intent`), rename it with `RENAME_EXCL` semantics, sync the directory, and journal `frame_saved`. Any error stops the sequence. Restart finishes a commit only when a file matches its `commit_intent`. We will support APFS only and probe these operations at session start. A partial file is removed only by the process that just created it and failed to write it.
 
 ## Considered options
 

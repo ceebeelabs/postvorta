@@ -13,7 +13,7 @@ We will sync an intent record before every device command, and treat an intent w
 
 ## Considered options
 
-- **Allow list (chosen).** A new step is safe until someone decides otherwise.
+- **Allow list (chosen).** A step not on the list needs confirmation until someone decides otherwise.
 - **Block list of motion steps.** A forgotten step would repeat on its own.
 - **Repeat absolute commands (such as a filter slot) automatically.** Rests on device behavior we have not checked.
 
