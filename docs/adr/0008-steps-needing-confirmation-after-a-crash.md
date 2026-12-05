@@ -1,6 +1,6 @@
 # 0008. Steps needing confirmation after a crash
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context

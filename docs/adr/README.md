@@ -37,5 +37,5 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0002](0002-scope-and-positioning-of-the-alpha.md) | Scope and positioning of the Postvorta alpha | Accepted |
 | [0006](0006-frame-commit-protocol.md) | Frame commit protocol | Accepted |
 | [0007](0007-append-only-session-journal.md) | Append-only session journal | Accepted |
-| [0008](0008-steps-needing-confirmation-after-a-crash.md) | Steps needing confirmation after a crash | Proposed |
+| [0008](0008-steps-needing-confirmation-after-a-crash.md) | Steps needing confirmation after a crash | Accepted |
 | [0009](0009-command-identity.md) | Command identity | Proposed |
