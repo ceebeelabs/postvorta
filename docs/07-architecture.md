@@ -283,7 +283,7 @@ The flip succeeds or fails on the go-to, pier side and tracking ([ADR 0011](adr/
 
 Which failures in the flip step make the mount unknown is stated in [02](02-mount.md#the-step). See [ADR 0026](adr/0026-failed-solve-after-a-flip.md).
 
-**A gap this exposes:** after a confirmed flip, nothing in the accepted documents turns tracking off automatically. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8:** a follow-up ADR, before the flip step is built, adds an automatic limit: an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff and only when the mount state is known. Until it is decided, the README and the interface say that there is no limit after the flip.
+**A gap this exposed:** the cutoff of [ADR 0011](adr/0011-confirmed-meridian-flip.md) does not cover a mount after a confirmed flip. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8** and settled by [ADR 0037](adr/0037-second-side-tracking-limit.md): an automatic limit at `H_end`, an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff. An unknown mount gets no command. Until the limit is built ([#137](https://github.com/ceebeelabs/postvorta/issues/137)), the README and the interface say that there is no limit after the flip.
 
 ## Bench checks
 
