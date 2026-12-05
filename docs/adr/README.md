@@ -46,3 +46,5 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0011](0011-confirmed-meridian-flip.md) | The meridian flip step and its confirmation | Accepted |
 | [0012](0012-center-by-offset.md) | Center by offset, without sync | Accepted |
 | [0013](0013-coordinate-frames.md) | Coordinate frames and where they are converted | Accepted |
+| [0022](0022-astap-as-the-plate-solver.md) | ASTAP as the alpha's plate solver | Proposed |
+| [0023](0023-behavior-on-a-failed-solve.md) | Behavior on a failed plate solve | Proposed |
