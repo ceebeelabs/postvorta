@@ -295,7 +295,7 @@ If PPEC is on, the driver turns it off during east/west pulses. The alternative 
 
 ## Bench checks
 
-**Safety for all of them:** supervised, a hand on the mount's power switch, cables slack, start with no camera attached where possible, stop before any contact. Never record site coordinates or serial numbers. Record driver and INDI versions each time. Each item is a proposed issue with the label `bench`.
+**Safety for all of them:** supervised, a hand on the mount's power switch, cables slack, start with no camera attached where possible, stop before any contact. Never record site coordinates or serial numbers. Record driver and INDI versions each time. The checks are filed as issues with the label `bench`: B1 is [#57](https://github.com/ceebeelabs/postvorta/issues/57), B2 is [#58](https://github.com/ceebeelabs/postvorta/issues/58), B3 is [#59](https://github.com/ceebeelabs/postvorta/issues/59), B4 is [#60](https://github.com/ceebeelabs/postvorta/issues/60), B5 is [#61](https://github.com/ceebeelabs/postvorta/issues/61), B6 is [#62](https://github.com/ceebeelabs/postvorta/issues/62), B7 is [#63](https://github.com/ceebeelabs/postvorta/issues/63), B8 is [#64](https://github.com/ceebeelabs/postvorta/issues/64), B9 is [#65](https://github.com/ceebeelabs/postvorta/issues/65).
 
 ### B1. `bench`: Connect the EQ6-R Pro by USB on the Mac
 Steps: identify the mount's port; connect `indi_eqmod_telescope` in serial mode; try 115200, then 9600. Disconnect once while tracking.
