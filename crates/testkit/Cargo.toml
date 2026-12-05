@@ -1,0 +1,11 @@
+[package]
+name = "postvorta-testkit"
+description = "Fake outside programs for tests; a dev-dependency only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

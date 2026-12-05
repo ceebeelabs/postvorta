@@ -9,8 +9,8 @@ default_branch = "main"
 group_issue_labels = ["task-group"]
 
 [repository]
-# Required status checks; must match the CI job names. The Rust job joins
-# this list in the pull request that adds the Cargo workspace.
+# Required status checks; must match the CI job names. The `rust` job joins
+# this list once it has merged and run green.
 required_checks = ["issue link", "adr lint", "repo"]
 
 [commits]
@@ -54,14 +54,17 @@ wait_for_ci = true
 ci_wait_minutes = 20
 
 # Changes to how Postvorta is built or checked, to its rules, or to the
-# policy itself go to the strong reviewer. The crates that command the mount
-# and commit frames join this list when the architecture document names them.
+# policy itself go to the strong reviewer, as do changes to the crates that
+# command the mount and commit frames (docs/07-architecture.md, section 1).
 [review.risky]
 paths = [
     ".github/**",
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
+    "deny.toml",
+    "crates/motion/**",
+    "crates/store/**",
     "docs/charter.md",
     ".daedalus/**",
     ".gitattributes",
