@@ -1,0 +1,52 @@
+name: Bench check
+description: A check only real hardware can make.
+labels: ["bench"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write this so that a person at the equipment can run it without reading the code. A simulator or a fake does not count.
+
+        This repository is public. **Remove device serial numbers and observing-site coordinates** from everything you paste or attach, including logs and FITS files.
+  - type: textarea
+    id: claim
+    attributes:
+      label: Claim being checked
+      description: One statement about how real equipment behaves.
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Source of the claim
+      description: The document or ADR it comes from, and the section.
+    validations:
+      required: true
+  - type: textarea
+    id: equipment
+    attributes:
+      label: Equipment needed
+      description: Hardware, cables, drivers and programs.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: Numbered steps, including the starting state, any command to type, and when to stop if something goes wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: record
+    attributes:
+      label: What to record
+      description: What to write down or attach, including the driver and macOS versions and the date.
+    validations:
+      required: true
+  - type: textarea
+    id: pass
+    attributes:
+      label: What counts as passed
+      description: The observable result that confirms the claim.
+    validations:
+      required: true
