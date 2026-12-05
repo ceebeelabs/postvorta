@@ -1,6 +1,6 @@
 # 0010. When the mount's state is unknown
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
