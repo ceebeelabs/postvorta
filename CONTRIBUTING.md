@@ -1,9 +1,10 @@
 # Contributing to Postvorta
 
 Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
-types and interfaces, the other crates are empty and nothing works yet. The
-plan is in [docs/charter.md](docs/charter.md). Issues, discussion and pull
-requests are welcome.
+types and interfaces, the FITS crate has the header model and writer, the other
+crates are empty and nothing works yet. The plan is in
+[docs/charter.md](docs/charter.md). Issues, discussion and pull requests are
+welcome.
 
 ## The rules every change keeps
 
