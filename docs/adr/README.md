@@ -34,3 +34,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | ADR | Title | Status |
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0002](0002-scope-and-positioning-of-the-alpha.md) | Scope and positioning of the Postvorta alpha | Accepted |
