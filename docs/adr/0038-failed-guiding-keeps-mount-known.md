@@ -13,7 +13,7 @@ We will treat a `guide` or `dither` that fails, times out, gets no reply or lose
 
 This alone does not make the mount unknown. The mount's own reports are still judged by ADR 0010, and any failure there makes it unknown. Guide pulses while PHD2 may still be guiding are not an unexplained change. The cutoffs of ADR 0011 and ADR 0037 stay in force. We send no `guide`, `dither` or `stop_capture` in response; a cutoff, an operator's Stop and the confirmation rule of ADR 0016 are unchanged.
 
-The pause says what failed, that PHD2 may still be moving the mount, and that the mount is still tracking.
+The pause says what failed, that PHD2 may still be moving the mount, the tracking state the mount reports (including unknown or busy), and whether the mount's state is known.
 
 ## Considered options
 
