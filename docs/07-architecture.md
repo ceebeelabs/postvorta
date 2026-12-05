@@ -109,11 +109,11 @@ enum Reading<T> {
     Unknown(Why),                           // never reported, deleted, stale, unreadable, connection lost
     Busy(Shown<T>),                         // the device says it is in progress
     Alert(Shown<T>),                        // the device reports a failure
-    Settled { value: T, state: IdleOrOk },  // the only case that yields a T
+    Settled(Settled<T>),                    // a value and its Idle or Ok state
 }
 ```
 
-- `settled()` is the only way to get a `T`. `Reading` has no `Default`, no `unwrap_or` and no conversion to `T`.
+- `settled()` is the only way to get a `T`; matching on the `Settled` case does not give it. `Reading` has no `Default`, no `unwrap_or` and no conversion to `T`.
 - `Shown<T>` holds an optional last report that can only be displayed or serialized for the operator.
 - Where the property state **is** the value, the adapter translates it first. The EQMod status lights become `Running` or `Stopped` with the polarity in [02](02-mount.md#properties-the-core-uses); an Idle or Alert light is not a value.
 - Both pier side switches off is `Unknown`.

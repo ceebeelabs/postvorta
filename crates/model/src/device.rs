@@ -1,0 +1,404 @@
+//! The device interfaces of docs/07-architecture.md, section 2 (ADR 0028).
+//!
+//! Reading and commanding are apart where the motion gate needs them to be.
+//! There is no sync, park, unpark or mount disconnect.
+//!
+//! A `report` is what the adapter holds now; it does not wait for the device.
+//! Commands return a future, so that the caller can stop waiting, and take
+//! `&self`, so that an abort, stop or cancel can be sent while another command
+//! is still being awaited. Dropping a future does not take back what was sent.
+
+use std::fmt;
+use std::future::Future;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::{Degrees, J2000, OfDate, Reading, SiderealTime};
+
+/// How a device command ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Outcome {
+    /// The device reported that the command completed.
+    Done,
+    /// Nothing was sent.
+    Refused(String),
+    /// The device said it failed.
+    Failed(String),
+    /// What happened cannot be established; a passed deadline is one such case.
+    Unknown(String),
+}
+
+/// Whether a device is connected, as it reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Connected,
+    Disconnected,
+}
+
+/// A device serial number. It is private: `Debug` does not print it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Serial(String);
+
+impl Serial {
+    pub fn new(serial: String) -> Self {
+        Self(serial)
+    }
+
+    /// For comparing with the configured serial. Never log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Serial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Serial(..)")
+    }
+}
+
+// Camera
+
+/// Width and height of an image, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Pixel dimensions in micrometers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelSize {
+    pub x_um: f64,
+    pub y_um: f64,
+}
+
+/// The color filter array, as reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bayer {
+    pub pattern: String,
+    pub x_offset: u32,
+    pub y_offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoolerState {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CoolerSetting {
+    Off,
+    TargetCelsius(f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameType {
+    Light,
+    Dark,
+    Bias,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExposureRequest {
+    pub frame_type: FrameType,
+    pub seconds: f64,
+    pub gain: i32,
+    pub offset: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CameraReport {
+    pub connection: Reading<Link>,
+    pub serial: Reading<Serial>,
+    pub size: Reading<FrameSize>,
+    pub pixel_size: Reading<PixelSize>,
+    pub bayer: Reading<Bayer>,
+    pub gain: Reading<f64>,
+    pub offset: Reading<f64>,
+    pub temperature_celsius: Reading<f64>,
+    pub cooler: Reading<CoolerState>,
+    /// The seconds the device reports for the exposure; busy while one runs.
+    pub exposure_seconds: Reading<f64>,
+}
+
+/// Why a frame sink did not take what it was given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinkError(pub String);
+
+/// Where an image goes as it arrives (ADR 0005, ADR 0019). The bytes are the
+/// decoded file the device delivered. The calls block, so they are made on
+/// the frame thread (ADR 0030). A sink that returned `Ok` from `finish` has
+/// the whole delivery; that alone does not mean a frame is saved.
+pub trait FrameSink: Send {
+    /// A delivery of `length` bytes starts.
+    fn begin(&mut self, length: u64) -> Result<(), SinkError>;
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SinkError>;
+    /// The delivery is complete.
+    fn finish(&mut self) -> Result<(), SinkError>;
+    /// The delivery failed and no more bytes follow.
+    fn fail(&mut self, reason: &str);
+}
+
+pub trait Camera: Send + Sync {
+    fn report(&self) -> CameraReport;
+    fn connect(&self) -> impl Future<Output = Outcome> + Send;
+    fn set_cooler(&self, setting: CoolerSetting) -> impl Future<Output = Outcome> + Send;
+    /// Takes one exposure and delivers its image into `sink`. `Done` only
+    /// once the delivery has finished; it does not mean a frame is saved.
+    fn expose<S: FrameSink + 'static>(
+        &self,
+        request: ExposureRequest,
+        sink: S,
+    ) -> impl Future<Output = Outcome> + Send;
+    fn abort(&self) -> impl Future<Output = Outcome> + Send;
+}
+
+// Filter wheel
+
+#[derive(Clone, Debug)]
+pub struct FilterWheelReport {
+    pub connection: Reading<Link>,
+    /// The slot number the device reports.
+    pub slot: Reading<u32>,
+    pub slot_names: Reading<Vec<String>>,
+}
+
+pub trait FilterWheel: Send + Sync {
+    fn report(&self) -> FilterWheelReport;
+    fn connect(&self) -> impl Future<Output = Outcome> + Send;
+    fn select(&self, slot: u32) -> impl Future<Output = Outcome> + Send;
+}
+
+// Mount
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Park {
+    Parked,
+    Unparked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tracking {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motor {
+    Running,
+    Stopped,
+}
+
+/// The side of the pier, as the driver names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PierSide {
+    West,
+    East,
+}
+
+/// The side a go-to is told to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetPierSide {
+    Auto,
+    West,
+    East,
+}
+
+/// What the next coordinate sent to the driver will mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnCoordSet {
+    Slew,
+    Track,
+    Sync,
+}
+
+/// The status lights of one axis.
+#[derive(Clone, Debug)]
+pub struct Axis {
+    pub initialized: Reading<bool>,
+    pub motor: Reading<Motor>,
+}
+
+/// One number of a property, under the name the driver gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedNumber {
+    pub name: String,
+    pub value: f64,
+}
+
+/// What the core reads from the mount (docs/02-mount.md, section 5).
+#[derive(Clone, Debug)]
+pub struct MountReport {
+    pub connection: Reading<Link>,
+    pub park: Reading<Park>,
+    pub tracking: Reading<Tracking>,
+    pub ra_axis: Axis,
+    pub dec_axis: Axis,
+    pub pier_side: Reading<PierSide>,
+    /// Busy while the driver slews.
+    pub position: Reading<OfDate>,
+    pub sidereal_time: Reading<SiderealTime>,
+    pub target_pier_side: Reading<TargetPierSide>,
+    pub on_coord_set: Reading<OnCoordSet>,
+    /// How many sync points the driver holds.
+    pub sync_points: Reading<u32>,
+    /// The driver's single sync delta.
+    pub sync_delta: Reading<Vec<NamedNumber>>,
+}
+
+pub trait MountStatus: Send + Sync {
+    fn report(&self) -> MountReport;
+}
+
+/// Commands that move the mount. Only the motion gate holds one (ADR 0029).
+pub trait MountControl: Send + Sync {
+    fn connect(&self) -> impl Future<Output = Outcome> + Send;
+    /// Slews to the target and then tracks it.
+    fn goto(&self, target: OfDate) -> impl Future<Output = Outcome> + Send;
+    fn set_tracking(&self, tracking: Tracking) -> impl Future<Output = Outcome> + Send;
+    fn abort(&self) -> impl Future<Output = Outcome> + Send;
+}
+
+// Guider
+
+/// PHD2's application state (docs/03-guiding.md, section 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuiderState {
+    Stopped,
+    Selected,
+    Calibrating,
+    Guiding,
+    LostLock,
+    Paused,
+    Looping,
+}
+
+/// The guider's saved calibration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Calibration {
+    NotCalibrated,
+    /// The calibration data as reported, to compare with a stored copy.
+    Calibrated {
+        data: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct GuiderReport {
+    pub state: Reading<GuiderState>,
+    /// The name of the selected equipment profile.
+    pub profile: Reading<String>,
+    pub equipment: Reading<Link>,
+    /// The guide camera's frame size.
+    pub frame_size: Reading<FrameSize>,
+    pub calibration: Reading<Calibration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuiderEvent {
+    StarLost,
+    LockPositionLost,
+    GuidingStopped,
+    LoopingExposuresStopped,
+    CalibrationComplete,
+    CalibrationFailed {
+        reason: String,
+    },
+    Paused,
+    Resumed,
+    /// A message the guider showed.
+    Alert {
+        kind: String,
+        message: String,
+    },
+    /// The end of a settle, with the error if it failed.
+    SettleDone {
+        error: Option<String>,
+    },
+    /// Events may have been missed: the connection was lost, or a message
+    /// could not be read.
+    Lost {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settle {
+    /// The largest guide error, in guide camera pixels, that is in range.
+    pub pixels: f64,
+    /// How long the error must stay in range.
+    pub time_seconds: f64,
+    /// When settling fails.
+    pub timeout_seconds: f64,
+}
+
+pub trait GuiderStatus: Send + Sync {
+    fn report(&self) -> GuiderReport;
+    /// Waits for the next event. One consumer reads them, in order.
+    fn next_event(&self) -> impl Future<Output = GuiderEvent> + Send;
+}
+
+/// Commands that can move the mount through the guider. Only the motion gate
+/// holds one (ADR 0029).
+pub trait GuiderControl: Send + Sync {
+    /// Selects the profile by name and connects its equipment.
+    fn connect_profile(&self, name: &str) -> impl Future<Output = Outcome> + Send;
+    /// `Done` once guiding has settled. `recalibrate` clears the calibration
+    /// first.
+    fn guide(&self, settle: Settle, recalibrate: bool) -> impl Future<Output = Outcome> + Send;
+    /// `Done` once guiding has settled again.
+    fn dither(&self, amount_pixels: f64, settle: Settle) -> impl Future<Output = Outcome> + Send;
+    /// `Done` once capture and guiding have stopped.
+    fn stop(&self) -> impl Future<Output = Outcome> + Send;
+}
+
+// Solver
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    Unavailable { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolveHint {
+    /// Where to start searching. `None` only for a blind solve the operator
+    /// asked for.
+    pub position: Option<J2000>,
+    pub radius: Degrees,
+    pub time_limit: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Solution {
+    pub center: J2000,
+    /// Sky per pixel along the image's second axis, as the solver reports it
+    /// (`CDELT2`).
+    pub scale: Degrees,
+    /// Shown to the operator.
+    pub warnings: Vec<String>,
+}
+
+/// How a solve ended (docs/04-plate-solving.md, section 6).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolveOutcome {
+    Solved(Solution),
+    NoSolution,
+    NotEnoughStars,
+    TimedOut,
+    /// The operator canceled it.
+    Canceled,
+    /// The solver could not run or its answer could not be used.
+    Failed {
+        reason: String,
+    },
+}
+
+pub trait Solver: Send + Sync {
+    fn availability(&self) -> Availability;
+    /// Solves a file without changing it.
+    fn solve(&self, file: &Path, hint: SolveHint) -> impl Future<Output = SolveOutcome> + Send;
+    fn cancel(&self) -> impl Future<Output = ()> + Send;
+}
