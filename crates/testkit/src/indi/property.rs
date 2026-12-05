@@ -6,6 +6,8 @@ use super::xml::escape;
 pub const CAMERA: &str = "Fake Camera";
 /// The filter wheel's device name.
 pub const FILTER_WHEEL: &str = "Fake Filter Wheel";
+/// The mount's device name.
+pub const MOUNT: &str = "Fake Mount";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -68,6 +70,8 @@ pub struct Property {
     pub kind: Kind,
     /// `ro`, `wo` or `rw`; not sent for lights.
     pub perm: &'static str,
+    /// Sent for switches only.
+    pub rule: &'static str,
     pub state: State,
     pub members: Vec<Member>,
 }
@@ -86,6 +90,7 @@ impl Property {
             name: name.to_string(),
             kind,
             perm,
+            rule: "OneOfMany",
             state: State::Idle,
             members,
         }
@@ -104,7 +109,7 @@ impl Property {
             attributes = format!(" perm=\"{}\"", self.perm);
         }
         if self.kind == Kind::Switch {
-            attributes.push_str(" rule=\"OneOfMany\"");
+            attributes.push_str(&format!(" rule=\"{}\"", self.rule));
         }
         let members: String = self
             .members
@@ -161,7 +166,7 @@ impl Property {
     }
 }
 
-fn connection(device: &str) -> Property {
+pub(super) fn connection(device: &str) -> Property {
     Property::new(
         device,
         "CONNECTION",
@@ -176,7 +181,11 @@ fn connection(device: &str) -> Property {
 
 /// What exists before any client connects a device.
 pub(super) fn at_start() -> Vec<Property> {
-    vec![connection(CAMERA), connection(FILTER_WHEEL)]
+    vec![
+        connection(CAMERA),
+        connection(FILTER_WHEEL),
+        connection(MOUNT),
+    ]
 }
 
 /// What a device defines when it is connected and deletes when disconnected.
@@ -222,6 +231,86 @@ pub(super) fn when_connected(device: &str) -> Vec<Property> {
                 ],
             ),
         ],
+        MOUNT => mount(),
         _ => Vec::new(),
     }
+}
+
+fn switch(name: &str, perm: &'static str, members: &[(&str, &str)]) -> Property {
+    let members = members.iter().map(|(m, v)| Member::new(m, v)).collect();
+    Property::new(MOUNT, name, Kind::Switch, perm, members)
+}
+
+fn numbers(name: &str, perm: &'static str, members: &[(&str, (f64, f64, f64))]) -> Property {
+    let members = members
+        .iter()
+        .map(|&(m, range)| Member::ranged(m, "0", range))
+        .collect();
+    Property::new(MOUNT, name, Kind::Number, perm, members)
+}
+
+/// The values a driver holds before its first read of the controller.
+fn motor_status(name: &str, axis: &str) -> Property {
+    let members = ["Initialized", "Running", "Goto", "Forward", "Highspeed"]
+        .iter()
+        .map(|light| {
+            let value = if *light == "Initialized" {
+                "Alert"
+            } else {
+                "Idle"
+            };
+            Member::new(&format!("{axis}{light}"), value)
+        })
+        .collect();
+    Property::new(MOUNT, name, Kind::Light, "ro", members)
+}
+
+/// The part of the EQMod driver's properties that the fake models.
+fn mount() -> Vec<Property> {
+    let guide = (0.0, 60000.0, 100.0);
+    let off = [("PIER_WEST", "Off"), ("PIER_EAST", "Off")];
+    vec![
+        switch(
+            "ON_COORD_SET",
+            "rw",
+            &[("TRACK", "On"), ("SLEW", "Off"), ("SYNC", "Off")],
+        ),
+        numbers(
+            "EQUATORIAL_EOD_COORD",
+            "rw",
+            &[("RA", (0.0, 24.0, 0.0)), ("DEC", (-90.0, 90.0, 0.0))],
+        ),
+        Property {
+            rule: "AtMostOne",
+            ..switch("TELESCOPE_ABORT_MOTION", "rw", &[("ABORT", "Off")])
+        },
+        switch(
+            "TELESCOPE_TRACK_STATE",
+            "rw",
+            &[("TRACK_ON", "Off"), ("TRACK_OFF", "On")],
+        ),
+        switch("TELESCOPE_PARK", "rw", &[("PARK", "Off"), ("UNPARK", "On")]),
+        Property {
+            rule: "AtMostOne",
+            ..switch("TELESCOPE_PIER_SIDE", "ro", &off)
+        },
+        numbers(
+            "TELESCOPE_TIMED_GUIDE_NS",
+            "rw",
+            &[("TIMED_GUIDE_N", guide), ("TIMED_GUIDE_S", guide)],
+        ),
+        numbers(
+            "TELESCOPE_TIMED_GUIDE_WE",
+            "rw",
+            &[("TIMED_GUIDE_W", guide), ("TIMED_GUIDE_E", guide)],
+        ),
+        numbers("TIME_LST", "ro", &[("LST", (0.0, 24.0, 0.0))]),
+        motor_status("RASTATUS", "RA"),
+        motor_status("DESTATUS", "DE"),
+        switch(
+            "TARGETPIERSIDE",
+            "rw",
+            &[("AUTO", "On"), ("PIER_WEST", "Off"), ("PIER_EAST", "Off")],
+        ),
+    ]
 }
