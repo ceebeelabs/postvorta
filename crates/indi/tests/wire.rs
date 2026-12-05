@@ -233,6 +233,11 @@ fn after_a_deadline_only_the_device_makes_the_property_readable_again() {
         peer.say(&set("state='Ok'", "")).await;
         let outcome = answer.await;
         assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        caught_up(&client, &mut peer, "D").await;
+        let answer = handle.send("PAIR", pair(1.0, 2.0), LONG);
+        peer.say(&set("state='Ok'", "")).await;
+        let outcome = answer.await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
     });
 }
 
@@ -279,4 +284,100 @@ fn a_write_that_misses_its_deadline_drops_the_connection_and_what_was_queued() {
             .expect("the connection stayed open");
         assert!(!String::from_utf8_lossy(&all).contains("newNumberVector"));
     });
+}
+
+#[test]
+fn a_reply_after_the_deadline_is_unknown_however_late_it_is_awaited() {
+    runtime(async {
+        let (client, handle, mut peer) = connected().await;
+        peer.say(NUMBERS).await;
+        caught_up(&client, &mut peer, "A").await;
+
+        for (marker, state) in [("B", "Ok"), ("C", "Alert")] {
+            // Not polled until the reply is in.
+            let answer = handle.send("PAIR", pair(1.0, 2.0), SHORT);
+            peer.hear("</newNumberVector>\n").await;
+            tokio::time::sleep(SHORT * 2).await;
+            peer.say(&set(&format!("state='{state}'"), &one("FIRST", "8")))
+                .await;
+            caught_up(&client, &mut peer, marker).await;
+            let outcome = answer.await;
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+            // The late report is still taken in.
+            assert!(!matches!(first(&client.snapshot()), Reading::Unknown(_)));
+        }
+
+        // In time is Done, however late it is awaited.
+        let answer = handle.send("PAIR", pair(1.0, 2.0), SHORT);
+        peer.hear("</newNumberVector>\n").await;
+        peer.say(&set("state='Ok'", "")).await;
+        caught_up(&client, &mut peer, "D").await;
+        tokio::time::sleep(SHORT * 2).await;
+        assert_eq!(answer.await, Outcome::Done);
+    });
+}
+
+#[test]
+fn after_commands_overlap_no_later_one_succeeds_until_a_new_connection() {
+    runtime(async {
+        let (client, handle, mut peer) = connected().await;
+        peer.say(NUMBERS).await;
+        caught_up(&client, &mut peer, "A").await;
+        let unknown = |outcome: Outcome| {
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        };
+
+        let a = handle.send("PAIR", pair(1.0, 1.0), LONG);
+        let b = handle.send("PAIR", pair(2.0, 2.0), LONG);
+        // The first command's reply.
+        peer.say(&set("state='Ok'", "")).await;
+        caught_up(&client, &mut peer, "B").await;
+        let c = handle.send("PAIR", pair(3.0, 3.0), LONG);
+        // The second's, which must not pass for the third's.
+        peer.say(&set("state='Ok'", "")).await;
+        caught_up(&client, &mut peer, "C").await;
+        for answer in [a, b, c] {
+            unknown(answer.await);
+        }
+        // The third's: the replies cannot be counted.
+        peer.say(&set("state='Ok'", "")).await;
+        caught_up(&client, &mut peer, "D").await;
+        let d = handle.send("PAIR", pair(4.0, 4.0), LONG);
+        peer.say(&set("state='Ok'", "")).await;
+        unknown(d.await);
+
+        // Deleting and redefining the property does not settle it either.
+        peer.say("<delProperty device='Fake Device' name='PAIR'/>\n")
+            .await;
+        peer.say(NUMBERS).await;
+        caught_up(&client, &mut peer, "E").await;
+        let e = handle.send("PAIR", pair(5.0, 5.0), LONG);
+        peer.say(&set("state='Ok'", "")).await;
+        unknown(e.await);
+    });
+}
+
+/// The first command is never known to have been answered, so a later Ok may
+/// be its reply.
+#[test]
+fn a_command_left_unanswered_by_a_deletion_or_an_unreadable_reply_still_counts() {
+    let delete = "<delProperty device='Fake Device' name='PAIR'/>\n".to_string() + NUMBERS;
+    for reply in [delete, set("state='Fine'", "")] {
+        runtime(async {
+            let (client, handle, mut peer) = connected().await;
+            peer.say(NUMBERS).await;
+            caught_up(&client, &mut peer, "A").await;
+
+            let a = handle.send("PAIR", pair(1.0, 1.0), LONG);
+            peer.say(&reply).await;
+            let outcome = a.await;
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+            caught_up(&client, &mut peer, "B").await;
+
+            let b = handle.send("PAIR", pair(2.0, 2.0), LONG);
+            peer.say(&set("state='Ok'", "")).await;
+            let outcome = b.await;
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        });
+    }
 }

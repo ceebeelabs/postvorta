@@ -150,6 +150,9 @@ pub struct Snapshot {
     pub(crate) link: Link,
     pub(crate) properties: BTreeMap<(String, String), Property>,
     deleted: BTreeSet<(String, Option<String>)>,
+    /// Properties with a command that may still be answered at any time, so
+    /// that no answer can be attributed. Only a new connection clears it.
+    pub(crate) unattributable: BTreeSet<(String, String)>,
 }
 
 impl Snapshot {
@@ -158,6 +161,7 @@ impl Snapshot {
             link,
             properties: BTreeMap::new(),
             deleted: BTreeSet::new(),
+            unattributable: BTreeSet::new(),
         }
     }
 
@@ -323,6 +327,10 @@ impl Snapshot {
             property.state = None;
         }
         let state = if property.kind == kind { state? } else { None };
+        // An unreadable answer leaves the command unanswered.
+        if state.is_none() && property.pending.is_some() {
+            self.unattributable.insert(key.clone());
+        }
         match (state, &mut property.pending) {
             (Some(LightState::Busy), Some(pending)) => pending.reported = true,
             (_, pending) => *pending = None,
@@ -342,7 +350,10 @@ impl Snapshot {
             .cloned()
             .collect();
         for key in gone {
-            self.properties.remove(&key);
+            let removed = self.properties.remove(&key);
+            if removed.is_some_and(|property| property.pending.is_some()) {
+                self.unattributable.insert(key.clone());
+            }
             self.deleted.insert((key.0, Some(key.1)));
         }
         self.deleted

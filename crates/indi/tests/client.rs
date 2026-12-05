@@ -256,10 +256,18 @@ fn commands_that_overlap_are_both_unknown() {
         }
         // Both were sent, once each.
         exactly_commands(&rig.server, before + 2).await;
-        // Once the device has answered, the next command is told apart again.
+        // The device answering does not say which command it answered.
         until(&rig.client, |s| slot_of(s).settled() == Some(&3.0)).await;
+        let outcome = rig.wheel.send("FILTER_SLOT", slot(1.0), LONG).await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        until(&rig.client, |s| slot_of(s).settled() == Some(&1.0)).await;
+        // A new connection starts afresh.
+        rig.server.drop_connections();
+        until(&rig.client, |s| !s.is_connected()).await;
+        connect(&rig.client).await;
+        until(&rig.client, |s| slot_of(s).settled().is_some()).await;
         assert_eq!(
-            rig.wheel.send("FILTER_SLOT", slot(1.0), LONG).await,
+            rig.wheel.send("FILTER_SLOT", slot(2.0), LONG).await,
             Outcome::Done
         );
     });

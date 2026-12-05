@@ -57,12 +57,22 @@ impl Drop for Connection {
     }
 }
 
+/// Who waits for the answer to a command, and until when it counts.
+struct Waiter {
+    deadline: Instant,
+    outcome: oneshot::Sender<Outcome>,
+}
+
+fn no_answer_in_time() -> Outcome {
+    Outcome::Unknown("no answer before the deadline".to_string())
+}
+
 struct Inner {
     connection: Option<Connection>,
     generations: u64,
     state: Snapshot,
-    /// Who waits for the answer to a command, by device and property.
-    waiting: HashMap<(String, String), oneshot::Sender<Outcome>>,
+    /// By device and property.
+    waiting: HashMap<(String, String), Waiter>,
 }
 
 impl Inner {
@@ -86,8 +96,14 @@ impl Inner {
                     None => Outcome::Unknown("the answer could not be read".to_string()),
                 };
                 if let Some(waiter) = self.waiting.remove(&(device, name)) {
+                    // Judged on arrival: the caller may only look later.
+                    let outcome = if Instant::now() < waiter.deadline {
+                        outcome
+                    } else {
+                        no_answer_in_time()
+                    };
                     // The caller may have stopped waiting.
-                    let _ = waiter.send(outcome);
+                    let _ = waiter.outcome.send(outcome);
                 }
             }
             Change::Deleted { device, name } => {
@@ -99,7 +115,7 @@ impl Inner {
                     .collect();
                 for key in gone {
                     if let Some(waiter) = self.waiting.remove(&key) {
-                        let _ = waiter.send(Outcome::Unknown(
+                        let _ = waiter.outcome.send(Outcome::Unknown(
                             "the property was deleted before it answered".to_string(),
                         ));
                     }
@@ -133,7 +149,8 @@ impl Shared {
         inner.connection = None;
         inner.state = Snapshot::new(Link::Lost(why.to_string()));
         for (_, waiter) in inner.waiting.drain() {
-            let _ = waiter.send(Outcome::Unknown(format!("the connection was lost: {why}")));
+            let outcome = Outcome::Unknown(format!("the connection was lost: {why}"));
+            let _ = waiter.outcome.send(outcome);
         }
     }
 }
@@ -235,7 +252,7 @@ impl Client {
             match timeout_at(deadline, answer).await {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(_)) => Outcome::Unknown("the client was closed".to_string()),
-                Err(_) => Outcome::Unknown("no answer before the deadline".to_string()),
+                Err(_) => no_answer_in_time(),
             }
         }
     }
@@ -275,20 +292,27 @@ impl Client {
         }
         let (waiter, answer) = oneshot::channel();
         // The protocol does not say which command an answer belongs to. With
-        // an earlier one unanswered, neither outcome can be established.
-        let overlaps = property.pending.is_some();
+        // an earlier one unanswered, neither outcome can be established, and
+        // nor can any later one's: the answers cannot be counted either.
+        if property.pending.is_some() {
+            state.unattributable.insert(key.clone());
+        }
+        let overlaps = state.unattributable.contains(&key);
         property.pending = Some(Pending {
             deadline,
             reported: false,
         });
         if overlaps {
-            let why =
-                "another command to this property was unanswered, so no answer can be told apart";
+            let why = "an earlier command to this property was unanswered, so no answer can be told apart";
             if let Some(earlier) = waiting.remove(&key) {
-                let _ = earlier.send(Outcome::Unknown(why.to_string()));
+                let _ = earlier.outcome.send(Outcome::Unknown(why.to_string()));
             }
             let _ = waiter.send(Outcome::Unknown(why.to_string()));
         } else {
+            let waiter = Waiter {
+                deadline,
+                outcome: waiter,
+            };
             waiting.insert(key, waiter);
         }
         Ok((answer, deadline))
@@ -400,8 +424,14 @@ impl DeviceHandle {
     ///   that to this command, and no value is compared.
     /// - [`Outcome::Failed`]: it answered Alert.
     /// - [`Outcome::Unknown`]: the deadline passed, the property or connection
-    ///   went away, it answered Idle, or an earlier command to the same
-    ///   property was unanswered. Nothing is sent again.
+    ///   went away, it answered Idle or unreadably, or an earlier command to
+    ///   the same property was unanswered. Nothing is sent again.
+    ///
+    /// An answer that arrives after the deadline is Unknown, however late the
+    /// future is awaited. Once a command has been sent while an earlier one to
+    /// the property was unanswered (a deletion or an unreadable answer leaves
+    /// it so), every later command to it is sent but ends Unknown, until the
+    /// next connection.
     pub fn send(
         &self,
         property: &str,
