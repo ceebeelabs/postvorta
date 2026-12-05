@@ -154,6 +154,8 @@ The preview is made on another thread from the committed file, latest frame only
 
 Test: one client subscribes and never reads, another floods commands; the sequence still saves every frame.
 
+An operator's Stop and the cutoff deadline of [ADR 0024](adr/0024-cutoff-without-a-journal-record.md) can always interrupt a pending journal write or device wait (design). Stop is then sent as in [section 3](#3-the-motion-gate). The cutoff's commands are sent as in [section 11](#tracking-cutoff-and-the-journal-84), and an unknown mount still gets none.
+
 ## 5. The API
 
 HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the interface.
@@ -279,7 +281,7 @@ The flip succeeds or fails on the go-to, pier side and tracking ([ADR 0011](adr/
 - solve fails: [ADR 0023](adr/0023-behavior-on-a-failed-solve.md) applies (one wider retry of the same frame, then stop and ask); no slew, no sync, no guiding, no exposure;
 - a centering **go-to** that fails still makes the mount unknown.
 
-`02-mount.md`'s "Any failure or timeout … makes the mount unknown" is read as covering the flip's steps 3 to 7 and any motion command, not a solve. See [ADR 0026](adr/0026-failed-solve-after-a-flip.md).
+Which failures in the flip step make the mount unknown is stated in [02](02-mount.md#the-step). See [ADR 0026](adr/0026-failed-solve-after-a-flip.md).
 
 **A gap this exposes:** after a confirmed flip, nothing in the accepted documents turns tracking off automatically. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8:** a follow-up ADR, before the flip step is built, adds an automatic limit: an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff and only when the mount state is known. Until it is decided, the README and the interface say that there is no limit after the flip.
 
