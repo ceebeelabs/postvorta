@@ -1,6 +1,6 @@
 # 0013. Coordinate frames and where they are converted
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context

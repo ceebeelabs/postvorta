@@ -45,4 +45,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0010](0010-unknown-mount-state.md) | When the mount's state is unknown | Accepted |
 | [0011](0011-confirmed-meridian-flip.md) | The meridian flip step and its confirmation | Accepted |
 | [0012](0012-center-by-offset.md) | Center by offset, without sync | Accepted |
-| [0013](0013-coordinate-frames.md) | Coordinate frames and where they are converted | Proposed |
+| [0013](0013-coordinate-frames.md) | Coordinate frames and where they are converted | Accepted |
