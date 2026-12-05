@@ -1,6 +1,6 @@
 # 0002. Scope and positioning of the Postvorta alpha
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
