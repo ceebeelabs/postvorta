@@ -1,0 +1,401 @@
+//! The append-only session journal (ADR 0007; docs/06-session-journal.md,
+//! "The journal").
+//!
+//! One writer thread appends and syncs one record at a time, in the order the
+//! records were submitted. After an append or a sync fails it writes nothing
+//! more: the session has stopped.
+
+mod format;
+mod record;
+mod reply;
+mod time;
+
+use std::fmt;
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::SystemTime;
+
+use postvorta_model::{FrameId, Intent, IntentJournal, JournalError, SessionId};
+use postvorta_model::{StepId, StepResult};
+use serde_json::Value;
+
+use crate::DataLock;
+use crate::fs::{Disk, FileSystem, StoreFile};
+
+pub use format::Damage;
+pub use record::*;
+pub use reply::Written;
+
+const FILE_NAME: &str = "journal.jsonl";
+
+/// What the journal takes from outside.
+pub struct Environment {
+    pub files: Box<dyn FileSystem>,
+    pub clock: Box<dyn Fn() -> SystemTime + Send>,
+}
+
+impl Default for Environment {
+    /// The real disk and the system clock.
+    fn default() -> Self {
+        Self {
+            files: Box::new(Disk),
+            clock: Box::new(SystemTime::now),
+        }
+    }
+}
+
+/// What `session_started` records.
+pub struct SessionStart {
+    pub plan: Value,
+    /// Every planned frame's ID.
+    pub frames: Vec<FrameId>,
+}
+
+/// An existing journal, opened.
+pub struct Opened {
+    pub journal: Journal,
+    /// Every record, in order.
+    pub records: Vec<Record>,
+    /// Set when a torn append was repaired. The operator is to be told.
+    pub repaired: Option<Repair>,
+}
+
+/// A torn append that was copied aside and cut off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repair {
+    pub copy: PathBuf,
+    pub bytes: usize,
+}
+
+/// Why there is no journal to write to.
+#[derive(Debug)]
+pub enum OpenError {
+    /// The session must not be continued, and no device command sent for it.
+    /// The journal was not changed.
+    Damaged {
+        path: PathBuf,
+        /// From 1.
+        line: usize,
+        damage: Damage,
+    },
+    /// Not one record was ever written, so the session never started.
+    NeverStarted {
+        path: PathBuf,
+        repaired: Option<Repair>,
+    },
+    Io {
+        path: PathBuf,
+        error: io::Error,
+    },
+    /// The first record of a new journal could not be written.
+    Write {
+        path: PathBuf,
+        error: JournalError,
+    },
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Damaged { path, line, damage } => write!(
+                f,
+                "{} is damaged at line {line}: {damage}. It was not changed",
+                path.display()
+            ),
+            Self::NeverStarted { path, repaired } => {
+                write!(
+                    f,
+                    "{} holds no record: the session never started",
+                    path.display()
+                )?;
+                match repaired {
+                    Some(repair) => write!(
+                        f,
+                        ". An unfinished record was moved to {}",
+                        repair.copy.display()
+                    ),
+                    None => Ok(()),
+                }
+            }
+            Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::Write { path, error } => write!(f, "{}: {error}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+fn at(path: &Path) -> impl FnOnce(io::Error) -> OpenError {
+    let path = path.to_owned();
+    move |error| OpenError::Io { path, error }
+}
+
+/// The journal of one session, held under the data lock.
+pub struct Journal {
+    requests: Option<mpsc::Sender<(Entry, reply::Reply)>>,
+    writer: Option<JoinHandle<()>>,
+    next_step: AtomicU64,
+}
+
+impl Journal {
+    /// Makes `<data root>/<session>/journal.jsonl` and writes
+    /// `session_started`. It fails if the session already has a journal.
+    ///
+    /// This and `open` block; call them off the async executor's threads.
+    pub fn create(
+        lock: DataLock,
+        environment: Environment,
+        session: SessionId,
+        run: String,
+        start: SessionStart,
+    ) -> Result<Self, OpenError> {
+        let Environment { files, clock } = environment;
+        let directory = lock.root().join(session.to_string());
+        let path = directory.join(FILE_NAME);
+        match files.create_dir(&directory) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+                return Err(at(&directory)(error));
+            }
+            _ => {}
+        }
+        // Also when it was there: an earlier run may have stopped before this.
+        files.sync_dir(lock.root()).map_err(at(lock.root()))?;
+        let mut file = files.create_new(&path).map_err(at(&path))?;
+        file.sync().map_err(at(&path))?;
+        files.sync_dir(&directory).map_err(at(&directory))?;
+        let mut writer = Writer {
+            file,
+            length: 0,
+            next_seq: 1,
+            run,
+            clock,
+            failed: None,
+            _lock: lock,
+        };
+        writer
+            .write(Entry::SessionStarted {
+                plan: start.plan,
+                frames: start.frames,
+            })
+            .map_err(|error| OpenError::Write {
+                path: path.clone(),
+                error,
+            })?;
+        Self::start(writer, 1).map_err(at(&path))
+    }
+
+    /// Reads a session's journal, repairing a torn append and refusing any
+    /// other invalid content. It sends and appends nothing: the caller
+    /// records `run_started`.
+    pub fn open(
+        lock: DataLock,
+        environment: Environment,
+        session: SessionId,
+        run: String,
+    ) -> Result<Opened, OpenError> {
+        let Environment { files, clock } = environment;
+        let directory = lock.root().join(session.to_string());
+        let path = directory.join(FILE_NAME);
+        let mut file = files.open(&path).map_err(at(&path))?;
+        let bytes = file.read_all().map_err(at(&path))?;
+        let parsed = format::parse(&bytes).map_err(|(line, damage)| OpenError::Damaged {
+            path: path.clone(),
+            line,
+            damage,
+        })?;
+        let length = parsed.valid_length;
+        let torn = &bytes[length..];
+        let repaired = if torn.is_empty() {
+            None
+        } else {
+            let copy = copy_aside(files.as_ref(), &directory, torn)?;
+            file.truncate(length as u64).map_err(at(&path))?;
+            Some(Repair {
+                copy,
+                bytes: torn.len(),
+            })
+        };
+        // Records just read may be only in the cache, left by a run that
+        // stopped before its sync. Make them durable before anyone acts.
+        file.sync().map_err(at(&path))?;
+        files.sync_dir(&directory).map_err(at(&directory))?;
+        if parsed.records.is_empty() {
+            return Err(OpenError::NeverStarted { path, repaired });
+        }
+        let last_step = parsed
+            .records
+            .iter()
+            .filter_map(|record| match record.entry {
+                Entry::StepIntent { step, .. } => Some(step),
+                _ => None,
+            })
+            .max();
+        let writer = Writer {
+            file,
+            length: length as u64,
+            next_seq: parsed.records.len() as u64 + 1,
+            run,
+            clock,
+            failed: None,
+            _lock: lock,
+        };
+        let next_step = last_step.map_or(1, |step| step.saturating_add(1));
+        Ok(Opened {
+            journal: Self::start(writer, next_step).map_err(at(&path))?,
+            records: parsed.records,
+            repaired,
+        })
+    }
+
+    fn start(mut writer: Writer, next_step: u64) -> io::Result<Self> {
+        let (requests, received) = mpsc::channel::<(Entry, reply::Reply)>();
+        let thread = thread::Builder::new()
+            .name("journal".into())
+            .spawn(move || {
+                for (entry, reply) in received {
+                    reply.send(writer.write(entry));
+                }
+            })?;
+        Ok(Self {
+            requests: Some(requests),
+            writer: Some(thread),
+            next_step: AtomicU64::new(next_step),
+        })
+    }
+
+    /// Submits a record. It is written whether or not the result is awaited.
+    ///
+    /// `session_started` is written by `create` and `step_intent` through
+    /// [`IntentJournal`], which numbers the steps; both are refused here.
+    pub fn append(&self, entry: Entry) -> Written {
+        if matches!(
+            entry,
+            Entry::SessionStarted { .. } | Entry::StepIntent { .. }
+        ) {
+            let (reply, written) = reply::pair();
+            reply.send(Err(JournalError(
+                "this record type is not appended directly".into(),
+            )));
+            return written;
+        }
+        self.submit(entry)
+    }
+
+    fn submit(&self, entry: Entry) -> Written {
+        let (reply, written) = reply::pair();
+        if let Some(requests) = &self.requests {
+            // If the writer is gone, the reply is dropped, which answers.
+            let _ = requests.send((entry, reply));
+        }
+        written
+    }
+}
+
+impl IntentJournal for Journal {
+    fn step_intent(
+        &self,
+        intent: Intent,
+    ) -> (
+        StepId,
+        impl Future<Output = Result<(), JournalError>> + Send,
+    ) {
+        let step = self.next_step.fetch_add(1, Ordering::Relaxed);
+        let written = self.submit(Entry::StepIntent {
+            step,
+            command: intent.step.into(),
+            command_id: intent.command_id,
+            reason: intent.cutoff.then_some(Reason::Cutoff),
+        });
+        (StepId(step), written)
+    }
+
+    fn step_outcome(
+        &self,
+        step: StepId,
+        result: StepResult,
+        reported: &str,
+    ) -> impl Future<Output = Result<(), JournalError>> + Send {
+        self.submit(Entry::StepOutcome {
+            step: step.0,
+            outcome: result.into(),
+            reported: reported.to_owned(),
+        })
+    }
+}
+
+impl Drop for Journal {
+    /// Waits for the submitted records, then releases the data lock.
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(writer) = self.writer.take() {
+            // A panic there has already answered every waiting caller.
+            let _ = writer.join();
+        }
+    }
+}
+
+/// Saves a torn append as `journal.torn-<n>`, durably, replacing nothing.
+fn copy_aside(files: &dyn FileSystem, directory: &Path, torn: &[u8]) -> Result<PathBuf, OpenError> {
+    let mut number = 1_u32;
+    let (path, mut file) = loop {
+        let path = directory.join(format!("journal.torn-{number}"));
+        match files.create_new(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && number < u32::MAX => {
+                number += 1;
+            }
+            Err(error) => return Err(at(&path)(error)),
+        }
+    };
+    file.append(torn).map_err(at(&path))?;
+    file.sync().map_err(at(&path))?;
+    files.sync_dir(directory).map_err(at(directory))?;
+    Ok(path)
+}
+
+/// Owned by the writer thread, lock included.
+struct Writer {
+    file: Box<dyn StoreFile>,
+    /// Up to the end of the last record written and synced.
+    length: u64,
+    next_seq: u64,
+    run: String,
+    clock: Box<dyn Fn() -> SystemTime + Send>,
+    failed: Option<String>,
+    _lock: DataLock,
+}
+
+impl Writer {
+    fn write(&mut self, entry: Entry) -> Result<(), JournalError> {
+        if let Some(first) = &self.failed {
+            return Err(JournalError(format!("an earlier write failed: {first}")));
+        }
+        // A record refused here leaves the file untouched and the journal usable.
+        let at = time::utc((self.clock)())
+            .ok_or_else(|| JournalError("the clock reads an impossible time".into()))?;
+        let line = format::encode(&Record {
+            seq: self.next_seq,
+            at,
+            run: self.run.clone(),
+            entry,
+        })
+        .ok_or_else(|| JournalError("the record could not be read back as written".into()))?;
+        if let Err(error) = self.file.append(&line).and_then(|()| self.file.sync()) {
+            let mut message = error.to_string();
+            // The sync is not retried. If this fails too, the next `open`
+            // judges what is left.
+            if let Err(also) = self.file.truncate(self.length) {
+                message = format!("{message}; removing the partial record failed: {also}");
+            }
+            self.failed = Some(message.clone());
+            return Err(JournalError(message));
+        }
+        self.length += line.len() as u64;
+        self.next_seq += 1;
+        Ok(())
+    }
+}
