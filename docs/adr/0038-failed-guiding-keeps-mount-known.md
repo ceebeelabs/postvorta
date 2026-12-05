@@ -1,6 +1,6 @@
 # 0038. A failed guide or dither pauses the sequence and does not by itself make the mount unknown
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
