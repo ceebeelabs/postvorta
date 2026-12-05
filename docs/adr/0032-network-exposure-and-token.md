@@ -1,6 +1,6 @@
 # 0032. Loopback by default, a token on every request
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
