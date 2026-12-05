@@ -35,6 +35,8 @@ Postvorta will move real equipment. When it exists, the alpha will be a
 - Output will be verified with Siril only at first.
 - Only equipment that someone has run on real hardware will be listed as
   supported, in the [hardware table](docs/hardware.md).
+- Two connected cameras of the same model are unsupported, even when their
+  serial numbers differ ([ADR 0004](docs/adr/0004-device-identity-and-roles.md)).
 
 The software is provided without warranty of any kind; see the licenses.
 
