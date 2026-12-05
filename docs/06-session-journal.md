@@ -269,7 +269,7 @@ Needs the API and the interface.
 ## Not verified
 
 - Any formal Apple statement that syncing a directory makes a rename durable. Only the forum answer above.
-- That `sync_all` on a directory and `RENAME_EXCL` succeed on APFS. Not run here. PR 2's tests on macOS settle it.
+- Whether `sync_all` on a directory makes anything durable on APFS. The store's tests ran it and the no-replace rename on APFS and both succeeded, which says nothing about durability.
 - That the open-source xnu `main` man pages match the installed macOS.
 - That any drive honors `F_FULLFSYNC`.
 - A second forum thread on directory-entry durability ([857061](https://developer.apple.com/forums/thread/857061)) could not be read (HTTP 429). Nothing rests on it.

@@ -4,9 +4,11 @@
 // Each test file uses only part of this.
 #![allow(dead_code)]
 
+pub mod delivery;
+
 use std::fs;
 use std::future::Future;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -17,7 +19,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use postvorta_model::{Degrees, FrameId, Hours, OfDate, SessionId, Settle, Step, UtcSecond};
 use postvorta_store::DataLock;
-use postvorta_store::fs::{Disk, FileSystem, StoreFile};
+use postvorta_store::fs::{Disk, FileSystem, FrameFile, StoreFile};
 use postvorta_store::journal::{Environment, Journal, OpenError, Opened, SessionStart};
 
 pub struct TempRoot(PathBuf);
@@ -159,12 +161,23 @@ pub enum Op {
     Append,
     Truncate,
     Sync,
+    CreateFrame,
+    Write,
+    Seek,
+    OpenRead,
+    Rename,
 }
 
 #[derive(Default)]
 struct Script {
     /// Fail the call of this kind after letting this many through. Once.
     faults: Vec<(Op, u32)>,
+    /// Fail the call after this many more, whatever its kind. Once.
+    nth: Option<u32>,
+    /// The kind of the call `nth` failed.
+    failed: Option<Op>,
+    /// Every call, in order.
+    calls: Vec<Op>,
     /// The next file sync says it started, then waits to be let go.
     stall: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
@@ -190,8 +203,34 @@ impl Faulty {
         self.0.lock().unwrap().faults.len()
     }
 
+    /// Fails the call that comes after `after` more calls of any kind.
+    pub fn fail_nth(&self, after: u32) {
+        self.0.lock().unwrap().nth = Some(after);
+    }
+
+    /// The kind of the call that `fail_nth` failed, if it was reached.
+    pub fn failed(&self) -> Option<Op> {
+        self.0.lock().unwrap().failed
+    }
+
+    /// How many calls of this kind were made.
+    pub fn count(&self, op: Op) -> usize {
+        let script = self.0.lock().unwrap();
+        script.calls.iter().filter(|&&call| call == op).count()
+    }
+
     fn check(&self, op: Op) -> io::Result<()> {
         let mut script = self.0.lock().unwrap();
+        script.calls.push(op);
+        match script.nth {
+            Some(0) => {
+                script.nth = None;
+                script.failed = Some(op);
+                return Err(io::Error::new(ErrorKind::StorageFull, "injected"));
+            }
+            Some(left) => script.nth = Some(left - 1),
+            None => {}
+        }
         let Some(index) = script.faults.iter().position(|fault| fault.0 == op) else {
             return Ok(());
         };
@@ -230,6 +269,73 @@ impl FileSystem for Faulty {
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.check(Op::SyncDir)?;
         Disk.sync_dir(path)
+    }
+
+    fn create_frame(&self, path: &Path) -> io::Result<Box<dyn FrameFile>> {
+        self.check(Op::CreateFrame)?;
+        Ok(Box::new(FaultyFrame {
+            file: Disk.create_frame(path)?,
+            faults: self.clone(),
+        }))
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+        self.check(Op::OpenRead)?;
+        Ok(Box::new(FaultyRead {
+            file: Disk.open_read(path)?,
+            faults: self.clone(),
+        }))
+    }
+
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.check(Op::Rename)?;
+        Disk.rename_new(from, to)
+    }
+}
+
+struct FaultyFrame {
+    file: Box<dyn FrameFile>,
+    faults: Faulty,
+}
+
+impl Write for FaultyFrame {
+    /// A failed write leaves half of the bytes behind, as a full disk can.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Err(error) = self.faults.check(Op::Write) {
+            self.file.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(error);
+        }
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for FaultyFrame {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.faults.check(Op::Seek)?;
+        self.file.seek(to)
+    }
+}
+
+impl FrameFile for FaultyFrame {
+    fn sync(&mut self) -> io::Result<()> {
+        self.faults.check(Op::Sync)?;
+        self.file.sync()
+    }
+}
+
+struct FaultyRead {
+    file: Box<dyn Read + Send>,
+    faults: Faulty,
+}
+
+impl Read for FaultyRead {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.faults.check(Op::Read)?;
+        self.file.read(buffer)
     }
 }
 
