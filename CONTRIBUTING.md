@@ -120,7 +120,8 @@ last entries are case-sensitive, the others match in any case:
   `.jpg`, `.jpeg`, `.png`, `.svg`, `.tif`, `.tiff`, `.eot`, `.otf`, `.ttf`,
   `.woff`, `.woff2`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.pdf`, `.bin`, `.exe`,
   `.pdb`, `.gltf`, `.socket`, `.vsidx`, `.v2`, `.suo` and `.wsuo`, and also
-  `.gem` packages;
+  `.gem` packages (`.dll` files are scanned, although the default pattern
+  mentions them);
 - some lock and module files: `package-lock.json`, `npm-shrinkwrap.json`,
   `pnpm-lock.yaml`, `yarn.lock`, `deno.lock`, `Pipfile.lock`, `poetry.lock`,
   `gradle.lockfile`, `go.mod`, `go.sum`, `go.work` and `go.work.sum`
