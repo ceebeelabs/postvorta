@@ -1,0 +1,3 @@
+# Files exempt from the path and email rules of .github/scripts/check-repo.sh.
+# gitleaks still scans them. One entry per line, with its reason:
+#   path/from/the/repository/root # why it may contain one
