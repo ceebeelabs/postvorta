@@ -1,6 +1,6 @@
 # 0012. Center by offset, without sync
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
