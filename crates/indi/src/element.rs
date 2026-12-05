@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufRead, AsyncRead, BufReader, ReadBuf};
 
 /// The most bytes one top-level element may take. This is the client's own
 /// limit, not the protocol's: the control connection asks for no image data.
+/// The image connection has its own rule (`image/tags.rs`).
 pub(crate) const MAX_ELEMENT: usize = 4 * 1024 * 1024;
 
 /// A top-level element and its direct children. Anything nested deeper is
@@ -184,7 +185,7 @@ impl<R: AsyncRead + Unpin> Elements<R> {
 
 type Opened = (String, Vec<(String, String)>);
 
-fn open(start: &BytesStart<'_>) -> Result<Opened, &'static str> {
+pub(crate) fn open(start: &BytesStart<'_>) -> Result<Opened, &'static str> {
     let name = start.name().as_ref().to_string();
     let mut attributes = Vec::new();
     for attribute in start.attributes() {
