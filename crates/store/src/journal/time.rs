@@ -1,10 +1,10 @@
-//! The `at` of a record.
+//! The `at` of a record, and the time of a log line.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`. `None` for a clock before 1970 or past year
 /// 9999: no other time is put in its place.
-pub(super) fn utc(time: SystemTime) -> Option<String> {
+pub fn utc(time: SystemTime) -> Option<String> {
     let since = time.duration_since(UNIX_EPOCH).ok()?;
     let seconds = since.as_secs();
     let (days, rest) = (seconds / 86_400, seconds % 86_400);

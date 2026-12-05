@@ -1,0 +1,63 @@
+# Postvorta's configuration, read from
+# ~/Library/Application Support/Postvorta/config.toml, or from the file that
+# --config names. Copy this there and edit it.
+#
+# A key that is not listed here, or a value that cannot be read, stops startup
+# with its name. There is no key for site coordinates.
+#
+# A line that starts with "#" and no space is an optional key: remove the "#"
+# to set it, and put in your own value.
+
+# Required, with no default: a folder you have made, where sessions are kept.
+data_root = "/Volumes/Astro/Postvorta"
+
+# The address the interface listens on. Without it, loopback only.
+#listen = "127.0.0.1:8080"
+
+# The devices, by their INDI names, and their serials where they publish one.
+# Serials are private: they stay in this file. The guide camera belongs to
+# PHD2 and is not named here.
+#[camera]
+#device = "Example Camera"
+#serial = "EXAMPLE-SERIAL"
+
+#[filter_wheel]
+#device = "Example Wheel"
+
+#[mount]
+#device = "Example Mount"
+
+[indi]
+# The default.
+#address = "127.0.0.1:7624"
+
+[phd2]
+# A loopback address; this is the default.
+#address = "127.0.0.1:4400"
+#profile = "Example profile"
+# The guide camera's frame size as that profile reports it; both or neither.
+#frame_width = 1280
+#frame_height = 960
+# Settling, and the dither amount, in guide camera pixels and seconds. These
+# are the defaults, not yet tuned on hardware.
+#settle_pixels = 1.5
+#settle_time_seconds = 10
+#settle_timeout_seconds = 60
+#dither_pixels = 3
+
+[solver]
+# The defaults.
+#path = "/usr/local/bin/astap_cli"
+#database_dir = "/usr/local/opt/astap/"
+# Without these, nothing is assumed.
+#database = "d50"
+#field_height_degrees = 1.3
+#focal_length_mm = 500
+
+[meridian]
+# Time past the meridian, in seconds. The default of h_min_seconds is 300.
+#h_min_seconds = 300
+# h_max_seconds and cutoff_lead_seconds have no default. Measure them on your
+# rig: the sequence needs both. The numbers here only show the form.
+#h_max_seconds = 600
+#cutoff_lead_seconds = 60
