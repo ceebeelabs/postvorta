@@ -1,6 +1,6 @@
 # 0004. Identify devices by name and serial, and keep one owner per camera
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
