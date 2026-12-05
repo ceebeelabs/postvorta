@@ -23,6 +23,7 @@ const NOTIFY_DEGREES: f64 = 1.0 / 36_000.0;
 
 const EQ: &str = "EQUATORIAL_EOD_COORD";
 const TRACK: &str = "TELESCOPE_TRACK_STATE";
+const PARK: &str = "TELESCOPE_PARK";
 const GUIDE_NS: &str = "TELESCOPE_TIMED_GUIDE_NS";
 const GUIDE_WE: &str = "TELESCOPE_TIMED_GUIDE_WE";
 
@@ -174,6 +175,17 @@ pub(super) struct Mount {
     /// Local sidereal time in hours, and when it was that.
     sidereal: (f64, Instant),
     reconnect: Option<Instant>,
+    /// What the driver saved on disk, so that it outlives the driver.
+    parked: bool,
+    /// What the driver holds and has not saved.
+    sync: SyncData,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SyncData {
+    points: u32,
+    delta_ra: f64,
+    delta_dec: f64,
 }
 
 impl Mount {
@@ -183,6 +195,8 @@ impl Mount {
             driver: Driver::new(),
             sidereal: (0.0, Instant::now()),
             reconnect: None,
+            parked: false,
+            sync: SyncData::default(),
         }
     }
 
@@ -259,7 +273,7 @@ impl Inner {
             GUIDE_NS => self.guide(Axis::Dec, values),
             GUIDE_WE => self.guide(Axis::Ra, values),
             // Not modeled.
-            "TELESCOPE_PARK" => self.answer(name, State::Alert),
+            PARK => self.answer(name, State::Alert),
             _ => return false,
         }
         true
@@ -272,6 +286,11 @@ impl Inner {
         let (Some(ra), Some(dec)) = (ra, dec) else {
             return;
         };
+        // Refused while parked.
+        if self.switched_on(PARK, "PARK") {
+            self.answer_position(State::Idle);
+            return;
+        }
         // Sync is not modeled.
         if self.switched_on("ON_COORD_SET", "SYNC") {
             self.answer_position(State::Alert);
@@ -317,6 +336,10 @@ impl Inner {
             if let Some(state) = self.find(MOUNT, TRACK).map(|p| p.state) {
                 self.answer(TRACK, state);
             }
+            return;
+        }
+        // Refused while parked, with no reply.
+        if on && self.switched_on(PARK, "PARK") {
             return;
         }
         if self.mount.driver.tracking == Tracking::Slewing {
@@ -444,6 +467,24 @@ impl Inner {
         self.mount.reconnect = None;
         self.mount.driver = Driver::new();
         self.mount.driver.next_poll = Some(Instant::now() + MOUNT_POLL);
+        self.report_saved();
+    }
+
+    /// What the driver loads as it connects, before it reads the controller.
+    fn report_saved(&mut self) {
+        let parked = self.mount.parked;
+        let values = [("PARK", on_off(parked)), ("UNPARK", on_off(!parked))];
+        self.update(MOUNT, PARK, State::Ok, &values);
+        let sync = self.mount.sync;
+        let points = sync.points.to_string();
+        let values = [("ALIGNCOUNT_POINTS", points.as_str())];
+        self.update(MOUNT, "ALIGNCOUNT", State::Idle, &values);
+        let (ra, dec) = (sync.delta_ra.to_string(), sync.delta_dec.to_string());
+        let values = [
+            ("STANDARDSYNC_RA", ra.as_str()),
+            ("STANDARDSYNC_DE", dec.as_str()),
+        ];
+        self.update(MOUNT, "STANDARDSYNC", State::Idle, &values);
     }
 
     /// A disconnect that was asked for stops both axes. A driver that is not
@@ -584,12 +625,30 @@ impl FakeIndiServer {
         self.shared.lock().mount.lst(Instant::now())
     }
 
+    /// Whether the driver has the mount saved as parked, from its next
+    /// connect on. It moves nothing.
+    pub fn set_mount_parked(&self, parked: bool) {
+        self.shared.lock().mount.parked = parked;
+    }
+
+    /// The sync data the driver holds from its next connect on: how many
+    /// points, and the single delta in hours and degrees. It changes no
+    /// position, and a restarted driver has none.
+    pub fn set_mount_sync_data(&self, points: u32, delta_ra: f64, delta_dec: f64) {
+        self.shared.lock().mount.sync = SyncData {
+            points,
+            delta_ra,
+            delta_dec,
+        };
+    }
+
     /// Fault: the mount's driver dies and is started again, not connected. The
     /// motors carry on with whatever they were doing.
     pub fn restart_mount_driver(&self) {
         let mut inner = self.shared.lock();
         inner.mount.driver = Driver::new();
         inner.mount.reconnect = None;
+        inner.mount.sync = SyncData::default();
         inner.delete(MOUNT, None);
         for property in Device::new(MOUNT, Class::Mount).at_start() {
             inner.define(property);
