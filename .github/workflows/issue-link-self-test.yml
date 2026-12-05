@@ -1,0 +1,27 @@
+name: issue link self-test
+
+# Runs the pull request's own copy of the script against its test cases, only
+# when the script or this workflow changes. This is not the enforcing check;
+# see issue-link.yml.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/scripts/check-issue-link.sh
+      - .github/workflows/issue-link-self-test.yml
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: issue link self-test
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Self-test
+        run: .github/scripts/check-issue-link.sh --self-test

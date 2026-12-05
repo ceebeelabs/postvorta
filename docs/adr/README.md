@@ -1,0 +1,36 @@
+# Architecture decision records
+
+An ADR is a short note recording one significant decision: the context, what
+was decided, and what follows. The [charter](../charter.md) records the
+founding plan; ADRs record every decision that settles one of its research
+questions or changes it.
+
+A decision that is hard to reverse, affects more than one crate, or that a
+reviewer would reasonably ask "why?" about gets an ADR **in the same pull
+request** that makes it.
+
+## Format
+
+Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md).
+
+- One file per decision: `NNNN-short-title.md`, numbered in the order decided.
+- **Status** is one of `Proposed`, `Accepted`, `Rejected`, `Deprecated` or
+  `Superseded by [NNNN](NNNN-title.md)`. **Date** is the date of the last
+  status change (YYYY-MM-DD).
+- **Who decides.** Authors only ever write `Proposed`. The maintainer accepts
+  or rejects each ADR before its pull request merges, so nothing merges as
+  `Proposed`.
+- **No guessing.** A decision rests on what was verified. The ADR says what
+  each claim rests on (a test, the code, a cited primary source, a bench
+  check on real hardware) and what could not be confirmed.
+- **Titles never carry a status.**
+- **Rejected** ADRs are kept: the reasoning is worth having.
+- **Changing a decision.** Accepted records are not rewritten except for
+  status, date and superseding links. To replace one, write a new ADR and mark
+  the old one `Superseded by` it.
+
+## Index
+
+| ADR | Title | Status |
+| --- | --- | --- |
+| [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |

@@ -1,0 +1,122 @@
+# Contributing to Postvorta
+
+Thanks for your interest. Postvorta is pre-alpha and in its research phase:
+there is no code yet. The plan is in [docs/charter.md](docs/charter.md).
+Issues, discussion and pull requests are welcome.
+
+## The rules every change keeps
+
+Postvorta moves real equipment and holds the only copy of a night's data. The
+charter's rules are not traded for a feature:
+
+- **Never move the mount from an unknown state.** After a restart, a lost
+  connection or an unclear motion command, stop and ask the operator.
+- **Frames on disk are the truth.** Nothing is reported as saved before it is
+  durably written; a saved frame is never overwritten or deleted.
+- **Capture never waits for the interface.**
+- **Stop instead of guessing**, in the software and in the work: a decision
+  rests on something verified.
+- **Closed to the network by default.**
+
+When in doubt, stop and ask.
+
+## Issues and labels
+
+- `type:` `bug`, `feature`, `improvement`, `docs`, `research` or `chore`.
+- `bench`: a check only real hardware can make. It lists the steps to run and
+  what to record, and it is done by a person at the equipment.
+- `status: needs-decision`: an open design question; nobody starts work until
+  it is answered.
+- `status: confirmed`: reproduced, with a cause and a suggested test.
+- `size: s`, `size: m`, `size: l`, and `prio: p0` (urgent) to `prio: p3`.
+  Anything that breaks one of the rules above is `prio: p0`.
+- Every issue belongs to a milestone (see the charter) unless it is outside
+  the plan.
+- A bug report names the equipment, the INDI driver and its version, the
+  macOS version, and what the session log shows. Remove device serial numbers
+  and site coordinates before attaching a log or a FITS file.
+
+## Pull requests
+
+- Every change has an issue and a pull request. Say "Fixes #N" when the PR
+  completes the issue and "Part of #N" when it is one piece of it.
+- The `issue link` check fails unless the description references an open
+  issue of this repository with `Fixes #N`, `Closes #N`, `Resolves #N` or
+  `Part of #N`. A number that is a pull request, is closed, does not exist or
+  belongs to another repository does not count. To fix a failure, correct the
+  reference in the description; editing it re-runs the check. To test the
+  logic locally, run `.github/scripts/check-issue-link.sh --self-test`. The
+  check runs the default branch's copy of the workflow and script, so a change
+  to either takes effect after it merges; a separate `issue link self-test`
+  workflow runs the pull request's copy of the script with `--self-test`.
+- Fill in the pull request template: what changed and why, the commands you
+  ran and their results, what was not checked on hardware, and anything left
+  for later.
+- Commit messages and PR descriptions say what changed and why. They do not
+  mention or credit AI tools.
+- Use American English.
+- No secrets, tokens, email addresses, real people's names, device serial
+  numbers, observing-site coordinates or machine-specific absolute paths, in
+  code, documents, fixtures or logs.
+
+### Hardware claims
+
+A test against a fake or a simulator shows that the code and its assumptions
+agree. It does not show how a real mount or camera behaves. A pull request
+lists what it could not check on hardware, and each such claim gets a `bench`
+issue. The table of supported equipment lists only what someone has run on
+real hardware.
+
+### Dependencies
+
+Add a crate by editing `Cargo.toml` and letting cargo update `Cargo.lock`;
+never edit a lockfile by hand. A PR that adds a dependency names it, why it is
+needed, and its license. The license must be compatible with
+MIT OR Apache-2.0 (for example MIT, Apache-2.0, BSD, ISC, Zlib or
+Unicode-3.0). No GPL or LGPL code is linked, and no vendor SDK is included:
+INDI drivers, PHD2 and ASTAP stay separate programs.
+
+## Decisions
+
+Significant decisions are recorded as architecture decision records in
+[docs/adr/](docs/adr/README.md), in the pull request that makes them. The
+maintainer accepts or rejects each one before that pull request merges. The
+`adr lint` check enforces numbering, titles, statuses, dates and the index;
+run `.github/scripts/check-adrs.sh` locally to check `docs/adr/`, or
+`.github/scripts/check-adrs.sh --self-test` to test the check itself.
+
+## Reviewing
+
+A reviewer checks, in order:
+
+1. **Scope.** A PR that says `Fixes #N` meets every "Done when" point of
+   issue #N, with test evidence for each. Anything the PR itself says is left
+   undone or untested is a required finding: finish it, or say `Part of #N`
+   and list what remains. Checks that need real hardware are the
+   maintainer's: a PR lists them as not checked, and that does not block it.
+2. **Motion safety.** No path moves the mount, or changes its tracking or
+   coordinates, from an unknown state without the operator's confirmation.
+   Only the flip step starts a flip.
+3. **Frame safety.** No frame is reported as saved before it is durably
+   written. No committed frame is overwritten or deleted. Restart reconciles
+   the files with the journal.
+4. **The interface never blocks capture.**
+5. **No guessing.** Every claim the change rests on is backed by a test, the
+   code or a cited primary source. Values come from what the device reported.
+6. **Correctness and edge cases**, with a concrete failing input or sequence
+   of events for every problem raised.
+7. **Tests** for every behavior changed: the case a rule allows and the
+   neighboring case it must refuse. Tests run offline against the fakes.
+8. **Network exposure.** Nothing listens beyond the loopback address unless
+   the operator switched it on, and nothing accepts a command without the
+   token.
+9. **Docs in step**: the charter, the README, the research documents and the
+   ADRs.
+10. **Dependencies**: licenses compatible, maintained, and not a large tree
+    for a small need.
+
+## License
+
+By contributing, you agree that your contributions are dual licensed under
+MIT OR Apache-2.0, as described in the [README](README.md#license), with no
+additional terms or conditions.
