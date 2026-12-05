@@ -95,9 +95,11 @@ Out of scope for the alpha:
 The alpha states these plainly in the README and in the interface.
 
 - **Supervised only.** If the Mac sleeps, loses power or crashes, Postvorta
-  cannot act. Whether anything else stops the mount from tracking past a safe
-  position is a research question (part C); until it is answered, assume
-  nothing does.
+  cannot act. Nothing was found in the firmware or driver that stops the mount
+  when the computer is gone, pending
+  [bench check B3](02-mount.md#b3-bench-what-happens-when-the-computer-is-gone),
+  so assume nothing does. The driver's horizon limits work only while the
+  driver runs and are not protection.
 - **A laptop must stay open and on mains power.** Postvorta asks macOS to stay
   awake during a session, but closing the lid still puts the Mac to sleep.
 - **Verified with Siril only.** Headers follow the conventions PixInsight's
