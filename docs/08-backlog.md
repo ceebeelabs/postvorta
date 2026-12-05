@@ -401,7 +401,7 @@ M3. `type: feature`, `size: m`, `prio: p1`. After: P14, P27. Bench: [#72](https:
 Done when:
 - `guide` with `recalibrate: false` is sent only with a known current side, a matching record and unchanged data.
 - Each missing condition sends no `guide` and offers recalibration for confirmation.
-- An overall deadline stops the sequence, warns that PHD2 may still move the mount, and sends `stop_capture` only on confirmation.
+- An overall deadline pauses the sequence, warns that PHD2 may still move the mount, and sends `stop_capture` only on confirmation.
 - `flip_calibration` is never sent.
 
 ### P29. Add the ASTAP solver adapter

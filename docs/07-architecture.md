@@ -241,8 +241,8 @@ After any sleep, the existing rules apply: lost connections or stale reports mak
 Apple describes [`Application Support` and `Logs`](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/MacOSXDirectories/MacOSXDirectories.html) for these uses. It suggests a bundle-identifier folder name; Postvorta has no bundle, so it uses its name.
 
 - **The data root has no default.** The operator creates and chooses it.
-- The configuration holds device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)), server addresses (INDI and PHD2 default to loopback), the PHD2 profile name and frame size, settle values, solver paths and field, `H_min`, `H_max`, cutoff lead, and listen address. No site coordinates. `H_max` has no default.
-- An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml).
+- The configuration holds device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)), server addresses (INDI and PHD2 default to loopback), the PHD2 profile name and frame size, settle values, solver paths and field, `H_min`, `H_max`, `H_end` ([ADR 0037](adr/0037-second-side-tracking-limit.md)), cutoff lead, and listen address. No site coordinates. `H_max` and `H_end` have no default.
+- An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml); `H_end` has no key yet and gets one when its limit is built ([#137](https://github.com/ceebeelabs/postvorta/issues/137)).
 - The instance lock stops a second core for the same user from commanding the same equipment, in addition to the data lock of [06](06-session-journal.md#form).
 - **IDs (design):** session `s<UTC as YYYYMMDDTHHMMSSZ>-<6 random hex>`; frame `<session-id>-<4 digits or more>`, in planned order. This meets [05's requirement](05-fits.md#6-file-names-and-folders).
 - Logs never hold serials, the token, FITS header values, site coordinates or raw protocol messages.
@@ -283,7 +283,7 @@ The flip succeeds or fails on the go-to, pier side and tracking ([ADR 0011](adr/
 
 Which failures in the flip step make the mount unknown is stated in [02](02-mount.md#the-step). See [ADR 0026](adr/0026-failed-solve-after-a-flip.md).
 
-**A gap this exposes:** after a confirmed flip, nothing in the accepted documents turns tracking off automatically. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8:** a follow-up ADR, before the flip step is built, adds an automatic limit: an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff and only when the mount state is known. Until it is decided, the README and the interface say that there is no limit after the flip.
+**A gap this exposed:** the cutoff of [ADR 0011](adr/0011-confirmed-meridian-flip.md) does not cover a mount after a confirmed flip. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8** and settled by [ADR 0037](adr/0037-second-side-tracking-limit.md): an automatic limit at `H_end`, an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff. An unknown mount gets no command. Until the limit is built ([#137](https://github.com/ceebeelabs/postvorta/issues/137)), the README and the interface say that there is no limit after the flip.
 
 ## Bench checks
 

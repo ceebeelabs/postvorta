@@ -180,7 +180,8 @@ PHD2 sends guide corrections through the INDI mount, not through an ST-4 cable. 
 - "Reverse Dec output after meridian flip" must be right for the mount ([manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)). Only the real mount can settle it (bench G7).
 - Calibration restore on connect is a per-profile option ([manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)); changing camera clears calibration (`gear_dialog.cpp`). If `get_calibrated` is false, Postvorta asks the operator before any `guide`.
 - A calibration the operator confirmed runs under a configurable overall deadline, because PHD2 has no calibration timeout. The suggested value is 10 minutes, a proposal not taken from any source.
-- When the deadline expires, Postvorta stops the sequence and says that **PHD2 may still be calibrating and moving the mount**. It starts no exposure and sends nothing by itself. It sends `stop_capture` when the operator confirms, and the operator can also stop PHD2 directly.
+- When the deadline expires, Postvorta pauses the sequence and says that **PHD2 may still be calibrating and moving the mount**. It starts no exposure and sends nothing by itself in response. It sends `stop_capture` when the operator confirms, and the operator can also stop PHD2 directly.
+- This is a failed guide under [ADR 0038](adr/0038-failed-guiding-keeps-mount-known.md): it does not by itself make the mount unknown, the tracking cutoffs stay in force, and the pause also gives the tracking state the mount reports and whether the mount's state is known.
 
 ### Establishing the saved pier side
 
