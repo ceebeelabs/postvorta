@@ -188,9 +188,20 @@ From `addFITSKeywords` in [`indiccd.cpp`](https://raw.githubusercontent.com/indi
 | Edit or append to its header | No: a deny-list misses whatever a later driver adds |
 | **Build a new file from an allow-list** | **Yes** |
 
-Consequences for the INDI client: request upload to the client only (the driver can also write files itself, which would bypass every rule here; client is the default); never write the received blob to disk, a log or a fixture.
+Consequences for the INDI client: request upload to the client only (the driver can also write files itself, which would bypass every rule here; client is the default); never write the received blob or its header to disk, a log or a fixture.
 
-If a check fails, the frame is not reported as saved. Where the pixels parse, the core keeps them with the allow-list header in a quarantine folder and stops with a message naming what disagreed. Part G owns that state.
+### Rebuilding the header while the image streams in
+
+[ADR 0019](adr/0019-core-builds-fits-files.md) amends [ADR 0005](adr/0005-stream-image-data.md): what is decoded into the temporary file is the rebuilt file, not the delivered one.
+
+1. Decode the delivered header into memory only, up to its `END` card and block boundary. The memory has a fixed limit; a header that exceeds it is refused.
+2. Check it and build the allow-list header.
+3. Only then create the temporary file. Write the new header, then pass the data bytes through as they arrive. `DATASUM` is known only after the last data byte, so its card is written as a placeholder and filled in before the file is synced.
+4. Count every decoded byte of the delivered file. The count must equal the BLOB's `size`, and the delivered header blocks plus the data array rounded up to 2880 bytes. Padding comes from the core, and extra bytes are never written.
+
+A transfer interrupted before step 3 leaves no file. One interrupted later leaves a partial file that holds only the new header.
+
+If a check on the delivered header fails, the frame is not reported as saved. Where the pixels can be read (a single 16-bit unsigned 2-D array), the core writes them under `quarantine/` with an allow-list header that omits every value that failed, and stops with a message naming what disagreed. Where they cannot, nothing is written. A transfer, length or read-back failure leaves the temporary file where it is. [Part G](06-session-journal.md#the-protocol) owns both states.
 
 ## 5. Never written without the operator choosing to
 
@@ -204,7 +215,7 @@ If a check fails, the frame is not reported as saved. Where the pixels parse, th
 
 **`INSTRUME` caveat:** the ZWO device name is the saved nickname if there is one, otherwise the model name. A nickname is free text, so an operator could put a serial or a person's name in it. The interface should show the value that will be written.
 
-The allow-list enforces all of this. A test feeds an input containing every keyword above (with invented values) and asserts none appears in the output, header or file name. Log messages name rejected keywords, never their values.
+The allow-list enforces all of this. A test feeds an input containing every keyword above (with invented values) and asserts none appears in the output, header or file name. It also cuts the transfer inside the header and inside the data, and asserts that no file under the data root contains any of them. Log messages name rejected keywords, never their values.
 
 ## 6. File names and folders
 
@@ -213,13 +224,16 @@ The allow-list enforces all of this. A test feeds an input containing every keyw
   <target>/<filter>/lights/<frame-id>.fits
   dark_<exp>s_g<gain>_o<offset>_t<settemp>/darks/<frame-id>.fits
   bias_g<gain>_o<offset>_t<settemp>/biases/<frame-id>.fits
+  quarantine/<frame-id>.a<attempt>.fits
+  unclaimed/
 ```
 
 - The ID is in the name and in `PVFRAME`, so it can be recovered from disk alone, even after a rename. If they disagree, report it and change nothing.
 - `<target>/<filter>/` works as a Siril working directory; add the matching masters or calibration folders.
 - Without a filter wheel, the `<filter>` level is `nofilter`. Without a set temperature, the part is `tnone`.
-- Folder components keep `A-Z a-z 0-9 . _ -`; other characters become `-`; no leading dot. Two names that map to the same folder, ignoring case, are refused at configuration time. Headers keep the original text.
-- The temporary file sits in the destination folder as `<frame-id>.fits.part`. Part G owns the commit, and no step may replace an existing file.
+- Folder components keep `A-Z a-z 0-9 . _ -`; other characters become `-`; no leading dot. Two names that map to the same folder, ignoring case, are refused at configuration time, as is a target that maps to `quarantine`, `unclaimed` or a journal file name (`journal.*`). Headers keep the original text.
+- The temporary file sits in the destination folder as `<frame-id>.a<attempt>.part`, so a retry never meets the file an earlier attempt left. The final name has no attempt number.
+- [Part G](06-session-journal.md#the-frame-commit) owns the commit, folder creation and recovery; no step may replace an existing file. [ADR 0021](adr/0021-frame-file-names.md) amends [ADR 0006](adr/0006-frame-commit-protocol.md) for these folders.
 - Names carry no site, serial or person.
 - **Requirement on part G:** the frame ID is unique across sessions, limited to `A-Z a-z 0-9 -`, at most 64 characters, and preferably sorts in capture order.
 
@@ -270,3 +284,11 @@ None of these has been run. A simulator cannot settle them.
 - The ZWO SDK's own documentation on bit scaling and white balance.
 - Whether other tools ignore `.fits.part` files, and macOS filesystem case behavior (the case-insensitive collision rule is a precaution).
 - CFITSIO's current version.
+
+## Decisions
+
+- [ADR 0017: FITS header set](adr/0017-fits-header-set.md)
+- [ADR 0018: FITS row order and Bayer handling](adr/0018-fits-row-order-and-bayer.md)
+- [ADR 0019: The core builds each FITS file](adr/0019-core-builds-fits-files.md)
+- [ADR 0020: Our own minimal FITS writer and reader](adr/0020-own-fits-writer.md)
+- [ADR 0021: Frame file names and folders](adr/0021-frame-file-names.md)
