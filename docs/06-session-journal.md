@@ -86,7 +86,7 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 
 The `step_intent` kinds are `connect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop` and `stop`. A cutoff adds `reason: "cutoff"`. A meridian flip is one `flip` step; its centering go-tos are separate `goto` steps.
 
-The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data.
+The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. The field names of version 1 are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know.
 
 ### Torn and damaged records
 

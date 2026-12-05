@@ -1,0 +1,322 @@
+//! The records of format version 1 (docs/06-session-journal.md, "Form").
+//!
+//! A change to a name or a shape here changes the format and needs a new
+//! version number. A field the reader does not know is refused.
+
+use std::collections::BTreeMap;
+
+use postvorta_model::{CoolerSetting, DeviceRole, FrameId, FrameType, Settle, Step, StepResult};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// One line of the journal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    /// Contiguous from 1.
+    pub seq: u64,
+    /// UTC, as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    pub at: String,
+    /// The ID of the core run that wrote it.
+    pub run: String,
+    pub entry: Entry,
+}
+
+/// Durations in milliseconds, by step name.
+pub type Durations = BTreeMap<String, u64>;
+
+/// What a record says. The variant is the record's `type`.
+///
+/// Nothing here may hold site coordinates or device serial numbers. That
+/// includes the free text and the plan, which the journal does not inspect.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Entry {
+    SessionStarted {
+        plan: Value,
+        /// Every planned frame's ID.
+        #[serde(with = "frame_ids")]
+        frames: Vec<FrameId>,
+    },
+    RunStarted {},
+    StepIntent {
+        step: u64,
+        command: RecordedStep,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<Reason>,
+    },
+    StepOutcome {
+        step: u64,
+        outcome: RecordedResult,
+        /// What the device reported.
+        reported: String,
+    },
+    CommitIntent {
+        #[serde(with = "frame_id")]
+        frame: FrameId,
+        attempt: u32,
+        /// Both paths are relative to the session directory.
+        temporary_path: String,
+        final_path: String,
+        length: u64,
+        crc32: u32,
+        durations_ms: Durations,
+    },
+    FrameSaved {
+        #[serde(with = "frame_id")]
+        frame: FrameId,
+        attempt: u32,
+        recovered: bool,
+        durations_ms: Durations,
+    },
+    FrameNotSaved {
+        #[serde(with = "frame_id")]
+        frame: FrameId,
+        attempt: u32,
+        reason: String,
+        /// The path, relative to the session directory, of a file kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kept_path: Option<String>,
+    },
+    OperatorResolved {
+        step: u64,
+        decision: Decision,
+        command_id: String,
+    },
+    SessionEnded {
+        reason: String,
+    },
+}
+
+/// Every `type` of version 1.
+pub(super) const TYPES: [&str; 9] = [
+    "session_started",
+    "run_started",
+    "step_intent",
+    "step_outcome",
+    "commit_intent",
+    "frame_saved",
+    "frame_not_saved",
+    "operator_resolved",
+    "session_ended",
+];
+
+/// The kind and parameters of a `step_intent`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecordedStep {
+    Connect {
+        role: Role,
+    },
+    Cooler {
+        setting: Cooler,
+    },
+    Filter {
+        slot: u32,
+    },
+    Exposure {
+        #[serde(with = "frame_id")]
+        frame: FrameId,
+        attempt: u32,
+        frame_type: FrameKind,
+        seconds: f64,
+        gain: i32,
+        offset: i32,
+    },
+    Goto {
+        /// Epoch of date.
+        ra_hours: f64,
+        dec_degrees: f64,
+    },
+    Flip {
+        /// Epoch of date.
+        ra_hours: f64,
+        dec_degrees: f64,
+    },
+    TrackingOn {},
+    TrackingOff {},
+    Guide {
+        settle: SettleLimits,
+        recalibrate: bool,
+    },
+    Dither {
+        amount_pixels: f64,
+        settle: SettleLimits,
+    },
+    GuideStop {},
+    Stop {},
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Camera,
+    FilterWheel,
+    Mount,
+    Guider,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cooler {
+    Off,
+    TargetCelsius(f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameKind {
+    Light,
+    Dark,
+    Bias,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettleLimits {
+    pub pixels: f64,
+    pub time_seconds: f64,
+    pub timeout_seconds: f64,
+}
+
+/// Why a step was taken, where the journal says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Cutoff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedResult {
+    Done,
+    Failed,
+    Unknown,
+}
+
+/// What the operator chose for a step with an unknown outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    /// Treat the step as done.
+    Done,
+    /// Issue it again, as a new step.
+    Reissue,
+    Stop,
+}
+
+impl From<Step> for RecordedStep {
+    fn from(step: Step) -> Self {
+        match step {
+            Step::Connect(role) => Self::Connect {
+                role: match role {
+                    DeviceRole::Camera => Role::Camera,
+                    DeviceRole::FilterWheel => Role::FilterWheel,
+                    DeviceRole::Mount => Role::Mount,
+                    DeviceRole::Guider => Role::Guider,
+                },
+            },
+            Step::Cooler(setting) => Self::Cooler {
+                setting: match setting {
+                    CoolerSetting::Off => Cooler::Off,
+                    CoolerSetting::TargetCelsius(celsius) => Cooler::TargetCelsius(celsius),
+                },
+            },
+            Step::Filter { slot } => Self::Filter { slot },
+            Step::Exposure {
+                frame,
+                attempt,
+                request,
+            } => Self::Exposure {
+                frame,
+                attempt,
+                frame_type: match request.frame_type {
+                    FrameType::Light => FrameKind::Light,
+                    FrameType::Dark => FrameKind::Dark,
+                    FrameType::Bias => FrameKind::Bias,
+                },
+                seconds: request.seconds,
+                gain: request.gain,
+                offset: request.offset,
+            },
+            Step::Goto { target } => Self::Goto {
+                ra_hours: target.ra().get(),
+                dec_degrees: target.dec().get(),
+            },
+            Step::Flip { target } => Self::Flip {
+                ra_hours: target.ra().get(),
+                dec_degrees: target.dec().get(),
+            },
+            Step::TrackingOn => Self::TrackingOn {},
+            Step::TrackingOff => Self::TrackingOff {},
+            Step::Guide {
+                settle,
+                recalibrate,
+            } => Self::Guide {
+                settle: settle.into(),
+                recalibrate,
+            },
+            Step::Dither {
+                amount_pixels,
+                settle,
+            } => Self::Dither {
+                amount_pixels,
+                settle: settle.into(),
+            },
+            Step::GuideStop => Self::GuideStop {},
+            Step::Stop => Self::Stop {},
+        }
+    }
+}
+
+impl From<Settle> for SettleLimits {
+    fn from(settle: Settle) -> Self {
+        Self {
+            pixels: settle.pixels,
+            time_seconds: settle.time_seconds,
+            timeout_seconds: settle.timeout_seconds,
+        }
+    }
+}
+
+impl From<StepResult> for RecordedResult {
+    fn from(result: StepResult) -> Self {
+        match result {
+            StepResult::Done => Self::Done,
+            StepResult::Failed => Self::Failed,
+            StepResult::Unknown => Self::Unknown,
+        }
+    }
+}
+
+mod frame_id {
+    use postvorta_model::FrameId;
+    use serde::de::{Deserialize, Deserializer, Error};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(id: &FrameId, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<FrameId, D::Error> {
+        String::deserialize(from)?.parse().map_err(D::Error::custom)
+    }
+}
+
+mod frame_ids {
+    use postvorta_model::FrameId;
+    use serde::de::{Deserialize, Deserializer, Error};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(ids: &[FrameId], to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(ids.iter().map(FrameId::to_string))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<FrameId>, D::Error> {
+        Vec::<String>::deserialize(from)?
+            .iter()
+            .map(|text| text.parse().map_err(D::Error::custom))
+            .collect()
+    }
+}
