@@ -92,7 +92,7 @@ Only what the reference rig and the accepted ADRs need.
 
 | Trait | Reads | Commands |
 | --- | --- | --- |
-| `Camera` | connection, serial, size, pixel size, Bayer, gain, offset, temperature, cooler, exposure | connect, set cooler, expose (frame type, seconds, gain, offset) into a frame sink, abort |
+| `Camera` | connection, serial, size, pixel size, Bayer, gain, offset, temperature, cooler, exposure | connect, set cooler, expose (frame type, seconds, gain, offset) into a frame sink, abort, say where an image no exposure waits for goes |
 | `FilterWheel` | connection, slot, slot names | connect, select |
 | `MountStatus` | the list in [02, section 5](02-mount.md#5-restart-and-unknown-state) | none |
 | `MountControl` | none | connect, go to (epoch of date, then track), tracking off or on, abort |
@@ -147,7 +147,7 @@ Each command path gets two tests: the allowed case, and an unknown state in whic
 
 1. **The core is one task that owns the session.** Commands reach it through a bounded channel written with [`try_send`](https://docs.rs/tokio/1.54.1/tokio/sync/mpsc/struct.Sender.html), which does not wait; a full channel answers "busy". Stop has its own channel, read first.
 2. **State leaves through a [`watch` channel](https://docs.rs/tokio/1.54.1/tokio/sync/watch/index.html)**, which keeps only the latest value. The core publishes with [`send_replace`](https://docs.rs/tokio/1.54.1/tokio/sync/watch/struct.Sender.html), which is not `async`. The docs warn that a long-held `borrow()` can block the producer, so every reader clones the `Arc` and drops the borrow at once.
-3. **Frames have their own OS thread** with a blocking socket on the image connection ([ADR 0005](adr/0005-stream-image-data.md)): receive, rebuild, write, commit. No sync runs on an executor thread ([06](06-session-journal.md#cost-per-frame)).
+3. **Frames have their own OS thread** with a blocking socket on the image connection ([ADR 0005](adr/0005-stream-image-data.md)): receive, rebuild, write, commit. No sync runs on an executor thread ([06](06-session-journal.md#cost-per-frame)). The thread splits the XML itself, as quick-xml 0.42.0 returns a run of text only whole ([01](01-indi.md#streaming)).
 4. **The journal has one writer thread.** The core awaits its replies without blocking the executor.
 
 The preview is made on another thread from the committed file, latest frame only. Nothing in rules 1 to 4 waits for it or for a client.
@@ -326,7 +326,6 @@ All **not checked on hardware**. Record versions; never record serials, coordina
 
 - That anything here builds or works; no code exists.
 - Transitive dependencies and their licenses; minimum Rust version of the whole set.
-- Whether an existing XML crate can stream a `oneBLOB` without buffering it. The INDI PR checks, and writes that part itself if not.
 - The coordinate library ([00](00-prior-art.md#rust-crates) names `erfars` "if needed"; how it obtains ERFA is still unconfirmed here).
 - That `caffeinate` exists unchanged on the reference Mac's macOS, and that its assertions behave as the man page and QA1340 say there.
 - Tablet browser behavior: event streams, cookies over plain HTTP, background tabs.

@@ -177,6 +177,7 @@ struct Inner {
     silenced: Vec<Scope>,
     alerts: Vec<Scope>,
     blob_fault: Option<BlobFault>,
+    plain_blobs: bool,
     image: Vec<u8>,
     stopping: bool,
 }
@@ -259,6 +260,12 @@ impl Inner {
         }
         match element.name.as_str() {
             "getProperties" => self.get_properties(id, device, name),
+            // Answered by the server itself, in the order read, whatever the
+            // connection's BLOB mode.
+            "pingRequest" => {
+                let uid = escape(element.attribute("uid").unwrap_or_default());
+                connection.send(format!("<pingReply uid=\"{uid}\"/>\n").into_bytes());
+            }
             "enableBLOB" => {
                 let mode = match element.text.as_str() {
                     "Never" => BlobMode::Never,
@@ -455,7 +462,7 @@ impl Inner {
             return;
         }
         let fault = self.blob_fault;
-        let bytes = blob::message(device, name, &self.image, fault);
+        let bytes = blob::message(device, name, &self.image, fault, self.plain_blobs);
         for connection in &takers {
             connection.send(bytes.clone());
         }
@@ -509,6 +516,7 @@ impl FakeIndiServer {
                 silenced: Vec::new(),
                 alerts: Vec::new(),
                 blob_fault: None,
+                plain_blobs: false,
                 image: blob::tiny_fits(),
                 stopping: false,
             }),
@@ -575,6 +583,12 @@ impl FakeIndiServer {
     /// Sets the bytes later exposures deliver.
     pub fn set_image(&self, bytes: Vec<u8>) {
         self.shared.lock().image = bytes;
+    }
+
+    /// Later images come as from the server's other path: base64 without
+    /// line breaks, and no `enclen`.
+    pub fn plain_blobs(&self) {
+        self.shared.lock().plain_blobs = true;
     }
 
     /// Fault: deletes a property, or the whole device when `name` is `None`,

@@ -195,6 +195,29 @@ fn an_exposure_puts_the_fits_on_the_image_connection_only() {
 }
 
 #[test]
+fn plain_blobs_have_no_enclen_and_no_line_breaks() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    server.plain_blobs();
+    control.expose("0.01");
+    let blob = image.expect("setBLOBVector");
+    assert!(!blob.contains("enclen"), "{blob}");
+    assert_eq!(blob_content(&blob).len(), 5760);
+    let encoded: Vec<&str> = blob.lines().filter(|l| !l.contains('<')).collect();
+    assert_eq!(encoded.len(), 1);
+    assert_eq!(encoded[0].len(), 5760 / 3 * 4);
+}
+
+#[test]
+fn a_ping_is_answered_even_on_a_connection_that_takes_only_blobs() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = Client::open(&server);
+    client.send(r#"<enableBLOB device="Fake Camera">Only</enableBLOB><pingRequest uid="a1"/>"#);
+    let reply = client.expect("pingReply");
+    assert!(reply.contains(r#"uid="a1""#), "{reply}");
+}
+
+#[test]
 fn a_test_can_choose_the_image() {
     let server = FakeIndiServer::start().unwrap();
     let (mut control, mut image) = session(&server);
@@ -224,7 +247,9 @@ fn blobs_follow_enable_blob() {
     let ok = control.expect("setNumberVector");
     assert!(ok.contains(r#"state="Ok""#), "{ok}");
     // The image connection still gets other updates, but no BLOB.
+    let start = Instant::now();
     while !image.unread.contains(r#"state="Ok""#) {
+        assert!(start.elapsed() < DEADLINE, "no Ok: {}", image.unread);
         assert!(image.fill());
     }
     assert!(!image.unread.contains("BLOB"), "{}", image.unread);

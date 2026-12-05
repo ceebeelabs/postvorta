@@ -251,6 +251,10 @@ Blobs are off until the client sends `enableBLOB`, for a device or one property 
 
 Control updates then never queue behind a frame. The two streams have no ordering between them.
 
+**The image connection gets more than images.** In the v2.2.6 source ([`ClInfo.cpp`](https://github.com/indilib/indi/blob/v2.2.6/indiserver/ClInfo.cpp)), an `enableBLOB` with a property name sets that property's mode and leaves the connection's at `Never`, and only a connection-wide `Only` withholds other messages. So the camera's other definitions, updates and deletions reach the image connection too, `Only` notwithstanding. The reader reads and drops them. [ADR 0005](adr/0005-stream-image-data.md) stands: `CCD1` is still the only BLOB enabled, and the control connection still carries none. Not run against a server.
+
+**Knowing the subscription took effect.** The two connections have no ordering, so an exposure sent on one could be answered before the server has read the `enableBLOB` on the other. The server answers a client's `pingRequest` itself with a `pingReply`, handling a client's messages in the order read (same file). The image connection sends one after `enableBLOB` and counts as open only once the reply arrives. Not run against a server.
+
 ### Backpressure
 
 `indiserver` shuts down a client whose queue exceeds the limit ([`ClInfo.cpp`](https://github.com/indilib/indi/blob/master/indiserver/ClInfo.cpp)), by default 128 × 1024 × 1024 bytes, set with `-m` in MB ([`Constants.hpp`](https://github.com/indilib/indi/blob/master/indiserver/Constants.hpp)). The gentler `-d` drop applies only to formats containing `stream`. The image reader must drain the socket without waiting on anything else.
@@ -274,7 +278,7 @@ The ASI1600MM is 4656×3520 with a 12-bit or 10-bit ADC ([ZWO manual, hosted by 
 
 ### Streaming
 
-Yes. `name`, `size` and `format` precede the content, and base64 contains no XML markup. The reader can decode in chunks, skipping whitespace. The delivered header stays in memory and is never written to disk; the temporary file receives a rebuilt header and then the data ([ADR 0019](adr/0019-core-builds-fits-files.md), [docs/05-fits.md](05-fits.md#rebuilding-the-header-while-the-image-streams-in)). This also covers an interrupted transfer. It accepts the frame only if the element closes properly, the decoded length equals `size` and the FITS validates. A truncated transfer is never committed. An XML library that returns a whole text node at once would defeat this; crate behavior belongs to the prior-art research and was not checked here.
+Yes. `name`, `size` and `format` precede the content, and base64 contains no XML markup. The reader can decode in chunks, skipping whitespace. The delivered header stays in memory and is never written to disk; the temporary file receives a rebuilt header and then the data ([ADR 0019](adr/0019-core-builds-fits-files.md), [docs/05-fits.md](05-fits.md#rebuilding-the-header-while-the-image-streams-in)). This also covers an interrupted transfer. It accepts the frame only if the element closes properly, the decoded length equals `size` and the FITS validates. A truncated transfer is never committed. An XML library that returns a whole text node at once would defeat this. quick-xml 0.42.0 does: it gathers text until the next `<` or `&`. So the image connection splits the stream into tags and character data itself (`crates/indi/src/image/`) and uses quick-xml only to read one tag. It limits a single tag to 64 KiB, the client's own figure, and no element or content: the image is bounded by its `size`, and everything else is dropped as it arrives.
 
 ### Privacy note for `docs/05-fits.md`
 
