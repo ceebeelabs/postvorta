@@ -11,7 +11,7 @@ mod file;
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -21,7 +21,7 @@ use postvorta_fits::{Rejected, Text, WriteError, Writer};
 use postvorta_model::{FrameId, FrameSink, JournalError, SinkError};
 
 use crate::crash::{self, CrashPoint};
-use crate::folders::{self, NameError};
+use crate::folders::{self, NameError, Unprepared};
 use crate::fs::{FileSystem, FrameFile};
 use crate::journal::reply::{self, Reply};
 use crate::journal::{Durations, Entry, Journal, Pending};
@@ -219,24 +219,19 @@ impl Frames {
     /// data root, the first time this run uses the folder.
     fn prepare(&self, folders: &[String]) -> Result<PathBuf, Cause> {
         let session = self.journal.directory();
-        let mut levels = vec![session.to_owned()];
         let mut destination = session.to_owned();
-        for folder in folders {
-            destination.push(folder);
-            levels.push(destination.clone());
-        }
+        destination.extend(folders);
         let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
         if !prepared.contains(&destination) {
-            for level in &levels {
-                match self.files.create_dir(level) {
-                    Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-                        return Err(io_cause("creating a folder")(error));
+            folders::make_durable(self.files.as_ref(), session, folders).map_err(|error| {
+                match error {
+                    Unprepared::Create(error) => io_cause("creating a folder")(error),
+                    Unprepared::Sync(error) => {
+                        self.stopped.store(true, Ordering::SeqCst);
+                        io_cause("syncing a folder")(error)
                     }
-                    _ => {}
                 }
-                let parent = level.parent().unwrap_or(Path::new("."));
-                self.synced("syncing a folder", self.files.sync_dir(parent))?;
-            }
+            })?;
             prepared.insert(destination.clone());
         }
         Ok(destination)

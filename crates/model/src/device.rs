@@ -14,7 +14,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{Degrees, J2000, OfDate, Reading, SiderealTime};
+use crate::{Degrees, J2000, OfDate, Reading, Shown, SiderealTime, Why};
 
 /// How a device command ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +143,49 @@ pub struct CameraReport {
     pub cooler: Reading<CoolerState>,
     /// The seconds the device reports for the exposure; busy while one runs.
     pub exposure_seconds: Reading<f64>,
+}
+
+impl CameraReport {
+    /// Whether an exposure may be started, which is only when the camera's
+    /// exposure reading is settled. A busy camera may still be exposing from
+    /// before a restart: the operator waits, or aborts it
+    /// (docs/06-session-journal.md, "Reconciling on restart").
+    pub fn ready_to_expose(&self) -> Result<(), ExposureBlocked> {
+        match &self.exposure_seconds {
+            Reading::Settled(_) => Ok(()),
+            Reading::Busy(last) => Err(ExposureBlocked::Busy(last.clone())),
+            Reading::Alert(last) => Err(ExposureBlocked::Alert(last.clone())),
+            Reading::Unknown(why) => Err(ExposureBlocked::Unknown(*why)),
+        }
+    }
+}
+
+/// Why no exposure may start, as the camera reported it.
+#[derive(Clone, Debug)]
+pub enum ExposureBlocked {
+    Busy(Shown<f64>),
+    Alert(Shown<f64>),
+    Unknown(Why),
+}
+
+impl fmt::Display for ExposureBlocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (state, last) = match self {
+            Self::Busy(last) => ("busy", last),
+            Self::Alert(last) => ("alert", last),
+            Self::Unknown(why) => {
+                let why = match why {
+                    Why::NeverReported => "never reported",
+                    Why::Deleted => "deleted",
+                    Why::Stale => "stale",
+                    Why::Unreadable => "unreadable",
+                    Why::ConnectionLost => "the connection was lost",
+                };
+                return write!(f, "the camera's exposure state is unknown: {why}");
+            }
+        };
+        write!(f, "the camera reports {state}; last exposure value: {last}")
+    }
 }
 
 /// Why a frame sink did not take what it was given.

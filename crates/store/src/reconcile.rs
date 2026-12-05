@@ -1,0 +1,680 @@
+//! Reconciling the files with the journal on restart
+//! (docs/06-session-journal.md, "Reconciling on restart"; ADR 0006, ADR 0008,
+//! ADR 0021).
+//!
+//! It takes the journal and the file system and nothing else, so it can send
+//! no device command. No frame file is removed or replaced here; the one change
+//! made to a frame file is the rename that finishes a commit. It can be run
+//! again if it is stopped at any point.
+
+use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::fmt;
+use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crc32fast::Hasher;
+use postvorta_model::{FrameId, JournalError};
+
+use crate::crash::{self, CrashPoint};
+use crate::folders::{self, Unprepared};
+use crate::fs::{FileSystem, Listed};
+use crate::journal::{Durations, Entry, Journal, Opened, RecordedResult, RecordedStep};
+
+const QUARANTINE: &str = "quarantine";
+const UNCLAIMED: &str = "unclaimed";
+const TORN: &str = "journal.torn-";
+
+/// What is recorded for a step that has no outcome.
+const NO_OUTCOME: &str = "nothing: no outcome was recorded before this run";
+
+/// What reconcile found, and did, in one session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// Each attempt at a frame that the journal knows and that has no problem.
+    pub frames: Vec<FrameReport>,
+    /// What no single crash should produce. With any of these no frame file
+    /// is changed, and the session stops for the operator.
+    pub problems: Vec<Problem>,
+    /// The steps whose outcome is unknown and that the operator has not
+    /// resolved, with what each was.
+    pub unknown_steps: Vec<(u64, RecordedStep)>,
+    /// The files under `quarantine/` and `unclaimed/`.
+    pub set_aside: Vec<String>,
+    /// The torn journal appends that were copied aside, oldest first.
+    pub torn_journals: Vec<String>,
+}
+
+impl Report {
+    /// Whether the session must not go on until the operator has looked.
+    pub fn must_stop(&self) -> bool {
+        !self.problems.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameReport {
+    pub frame: FrameId,
+    pub attempt: u32,
+    pub status: Status,
+}
+
+/// What became of one attempt. Paths are relative to the session directory.
+/// `Display` is what the operator is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Saved {
+        path: String,
+        /// Reconcile finished the commit, in this run or an earlier one.
+        recovered: bool,
+    },
+    /// An exposure with no file. Whether the stop came during the exposure or
+    /// during the download cannot be told.
+    Interrupted,
+    UnverifiedKept {
+        path: String,
+    },
+    QuarantinedKept {
+        path: String,
+    },
+    /// Not saved, and no file is there for it.
+    NotSaved {
+        reason: String,
+    },
+    /// A verified file that is not committed because of a problem elsewhere.
+    Waiting {
+        path: String,
+    },
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saved {
+                recovered: false, ..
+            } => f.write_str("Saved."),
+            Self::Saved {
+                recovered: true, ..
+            } => f.write_str("Saved (recovered)."),
+            Self::Interrupted => f.write_str("Frame not saved: interrupted."),
+            Self::UnverifiedKept { .. } => f.write_str("Unverified file kept. Frame not saved."),
+            Self::QuarantinedKept { .. } => f.write_str("Quarantined file kept. Frame not saved."),
+            Self::NotSaved { reason } => write!(f, "Frame not saved: {reason}."),
+            Self::Waiting { .. } => {
+                f.write_str("Verified file kept, not yet saved: another finding comes first.")
+            }
+        }
+    }
+}
+
+/// A state that no single crash should produce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    SavedMissingOrChanged {
+        frame: FrameId,
+        attempt: u32,
+        /// `None` if the journal does not say where the file was.
+        path: Option<String>,
+    },
+    LostAfterValidation {
+        frame: FrameId,
+        attempt: u32,
+    },
+    UnexplainedFile {
+        path: String,
+    },
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SavedMissingOrChanged { frame, path, .. } => {
+                write!(f, "A saved frame is missing or changed. ({frame}")?;
+                if let Some(path) = path {
+                    write!(f, ", {path}")?;
+                }
+                f.write_str(")")
+            }
+            Self::LostAfterValidation { frame, .. } => {
+                write!(f, "Frame lost after validation. ({frame})")
+            }
+            Self::UnexplainedFile { path } => write!(f, "Unexplained file. ({path})"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ReconcileError {
+    Io {
+        doing: &'static str,
+        path: PathBuf,
+        error: io::Error,
+    },
+    Journal(JournalError),
+    /// A `commit_intent` whose paths are not those of its frame.
+    Paths {
+        frame: FrameId,
+        attempt: u32,
+    },
+}
+
+impl fmt::Display for ReconcileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { doing, path, error } => {
+                write!(f, "{doing} {} failed: {error}", path.display())
+            }
+            Self::Journal(error) => error.fmt(f),
+            Self::Paths { frame, attempt } => write!(
+                f,
+                "the journal's paths for attempt {attempt} at {frame} are not that frame's"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReconcileError {}
+
+fn io_error(doing: &'static str, path: &Path) -> impl FnOnce(io::Error) -> ReconcileError {
+    let path = path.to_owned();
+    move |error| ReconcileError::Io { doing, path, error }
+}
+
+/// What `commit_intent` recorded.
+struct Intended {
+    temporary: String,
+    final_path: String,
+    length: u64,
+    crc32: u32,
+}
+
+/// What the journal says about one attempt.
+#[derive(Default)]
+struct Attempt {
+    /// The step of its exposure.
+    step: Option<u64>,
+    intended: Option<Intended>,
+    /// `frame_saved`, with its `recovered` flag.
+    saved: Option<bool>,
+    /// `frame_not_saved`: the reason and the path of a file kept.
+    not_saved: Option<(String, Option<String>)>,
+}
+
+#[derive(Default)]
+struct History {
+    attempts: BTreeMap<(FrameId, u32), Attempt>,
+    steps: BTreeMap<u64, RecordedStep>,
+    outcomes: BTreeMap<u64, RecordedResult>,
+    resolved: BTreeSet<u64>,
+}
+
+impl History {
+    fn read(opened: &Opened) -> Self {
+        let mut history = Self::default();
+        for record in &opened.records {
+            match &record.entry {
+                Entry::StepIntent { step, command, .. } => {
+                    history.steps.insert(*step, command.clone());
+                    if let RecordedStep::Exposure { frame, attempt, .. } = command {
+                        history.attempt(*frame, *attempt).step = Some(*step);
+                    }
+                }
+                Entry::StepOutcome { step, outcome, .. } => {
+                    history.outcomes.insert(*step, *outcome);
+                }
+                Entry::OperatorResolved { step, .. } => {
+                    history.resolved.insert(*step);
+                }
+                Entry::CommitIntent {
+                    frame,
+                    attempt,
+                    temporary_path,
+                    final_path,
+                    length,
+                    crc32,
+                    ..
+                } => {
+                    history.attempt(*frame, *attempt).intended = Some(Intended {
+                        temporary: temporary_path.clone(),
+                        final_path: final_path.clone(),
+                        length: *length,
+                        crc32: *crc32,
+                    });
+                }
+                Entry::FrameSaved {
+                    frame,
+                    attempt,
+                    recovered,
+                    ..
+                } => history.attempt(*frame, *attempt).saved = Some(*recovered),
+                Entry::FrameNotSaved {
+                    frame,
+                    attempt,
+                    reason,
+                    kept_path,
+                } => {
+                    history.attempt(*frame, *attempt).not_saved =
+                        Some((reason.clone(), kept_path.clone()));
+                }
+                Entry::SessionStarted { .. }
+                | Entry::RunStarted {}
+                | Entry::SessionEnded { .. } => {}
+            }
+        }
+        history
+    }
+
+    fn attempt(&mut self, frame: FrameId, number: u32) -> &mut Attempt {
+        self.attempts.entry((frame, number)).or_default()
+    }
+}
+
+/// The names in the session directory that reconcile looks at, relative to it.
+#[derive(Default)]
+struct Found {
+    /// Files in the session directory and in the frame folders.
+    frames: Vec<String>,
+    quarantine: Vec<String>,
+    unclaimed: Vec<String>,
+    /// The number and name of each torn copy.
+    torn: Vec<(u32, String)>,
+}
+
+fn list(
+    files: &dyn FileSystem,
+    session: &Path,
+    folder: &str,
+) -> Result<Vec<Listed>, ReconcileError> {
+    let path = session.join(folder);
+    files.list(&path).map_err(io_error("listing", &path))
+}
+
+/// The files directly in `folder`, if it is there.
+fn files_in(
+    files: &dyn FileSystem,
+    session: &Path,
+    folder: &str,
+) -> Result<Vec<String>, ReconcileError> {
+    let path = session.join(folder);
+    match files.list(&path) {
+        Ok(found) => Ok(found
+            .into_iter()
+            .filter(|entry| !entry.directory)
+            .map(|entry| format!("{folder}/{}", entry.name))
+            .collect()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io_error("listing", &path)(error)),
+    }
+}
+
+/// Lists the session directory, its frame folders, `quarantine/` and
+/// `unclaimed/` (ADR 0021). No other folder is looked into.
+fn scan(files: &dyn FileSystem, session: &Path) -> Result<Found, ReconcileError> {
+    let mut found = Found::default();
+    for entry in list(files, session, "")? {
+        let name = entry.name;
+        if !entry.directory {
+            if let Some(number) = name.strip_prefix(TORN).and_then(|n| n.parse().ok()) {
+                found.torn.push((number, name));
+            } else {
+                found.frames.push(name);
+            }
+        } else if name == QUARANTINE {
+            found.quarantine = files_in(files, session, &name)?;
+        } else if name == UNCLAIMED {
+            found.unclaimed = files_in(files, session, &name)?;
+        } else {
+            // A target may be named like a calibration folder, so every
+            // pattern that fits is looked at.
+            for (prefix, kind) in [("dark_", "darks"), ("bias_", "biases")] {
+                if name.starts_with(prefix) {
+                    let folder = format!("{name}/{kind}");
+                    found.frames.extend(files_in(files, session, &folder)?);
+                }
+            }
+            for filter in list(files, session, &name)? {
+                if filter.directory {
+                    let folder = format!("{name}/{}/lights", filter.name);
+                    found.frames.extend(files_in(files, session, &folder)?);
+                }
+            }
+        }
+    }
+    found.torn.sort();
+    Ok(found)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The folders of a `commit_intent`, whose paths must be the frame's own, in
+/// one folder below the session directory.
+fn folders_of(frame: FrameId, number: u32, intended: &Intended) -> Option<Vec<String>> {
+    let (folder, name) = intended.final_path.rsplit_once('/')?;
+    let folders: Vec<String> = folder.split('/').map(str::to_owned).collect();
+    let plain = folders
+        .iter()
+        .all(|level| !matches!(level.as_str(), "" | "." | ".."));
+    let temporary = format!("{folder}/{frame}.a{number}.part");
+    (plain && name == format!("{frame}.fits") && intended.temporary == temporary).then_some(folders)
+}
+
+fn length(
+    files: &dyn FileSystem,
+    session: &Path,
+    relative: &str,
+) -> Result<Option<u64>, ReconcileError> {
+    let path = session.join(relative);
+    files.length(&path).map_err(io_error("looking at", &path))
+}
+
+/// Whether the file has the length and CRC32 that `commit_intent` recorded.
+fn matches(
+    files: &dyn FileSystem,
+    session: &Path,
+    relative: &str,
+    intended: &Intended,
+) -> Result<bool, ReconcileError> {
+    let path = session.join(relative);
+    let read = || -> io::Result<(u64, u32)> {
+        let mut file = files.open_read(&path)?;
+        let mut sum = Hasher::new();
+        let mut length = 0_u64;
+        let mut chunk = vec![0; 1 << 16];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => return Ok((length, sum.finalize())),
+                Ok(count) => {
+                    sum.update(&chunk[..count]);
+                    length += count as u64;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    let found = read().map_err(io_error("reading", &path))?;
+    Ok(found == (intended.length, intended.crc32))
+}
+
+fn milliseconds(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A commit to finish once nothing is found that stops it.
+struct Recovery {
+    frame: FrameId,
+    attempt: u32,
+    folders: Vec<String>,
+    temporary: String,
+    final_path: String,
+    /// The file already has its final name.
+    renamed: bool,
+}
+
+impl Recovery {
+    /// The file that is verified and on disk now.
+    fn present(&self) -> &str {
+        if self.renamed {
+            &self.final_path
+        } else {
+            &self.temporary
+        }
+    }
+
+    /// Steps 6 to 8 of the frame commit, or 7 and 8 after a rename. The folder
+    /// rule applies first (ADR 0021).
+    fn finish(&self, journal: &Journal, files: &dyn FileSystem) -> Result<(), ReconcileError> {
+        let session = journal.directory();
+        let folder = session.join(self.folders.join("/"));
+        folders::make_durable(files, session, &self.folders).map_err(|error| match error {
+            Unprepared::Create(error) => io_error("creating", &folder)(error),
+            Unprepared::Sync(error) => io_error("syncing the folders of", &folder)(error),
+        })?;
+        let mut durations = Durations::new();
+        if !self.renamed {
+            let start = Instant::now();
+            let named = session.join(&self.final_path);
+            files
+                .rename_new(&session.join(&self.temporary), &named)
+                .map_err(io_error("renaming to", &named))?;
+            durations.insert("rename".to_owned(), milliseconds(start));
+            crash::reached(CrashPoint::AfterRename);
+        }
+        let start = Instant::now();
+        files
+            .sync_dir(&folder)
+            .map_err(io_error("syncing", &folder))?;
+        durations.insert("folder_sync".to_owned(), milliseconds(start));
+        crash::reached(CrashPoint::AfterDirSync);
+        record(
+            journal,
+            Entry::FrameSaved {
+                frame: self.frame,
+                attempt: self.attempt,
+                recovered: true,
+                durations_ms: durations,
+            },
+        )
+    }
+}
+
+fn record(journal: &Journal, entry: Entry) -> Result<(), ReconcileError> {
+    journal
+        .append(entry)
+        .wait()
+        .map_err(ReconcileError::Journal)
+}
+
+/// Records `run_started` and the unknown step outcomes, then makes the files
+/// and the journal agree. On an error the session stops: the journal is
+/// dropped, and the next start reconciles again.
+///
+/// This blocks; call it off the async executor's threads.
+pub fn reconcile(
+    opened: Opened,
+    files: &dyn FileSystem,
+) -> Result<(Journal, Report), ReconcileError> {
+    let mut history = History::read(&opened);
+    let journal = opened.journal;
+    record(&journal, Entry::RunStarted {})?;
+    for &step in history.steps.keys() {
+        if let btree_map::Entry::Vacant(outcome) = history.outcomes.entry(step) {
+            record(
+                &journal,
+                Entry::StepOutcome {
+                    step,
+                    outcome: RecordedResult::Unknown,
+                    reported: NO_OUTCOME.to_owned(),
+                },
+            )?;
+            outcome.insert(RecordedResult::Unknown);
+        }
+    }
+
+    let session = journal.directory().to_owned();
+    let found = scan(files, &session)?;
+    let mut frames = Vec::new();
+    let mut problems = Vec::new();
+    let mut recoveries = Vec::new();
+    // The final names that a saved or a pending attempt accounts for.
+    let mut explained = BTreeSet::new();
+
+    for (&(frame, number), attempt) in &history.attempts {
+        let mut report = |status| {
+            frames.push(FrameReport {
+                frame,
+                attempt: number,
+                status,
+            });
+        };
+        let intended = match &attempt.intended {
+            Some(intended) => Some((
+                intended,
+                folders_of(frame, number, intended).ok_or(ReconcileError::Paths {
+                    frame,
+                    attempt: number,
+                })?,
+            )),
+            None => None,
+        };
+        if let Some(recovered) = attempt.saved {
+            let path = intended.map(|(intended, _)| {
+                explained.insert(intended.final_path.clone());
+                (intended.final_path.clone(), intended.length)
+            });
+            match path {
+                Some((path, recorded)) if length(files, &session, &path)? == Some(recorded) => {
+                    report(Status::Saved { path, recovered });
+                }
+                path => problems.push(Problem::SavedMissingOrChanged {
+                    frame,
+                    attempt: number,
+                    path: path.map(|(path, _)| path),
+                }),
+            }
+        } else if let Some((reason, kept)) = &attempt.not_saved {
+            let kept = match kept {
+                Some(path) if length(files, &session, path)?.is_some() => Some(path.clone()),
+                _ => None,
+            };
+            report(match kept {
+                Some(path) if path.starts_with("quarantine/") => Status::QuarantinedKept { path },
+                Some(path) => Status::UnverifiedKept { path },
+                None => Status::NotSaved {
+                    reason: reason.clone(),
+                },
+            });
+        } else if let Some((intended, folders)) = intended {
+            explained.insert(intended.final_path.clone());
+            let renamed = length(files, &session, &intended.final_path)?.is_some();
+            let present = if renamed {
+                &intended.final_path
+            } else {
+                &intended.temporary
+            };
+            if !renamed && length(files, &session, present)?.is_none() {
+                problems.push(Problem::LostAfterValidation {
+                    frame,
+                    attempt: number,
+                });
+            } else if matches(files, &session, present, intended)? {
+                recoveries.push(Recovery {
+                    frame,
+                    attempt: number,
+                    folders,
+                    temporary: intended.temporary.clone(),
+                    final_path: intended.final_path.clone(),
+                    renamed,
+                });
+            } else if renamed {
+                problems.push(Problem::UnexplainedFile {
+                    path: intended.final_path.clone(),
+                });
+            } else {
+                let path = intended.temporary.clone();
+                record(
+                    &journal,
+                    Entry::FrameNotSaved {
+                        frame,
+                        attempt: number,
+                        reason: "the file does not match its commit_intent".to_owned(),
+                        kept_path: Some(path.clone()),
+                    },
+                )?;
+                report(Status::UnverifiedKept { path });
+            }
+        } else {
+            // Only an exposure's intent: any file for it is unverified.
+            let stem = format!("{frame}.a{number}");
+            let part = format!("{stem}.part");
+            let quarantined = found.quarantine.iter().find(|path| {
+                let name = file_name(path);
+                name == part || name == format!("{stem}.fits")
+            });
+            let kept =
+                quarantined.or_else(|| found.frames.iter().find(|path| file_name(path) == part));
+            if let Some(path) = kept {
+                record(
+                    &journal,
+                    Entry::FrameNotSaved {
+                        frame,
+                        attempt: number,
+                        reason: "a file without a commit_intent was found at restart".to_owned(),
+                        kept_path: Some(path.clone()),
+                    },
+                )?;
+                let path = path.clone();
+                report(if quarantined.is_some() {
+                    Status::QuarantinedKept { path }
+                } else {
+                    Status::UnverifiedKept { path }
+                });
+            } else {
+                let outcome = attempt.step.and_then(|step| history.outcomes.get(&step));
+                report(match outcome {
+                    Some(RecordedResult::Done | RecordedResult::Failed) => Status::NotSaved {
+                        reason: "the exposure ended and no frame was recorded".to_owned(),
+                    },
+                    Some(RecordedResult::Unknown) | None => Status::Interrupted,
+                });
+            }
+        }
+    }
+
+    // A `.part` is explained by any record of its attempt, wherever it is.
+    let parts: BTreeSet<String> = history
+        .attempts
+        .keys()
+        .map(|(frame, number)| format!("{frame}.a{number}.part"))
+        .collect();
+    for path in &found.frames {
+        let name = file_name(path);
+        let unexplained = (name.ends_with(".fits") && !explained.contains(path))
+            || (name.ends_with(".part") && !parts.contains(name));
+        if unexplained {
+            problems.push(Problem::UnexplainedFile { path: path.clone() });
+        }
+    }
+
+    // With a problem, no frame file is changed.
+    for recovery in recoveries {
+        let status = if problems.is_empty() {
+            recovery.finish(&journal, files)?;
+            Status::Saved {
+                path: recovery.final_path.clone(),
+                recovered: true,
+            }
+        } else {
+            Status::Waiting {
+                path: recovery.present().to_owned(),
+            }
+        };
+        frames.push(FrameReport {
+            frame: recovery.frame,
+            attempt: recovery.attempt,
+            status,
+        });
+    }
+    frames.sort_by_key(|report| (report.frame, report.attempt));
+
+    let unknown_steps = history
+        .steps
+        .into_iter()
+        .filter(|(step, _)| {
+            history.outcomes.get(step) == Some(&RecordedResult::Unknown)
+                && !history.resolved.contains(step)
+        })
+        .collect();
+    let mut set_aside = found.quarantine;
+    set_aside.extend(found.unclaimed);
+    let report = Report {
+        frames,
+        problems,
+        unknown_steps,
+        set_aside,
+        torn_journals: found.torn.into_iter().map(|(_, name)| name).collect(),
+    };
+    Ok((journal, report))
+}

@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod delivery;
+pub mod stop;
 
 use std::fs;
 use std::future::Future;
@@ -19,7 +20,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use postvorta_model::{Degrees, FrameId, Hours, OfDate, SessionId, Settle, Step, UtcSecond};
 use postvorta_store::DataLock;
-use postvorta_store::fs::{Disk, FileSystem, FrameFile, StoreFile};
+use postvorta_store::fs::{Disk, FileSystem, FrameFile, Listed, StoreFile};
 use postvorta_store::journal::{Environment, Journal, OpenError, Opened, SessionStart};
 
 pub struct TempRoot(PathBuf);
@@ -166,6 +167,8 @@ pub enum Op {
     Seek,
     OpenRead,
     Rename,
+    List,
+    Length,
 }
 
 #[derive(Default)]
@@ -290,6 +293,16 @@ impl FileSystem for Faulty {
     fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check(Op::Rename)?;
         Disk.rename_new(from, to)
+    }
+
+    fn list(&self, directory: &Path) -> io::Result<Vec<Listed>> {
+        self.check(Op::List)?;
+        Disk.list(directory)
+    }
+
+    fn length(&self, path: &Path) -> io::Result<Option<u64>> {
+        self.check(Op::Length)?;
+        Disk.length(path)
     }
 }
 
