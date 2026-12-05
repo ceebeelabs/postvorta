@@ -109,7 +109,9 @@ The alpha states these plainly in the README and in the interface.
 - **Verified on one rig.** The hardware table lists only equipment someone has
   run on real hardware. Passing against a simulator does not count.
 - **Cameras that cannot be told apart.** If two connected cameras give no
-  stable way to tell which is which, Postvorta stops instead of choosing.
+  stable way to tell which is which, Postvorta stops instead of choosing. Two
+  connected cameras of the same model are unsupported, even when their serial
+  numbers differ ([ADR 0004](adr/0004-device-identity-and-roles.md)).
 
 ## The reference rig
 
