@@ -543,9 +543,11 @@ fn one_clients_commands_and_requests_reach_the_others() {
     let server = FakeIndiServer::start().unwrap();
     let mut watching = Client::open(&server);
     watching.get_properties();
-    watching.expect_property("defTextVector", "DRIVER_INFO");
-    assert!(server.wait_for(DEADLINE, |log| log.len() == 1));
-    watching.unread.clear();
+    // The mount's is the last definition; all must be in before the quiet.
+    while !watching
+        .expect_property("defTextVector", "DRIVER_INFO")
+        .contains(r#"device="Fake Mount""#)
+    {}
     watching.assert_quiet();
 
     let mut other = Client::open(&server);
