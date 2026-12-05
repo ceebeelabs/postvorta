@@ -1,6 +1,6 @@
 # 0029. One motion gate owns every command that moves the mount
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
