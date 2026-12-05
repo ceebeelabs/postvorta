@@ -51,7 +51,13 @@ fn what_stops_startup_is_named() {
         "{}",
         stderr(&output)
     );
-    assert!(home.log_text().contains("`colour`: unknown key"));
+    // The log does not repeat a name it does not know.
+    let log = home.log_text();
+    assert!(
+        log.contains(" stopped: configuration: unknown key\n"),
+        "{log}"
+    );
+    assert!(!log.contains("colour"), "{log}");
 
     for args in [
         &["--listen", "x"][..],
@@ -110,5 +116,41 @@ fn logs_hold_no_private_value() {
     for secret in secrets {
         assert!(!log.contains(secret), "{secret} in the log:\n{log}");
         assert!(!said.contains(secret), "{secret} was printed:\n{said}");
+    }
+}
+
+/// An unknown key's name is the operator's text, and could be a private value
+/// in the wrong place. The terminal names it; the log never does.
+#[test]
+fn private_text_used_as_an_unknown_key_is_not_logged() {
+    let home = TempHome::new();
+    let root = home.data_root_line();
+    let private = "TESTSERIAL5551";
+    for (text, said, logged) in [
+        (
+            format!("{root}{private} = 1"),
+            format!("`{private}`: unknown key"),
+            "unknown key",
+        ),
+        (
+            format!("{root}[{private}]"),
+            format!("`{private}`: unknown key"),
+            "unknown key",
+        ),
+        (
+            format!("{root}[camera]\ndevice = 'c'\n{private} = 1"),
+            format!("`camera.{private}`: unknown key"),
+            "unknown key in `camera`",
+        ),
+    ] {
+        let _ = fs::remove_dir_all(home.logs());
+        home.configure(&text);
+        let output = home.run(&[]);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(stderr(&output).contains(&said), "{}", stderr(&output));
+        let log = home.log_text();
+        let end = format!(" stopped: configuration: {logged}\n");
+        assert!(log.ends_with(&end), "{text}: {log}");
+        assert!(!log.contains(private), "{text}: {log}");
     }
 }

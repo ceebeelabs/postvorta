@@ -284,6 +284,28 @@ fn a_file_that_is_not_toml_is_refused_by_line_and_known_key() {
         refusal("[camera]\ndevice = 'c'\ndevice = 'd'"),
         "line 4, `camera.device`: cannot be read as TOML"
     );
+    // Dotted and quoted spellings of a known key name it too.
+    for (rest, name) in [
+        ("camera.device = soon", "camera.device"),
+        ("camera . \"device\" = soon", "camera.device"),
+        ("'listen' = soon", "listen"),
+        (
+            "[\"meridian\"]\n'h_max_seconds' = soon",
+            "meridian.h_max_seconds",
+        ),
+    ] {
+        let line = 1 + rest.lines().count();
+        assert_eq!(
+            refusal(rest),
+            format!("line {line}, `{name}`: cannot be read as TOML"),
+            "{rest}"
+        );
+    }
+    // One quoted key with a dot in it is not the dotted key.
+    assert_eq!(
+        refusal("\"camera.device\" = soon"),
+        "line 2: cannot be read as TOML"
+    );
     // What is not a known key is not repeated: it may be a value.
     assert_eq!(
         refusal("TEST-SERIAL-1 = = 2"),

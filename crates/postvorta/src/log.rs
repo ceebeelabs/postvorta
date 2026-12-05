@@ -20,7 +20,7 @@ pub(crate) enum Event<'a> {
     AlreadyRunning,
     LockFailed(ErrorKind),
     ConfigUnreadable(ErrorKind),
-    /// A `ConfigError` names keys and holds no value.
+    /// Written as [`ConfigError::for_log`] gives it.
     ConfigRefused(&'a ConfigError),
     ConfigRead,
 }
@@ -50,7 +50,7 @@ impl Log {
             Event::ConfigUnreadable(kind) => {
                 format!("stopped: the configuration file could not be read: {kind}")
             }
-            Event::ConfigRefused(error) => format!("stopped: configuration: {error}"),
+            Event::ConfigRefused(error) => format!("stopped: configuration: {}", error.for_log()),
             Event::ConfigRead => "configuration read".to_string(),
         };
         self.0.write_all(format!("{at} {what}\n").as_bytes())
