@@ -38,15 +38,23 @@ pub(crate) async fn connect(handle: &DeviceHandle, within: Duration) -> Outcome 
     handle.send(CONNECTION, command, within).await
 }
 
+/// `Done` only if the device then reads disconnected: the protocol does not
+/// say which command an answer belongs to, so an Ok can be the answer to
+/// another client's.
+///
 /// The base driver answers a disconnect with Idle (docs/01-indi.md, "What the
 /// camera reports"), which in general does not say that a command completed.
-/// For this one it does if the device then reads disconnected.
+/// For this one it does if the device reads disconnected.
 pub(crate) async fn disconnect(handle: &DeviceHandle, within: Duration) -> Outcome {
     let command = Command::Switch(vec![("DISCONNECT".to_string(), true)]);
     let outcome = handle.send(CONNECTION, command, within).await;
     let link = handle.client().snapshot().device_link(handle.device());
-    match (outcome, link.settled()) {
-        (Outcome::Unknown(_), Some(Link::Disconnected)) => Outcome::Done,
-        (outcome, _) => outcome,
+    let disconnected = link.settled() == Some(&Link::Disconnected);
+    match outcome {
+        Outcome::Done | Outcome::Unknown(_) if disconnected => Outcome::Done,
+        Outcome::Done => Outcome::Unknown(
+            "the device answered Ok but does not report that it is disconnected".to_string(),
+        ),
+        outcome => outcome,
     }
 }

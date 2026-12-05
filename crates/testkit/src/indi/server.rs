@@ -184,6 +184,9 @@ struct Inner {
     mount: mount::Mount,
     silenced: Vec<Scope>,
     alerts: Vec<Scope>,
+    ignored: Vec<Scope>,
+    /// What the next command to a property is answered with, as it stands.
+    garbled: Vec<(Scope, Vec<u8>)>,
     blob_fault: Option<BlobFault>,
     image: Vec<u8>,
     stopping: bool,
@@ -340,6 +343,15 @@ impl Inner {
             Kind::Light | Kind::Blob => return,
         };
         if tag != expected || property.perm == "ro" {
+            return;
+        }
+        if let Some(at) = self.ignored.iter().position(|s| s.covers(device, name)) {
+            self.ignored.remove(at);
+            return;
+        }
+        if let Some(at) = self.garbled.iter().position(|g| g.0.covers(device, name)) {
+            let (_, bytes) = self.garbled.remove(at);
+            self.publish(device, Some(name), &bytes);
             return;
         }
         if let Some(at) = self.alerts.iter().position(|s| s.covers(device, name)) {
@@ -591,6 +603,8 @@ impl FakeIndiServer {
                 mount: mount::Mount::new(),
                 silenced: Vec::new(),
                 alerts: Vec::new(),
+                ignored: Vec::new(),
+                garbled: Vec::new(),
                 blob_fault: None,
                 image: blob::tiny_fits(),
                 stopping: false,
@@ -723,6 +737,20 @@ impl FakeIndiServer {
     pub fn alert_next(&self, device: &str, name: &str) {
         let scope = Scope::new(device, Some(name));
         self.shared.lock().alerts.push(scope);
+    }
+
+    /// Fault: the next command to this property is not acted on or answered.
+    /// Later ones, and other reports of the property, are as usual.
+    pub fn ignore_next(&self, device: &str, name: &str) {
+        let scope = Scope::new(device, Some(name));
+        self.shared.lock().ignored.push(scope);
+    }
+
+    /// Fault: the next command to this property is not acted on, and `bytes`
+    /// are sent as they stand to whoever listens to it.
+    pub fn garble_next(&self, device: &str, name: &str, bytes: &[u8]) {
+        let scope = Scope::new(device, Some(name));
+        self.shared.lock().garbled.push((scope, bytes.to_vec()));
     }
 
     /// Fault: from now on nothing is sent about this property, or this device

@@ -11,10 +11,14 @@ use std::time::Duration;
 use common::{LONG, runtime, until};
 use journal::Journal;
 use postvorta_indi::{
-    Aftermath, Assignment, Claims, Client, DeviceHandle, Problem, RoleStop, Verified, verify,
+    Aftermath, Assignment, Claims, Client, Command, DeviceHandle, Problem, RoleStop, Verified,
+    verify,
 };
-use postvorta_model::{ImagingRole, Outcome, Serial, StepKind, StepResult};
+use postvorta_model::{
+    DeviceEvent, DeviceEvents, ImagingRole, Outcome, Serial, StepKind, StepResult,
+};
 use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State};
+use tokio::time::{Instant, sleep, timeout};
 
 const GUIDE: &str = "Fake Guide Camera";
 const OURS: &str = "EXAMPLE-OURS-0001";
@@ -460,6 +464,119 @@ fn a_serial_that_cannot_be_read_stops_and_sends_nothing_more() {
         assert_eq!(stop.problem, Problem::SerialUnreadable);
         assert_eq!(rig.commands(), sent(CAMERA, &["CONNECT"]));
         holds_no_serial(&format!("{stop} {stop:?}"));
+    });
+}
+
+/// The XML reader's own messages quote what it could not read, which here is
+/// a serial. None of that reaches the journal, a message or `Debug`.
+#[test]
+fn malformed_xml_that_holds_a_serial_leaves_it_out_of_every_record_and_message() {
+    for failing in [StepKind::Connect, StepKind::Disconnect] {
+        for broken in [
+            format!("<{OTHER}></wrong>"),
+            format!("<a></{OTHER}>"),
+            format!("<a><b>&{OTHER};</b></a>"),
+            format!("<a><b>&#{OTHER};</b></a>"),
+            format!("<a {OTHER}=1></a>"),
+            format!("<a {OTHER}='1' {OTHER}='2'></a>"),
+        ] {
+            runtime(async {
+                let mut rig = rig().await;
+                rig.server.set_serial(CAMERA, Some(OTHER));
+                let server = Arc::clone(&rig.server);
+                let camera = rig.take(CAMERA);
+                let mut events = rig.client.device_events();
+                let bytes = broken.clone();
+                let journal = Journal {
+                    hook: Some((
+                        failing,
+                        Box::new(move || {
+                            server.garble_next(CAMERA, "CONNECTION", bytes.as_bytes());
+                        }),
+                    )),
+                    ..Journal::default()
+                };
+                let stop = check(&camera, ImagingRole::Camera, Some(OURS), &journal)
+                    .await
+                    .unwrap_err();
+
+                if failing == StepKind::Connect {
+                    assert!(
+                        matches!(stop.problem, Problem::ConnectNotDone(Outcome::Unknown(_))),
+                        "{broken}: {stop:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            stop.aftermath,
+                            Aftermath::DisconnectNotDone(Outcome::Unknown(_))
+                        ),
+                        "{broken}: {stop:?}"
+                    );
+                }
+                assert_eq!(journal.results().last(), Some(&StepResult::Unknown));
+                let snapshot = rig.client.snapshot();
+                assert!(snapshot.lost_because().is_some(), "{broken}");
+                let event = timeout(LONG, events.next_event()).await.unwrap();
+                assert!(matches!(event, DeviceEvent::Lost { .. }), "{event:?}");
+                holds_no_serial(&journal.text());
+                holds_no_serial(&format!("{stop} {stop:?} {event:?} {snapshot:?}"));
+            });
+        }
+    }
+}
+
+/// Another client's connect is answered Ok while our disconnect is not yet
+/// acted on. That answer is not ours, and the device is still connected.
+#[test]
+fn another_clients_ok_does_not_make_a_disconnect_done() {
+    runtime(async {
+        let mut rig = rig().await;
+        rig.server.set_serial(CAMERA, Some(OTHER));
+        let (theirs, mut claims) = Client::new(rig.server.address());
+        theirs.connect(LONG).await.unwrap();
+        until(&theirs, |s| {
+            s.switch(CAMERA, "CONNECTION", "CONNECT")
+                .settled()
+                .is_some()
+        })
+        .await;
+        let their_camera = claims.take(CAMERA).unwrap();
+        let server = Arc::clone(&rig.server);
+        let camera = rig.take(CAMERA);
+        let journal = Journal {
+            hook: Some((
+                StepKind::Disconnect,
+                Box::new(move || server.ignore_next(CAMERA, "CONNECTION")),
+            )),
+            ..Journal::default()
+        };
+        let ours = check(&camera, ImagingRole::Camera, Some(OURS), &journal);
+        let other = async {
+            let deadline = Instant::now() + LONG;
+            // Our connect and disconnect are in.
+            while rig.commands().len() < 2 {
+                assert!(Instant::now() < deadline);
+                sleep(Duration::from_millis(5)).await;
+            }
+            let command = Command::Switch(vec![("CONNECT".to_string(), true)]);
+            their_camera.send("CONNECTION", command, LONG).await
+        };
+        let (stop, theirs_ended) = tokio::join!(ours, other);
+
+        assert_eq!(theirs_ended, Outcome::Done);
+        let stop = stop.unwrap_err();
+        assert!(
+            matches!(
+                stop.aftermath,
+                Aftermath::DisconnectNotDone(Outcome::Unknown(_))
+            ),
+            "{stop:?}"
+        );
+        assert_eq!(journal.results(), [StepResult::Done, StepResult::Unknown]);
+        let reported = journal.outcomes.lock().unwrap()[1].2.clone();
+        assert!(!reported.contains("reported disconnected"), "{reported}");
+        assert!(rig.is_connected(CAMERA));
     });
 }
 

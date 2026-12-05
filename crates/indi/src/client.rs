@@ -410,7 +410,7 @@ async fn read(stream: OwnedReadHalf, shared: Weak<Shared>, generation: u64) {
         let element = match elements.next().await {
             Ok(Some(element)) => element,
             Ok(None) => break "the server closed the connection".to_string(),
-            Err(why) => break why,
+            Err(why) => break why.to_string(),
         };
         let Some(shared) = shared.upgrade() else {
             return;
