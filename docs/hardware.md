@@ -1,6 +1,6 @@
 # Verified hardware
 
-Equipment that someone has run on real hardware, one row per check. Passing
+Equipment verified on real hardware, one row per passed check. Passing
 against a simulator or a fake does not count.
 
 Each row comes from a bench check: an issue labeled `bench` that says what to
