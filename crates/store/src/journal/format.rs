@@ -1,0 +1,151 @@
+//! Journal lines: writing them, and telling a torn append from damage
+//! (docs/06-session-journal.md, "Torn and damaged records").
+
+use std::fmt;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::record::{Entry, Record, TYPES};
+
+const VERSION: u64 = 1;
+
+/// Why a journal is refused. No variant carries a record's content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damage {
+    /// A line that does not start with the CRC32 of its JSON.
+    BadChecksum,
+    /// A checksum that matches, on content that is not a record.
+    NotARecord,
+    UnknownVersion,
+    UnknownType,
+    /// `seq` does not follow the previous line.
+    SequenceGap,
+    /// A whole record without its newline.
+    NewlineMissing,
+    /// Zero bytes after the last newline.
+    ZeroBytes,
+}
+
+impl fmt::Display for Damage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BadChecksum => "the checksum does not match",
+            Self::NotARecord => "the content is not a record",
+            Self::UnknownVersion => "the format version is unknown",
+            Self::UnknownType => "the record type is unknown",
+            Self::SequenceGap => "the sequence number does not follow",
+            Self::NewlineMissing => "the last record has no newline",
+            Self::ZeroBytes => "there are zero bytes at the end",
+        })
+    }
+}
+
+/// The record as a line, newline included. `None` if the reader would not
+/// give back the same record: a number that is not finite, for one.
+pub(super) fn encode(record: &Record) -> Option<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Line<'a> {
+        v: u64,
+        seq: u64,
+        at: &'a str,
+        run: &'a str,
+        #[serde(flatten)]
+        entry: &'a Entry,
+    }
+    let json = serde_json::to_vec(&Line {
+        v: VERSION,
+        seq: record.seq,
+        at: &record.at,
+        run: &record.run,
+        entry: &record.entry,
+    })
+    .ok()?;
+    let mut line = format!("{:08x} ", crc32fast::hash(&json)).into_bytes();
+    line.extend_from_slice(&json);
+    if decode(&line).as_ref() != Ok(record) {
+        return None;
+    }
+    line.push(b'\n');
+    Some(line)
+}
+
+/// The JSON of a line, without its newline, whose checksum matches.
+fn checked(line: &[u8]) -> Option<&[u8]> {
+    let (crc, rest) = line.split_at_checked(8)?;
+    let json = rest.strip_prefix(b" ")?;
+    // `from_str_radix` alone would accept a sign.
+    if !crc.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let crc = u32::from_str_radix(std::str::from_utf8(crc).ok()?, 16).ok()?;
+    (!json.is_empty() && crc32fast::hash(json) == crc).then_some(json)
+}
+
+fn decode(line: &[u8]) -> Result<Record, Damage> {
+    let json = checked(line).ok_or(Damage::BadChecksum)?;
+    let Ok(Value::Object(mut fields)) = serde_json::from_slice(json) else {
+        return Err(Damage::NotARecord);
+    };
+    match fields.remove("v").and_then(|v| v.as_u64()) {
+        Some(VERSION) => {}
+        Some(_) => return Err(Damage::UnknownVersion),
+        None => return Err(Damage::NotARecord),
+    }
+    match fields.get("type").and_then(Value::as_str) {
+        Some(name) if TYPES.contains(&name) => {}
+        Some(_) => return Err(Damage::UnknownType),
+        None => return Err(Damage::NotARecord),
+    }
+    let seq = fields.remove("seq").and_then(|seq| seq.as_u64());
+    let mut text = |name| match fields.remove(name) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    };
+    let (Some(seq), Some(at), Some(run)) = (seq, text("at"), text("run")) else {
+        return Err(Damage::NotARecord);
+    };
+    let entry = serde_json::from_value(Value::Object(fields)).map_err(|_| Damage::NotARecord)?;
+    Ok(Record {
+        seq,
+        at,
+        run,
+        entry,
+    })
+}
+
+/// A journal with nothing wrong beyond, possibly, an unfinished last record.
+pub(super) struct Parsed {
+    pub records: Vec<Record>,
+    /// The length of the valid records. Any bytes after it are a torn append.
+    pub valid_length: usize,
+}
+
+/// The line number, from 1, and what is wrong with it.
+pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, (usize, Damage)> {
+    let mut records = Vec::new();
+    let mut valid_length = 0;
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let number = records.len() + 1;
+        let Some(line) = line.strip_suffix(b"\n") else {
+            // Only the last piece can lack a newline.
+            if line.contains(&0) {
+                return Err((number, Damage::ZeroBytes));
+            }
+            if checked(line).is_some() {
+                return Err((number, Damage::NewlineMissing));
+            }
+            break;
+        };
+        let record = decode(line).map_err(|damage| (number, damage))?;
+        if record.seq != number as u64 {
+            return Err((number, Damage::SequenceGap));
+        }
+        records.push(record);
+        valid_length += line.len() + 1;
+    }
+    Ok(Parsed {
+        records,
+        valid_length,
+    })
+}

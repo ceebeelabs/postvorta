@@ -1,0 +1,353 @@
+//! Writing: a record is reported written only once it is synced, nothing is
+//! written after a failure, and there is one writer.
+
+mod common;
+
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use common::*;
+use postvorta_model::{CoolerSetting, DeviceRole, ExposureRequest, FrameType, Intent};
+use postvorta_model::{IntentJournal, Settle, Step, StepId, StepResult};
+use postvorta_store::journal::*;
+
+fn intent(step: Step) -> Intent {
+    Intent {
+        step,
+        command_id: None,
+        cutoff: false,
+    }
+}
+
+#[test]
+fn every_step_reads_back_with_its_kind() {
+    let settle = Settle {
+        pixels: 1.5,
+        time_seconds: 10.0,
+        timeout_seconds: 60.0,
+    };
+    let exposure = |frame_type| Step::Exposure {
+        frame: frame(1),
+        attempt: 2,
+        request: ExposureRequest {
+            frame_type,
+            seconds: 0.1,
+            gain: 100,
+            offset: -1,
+        },
+    };
+    let steps = [
+        Step::Connect(DeviceRole::Camera),
+        Step::Connect(DeviceRole::FilterWheel),
+        Step::Connect(DeviceRole::Mount),
+        Step::Connect(DeviceRole::Guider),
+        Step::Cooler(CoolerSetting::Off),
+        Step::Cooler(CoolerSetting::TargetCelsius(-10.0)),
+        Step::Filter { slot: 3 },
+        exposure(FrameType::Light),
+        exposure(FrameType::Dark),
+        exposure(FrameType::Bias),
+        Step::Goto { target: target() },
+        Step::Flip { target: target() },
+        Step::TrackingOn,
+        Step::TrackingOff,
+        Step::Guide {
+            settle,
+            recalibrate: true,
+        },
+        dither(),
+        Step::GuideStop,
+        Step::Stop,
+    ];
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    for step in steps {
+        wait(journal.step_intent(intent(step)).1).unwrap();
+    }
+    drop(journal);
+
+    let text = String::from_utf8(root.bytes()).unwrap();
+    for (step, line) in steps.iter().zip(text.lines().skip(1)) {
+        let kind = format!("\"kind\":\"{}\"", step.kind().as_str());
+        assert!(line.contains(&kind), "{line}");
+    }
+    let records = root.open(disk()).unwrap().records;
+    let commands: Vec<RecordedStep> = records
+        .into_iter()
+        .filter_map(|record| match record.entry {
+            Entry::StepIntent { command, .. } => Some(command),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commands, steps.map(RecordedStep::from));
+}
+
+#[test]
+fn every_other_record_reads_back() {
+    let durations = Durations::from([("sync".to_owned(), 12)]);
+    let entries = [
+        Entry::RunStarted {},
+        Entry::StepOutcome {
+            step: 1,
+            outcome: RecordedResult::Unknown,
+            reported: "busy,\nthen \u{0} nothing".into(),
+        },
+        Entry::CommitIntent {
+            frame: frame(1),
+            attempt: 1,
+            temporary_path: "lights/a.part".into(),
+            final_path: "lights/a.fits".into(),
+            length: 5760,
+            crc32: 0xdead_beef,
+            durations_ms: durations.clone(),
+        },
+        Entry::FrameSaved {
+            frame: frame(1),
+            attempt: 1,
+            recovered: true,
+            durations_ms: durations,
+        },
+        Entry::FrameNotSaved {
+            frame: frame(2),
+            attempt: 1,
+            reason: "interrupted".into(),
+            kept_path: None,
+        },
+        Entry::OperatorResolved {
+            step: 1,
+            decision: Decision::Reissue,
+            command_id: "command-2".into(),
+        },
+        Entry::SessionEnded {
+            reason: "finished".into(),
+        },
+    ];
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    for entry in &entries {
+        wait(journal.append(entry.clone())).unwrap();
+    }
+    drop(journal);
+
+    // One line per record, whatever the text holds.
+    let newlines = root.bytes().iter().filter(|&&byte| byte == b'\n').count();
+    assert_eq!(newlines, entries.len() + 1);
+    assert!(!root.bytes().contains(&0));
+    let records = root.open(disk()).unwrap().records;
+    let read: Vec<Entry> = records
+        .into_iter()
+        .skip(1)
+        .map(|record| record.entry)
+        .collect();
+    assert_eq!(read, entries);
+}
+
+#[test]
+fn a_cutoff_says_so_and_step_ids_go_on_after_a_restart() {
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    let cutoff = Intent {
+        cutoff: true,
+        ..intent(Step::TrackingOff)
+    };
+    let (first, written) = journal.step_intent(cutoff);
+    wait(written).unwrap();
+    let (second, written) = journal.step_intent(intent(Step::Stop));
+    wait(written).unwrap();
+    assert_eq!((first, second), (StepId(1), StepId(2)));
+    drop(journal);
+    assert!(
+        String::from_utf8(root.bytes())
+            .unwrap()
+            .contains("\"reason\":\"cutoff\"")
+    );
+
+    let journal = root.open(disk()).unwrap().journal;
+    assert_eq!(journal.step_intent(intent(Step::Stop)).0, StepId(3));
+}
+
+#[test]
+fn a_record_that_would_not_read_back_is_not_written() {
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    let before = root.bytes();
+    for celsius in [f64::NAN, f64::INFINITY] {
+        let step = Step::Cooler(CoolerSetting::TargetCelsius(celsius));
+        assert!(wait(journal.step_intent(intent(step)).1).is_err());
+    }
+    assert_eq!(root.bytes(), before);
+    // Nothing reached the file, so the journal still works.
+    wait(journal.append(Entry::RunStarted {})).unwrap();
+}
+
+#[test]
+fn records_with_their_own_way_in_are_not_appended() {
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    let before = root.bytes();
+    let refused = [
+        Entry::SessionStarted {
+            plan: serde_json::Value::Null,
+            frames: Vec::new(),
+        },
+        Entry::StepIntent {
+            step: 1,
+            command: RecordedStep::Stop {},
+            command_id: None,
+            reason: None,
+        },
+    ];
+    for entry in refused {
+        assert!(wait(journal.append(entry)).is_err());
+    }
+    assert_eq!(root.bytes(), before);
+}
+
+#[test]
+fn an_injected_error_leaves_no_record_reported_as_written() {
+    for op in [Op::Append, Op::Sync] {
+        let root = TempRoot::new();
+        let files = Faulty::default();
+        let journal = root.create(environment(files.clone())).unwrap();
+        let before = root.bytes();
+
+        files.fail(op, 0);
+        let (step, written) = journal.step_intent(intent(dither()));
+        assert!(wait(written).is_err(), "{op:?}");
+        assert_eq!(files.unused_faults(), 0);
+        assert_eq!(root.bytes(), before, "{op:?}: not cut back");
+
+        // The fault was one-off, but the session has stopped.
+        assert!(wait(journal.step_outcome(step, StepResult::Failed, "")).is_err());
+        assert!(wait(journal.step_intent(intent(dither())).1).is_err());
+        assert!(wait(journal.append(Entry::RunStarted {})).is_err());
+        assert_eq!(root.bytes(), before);
+        drop(journal);
+
+        let opened = root.open(disk()).unwrap();
+        assert_eq!((opened.records.len(), opened.repaired), (1, None));
+    }
+}
+
+#[test]
+fn when_cutting_back_fails_too_the_next_open_judges_the_rest() {
+    let root = TempRoot::new();
+    let files = Faulty::default();
+    let journal = root.create(environment(files.clone())).unwrap();
+    let before = root.bytes();
+
+    files.fail(Op::Append, 0);
+    files.fail(Op::Truncate, 0);
+    let error = wait(journal.step_intent(intent(dither())).1).unwrap_err();
+    assert!(error.0.contains("partial record"), "{error}");
+    assert!(wait(journal.append(Entry::RunStarted {})).is_err());
+    drop(journal);
+    assert!(root.bytes().len() > before.len());
+
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(opened.records.len(), 1);
+    assert!(opened.repaired.is_some());
+    assert_eq!(root.bytes(), before);
+}
+
+#[test]
+fn a_record_is_not_reported_before_its_sync_returns() {
+    let root = TempRoot::new();
+    let files = Faulty::default();
+    let journal = root.create(environment(files.clone())).unwrap();
+    let (started, release) = files.stall_sync();
+
+    {
+        let mut context = Context::from_waker(Waker::noop());
+        let (_, written) = journal.step_intent(intent(dither()));
+        let mut written = pin!(written);
+        started.recv().unwrap();
+        assert_eq!(written.as_mut().poll(&mut context), Poll::Pending);
+        // Submitting does not wait for the stalled disk, and dropping the
+        // future does not withdraw the record.
+        drop(journal.step_intent(intent(Step::Stop)));
+        release.send(()).unwrap();
+        assert_eq!(wait(written), Ok(()));
+    }
+    drop(journal);
+
+    assert_eq!(root.open(disk()).unwrap().records.len(), 3);
+}
+
+#[test]
+fn a_failed_create_reports_no_journal() {
+    // Every call `create` makes, in order, by kind and how many precede it.
+    let calls = [
+        (Op::CreateDir, 0),
+        (Op::SyncDir, 0),
+        (Op::CreateNew, 0),
+        (Op::Sync, 0),
+        (Op::SyncDir, 1),
+        (Op::Append, 0),
+        (Op::Sync, 1),
+    ];
+    for (op, after) in calls {
+        let root = TempRoot::new();
+        let files = Faulty::default();
+        files.fail(op, after);
+        assert!(
+            root.create(environment(files.clone())).is_err(),
+            "{op:?} {after}"
+        );
+        assert_eq!(files.unused_faults(), 0, "{op:?} {after}");
+        if root.journal().exists() {
+            assert_eq!(root.bytes(), b"", "{op:?} {after}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_open_or_repair_loses_nothing() {
+    let torn = {
+        let root = TempRoot::new();
+        drop(root.create(disk()).unwrap());
+        let mut bytes = root.bytes();
+        bytes.extend(b"0123abcd {\"v\"");
+        bytes
+    };
+    // Until the cut, a failure leaves the journal as it was.
+    let calls = [
+        (Op::Open, 0),
+        (Op::Read, 0),
+        (Op::CreateNew, 0),
+        (Op::Append, 0),
+        (Op::Sync, 0),
+        (Op::SyncDir, 0),
+        (Op::Truncate, 0),
+    ];
+    for (op, after) in calls {
+        let root = TempRoot::new();
+        root.put(&torn);
+        let files = Faulty::default();
+        files.fail(op, after);
+        assert!(root.open(environment(files.clone())).is_err(), "{op:?}");
+        assert_eq!(files.unused_faults(), 0, "{op:?}");
+        assert_eq!(root.bytes(), torn, "{op:?}");
+    }
+    // After it, the torn bytes are already in a synced copy.
+    for (op, after) in [(Op::Sync, 1), (Op::SyncDir, 1)] {
+        let root = TempRoot::new();
+        root.put(&torn);
+        let files = Faulty::default();
+        files.fail(op, after);
+        assert!(root.open(environment(files.clone())).is_err(), "{op:?}");
+        assert_eq!(files.unused_faults(), 0, "{op:?}");
+        let copy = std::fs::read(root.directory().join("journal.torn-1")).unwrap();
+        assert!(torn.ends_with(&copy));
+    }
+}
+
+#[test]
+fn an_existing_journal_is_not_created_over() {
+    let root = TempRoot::new();
+    drop(root.create(disk()).unwrap());
+    let before = root.bytes();
+    assert!(root.create(disk()).is_err());
+    assert_eq!(root.bytes(), before);
+}

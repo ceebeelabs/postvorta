@@ -1,0 +1,244 @@
+//! Reading a journal back: torn appends are repaired, anything else that is
+//! wrong is refused with the file unchanged
+//! (docs/06-session-journal.md, "Torn and damaged records").
+
+mod common;
+
+use std::fs;
+
+use common::*;
+use postvorta_store::journal::{Damage, Entry, OpenError};
+
+const FIXTURE: &[u8] = include_bytes!("fixtures/journal.jsonl");
+
+/// Where the last record of the fixture starts.
+fn last_record() -> usize {
+    let body = &FIXTURE[..FIXTURE.len() - 1];
+    body.iter().rposition(|&byte| byte == b'\n').unwrap() + 1
+}
+
+fn lines() -> Vec<Vec<u8>> {
+    FIXTURE
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// A line with a checksum that matches `json`.
+fn line(json: &str) -> Vec<u8> {
+    format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())).into_bytes()
+}
+
+/// The fixture with line `number` (from 1) rewritten, its checksum made right.
+fn rewritten(number: usize, from: &str, to: &str) -> Vec<u8> {
+    let mut lines = lines();
+    let text = String::from_utf8(lines[number - 1].clone()).unwrap();
+    let json = &text[9..text.len() - 1];
+    assert!(json.contains(from), "{from} is not in {json}");
+    lines[number - 1] = line(&json.replacen(from, to, 1));
+    lines.concat()
+}
+
+fn refused(bytes: &[u8], at_line: usize, expected: Damage) {
+    let root = TempRoot::new();
+    root.put(bytes);
+    match root.open(disk()) {
+        Err(OpenError::Damaged { line, damage, .. }) => {
+            assert_eq!((line, damage), (at_line, expected));
+        }
+        Err(other) => panic!("expected {expected:?}, got {other}"),
+        Ok(_) => panic!("expected {expected:?}, but it opened"),
+    }
+    assert_eq!(root.bytes(), bytes, "the journal was changed");
+    assert_eq!(root.torn_copies(), 0);
+}
+
+#[test]
+fn the_writer_makes_the_fixture() {
+    use postvorta_model::{Intent, IntentJournal, Step, StepResult};
+
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    wait(journal.append(Entry::RunStarted {})).unwrap();
+    let (step, written) = journal.step_intent(Intent {
+        step: Step::Filter { slot: 2 },
+        command_id: Some("command-1".into()),
+        cutoff: false,
+    });
+    wait(written).unwrap();
+    wait(journal.step_outcome(step, StepResult::Done, "slot 2")).unwrap();
+    let (_, written) = journal.step_intent(Intent {
+        step: dither(),
+        command_id: None,
+        cutoff: false,
+    });
+    wait(written).unwrap();
+    assert_eq!(
+        String::from_utf8(root.bytes()).unwrap(),
+        String::from_utf8(FIXTURE.to_vec()).unwrap()
+    );
+}
+
+#[test]
+fn a_whole_journal_opens_unchanged() {
+    let root = TempRoot::new();
+    root.put(FIXTURE);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(opened.repaired, None);
+    let numbers: Vec<u64> = opened.records.iter().map(|record| record.seq).collect();
+    assert_eq!(numbers, [1, 2, 3, 4, 5]);
+    assert_eq!(root.bytes(), FIXTURE);
+    assert_eq!(root.torn_copies(), 0);
+}
+
+#[test]
+fn a_cut_at_every_byte_of_the_last_record() {
+    let start = last_record();
+
+    // Cut before its first byte: nothing of it is there to repair.
+    let root = TempRoot::new();
+    root.put(&FIXTURE[..start]);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!((opened.records.len(), opened.repaired), (4, None));
+
+    // Every unfinished record is copied aside and cut off.
+    for end in start + 1..FIXTURE.len() - 1 {
+        let root = TempRoot::new();
+        root.put(&FIXTURE[..end]);
+        let opened = root
+            .open(disk())
+            .unwrap_or_else(|error| panic!("cut at {end}: {error}"));
+        assert_eq!(opened.records.len(), 4, "cut at {end}");
+        let repair = opened.repaired.expect("a repair");
+        assert_eq!(repair.copy, root.directory().join("journal.torn-1"));
+        assert_eq!(repair.bytes, end - start);
+        assert_eq!(fs::read(&repair.copy).unwrap(), &FIXTURE[start..end]);
+        assert_eq!(root.bytes(), &FIXTURE[..start], "cut at {end}");
+    }
+
+    // Only the newline missing.
+    refused(&FIXTURE[..FIXTURE.len() - 1], 5, Damage::NewlineMissing);
+}
+
+#[test]
+fn an_earlier_torn_copy_is_kept_and_appending_goes_on() {
+    let start = last_record();
+    let root = TempRoot::new();
+    root.put(&FIXTURE[..start + 20]);
+    fs::write(root.directory().join("journal.torn-1"), b"earlier").unwrap();
+
+    let opened = root.open(disk()).unwrap();
+    let copy = opened.repaired.unwrap().copy;
+    assert_eq!(copy, root.directory().join("journal.torn-2"));
+    assert_eq!(
+        fs::read(root.directory().join("journal.torn-1")).unwrap(),
+        b"earlier"
+    );
+    wait(opened.journal.append(Entry::RunStarted {})).unwrap();
+    drop(opened.journal);
+
+    let again = root.open(disk()).unwrap();
+    assert_eq!(again.repaired, None);
+    let last = again.records.last().unwrap();
+    assert_eq!((last.seq, last.run.as_str()), (5, "run-2"));
+    assert_eq!(last.entry, Entry::RunStarted {});
+}
+
+#[test]
+fn a_bad_checksum_on_the_final_line_is_refused() {
+    let mut bytes = FIXTURE.to_vec();
+    let start = last_record();
+    bytes[start] = if bytes[start] == b'0' { b'1' } else { b'0' };
+    refused(&bytes, 5, Damage::BadChecksum);
+}
+
+#[test]
+fn zero_bytes_at_the_end_are_refused() {
+    let mut after_newline = FIXTURE.to_vec();
+    after_newline.extend([0; 16]);
+    refused(&after_newline, 6, Damage::ZeroBytes);
+
+    let mut inside_an_unfinished_record = FIXTURE[..last_record() + 20].to_vec();
+    inside_an_unfinished_record.extend([0; 16]);
+    refused(&inside_an_unfinished_record, 5, Damage::ZeroBytes);
+
+    let mut ending_in_a_newline = FIXTURE.to_vec();
+    ending_in_a_newline.extend(b"\0\0\0\0\n");
+    refused(&ending_in_a_newline, 6, Damage::BadChecksum);
+}
+
+#[test]
+fn damage_in_the_middle_is_refused_even_before_a_torn_tail() {
+    let mut lines = lines();
+    lines[2][20] ^= 1;
+    let bytes = lines.concat();
+    refused(&bytes, 3, Damage::BadChecksum);
+    refused(&bytes[..bytes.len() - 10], 3, Damage::BadChecksum);
+}
+
+#[test]
+fn a_sequence_gap_is_refused() {
+    let mut missing = lines();
+    missing.remove(2);
+    refused(&missing.concat(), 3, Damage::SequenceGap);
+
+    let mut repeated = lines();
+    repeated.insert(2, repeated[1].clone());
+    refused(&repeated.concat(), 3, Damage::SequenceGap);
+
+    refused(&lines()[1..].concat(), 1, Damage::SequenceGap);
+}
+
+#[test]
+fn an_unknown_version_or_type_is_refused() {
+    for number in [1, 5] {
+        let bytes = rewritten(number, "\"v\":1", "\"v\":2");
+        refused(&bytes, number, Damage::UnknownVersion);
+    }
+    let bytes = rewritten(5, "step_intent", "step_wish");
+    refused(&bytes, 5, Damage::UnknownType);
+    let bytes = rewritten(2, "run_started", "run_resumed");
+    refused(&bytes, 2, Damage::UnknownType);
+}
+
+#[test]
+fn a_record_that_is_not_version_1_to_the_letter_is_refused() {
+    let cases = [
+        (5, "\"v\":1,", ""),
+        (5, "\"seq\":5,", ""),
+        (5, "\"run\":\"run-1\",", ""),
+        (5, "\"kind\":\"dither\"", "\"kind\":\"wobble\""),
+        (5, "\"step\":2", "\"step\":2,\"extra\":1"),
+        (5, "\"pixels\":1.5", "\"pixels\":1.5,\"extra\":1"),
+        (5, "\"amount_pixels\":3.0", "\"amount_pixels\":null"),
+        (2, "\"type\"", "\"extra\":1,\"type\""),
+        (1, "-0001\"", "-1\""),
+        (4, "\"done\"", "\"finished\""),
+    ];
+    for (number, from, to) in cases {
+        refused(&rewritten(number, from, to), number, Damage::NotARecord);
+    }
+
+    let mut garbage = FIXTURE.to_vec();
+    garbage.extend(line("not json"));
+    refused(&garbage, 6, Damage::NotARecord);
+}
+
+#[test]
+fn a_journal_with_no_record_never_started() {
+    let root = TempRoot::new();
+    root.put(b"");
+    match root.open(disk()) {
+        Err(OpenError::NeverStarted { repaired, .. }) => assert_eq!(repaired, None),
+        _ => panic!("expected a session that never started"),
+    }
+
+    root.put(&FIXTURE[..30]);
+    match root.open(disk()) {
+        Err(OpenError::NeverStarted { repaired, .. }) => {
+            assert_eq!(repaired.unwrap().bytes, 30);
+        }
+        _ => panic!("expected a session that never started"),
+    }
+    assert_eq!(root.bytes(), b"");
+}
