@@ -43,8 +43,14 @@ WINDOWS_HOME_RE="(^|[^A-Za-z0-9])[a-z]:[\\/]+(users|documents and settings)[\\/]
 # one must not follow a letter, digit, dot or quote, which keeps the text
 # between two strings, as in {"a": "@scope.name"}, from matching.
 DOMAIN='[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
-EMAIL_RE="[A-Za-z0-9.!#\$%&'*+/=?^_\`{|}~-]+@${DOMAIN}"
+ATEXT="A-Za-z0-9.!#\$%&'*+/=?^_\`{|}~-"
+EMAIL_RE="[${ATEXT}]+@${DOMAIN}"
 QUOTED_EMAIL_RE="(^|[^A-Za-z0-9_.\"])(\"([^\"\\]|\\\\.)+\"@${DOMAIN})"
+# GitHub's web no-reply address between a pair of ' or `. Both are also
+# local-part characters, so they count as quoting only as a pair, opened at the
+# start of a word or after "=".
+WEB_NOREPLY='noreply@github\.com'
+QUOTED_NOREPLY_RE="(^|=|[^${ATEXT}])('${WEB_NOREPLY}'|\`${WEB_NOREPLY}\`)"
 
 has_home_path() {
   local rc=1 text=${1//"$ELLIPSIS"/<}
@@ -57,11 +63,8 @@ has_home_path() {
 
 allowed_email() {
   local rc=1
-  # GitHub's web no-reply address, possibly after an opening quote or "key=",
-  # which are also valid local-part characters.
-  local web_re="^(.*=)?['\`{|*]*noreply@github\\.com\$"
   shopt -s nocasematch
-  if [[ $1 =~ $web_re || $1 == *@users.noreply.github.com ||
+  if [[ $1 == noreply@github.com || $1 == *@users.noreply.github.com ||
     $1 =~ [@.]example\.(com|net|org)$ ||
     $1 =~ [@.](test|example|invalid|localhost)$ ]]; then
     rc=0
@@ -79,6 +82,13 @@ has_email() {
     allowed_email "$found" || return 0
     rest=${rest/"$found"/ }
   done
+  # Blank out the quoted no-reply address: its opening quote would otherwise be
+  # read as part of the local part.
+  shopt -s nocasematch
+  while [[ $rest =~ $QUOTED_NOREPLY_RE ]]; do
+    rest=${rest/"${BASH_REMATCH[0]}"/ }
+  done
+  shopt -u nocasematch
   while [[ $rest =~ $EMAIL_RE ]]; do
     found=${BASH_REMATCH[0]}
     allowed_email "$found" || return 0
@@ -319,6 +329,12 @@ self_test() {
   t 0 "quoted strings around a scoped name" "{\"a\": \"${at}babel.core\"}"
   t 0 "quoted GitHub web no-reply" "email='noreply${at}github.com' \`noreply${at}github.com\`"
   t 1 "longer local part ending in noreply" "ops!noreply${at}github.com"
+  t 1 "noreply after = is another mailbox" "ops=noreply${at}github.com"
+  t 1 "noreply after * is another mailbox" "*noreply${at}github.com"
+  t 1 "unpaired quote before noreply" "'noreply${at}github.com"
+  t 1 "quotes inside a longer local part" "ops'noreply${at}github.com'"
+  t 1 "longer local part before a quoted no-reply" "ops'noreply${at}github.com' 'noreply${at}github.com'"
+  t 0 "delimited GitHub web no-reply" "<noreply${at}github.com> mailto:noreply${at}github.com \"noreply${at}github.com\" ('NoReply${at}GitHub.com')"
 
   # Where the finding is reported.
   fresh where && add "x $u/alice" &&
