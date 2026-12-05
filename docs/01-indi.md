@@ -71,9 +71,10 @@ The README says to install under `/usr/local`. KStars [looks there by default](h
 ### Running
 
 ```sh
-indiserver -v indi_eqmod_telescope indi_asi_ccd indi_asi_wheel
+indiserver -r 0 -v indi_eqmod_telescope indi_asi_ccd indi_asi_wheel
 ```
 
+- `-r 0` stops the server from restarting a driver that closes ([ADR 0025](adr/0025-no-automatic-driver-restart.md)).
 - Default port 7624; `-p` changes it, `-f` takes a FIFO to start and stop drivers, and `-r` caps driver restarts ([usage text](https://raw.githubusercontent.com/indilib/indi/master/indiserver/indiserver.cpp), [docs](https://docs.indilib.org/indiserver/)).
 - **Listen address:** [`TcpServer.cpp` at v2.2.6](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/TcpServer.cpp) binds `INADDR_LOOPBACK` only if `SSH_TUNNEL` is defined, and `INADDR_ANY` otherwise. Neither the [top-level](https://raw.githubusercontent.com/indilib/indi/v2.2.6/CMakeLists.txt) nor the [`indiserver`](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/CMakeLists.txt) CMake file mentions it. The [docs page](https://docs.indilib.org/indiserver/) says only local connections are accepted by default, which conflicts with the source. The usage text lists no authentication option.
 - Compiling core with `-DSSH_TUNNEL` should restrict it to loopback. This is read from the code, not tested, and I did not confirm that the build scripts pass extra compiler flags through.
@@ -150,7 +151,7 @@ Use this if the Mac-hosted setup fails its bench checks. Not tested. No fallback
 
 ## Sources and versions
 
-These cover the sections from here to the bench checks. All checked 2026-12-05. Source was read from the `master` branches through a page-to-text tool, so citations name files and functions, not lines. An installed release may behave differently.
+These cover the sections from here to the bench checks. All checked 2026-12-05. Source was read from the `master` branches, except where a link names `v2.2.6`, through a page-to-text tool, so citations name files and functions, not lines. An installed release may behave differently.
 
 | Project | State seen | License seen |
 | --- | --- | --- |
@@ -194,7 +195,7 @@ States are `Idle`, `Ok`, `Busy`, `Alert`. After sending `new*`, the client treat
 ### How a client learns a device disconnected
 
 1. **The TCP connection closes or errors.** Every property is now unknown.
-2. **`delProperty` without a name.** `indiserver` sends it when a driver dies, then may restart the driver ([`DvrInfo.cpp`](https://github.com/indilib/indi/blob/master/indiserver/DvrInfo.cpp); the default limit is 10 restarts, [`Constants.hpp`](https://github.com/indilib/indi/blob/master/indiserver/Constants.hpp)). The ZWO camera driver also sends it when its hot-plug logic removes a camera ([`destroyDevice`](https://github.com/indilib/indi-3rdparty/blob/master/indi-asi/asi_ccd_hotplug_handler.cpp), [`deleteProperty`](https://github.com/indilib/indi/blob/master/libs/indibase/defaultdevice.cpp); hot-plug checks start at a 1 s interval, [`asi_ccd.cpp`](https://github.com/indilib/indi-3rdparty/blob/master/indi-asi/asi_ccd.cpp)).
+2. **`delProperty` without a name.** `indiserver` sends it when a driver dies, then may restart the driver ([`DvrInfo.cpp` at v2.2.6](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/DvrInfo.cpp); the default limit at v2.2.6 is 10 restarts, [`Constants.hpp`](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/Constants.hpp)). The ZWO camera driver also sends it when its hot-plug logic removes a camera ([`destroyDevice`](https://github.com/indilib/indi-3rdparty/blob/master/indi-asi/asi_ccd_hotplug_handler.cpp), [`deleteProperty`](https://github.com/indilib/indi/blob/master/libs/indibase/defaultdevice.cpp); hot-plug checks start at a 1 s interval, [`asi_ccd.cpp`](https://github.com/indilib/indi-3rdparty/blob/master/indi-asi/asi_ccd.cpp)).
 3. **`CONNECTION` changes** to not connected.
 4. **`Alert`** on an operation. This is a failure report, not proof of a disconnect.
 
@@ -381,7 +382,7 @@ Safety: the mount at home position, balanced, clear of obstructions, with the po
 - Any primary source for ASI120MM-S failures or firmware history on macOS. The ZWO ASI120 manual could not be read.
 - Unconfirmed lead, no source: the original ASI120MM/MC may be not very compatible with macOS or Linux, and unsupported by ASIAIR.
 - Unconfirmed lead, no source: the dedicated firmware tool and files for the original USB 2 model may be hard to find, and some cameras may have stopped working after flashing.
-- The `indiserver` default restart count at `v2.2.6` (the `master` source read gives 10, see [above](#how-a-client-learns-a-device-disconnected)), and what the EQMod driver does when restarted.
+- What the EQMod driver does when restarted.
 - Astroberry's current release and package versions, and its behavior with this rig.
 - Hardware behavior of every kind above.
 - Whether the installed packages match the `master` source read here.

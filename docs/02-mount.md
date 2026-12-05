@@ -140,7 +140,7 @@ start only if exposure_time + margin <= T_max      (while on PIER_WEST with the 
 
 ### Tracking cutoff
 
-Without a confirmed flip, including while the sequence is paused or finished, the core turns tracking off no later than `H_max` if the state is known. Stopping tracking is not a flip or a slew, and it is the only protection besides the operator. In an unknown state the core only alerts.
+Without a confirmed flip, including while the sequence is paused or finished, the core turns tracking off no later than `H_max` if the state is known. Stopping tracking is not a flip or a slew, and it is the only protection besides the operator. In an unknown state the core only alerts. Each of the cutoff's commands has a `step_intent` and `step_outcome`; see [ADR 0024](adr/0024-cutoff-without-a-journal-record.md).
 
 One tracking-off command is not enough while guiding. In the driver, turning tracking off ([base.cpp], `SetTrackEnabled`) leaves the timer of a pending RA guide pulse running, and its callback (`timedguideWECallback`) then restarts the RA motor. This is source reading, not checked on hardware (bench check 9). The cutoff therefore starts at `H = H_max − L`:
 
@@ -160,14 +160,14 @@ If step 1 or 2 has not finished when `H` reaches `H_max`, the core still sends t
 1. Preconditions: state known; not parked; `TARGETPIERSIDE=AUTO`; pier side `PIER_WEST`; tracking; `H >= H_min`; no exposure running.
 2. The operator confirms this one flip. The confirmation expires if any precondition changes.
 3. Stop guiding (part D) and wait until neither guide pulse property is Busy.
-4. Journal "flip started" before sending (part G).
+4. Append and sync `step_intent` (kind `flip`) before sending; after the checks append `step_outcome`: `done`, `failed` or `unknown`.
 5. Set `ON_COORD_SET=TRACK`; send the target, freshly converted to epoch of date.
 6. Wait for `EQUATORIAL_EOD_COORD` to go Busy, then Ok, within a timeout.
 7. **Confirm all of:** pier side is exactly `PIER_EAST`; tracking state on; both `Initialized` lights Ok and `RARunning` Ok.
 8. Center again from a zero offset (pointing error differs between sides).
 9. Resume guiding (part D). Resume the sequence only after centering succeeds.
 
-Any failure or timeout stops the sequence and makes the mount unknown. **No automatic retry.** A plate solve alone never confirms a flip, because both sides can point at the same sky.
+A failure or timeout in steps 3 to 7, or a motion command that does not reach its expected end (a centering go-to in step 8 included), stops the sequence and makes the mount unknown. A solve that fails, times out or is canceled during step 8 does not: the `flip` step has already ended `done`, [ADR 0023](adr/0023-behavior-on-a-failed-solve.md) applies, the mount stays known, and guiding and the sequence do not resume ([ADR 0026](adr/0026-failed-solve-after-a-flip.md)). **No automatic retry of the flip.** A plate solve alone never confirms a flip, because both sides can point at the same sky.
 
 ### Comparison with Ekos (not a specification)
 
@@ -229,7 +229,7 @@ The core reads any existing sync data (`ALIGNCOUNT`, `STANDARDSYNC`). If it find
 
 1. The core has just started, whatever the driver reports.
 2. The connection to the INDI server was lost, or `CONNECTION` left Ok at any time, even if it came back.
-3. A motion, park, track or sync command did not reach its expected end: timeout, no reply, Alert, abort, or a journal entry "started" with no "finished".
+3. A motion, park, track or sync command did not reach its expected end: timeout, no reply, Alert, abort, or a `step_intent` with no `step_outcome` of `done`.
 4. A required property is missing, or in Alert; pier side has zero or two switches on; status updates have stopped.
 5. Reports contradict the current motion phase (below), or an axis is not initialized.
 6. Something changed that no command from the core explains: pier side, park state, tracking state, a go-to starting, or the position jumping.

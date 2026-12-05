@@ -1,0 +1,342 @@
+# Architecture, the device interfaces and the fakes
+
+Charter section H. Sources checked **2026-12-05**. Nothing here was built or run, and no hardware was touched. Everything about equipment, macOS and the tablet is **not checked on hardware**. Statements marked "design" are choices of this document, not findings.
+
+## TL;DR
+
+**Recommendation:** one headless binary around a core that owns all session state. All mount motion, including PHD2 guiding and dithering, passes through one **motion gate** that owns those command links. The interface is plain static files, fed full state snapshots over server-sent events. Tests run the real binary against in-repository fakes. No Node, npm or JavaScript build.
+
+| Question | Answer | ADR |
+| --- | --- | --- |
+| Crates | model and FITS pure; one crate per outside program; motion and store apart from core | 0027 |
+| Device interfaces | camera, wheel, mount, guider, solver; readings that cannot be used as values unless settled | 0028 |
+| Motion gate | its own crate; sole owner of the command links | 0029 |
+| Runtime | Tokio; core never awaits a client; frames on their own thread | 0030 |
+| API | HTTP commands, SSE snapshots, PNG preview | 0031 |
+| Network | loopback by default; a token on every request | 0032 |
+| Interface | static HTML, CSS and JavaScript in the binary | 0033 |
+| Fakes | INDI, PHD2 and solver fakes in a test crate | 0034 |
+| Keep awake | `caffeinate` child process | 0035 |
+| Disk | config and logs under `~/Library`; data root chosen by the operator | 0036 |
+
+Open points:
+
+- **#84:** the automatic tracking cutoff is sent even if its intent cannot be journaled ([ADR 0024](adr/0024-cutoff-without-a-journal-record.md)). The record names are `step_intent` and `step_outcome`.
+- **#42:** `indiserver` is started with `-r 0`; it does not restart drivers ([ADR 0025](adr/0025-no-automatic-driver-restart.md)).
+- **Failed solve after a flip:** the wider retry of ADR 0023, then stop and ask. The mount does **not** become unknown ([ADR 0026](adr/0026-failed-solve-after-a-flip.md)).
+- **Site coordinates:** ADR 0017 stands. There is **no opt-in** in the alpha. [ADR 0019](adr/0019-core-builds-fits-files.md), accepted, already amends ADR 0005 and says so, so no new ADR is needed.
+
+### Good / Better / Best
+
+**Good (alpha), in PR-sized pieces, in order.** This feeds `docs/08-backlog.md`.
+
+1. Workspace, CI Rust job, dependency-rule test, risky paths in `.daedalus/policy.toml`; one macOS CI job for the store and binary tests, here or with piece 3, if the runner cost is acceptable (it proves nothing about power loss). (S)
+2. `postvorta-model`: readings, traits, coordinates, hour angle. (M)
+3. `postvorta-store`: journal, commit, reconcile, injected file errors. (L)
+4. `postvorta-fits`: writer, reader, header rules. (M)
+5. Fake INDI server. (M)
+6. INDI client, streaming BLOB, camera and wheel adapters. (L)
+7. Mount adapter and motion gate: state machine, go-to, Stop. (L)
+8. Fake PHD2 and PHD2 client. (M)
+9. Fake solver, ASTAP adapter, centering. (M)
+10. Tracking cutoff, then the flip step. (L)
+11. Sequence, then the API, token and network. (L)
+12. Interface and preview. (M)
+13. Keep awake, configuration, logs. (S)
+14. Simulated night and the three fault tests. (M)
+
+**Better (follow-ups):** color preview; zoomable preview; QR code for tablet login; TLS; JavaScript tests; restarting one driver through the `indiserver` FIFO.
+
+**Best (out of alpha):** a packaged app that starts and watches the outside programs; a Mac-independent tracking limit.
+
+## Projects checked
+
+State on 2026-12-05. Licenses and releases from crates.io, commit dates from the GitHub API. Dependency trees were **not** audited; each PR that adds a crate does that.
+
+| Project | Version (released) | Last commit | License |
+| --- | --- | --- | --- |
+| [tokio](https://crates.io/crates/tokio) | 1.54.1 (2026-10-21) | [2026-12-02](https://api.github.com/repos/tokio-rs/tokio/commits?per_page=1) | MIT |
+| [axum](https://crates.io/crates/axum) | 0.8.9 (2026-04-14) | [2026-12-03](https://api.github.com/repos/tokio-rs/axum/commits?per_page=1) | MIT |
+| [serde](https://crates.io/crates/serde) | 1.0.229 (2026-07-18) | [2026-11-24](https://api.github.com/repos/serde-rs/serde/commits?per_page=1) | MIT OR Apache-2.0 |
+| [toml](https://crates.io/crates/toml) | 1.2.3 (2026-11-25) | [2026-12-01](https://api.github.com/repos/toml-rs/toml/commits?per_page=1) | MIT OR Apache-2.0 |
+| [png](https://crates.io/crates/png) | 0.18.1 (2026-02-14) | [2026-09-23](https://api.github.com/repos/image-rs/image-png/commits?per_page=1) | MIT OR Apache-2.0 |
+| [getrandom](https://crates.io/crates/getrandom) | 0.4.3 (2026-06-17) | [2026-12-04](https://api.github.com/repos/rust-random/getrandom/commits?per_page=1) | MIT OR Apache-2.0 |
+| [base64](https://crates.io/crates/base64) | 0.23.1 (2026-08-04) | [2026-11-19](https://api.github.com/repos/marshallpierce/rust-base64/commits?per_page=1) | MIT OR Apache-2.0 |
+| [tracing](https://crates.io/crates/tracing) | 0.1.44 (2025-12-18) | [2026-11-12](https://api.github.com/repos/tokio-rs/tracing/commits?per_page=1) | MIT |
+| [`caffeinate`](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8) | ships with macOS (not checked on the Mac) | not checked | separate program, not linked |
+
+`serde_json`, `crc32fast` and `rustix` are covered in [06](06-session-journal.md). INDI, PHD2, ASTAP and the coordinate library are covered in parts A to E.
+
+## 1. Crate layout
+
+| Crate (`postvorta-…`, under `crates/`) | Does | I/O | May depend on |
+| --- | --- | --- | --- |
+| `model` | readings, device traits, IDs, coordinates, hour angle, journal-intent trait | none (pure) | nothing of ours |
+| `fits` | FITS header rules, writer and reader on buffers and streams, preview reduce and stretch | none (pure) | `model` |
+| `motion` | mount state machine, motion gate, flip, cutoff | none of its own: only `model` traits and an injected clock | `model` |
+| `store` | journal, frame commit, reconcile | files | `model`, `fits` |
+| `indi` | INDI client; camera, wheel and mount adapters | socket | `model`, `fits` |
+| `phd2` | PHD2 client and guider adapter | socket | `model` |
+| `astap` | solver adapter | process, files | `model` |
+| `core` | session, sequence, centering | none of its own | `model`, `fits`, `motion`, `store` |
+| `postvorta` (binary) | configuration, wiring, API, interface files, keep awake, logs | all | all above |
+| `testkit` | fakes; dev-dependency only | loopback, files | `model` |
+
+**Dependency rule:** arrows point toward `model`. `core` and `motion` never depend on `indi`, `phd2` or `astap`; only the binary names them. The fakes do not reuse the clients' parsers, so one mistake cannot hide on both sides (design). A test reads the workspace manifests and fails on a forbidden edge.
+
+`motion`, `store`, `indi`, `phd2` and `fits` command the mount or build and commit frames. They should join `[review.risky]` in `.daedalus/policy.toml`, as that file anticipates.
+
+## 2. Device interfaces
+
+Only what the reference rig and the accepted ADRs need.
+
+| Trait | Reads | Commands |
+| --- | --- | --- |
+| `Camera` | connection, serial, size, pixel size, Bayer, gain, offset, temperature, cooler, exposure | connect, set cooler, expose (frame type, seconds, gain, offset) into a frame sink, abort |
+| `FilterWheel` | connection, slot, slot names | connect, select |
+| `MountStatus` | the list in [02, section 5](02-mount.md#5-restart-and-unknown-state) | none |
+| `MountControl` | none | connect, go to (epoch of date, then track), tracking off or on, abort |
+| `GuiderStatus` | app state, events, profile, calibration | none |
+| `GuiderControl` | none | connect profile, guide, dither, stop |
+| `Solver` | availability and reason | solve (file, hint), cancel |
+
+There is deliberately **no** sync ([ADR 0012](adr/0012-center-by-offset.md)), park, unpark or mount disconnect ([02](02-mount.md#connection): disconnecting stops both axes).
+
+### Unknown and busy
+
+```rust
+enum Reading<T> {
+    Unknown(Why),                           // never reported, deleted, stale, unreadable, connection lost
+    Busy(Shown<T>),                         // the device says it is in progress
+    Alert(Shown<T>),                        // the device reports a failure
+    Settled { value: T, state: IdleOrOk },  // the only case that yields a T
+}
+```
+
+- `settled()` is the only way to get a `T`. `Reading` has no `Default`, no `unwrap_or` and no conversion to `T`.
+- `Shown<T>` holds an optional last report that can only be displayed or serialized for the operator.
+- Where the property state **is** the value, the adapter translates it first. The EQMod status lights become `Running` or `Stopped` with the polarity in [02](02-mount.md#properties-the-core-uses); an Idle or Alert light is not a value.
+- Both pier side switches off is `Unknown`.
+- A command returns `Done`, `Refused` (nothing was sent), `Failed` (the device said so) or `Unknown`. A deadline that passes is `Unknown` ([01](01-indi.md#timeouts)).
+
+## 3. The motion gate
+
+The gate lives in `postvorta-motion`. It **owns** the `MountControl` and `GuiderControl` objects: they are moved into it at startup and no other code holds a reference. PHD2 is included because guiding, dithering and calibration move the mount.
+
+On the INDI side, the connection hands out one send handle per device name, once. The claiming object is consumed during wiring, and the crate has no public "send any message" call. The camera adapter therefore cannot send to the mount.
+
+For every command except the operator's Stop, the gate:
+
+1. refuses if the mount is unknown ([ADR 0010](adr/0010-unknown-mount-state.md));
+2. refuses without the confirmation that [ADR 0008](adr/0008-steps-needing-confirmation-after-a-crash.md) or the command requires;
+3. for a go-to, predicts the pier side, and refuses a side change unless it is an operator-approved new target ([ADR 0011](adr/0011-confirmed-meridian-flip.md)) and applies the meridian guard;
+4. writes and syncs `step_intent`, and refuses if that fails (one exception: ADR 0024);
+5. sends, watches the expected motion phase, and writes `step_outcome`.
+
+- **Flip:** `flip()` takes a `FlipConfirmation` that only the gate can construct, from an answer to the one-time prompt it issued.
+- **Connect:** connecting a mount driver is the one command allowed while unknown, because the state cannot be read without it. It needs the operator's confirmation. Whether it changes tracking is not verified (B1, [#57](https://github.com/ceebeelabs/postvorta/issues/57)).
+- **Stop:** always sent, in any state and without a journal. It aborts the mount and stops PHD2 capture. The state stays unknown if it was.
+
+**Limits.** The gate governs Postvorta's own code. PHD2, a hand controller or another INDI client can still move the mount; ADR 0010's unexplained-change rule detects that after the fact. Rust visibility cannot stop a crate from opening its own socket; the dependency test and review do.
+
+Each command path gets two tests: the allowed case, and an unknown state in which the fake receives **nothing**.
+
+## 4. Runtime and the capture path
+
+[Tokio](https://crates.io/crates/tokio), one runtime. Four rules:
+
+1. **The core is one task that owns the session.** Commands reach it through a bounded channel written with [`try_send`](https://docs.rs/tokio/1.54.1/tokio/sync/mpsc/struct.Sender.html), which does not wait; a full channel answers "busy". Stop has its own channel, read first.
+2. **State leaves through a [`watch` channel](https://docs.rs/tokio/1.54.1/tokio/sync/watch/index.html)**, which keeps only the latest value. The core publishes with [`send_replace`](https://docs.rs/tokio/1.54.1/tokio/sync/watch/struct.Sender.html), which is not `async`. The docs warn that a long-held `borrow()` can block the producer, so every reader clones the `Arc` and drops the borrow at once.
+3. **Frames have their own OS thread** with a blocking socket on the image connection ([ADR 0005](adr/0005-stream-image-data.md)): receive, rebuild, write, commit. No sync runs on an executor thread ([06](06-session-journal.md#cost-per-frame)).
+4. **The journal has one writer thread.** The core awaits its replies without blocking the executor.
+
+The preview is made on another thread from the committed file, latest frame only. Nothing in rules 1 to 4 waits for it or for a client.
+
+Test: one client subscribes and never reads, another floods commands; the sequence still saves every frame.
+
+An operator's Stop and the cutoff deadline of [ADR 0024](adr/0024-cutoff-without-a-journal-record.md) can always interrupt a pending journal write or device wait (design). Stop is then sent as in [section 3](#3-the-motion-gate). The cutoff's commands are sent as in [section 11](#tracking-cutoff-and-the-journal-84), and an unknown mount still gets none.
+
+## 5. The API
+
+HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the interface.
+
+| Request | Meaning |
+| --- | --- |
+| `POST /api/login` | token in the body; sets the session cookie |
+| `GET /api/events` | [server-sent events](https://docs.rs/axum/0.8.9/axum/response/sse/index.html), each a **full snapshot** |
+| `POST /api/commands` | `command_id`, `run_id`, `prompt_id` where needed, `type`, arguments |
+| `POST /api/stop` | Stop; needs the token, not `run_id` or `prompt_id` |
+| `GET /api/preview/<frame-id>.png` | reduced, stretched preview |
+
+- A snapshot holds the schema version, `run_id`, revision, plan, every frame's status, readings (including unknown and busy), the pause reason, the open prompt and the last 50 messages (design). It is sent on connect and on change, coalesced.
+- **Catching up** is reconnecting. Browsers [restart a dropped event stream](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events), and the first event is the whole state. No event log is replayed.
+- Command replies follow [ADR 0009](adr/0009-command-identity.md): the stored result for a repeat, 409 while in progress, 422 for a different body, and a refusal naming the restart for an old `run_id`.
+- Without HTTP/2, browsers [limit event streams to six per origin](https://developer.mozilla.org/en-US/docs/Web/API/EventSource). Extra tabs on one device can stall; the interface says so.
+
+**Preview (design):** average 4×4 pixel blocks (4656×3520 becomes 1164×880), apply an automatic stretch from the median and spread, encode 8-bit gray PNG. Color frames are shown gray, labeled as such. It is held in memory, never written under the data root, and never changes the frame.
+
+## 6. Network exposure and the token
+
+- **Default:** listen on `127.0.0.1` only.
+- **Wider access:** the operator sets a listen address in the configuration or on the command line. It is never inferred. The startup message and the interface say that the core is reachable from the network.
+- **Token:** 128 random bits from [`getrandom`](https://crates.io/crates/getrandom), kept in a file readable only by the user. `postvorta token` prints it; `--rotate` replaces it. It is never logged or put in a URL.
+- **Required on every API request, loopback included** (design). The browser exchanges it for an [`HttpOnly`, `SameSite=Strict` cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie); scripts may send `Authorization: Bearer`. A cookie is used because the browser's `EventSource` API offers no way to set that header (general knowledge of the HTML standard; the MDN page does not say).
+- **Browser attacks:** refuse a request whose `Host` is not a loopback name, the listen address or a configured name (against [DNS rebinding](https://github.com/nccgroup/singularity/wiki/Preventing-DNS-Rebinding-Attacks), a third-party wiki), and refuse a state-changing request with a foreign `Origin`.
+- **Plain HTTP.** Anyone who can capture the network's traffic can read the token and use it. The cookie cannot be [`Secure`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie). The README and interface say: trusted network only, never forwarded to the internet.
+
+## 7. The interface
+
+Static `index.html`, one stylesheet and plain JavaScript modules, included in the binary at compile time with `include_str!`. No framework, bundler or package manager.
+
+- **Adds to the build:** nothing beyond cargo.
+- **Adds to the worker policy:** nothing. The `rust` profile already suffices; no npm registry is needed.
+- **Logic stays in the core.** The page renders a snapshot and posts commands. It computes no state and shows unknown and busy as such.
+- Command IDs come from [`crypto.getRandomValues`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues) ([ADR 0009](adr/0009-command-identity.md)).
+- Device and operator text is inserted as text, never as HTML, under a same-origin Content-Security-Policy.
+- Assets contain no secret and are served without the token; everything under `/api` except login needs it.
+- **Cost:** no automated JavaScript tests in the alpha. Rust tests cover the API; the page is checked by hand (bench A2).
+
+## 8. The fakes and the tests
+
+`postvorta-testkit` holds three fakes. Each server binds `127.0.0.1:0` and reports the port it got. Each records everything it receives, so tests assert what was **not** sent.
+
+- **Fake INDI server:** camera (including a BLOB on a second connection), wheel and mount. It copies the behaviors in [02](02-mount.md#good--better--best): light polarity, tracking off during a slew, a pending RA pulse restarting the motor, pier side chosen at go-to, Idle after a driver restart, silent pulse refusal, auto-reconnect. Faults: `delProperty`, Alert, silence, connection drop, short BLOB.
+- **Fake PHD2:** as specified in [03, section 6](03-guiding.md#6-the-fake-event-server).
+- **Fake solver:** a small program that writes a scripted `.ini`, exits with a scripted code, or hangs ([ADR 0022](adr/0022-astap-as-the-plate-solver.md)).
+
+**Simulated night in CI.** Starts the real `postvorta` binary as a child with a temporary configuration and data root, all three fakes, and its own port written to a file. A short plan on small frames: two filters, centering with one scripted pointing error, dithers, one confirmed flip, darks, bias, and a client that reconnects and resends a command. The fake's sidereal time starts just before the meridian and runs at the real rate; `H_min`, `H_max` and the cutoff lead are set in seconds. No virtual clock is needed. It asserts that every planned frame ID is saved exactly once, files validate, the journal reconciles, and the fakes received only the expected commands.
+
+| Fault test | Needs | Asserts |
+| --- | --- | --- |
+| Guider lost during settling | fake PHD2: drop the connection; send `GuidingStopped`; never send `SettleDone` | no exposure starts; no `guide`, `dither`, `stop_capture` or `set_connected` follows ([ADR 0015](adr/0015-guider-loss-pauses-the-sequence.md)); a prompt appears |
+| Disk full during a write | injected file operations returning `StorageFull` mid-file ([06](06-session-journal.md#how-tests-stop-the-core-on-each-side-of-the-commit)) | no `frame_saved`; only the new `.part` removed; earlier frames unchanged; restart reconciles |
+| Restart during a flip | a test-only crash feature with new points `after_flip_intent` and `during_flip`; the fake mount keeps running | after restart the mount is unknown; no state-changing message; one go-to only after confirmation |
+
+A real full volume stays a bench check ([06, #2](06-session-journal.md#2-full-apfs-volume-during-a-commit)). None of this shows how hardware behaves.
+
+## 9. Keeping the Mac awake
+
+While a session is active (including paused), the core runs:
+
+```
+caffeinate -i -s -w <core process id>
+```
+
+From the [man page](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8): `-i` prevents idle sleep; `-s` prevents system sleep and "is valid only when system is running on AC power"; `-w` releases the assertion when that process exits. The core ends the child when the session ends. If it cannot start, or exits early, the interface says the Mac is **not** being kept awake. CI uses a stand-in.
+
+**It cannot prevent** forced sleep: closing the lid, choosing Sleep from the Apple menu, a thermal emergency or a low battery ([Apple QA1340](https://developer.apple.com/library/archive/qa/qa1340/_index.html), archived, updated 2014). Nor power loss or a crash. QA1340 predates Apple silicon, so bench A1 checks it. The display may sleep.
+
+After any sleep, the existing rules apply: lost connections or stale reports make the mount unknown, and the core then only alerts. A cutoff time that passed during sleep is not made up by motion.
+
+## 10. Configuration and where things live
+
+| What | Where (design) |
+| --- | --- |
+| Configuration (TOML) | `~/Library/Application Support/Postvorta/config.toml`; `--config` overrides |
+| Token, guiding calibration record, instance lock | same folder |
+| Logs | `~/Library/Logs/Postvorta/` |
+| Sessions, journals, frames | `<data root>/<session-id>/…` as in [05](05-fits.md#6-file-names-and-folders) and [06](06-session-journal.md) |
+| Solver scratch | a new directory per attempt in the system temporary directory, outside the data root |
+
+Apple describes [`Application Support` and `Logs`](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/MacOSXDirectories/MacOSXDirectories.html) for these uses. It suggests a bundle-identifier folder name; Postvorta has no bundle, so it uses its name.
+
+- **The data root has no default.** The operator creates and chooses it.
+- The configuration holds device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)), server addresses (INDI and PHD2 default to loopback), the PHD2 profile name and frame size, settle values, solver paths and field, `H_min`, `H_max`, cutoff lead, and listen address. No site coordinates. `H_max` has no default.
+- An unknown key or unreadable value stops startup with its name.
+- The instance lock stops a second core for the same user from commanding the same equipment, in addition to the data lock of [06](06-session-journal.md#form).
+- **IDs (design):** session `s<UTC as YYYYMMDDTHHMMSSZ>-<6 random hex>`; frame `<session-id>-<4 digits or more>`, in planned order. This meets [05's requirement](05-fits.md#6-file-names-and-folders).
+- Logs never hold serials, the token, FITS header values, site coordinates or raw protocol messages.
+
+## 11. Decisions on open points
+
+### Tracking cutoff and the journal (#84)
+
+The cutoff's two commands, PHD2 `stop_capture` and tracking off, are sent even if their `step_intent` cannot be written or the write does not finish within 2 seconds (design). The core alerts that they are unrecorded. Nothing is replayed after a restart, and the mount is unknown then anyway. It is unchanged that an **unknown** mount gets no command. See [ADR 0024](adr/0024-cutoff-without-a-journal-record.md).
+
+**One set of record names**, from [06](06-session-journal.md#form). The code task applies:
+
+| Where in `02-mount.md` | Now | Becomes |
+| --- | --- | --- |
+| §3 "The step", 4 | Journal "flip started" before sending (part G). | Append and sync `step_intent` (kind `flip`) before sending; after the checks append `step_outcome`: `done`, `failed` or `unknown`. |
+| §5, item 3 | a journal entry "started" with no "finished" | a `step_intent` with no `step_outcome` of `done` |
+| §3 "Tracking cutoff" | no record named | each command has a `step_intent` and `step_outcome`; see ADR 0024 |
+
+In `06-session-journal.md`, the "Exception" paragraph gains the cutoff, and the `step_intent` kinds are listed: `connect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop`, `stop`. A cutoff adds `reason: "cutoff"`. A "flip" is one `flip` step; its centering go-tos are separate `goto` steps.
+
+### Driver restarts (#42)
+
+```
+indiserver -r 0 -v indi_eqmod_telescope indi_asi_ccd indi_asi_wheel
+```
+
+At v2.2.6 the default is [10 restarts](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/Constants.hpp); `-r` [sets the limit](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/indiserver.cpp); when a driver closes, the server sends `delProperty` and [restarts it only below the limit](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/DvrInfo.cpp). The limit applies to **all** drivers, and without a FIFO the server exits once no driver is left. The core treats a mount `delProperty` as unknown and says the mount may still be moving. See [ADR 0025](adr/0025-no-automatic-driver-restart.md). The same command replaces the one in `01-indi.md`, "Running".
+
+This does not govern the EQMod driver's **own** reconnect after a communication error ([02](02-mount.md#why-a-reconnect-is-not-enough)).
+
+### Failed solve during post-flip centering
+
+The flip succeeds or fails on the go-to, pier side and tracking ([ADR 0011](adr/0011-confirmed-meridian-flip.md)). A solve commands nothing. So:
+
+- flip checks pass: `step_outcome: done` for `flip`; the mount stays known;
+- solve fails: [ADR 0023](adr/0023-behavior-on-a-failed-solve.md) applies (one wider retry of the same frame, then stop and ask); no slew, no sync, no guiding, no exposure;
+- a centering **go-to** that fails still makes the mount unknown.
+
+Which failures in the flip step make the mount unknown is stated in [02](02-mount.md#the-step). See [ADR 0026](adr/0026-failed-solve-after-a-flip.md).
+
+**A gap this exposes:** after a confirmed flip, nothing in the accepted documents turns tracking off automatically. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8:** a follow-up ADR, before the flip step is built, adds an automatic limit: an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff and only when the mount state is known. Until it is decided, the README and the interface say that there is no limit after the flip.
+
+## Bench checks
+
+All **not checked on hardware**. Record versions; never record serials, coordinates, names or the token.
+
+### A1. `bench`: Keeping the Mac awake during a session
+**Equipment:** the reference Mac. Needs PR 13.
+1. On mains, lid open, set a short sleep time, start a session with fakes, wait past it. Run `pmset -g assertions`.
+2. Repeat on battery.
+3. Close the lid; separately choose Sleep.
+4. Kill the core with `kill -9`; run `pmset -g assertions` again.
+
+**Record:** macOS version; assertions listed; whether it slept in each case; whether `caffeinate` and its assertion went away; what the interface showed after wake.
+
+### A2. `bench`: The interface from the tablet
+**Equipment:** Mac, tablet, home network. Needs PR 12.
+1. Switch on wider access. Record any macOS firewall prompt.
+2. Log in from the tablet. Try without and with a wrong token.
+3. Lock the tablet for 10 minutes, toggle Wi-Fi, restart the core.
+4. Open seven tabs.
+
+**Record:** browser and version; whether the stream resumed and showed current state; stale prompts refused; time for a preview to appear; behavior with seven tabs. (Command IDs: also [06, #6](06-session-journal.md#6-command-ids-from-the-tablet-over-plain-http).)
+
+### A3. `bench`: Losing a driver with `-r 0`
+**Equipment:** Mac, EQ6-R Pro, ZWO camera. **Safety:** attended, far from limits, hand on the mount power switch.
+1. Start with the command above. While tracking, kill the EQMod driver process. Watch the axes for 5 minutes.
+2. Record what the server and PHD2 do, and whether anything restarts or reconnects it.
+3. Stop and restart the server; watch the axes; connect; read tracking, lights and position.
+4. Without the mount moving, kill all three drivers.
+
+**Record:** messages received, whether the axes kept moving and stopped on server restart or reconnect, whether the server exited in step 4.
+
+### A4. `bench`: Capture timing and preview cost with real frames
+**Equipment:** Mac on mains, ASI1600MM Pro, capped. Needs PRs 11 and 12.
+1. Take 50 full frames with no client, then 50 with the tablet connected and then with its screen locked mid-run.
+
+**Record:** time between frames in each run, preview time and size, memory and CPU of `postvorta`.
+
+## Not verified
+
+- That anything here builds or works; no code exists.
+- Transitive dependencies and their licenses; minimum Rust version of the whole set.
+- Whether an existing XML crate can stream a `oneBLOB` without buffering it. The INDI PR checks, and writes that part itself if not.
+- The coordinate library ([00](00-prior-art.md#rust-crates) names `erfars` "if needed"; how it obtains ERFA is still unconfirmed here).
+- That `caffeinate` exists unchanged on the reference Mac's macOS, and that its assertions behave as the man page and QA1340 say there.
+- Tablet browser behavior: event streams, cookies over plain HTTP, background tabs.
+- Whether macOS asks for firewall permission when the core listens beyond loopback.
+- The INDI sources were read through a summarizing fetch tool. Whether any driver or client connects a restarted driver by itself: the v2.2.6 [base device](https://raw.githubusercontent.com/indilib/indi/v2.2.6/libs/indibase/defaultdevice.cpp) does not; the EQMod file was only partly read (no startup connect seen); PHD2 was not checked.
+- Whether stopping `indiserver` disconnects the mount and stops its motors (bench A3).
+- Whether the installed server is v2.2.6, and the core has no known way to read its `-r` value over INDI.
+- The EQ6-R Pro's INDI device identity ([02](02-mount.md#not-verified)); roles use the configured device name until that is settled.
+- Size of a snapshot for a long session.
+
+## Decisions
+
+ADRs [0024](adr/0024-cutoff-without-a-journal-record.md) to [0036](adr/0036-configuration-and-data-locations.md).

@@ -84,6 +84,8 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | `operator_resolved` | step ID, the operator's decision, command ID |
 | `session_ended` | reason |
 
+The `step_intent` kinds are `connect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop` and `stop`. A cutoff adds `reason: "cutoff"`. A meridian flip is one `flip` step; its centering go-tos are separate `goto` steps.
+
 The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data.
 
 ### Torn and damaged records
@@ -154,7 +156,7 @@ If the camera reports busy after a restart, the core starts no exposure. The ope
 
 A confirmation never replays the old message. The core first reads the current state and shows it. The operator then chooses to treat the step as done, issue it again (a new step ID) or stop. If the state needed to decide (such as pier side) is not reported, the core stays stopped.
 
-**Exception:** an operator's stop or abort command is sent even if the journal cannot be written. A full disk must not block a stop.
+**Exception:** an operator's stop or abort command is sent even if the journal cannot be written. A full disk must not block a stop. The automatic tracking cutoff's two commands, PHD2 `stop_capture` and tracking off, are also sent if their `step_intent` cannot be written or the write has not finished in 2 seconds ([ADR 0024](adr/0024-cutoff-without-a-journal-record.md)).
 
 ## Full disk
 
