@@ -35,7 +35,14 @@ pub(super) enum BlobFault {
 }
 
 /// `size` and `enclen` always describe the whole image, whatever the fault.
-pub(super) fn message(device: &str, name: &str, image: &[u8], fault: Option<BlobFault>) -> Vec<u8> {
+/// `plain` is the server's other path: one line of base64 and no `enclen`.
+pub(super) fn message(
+    device: &str,
+    name: &str,
+    image: &[u8],
+    fault: Option<BlobFault>,
+    plain: bool,
+) -> Vec<u8> {
     let size = image.len();
     let encoded_length = size.div_ceil(3) * 4;
     let sent = match fault {
@@ -43,12 +50,18 @@ pub(super) fn message(device: &str, name: &str, image: &[u8], fault: Option<Blob
         None => image,
     };
     let (device, name) = (escape(device), escape(name));
+    let enclen = if plain {
+        String::new()
+    } else {
+        format!(" enclen=\"{encoded_length}\"")
+    };
     let mut out = format!(
         "<setBLOBVector device=\"{device}\" name=\"{name}\" state=\"Ok\">\n  \
-         <oneBLOB name=\"{name}\" size=\"{size}\" enclen=\"{encoded_length}\" format=\".fits\">\n"
+         <oneBLOB name=\"{name}\" size=\"{size}\"{enclen} format=\".fits\">\n"
     );
     let encoded = base64(sent);
-    for line in encoded.as_bytes().chunks(LINE) {
+    let line = if plain { encoded.len().max(1) } else { LINE };
+    for line in encoded.as_bytes().chunks(line) {
         out.extend(line.iter().map(|&b| char::from(b)));
         out.push('\n');
     }

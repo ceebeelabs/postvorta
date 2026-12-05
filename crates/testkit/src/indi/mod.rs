@@ -19,6 +19,7 @@
 //! - an `enableBLOB` without a name sets the mode of the whole connection,
 //!   whatever device it names; one with a name sets that property's. Only the
 //!   connection's `Only` withholds other messages;
+//! - a `pingRequest` is answered with a `pingReply` of the same `uid`;
 //! - an exposure time or filter slot outside the declared range is answered
 //!   with Alert, a fractional slot being cut to a whole one first;
 //! - the mount: light polarity; tracking read off during a go-to; the pier
