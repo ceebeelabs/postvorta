@@ -1,6 +1,6 @@
 # 0003. Build INDI from source for the alpha on macOS
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
