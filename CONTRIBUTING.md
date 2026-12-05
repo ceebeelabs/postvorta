@@ -1,9 +1,10 @@
 # Contributing to Postvorta
 
 Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
-types and interfaces, the FITS crate has the header model and writer, store
-holds the session journal, testkit holds test fakes, the other crates are empty
-and nothing works end to end yet. The plan is in
+types and interfaces, the FITS crate has the header model, writer and reader,
+the INDI crate has the client's control connection, store holds the session
+journal, testkit holds test fakes, the other crates are empty and nothing works
+end to end yet. The plan is in
 [docs/charter.md](docs/charter.md). Issues, discussion and pull requests are
 welcome.
 
