@@ -1,0 +1,5 @@
+3c58ba2a {"v":1,"seq":1,"at":"2026-01-02T03:04:05.000Z","run":"run-1","type":"session_started","plan":{"target":"Example target"},"frames":["s20260102T030405Z-000000-0001","s20260102T030405Z-000000-0002"]}
+299e5fb1 {"v":1,"seq":2,"at":"2026-01-02T03:04:06.000Z","run":"run-1","type":"run_started"}
+f86f6768 {"v":1,"seq":3,"at":"2026-01-02T03:04:07.000Z","run":"run-1","type":"step_intent","step":1,"command":{"kind":"filter","slot":2},"command_id":"command-1"}
+e5d58d07 {"v":1,"seq":4,"at":"2026-01-02T03:04:08.000Z","run":"run-1","type":"step_outcome","step":1,"outcome":"done","reported":"slot 2"}
+f1a94fc4 {"v":1,"seq":5,"at":"2026-01-02T03:04:09.000Z","run":"run-1","type":"step_intent","step":2,"command":{"kind":"dither","amount_pixels":3.0,"settle":{"pixels":1.5,"time_seconds":10.0,"timeout_seconds":60.0}}}

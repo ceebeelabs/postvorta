@@ -12,3 +12,8 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.dependencies]
+crc32fast = "1.5.6"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+serde = { version = "1.0.229", features = ["derive"] }
