@@ -347,6 +347,7 @@ Record: whether RA stopped and whether it started again when the pulse timer ran
 - Whether `TIME_LST` is mean or apparent sidereal time, and its effect (small compared with `H_min`/`H_max` margins is expected, not shown). The behavior with an unset location or wrong clock.
 - The pending-pulse behavior of `SetTrackEnabled` and `timedguideWECallback`, and the tracking state reported during a slew by `NewRaDec`, were not observed running. The raw source could not be re-read when the cutoff and motion phases were written; both rest on a review's reading of the linked files.
 - The cutoff lead `L`, and the longest guide pulse PHD2 will send (part D).
+- The mount's INDI device name, whether its serial port name stays the same across replugs and restarts, and how the driver reports an unplugged cable. The mount's identity ([ADR 0004](adr/0004-device-identity-and-roles.md)) is not settled here.
 - Whether the nearest-point model takes pier side into account.
 - Whether INDI server shutdown disconnects the device (and so stops the motors).
 - A Rust astronomy library for the conversion (parts A and H).
