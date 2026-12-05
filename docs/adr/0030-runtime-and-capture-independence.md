@@ -1,6 +1,6 @@
 # 0030. Tokio, with capture independent of clients
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context

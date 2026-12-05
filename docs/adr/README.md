@@ -62,7 +62,7 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0027](0027-crate-layout.md) | Crate layout and dependency rule | Accepted |
 | [0028](0028-device-interfaces-and-readings.md) | Small device traits and readings that are not values | Accepted |
 | [0029](0029-motion-gate.md) | One motion gate owns every command that moves the mount | Accepted |
-| [0030](0030-runtime-and-capture-independence.md) | Tokio, with capture independent of clients | Proposed |
+| [0030](0030-runtime-and-capture-independence.md) | Tokio, with capture independent of clients | Accepted |
 | [0031](0031-api-snapshots-and-preview.md) | HTTP commands, server-sent snapshots and a PNG preview | Proposed |
 | [0032](0032-network-exposure-and-token.md) | Loopback by default, a token on every request | Proposed |
 | [0033](0033-interface-without-a-build-step.md) | A static interface with no JavaScript toolchain | Proposed |
