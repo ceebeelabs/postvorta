@@ -78,7 +78,8 @@ In a commit message, trailers such as `Signed-off-by` included, it fails on the
 same secrets, found by gitleaks with the same rules, and the same home
 directory paths and email addresses. A commit with an `encoding` header other
 than UTF-8 fails, because git would decode its message into text the check did
-not read.
+not read. A message longer than 50,000 bytes fails too: gitleaks reads long
+input in pieces and can miss a secret split between two.
 
 The author and committer email addresses must each be a GitHub no-reply address
 (`noreply@github.com` or an address at `users.noreply.github.com`); any other

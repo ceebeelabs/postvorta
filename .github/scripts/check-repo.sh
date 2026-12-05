@@ -39,6 +39,11 @@ export LC_ALL=C
 ALLOW_FILE=.github/repo-check-allow.txt
 # A line of gitleaks' log that reports an error.
 GITLEAKS_ERROR_RE='^[0-9]{1,2}:[0-9]{2}[AP]M (ERR|FTL) '
+# The longest commit message, in bytes, that is scanned for secrets; a longer
+# one fails. gitleaks 8.30.0 reads its input in fragments, the first of at least
+# 100,000 bytes, and misses a secret split between two. This and the 40,000
+# blanks put before a message stay inside the first.
+MAX_MESSAGE=50000
 # Resolved before anything changes directory.
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 2
 
@@ -289,7 +294,12 @@ check_commits() {
       found=1
     fi
     secret_rc=0
-    message_secret "$message" || secret_rc=$?
+    if [ "${#message}" -gt "$MAX_MESSAGE" ]; then
+      echo "commit ${commit:0:12}: message: longer than $MAX_MESSAGE bytes, so not scanned for secrets"
+      found=1
+    else
+      message_secret "$message" || secret_rc=$?
+    fi
     [ "$secret_rc" -le 1 ] || return 2
     if [ "$secret_rc" = 1 ]; then
       echo "commit ${commit:0:12}: message: secret"
@@ -703,6 +713,17 @@ self_test() {
   # The furthest mark found: a disc image's, 32769 bytes in.
   secret_message "secret in a message looking like a disc image" \
     "$(printf '%032769d' 0)CD001"$'\n\n'"$token"
+  # gitleaks reads in fragments and misses a secret split between two, so a
+  # message too long to be read in one is rejected.
+  filler() { printf "%0$1d" 0 | tr 0 x; }
+  fresh msgsplit && commit "$(filler 84987) $token" &&
+    unprinted "secret across a gitleaks fragment boundary" \
+      "commit $(id): message: longer than 50000 bytes" "$token"
+  secret_message "secret at the end of the longest message" \
+    "$(filler $((49999 - ${#token}))) $token"
+  fresh msglongest && commit "$(filler 50000)" && expect 0 "longest message"
+  fresh msgtoolong && commit "$(filler 50001)" &&
+    expect 1 "message one byte too long" "message: longer than 50000 bytes"
   fresh msgearlier && commit "use $token" && add three &&
     expect 1 "secret in an earlier commit's message" "message: secret"
   fresh msgold && commit "use $token" && git tag -f base >/dev/null && add three &&
