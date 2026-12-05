@@ -22,7 +22,9 @@ command -v cargo-deny >/dev/null || {
 deny() {
   local dir=$1
   shift
-  cargo deny --manifest-path "$dir/Cargo.toml" --config "$REPO_ROOT/deny.toml" \
+  # Not "cargo deny": cargo would take a copy in its own bin folder over the
+  # one first on PATH, when that folder is not on PATH.
+  cargo-deny --manifest-path "$dir/Cargo.toml" --config "$REPO_ROOT/deny.toml" \
     "$@" check licenses
 }
 
