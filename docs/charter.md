@@ -255,8 +255,8 @@ bench check has passed, and the alpha is not declared until all of them have.
 | --- | --- |
 | M0 Foundation | The decision records, the Cargo workspace and CI. |
 | Research | The documents above, their ADRs and the backlog. |
-| M1 Devices | An INDI client and its fake; camera, wheel and mount; one exposure saved. |
-| M2 Crash-safe capture | Frame IDs, commit and reconcile; tests that stop the core on both sides of the commit. |
+| M1 Devices | An INDI client and its fake; camera, wheel and mount; frame IDs, the journal and the frame commit; one exposure saved. |
+| M2 Crash-safe capture | Reconcile, quarantine and disk failures; tests that stop the core on both sides of the commit. |
 | M3 Pointing and guiding | Solve, center, guide and dither. |
 | M4 Sequence and interface | The linear sequence, the confirmed flip, the browser interface with reconnect. |
 | M5 Alpha | Every bench check passed, one clear night on the reference rig, and a small real dataset processed in Siril. |
