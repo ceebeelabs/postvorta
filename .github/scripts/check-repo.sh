@@ -126,17 +126,19 @@ added_lines() {
     '
 }
 
-# Prints the exempted paths, one per line. Fails on an entry with no reason.
+# Prints the exempted paths, one per line. Fails on an entry with no reason,
+# naming its line but not its text, which may be a secret.
 allowed_paths() {
-  local head=$1 entry bad=0
+  local head=$1 entry number=0 bad=0
   local entry_re='^(.*[^[:space:]])[[:space:]]+#[[:space:]]*[^[:space:]]'
   git cat-file -e "$head:$ALLOW_FILE" 2>/dev/null || return 0
   while IFS= read -r entry || [ -n "$entry" ]; do
+    number=$((number + 1))
     [[ $entry =~ ^[[:space:]]*(#|$) ]] && continue
     if [[ $entry =~ $entry_re ]]; then
       printf '%s\n' "${BASH_REMATCH[1]}"
     else
-      echo "$ALLOW_FILE: '$entry' needs a reason: 'path # reason'." >&2
+      echo "$ALLOW_FILE:$number: the entry needs a reason: 'path # reason'." >&2
       bad=1
     fi
   done < <(git show "$head:$ALLOW_FILE")
@@ -382,6 +384,18 @@ self_test() {
     expect 1 "allowlist matches whole paths only"
   fresh noreason && add fine && allow "file.txt" && expect 2 "allowlist entry without a reason"
   fresh emptyreason && add fine && allow "file.txt #" && expect 2 "allowlist entry with an empty reason"
+  # A rejected entry may itself be a secret, so it is named by line only.
+  fresh noecho && add fine && allow $'# comment\n\n'"$token" && {
+    rc=0
+    out=$(check base HEAD 2>&1) || rc=$?
+    if [ "$rc" = 2 ] && [[ $out == *"$ALLOW_FILE:3: "* && $out != *"$token"* ]]; then
+      echo "ok:   rejected allowlist entry is not echoed"
+    else
+      # The output is left out: it may hold the entry.
+      echo "FAIL: rejected allowlist entry is not echoed (exit $rc, wanted 2)"
+      fails=$((fails + 1))
+    fi
+  }
   fresh stillsecret && add "value $token" && allow "file.txt # sample input" &&
     expect 1 "allowlist does not exempt a secret"
 
