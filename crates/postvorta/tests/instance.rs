@@ -1,0 +1,39 @@
+//! A second instance is refused.
+//!
+//! On its own: starting a process while other tests hold locks could make one
+//! of them look held for a moment longer.
+
+mod common;
+
+use common::*;
+use postvorta::{StartError, start};
+
+#[test]
+fn a_second_instance_is_refused() {
+    let home = TempHome::new();
+    home.configure(&home.data_root_line());
+    let first = start(home.path(), None).unwrap();
+
+    assert!(matches!(
+        start(home.path(), None),
+        Err(StartError::AlreadyRunning)
+    ));
+    // From another process, with another configuration file too: the lock is
+    // the user's, not the file's.
+    let other = home.path().join("other.toml");
+    std::fs::write(&other, home.data_root_line()).unwrap();
+    for args in [vec![], vec!["--config", other.to_str().unwrap()]] {
+        let output = home.run(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr(&output).contains("another Postvorta is running"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert!(home.log_text().contains("another instance holds the lock"));
+
+    drop(first);
+    let output = home.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
