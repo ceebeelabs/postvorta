@@ -1,0 +1,21 @@
+# Configuration of the dependency license check, run by
+# .github/scripts/check-licenses.sh with cargo-deny.
+#
+# The licenses accepted are those CONTRIBUTING.md, "Dependencies", names as
+# compatible with MIT OR Apache-2.0. Anything else, a missing license
+# included, fails; adding one needs the maintainer's sign-off.
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+# Dev-dependencies are skipped unless this is set.
+include-dev = true
+# Most of the list is not used yet.
+unused-allowed-license = "allow"

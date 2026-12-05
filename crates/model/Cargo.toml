@@ -1,0 +1,11 @@
+[package]
+name = "postvorta-model"
+description = "Readings, device traits, IDs, coordinates, hour angle and the journal-intent trait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

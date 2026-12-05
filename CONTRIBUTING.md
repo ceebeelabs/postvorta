@@ -1,7 +1,7 @@
 # Contributing to Postvorta
 
-Thanks for your interest. Postvorta is pre-alpha and in its research phase:
-there is no code yet. The plan is in [docs/charter.md](docs/charter.md).
+Thanks for your interest. Postvorta is pre-alpha: its crates are empty and
+nothing works yet. The plan is in [docs/charter.md](docs/charter.md).
 Issues, discussion and pull requests are welcome.
 
 ## The rules every change keeps
@@ -35,6 +35,30 @@ When in doubt, stop and ask.
 - A bug report names the equipment, the INDI driver and its version, the
   macOS version, and what the session log shows. Remove device serial numbers
   and site coordinates before attaching a log or a FITS file.
+
+## Before asking for review
+
+The toolchain is pinned in `rust-toolchain.toml`;
+[rustup](https://rustup.rs/) uses it for every cargo command run in the
+repository, and `rustup toolchain install` installs it. The license check
+also needs cargo-deny:
+
+```sh
+cargo install --locked cargo-deny --version 0.20.2
+```
+
+Then run what the `rust` job in CI runs:
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+.github/scripts/check-licenses.sh --self-test
+.github/scripts/check-licenses.sh
+```
+
+Every crate takes the workspace lints (`[lints] workspace = true` in its
+`Cargo.toml`), which forbid `unsafe` code.
 
 ## Pull requests
 
@@ -158,6 +182,13 @@ needed, and its license. The license must be compatible with
 MIT OR Apache-2.0 (for example MIT, Apache-2.0, BSD, ISC, Zlib or
 Unicode-3.0). No GPL or LGPL code is linked, and no vendor SDK is included:
 INDI drivers, PHD2 and ASTAP stay separate programs.
+
+`.github/scripts/check-licenses.sh` runs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+on every dependency, dev and build dependencies included, and fails on a
+license that `deny.toml` does not list, or a missing one. `--self-test` checks
+the check against generated packages. CI uses the pull request's own copy of
+the script and of `deny.toml`, so a change to either is reviewed as part of the
+diff.
 
 ## Decisions
 
