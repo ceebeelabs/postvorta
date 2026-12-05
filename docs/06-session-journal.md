@@ -30,8 +30,8 @@ On directory durability, an Apple support engineer [answered on the developer fo
 Frame IDs are assigned when the sequence is planned and never reused. Each try at a planned frame has an attempt number. The temporary file is `<frame-id>.a<attempt>.part` and the final file is `<frame-id>.fits`, both in the session directory, so the rename stays within one directory. (Whether a user-facing name should differ is for part F.)
 
 1. Check free space (see "Full disk"). Append `step_intent` (exposure, frame ID, attempt) and sync. Then send the exposure.
-2. Receive the image. Check that the decoded length equals the BLOB's `size` attribute ([INDI protocol 1.7](https://docs.indilib.org/protocol/INDI.pdf), `oneBLOB`; for compressed formats `size` is the uncompressed length).
-3. Create the temporary file with [`create_new`](https://doc.rust-lang.org/std/fs/struct.File.html), write it, call `sync_all`.
+2. When the image starts to arrive, create the temporary file with [`create_new`](https://doc.rust-lang.org/std/fs/struct.File.html) and decode the BLOB into it incrementally ([ADR 0005](adr/0005-stream-image-data.md)). Go on only if the element closes and the decoded length equals the BLOB's `size` attribute ([INDI protocol 1.7](https://docs.indilib.org/protocol/INDI.pdf), `oneBLOB`; for compressed formats `size` is the uncompressed length). A file from a transfer that fails either test is kept, unverified, and the journal gets `frame_not_saved`.
+3. Apply the header rewrite, which removes site coordinates unless the operator opts in, then call `sync_all`. `docs/05-fits.md` is to settle the exact rewrite. The length and CRC32 in the steps below are those of the rewritten file.
 4. Validate: reopen and read back. Length and CRC32 match what was meant to be written. The header parses and ends with `END`. Dimensions and pixel type match the request. The data is complete: a header is followed by its data array, and each fills whole 2880-byte blocks ([FITS primer](https://fits.gsfc.nasa.gov/fits_primer.html)). The array holds `|BITPIX| / 8 × NAXIS1 × … × NAXISn` bytes, so the file length must equal the header blocks plus that number rounded up to the next multiple of 2880. A shorter file fails even if it matches the BLOB's `size`. So does a longer one: the alpha accepts a single uncompressed primary array and nothing after it.
 5. Append `commit_intent` (frame ID, attempt, both names, length, CRC32) and sync.
 6. `renameat_with(NOREPLACE)`. Any error stops the sequence. There is no fallback to a replacing rename.
@@ -103,8 +103,8 @@ The core reads the journal, lists the session directory, and applies this table.
 | Crash point | On disk | Journal says | Core does | Operator sees |
 | --- | --- | --- | --- | --- |
 | 1. Before the exposure ends | nothing for this attempt | exposure intent, no outcome | records the outcome as `unknown` | "Frame not saved: interrupted." The camera's reported state, including busy. |
-| 2. During download | nothing for this attempt | same as 1 | same as 1 | Same as 1. The two cannot be told apart, and the message does not claim to. |
-| 3a. While writing or validating the temporary file | `.part`, possibly incomplete | exposure intent, no `commit_intent` | keeps the file; `frame_not_saved` | "Unverified file kept. Frame not saved." |
+| 2. During download | nothing, or an incomplete `.part` | same as 1 | no file: as 1. A file: as 3a | With no file, 1 and 2 cannot be told apart, and the message does not claim to. With a file, as 3a. |
+| 3a. After the transfer, while rewriting, syncing or validating the temporary file | `.part`, possibly incomplete | exposure intent, no `commit_intent` | keeps the file; `frame_not_saved` | "Unverified file kept. Frame not saved." |
 | 3b. After `commit_intent`, before rename | `.part` | `commit_intent` | if length and CRC match: steps 6 to 8 with `recovered` | "Saved (recovered)." On a mismatch, as 3a. |
 | 4. After rename, before `frame_saved` | final file (or, after power loss, possibly still `.part`) | `commit_intent` | if the final file matches: steps 7 and 8. If only `.part` exists: as 3b. | "Saved (recovered)." |
 | 4t. Torn `frame_saved` | final file | torn append after `commit_intent` | repairs the tail, then as 4 | "Saved (recovered)", and a note about the journal. |
