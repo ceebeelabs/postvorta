@@ -1,6 +1,6 @@
 # 0035. Keep the Mac awake with caffeinate
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
