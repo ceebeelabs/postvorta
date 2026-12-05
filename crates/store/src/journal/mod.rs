@@ -7,7 +7,7 @@
 
 mod format;
 mod record;
-mod reply;
+pub(crate) mod reply;
 mod time;
 
 use std::fmt;
@@ -24,11 +24,12 @@ use postvorta_model::{StepId, StepResult};
 use serde_json::Value;
 
 use crate::DataLock;
+use crate::crash::{self, CrashPoint};
 use crate::fs::{Disk, FileSystem, StoreFile};
 
 pub use format::Damage;
 pub use record::*;
-pub use reply::Written;
+pub use reply::{Pending, Written};
 
 const FILE_NAME: &str = "journal.jsonl";
 
@@ -134,11 +135,19 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> OpenError {
     move |error| OpenError::Io { path, error }
 }
 
+type Request = (Entry, reply::Reply<Result<(), JournalError>>);
+
+fn written() -> (reply::Reply<Result<(), JournalError>>, Written) {
+    reply::pair(|| Err(JournalError("the journal writer stopped".into())))
+}
+
 /// The journal of one session, held under the data lock.
 pub struct Journal {
-    requests: Option<mpsc::Sender<(Entry, reply::Reply)>>,
+    requests: Option<mpsc::Sender<Request>>,
     writer: Option<JoinHandle<()>>,
     next_step: AtomicU64,
+    session: SessionId,
+    directory: PathBuf,
 }
 
 impl Journal {
@@ -185,7 +194,7 @@ impl Journal {
                 path: path.clone(),
                 error,
             })?;
-        Self::start(writer, 1).map_err(at(&path))
+        Self::start(writer, 1, session, directory).map_err(at(&path))
     }
 
     /// Reads a session's journal, repairing a torn append and refusing any
@@ -245,14 +254,19 @@ impl Journal {
         };
         let next_step = last_step.map_or(1, |step| step.saturating_add(1));
         Ok(Opened {
-            journal: Self::start(writer, next_step).map_err(at(&path))?,
+            journal: Self::start(writer, next_step, session, directory).map_err(at(&path))?,
             records: parsed.records,
             repaired,
         })
     }
 
-    fn start(mut writer: Writer, next_step: u64) -> io::Result<Self> {
-        let (requests, received) = mpsc::channel::<(Entry, reply::Reply)>();
+    fn start(
+        mut writer: Writer,
+        next_step: u64,
+        session: SessionId,
+        directory: PathBuf,
+    ) -> io::Result<Self> {
+        let (requests, received) = mpsc::channel::<Request>();
         let thread = thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
@@ -264,6 +278,8 @@ impl Journal {
             requests: Some(requests),
             writer: Some(thread),
             next_step: AtomicU64::new(next_step),
+            session,
+            directory,
         })
     }
 
@@ -276,7 +292,7 @@ impl Journal {
             entry,
             Entry::SessionStarted { .. } | Entry::StepIntent { .. }
         ) {
-            let (reply, written) = reply::pair();
+            let (reply, written) = written();
             reply.send(Err(JournalError(
                 "this record type is not appended directly".into(),
             )));
@@ -285,8 +301,17 @@ impl Journal {
         self.submit(entry)
     }
 
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+
+    /// The session directory, in the data root this journal holds the lock of.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     fn submit(&self, entry: Entry) -> Written {
-        let (reply, written) = reply::pair();
+        let (reply, written) = written();
         if let Some(requests) = &self.requests {
             // If the writer is gone, the reply is dropped, which answers.
             let _ = requests.send((entry, reply));
@@ -357,6 +382,14 @@ fn copy_aside(files: &dyn FileSystem, directory: &Path, torn: &[u8]) -> Result<P
     Ok(path)
 }
 
+/// The records that a crash point stands next to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marked {
+    Exposure,
+    Saved,
+    Other,
+}
+
 /// Owned by the writer thread, lock included.
 struct Writer {
     file: Box<dyn StoreFile>,
@@ -377,6 +410,14 @@ impl Writer {
         // A record refused here leaves the file untouched and the journal usable.
         let at = time::utc((self.clock)())
             .ok_or_else(|| JournalError("the clock reads an impossible time".into()))?;
+        let marked = match &entry {
+            Entry::StepIntent {
+                command: RecordedStep::Exposure { .. },
+                ..
+            } => Marked::Exposure,
+            Entry::FrameSaved { .. } => Marked::Saved,
+            _ => Marked::Other,
+        };
         let line = format::encode(&Record {
             seq: self.next_seq,
             at,
@@ -384,6 +425,15 @@ impl Writer {
             entry,
         })
         .ok_or_else(|| JournalError("the record could not be read back as written".into()))?;
+        if marked == Marked::Exposure {
+            crash::reached(CrashPoint::BeforeExposureIntent);
+        }
+        if marked == Marked::Saved {
+            crash::reached_after(CrashPoint::MidSavedAppend, || {
+                // The process is about to stop: there is no one to tell.
+                let _ = self.file.append(&line[..line.len() / 2]);
+            });
+        }
         if let Err(error) = self.file.append(&line).and_then(|()| self.file.sync()) {
             let mut message = error.to_string();
             // The sync is not retried. If this fails too, the next `open`
@@ -393,6 +443,11 @@ impl Writer {
             }
             self.failed = Some(message.clone());
             return Err(JournalError(message));
+        }
+        match marked {
+            Marked::Exposure => crash::reached(CrashPoint::AfterExposureIntent),
+            Marked::Saved => crash::reached(CrashPoint::AfterSaved),
+            Marked::Other => {}
         }
         self.length += line.len() as u64;
         self.next_seq += 1;

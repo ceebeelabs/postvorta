@@ -1,5 +1,8 @@
 //! Journal, frame commit and reconciliation
 
+pub mod commit;
+pub mod crash;
+pub mod folders;
 pub mod fs;
 pub mod journal;
 mod lock;

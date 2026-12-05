@@ -3,8 +3,8 @@
 Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
 types and interfaces, the FITS crate has the header model, writer and reader,
 the INDI crate has the client's control connection, store holds the session
-journal, testkit holds test fakes, the other crates are empty and nothing works
-end to end yet. The plan is in
+journal and the frame commit, testkit holds test fakes, the other crates are
+empty and nothing works end to end yet. The plan is in
 [docs/charter.md](docs/charter.md). Issues, discussion and pull requests are
 welcome.
 
@@ -51,7 +51,9 @@ also needs cargo-deny:
 cargo install --locked cargo-deny --version 0.20.2
 ```
 
-Then run what the `rust` job in CI runs:
+Then run what the `rust` job in CI runs (it also checks that a release build
+refuses the store's test-only `crash-points` feature, and a `macos` job runs
+the store and binary tests on macOS):
 
 ```sh
 cargo fmt --all --check

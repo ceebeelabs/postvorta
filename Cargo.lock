@@ -123,7 +123,9 @@ name = "postvorta-store"
 version = "0.0.0"
 dependencies = [
  "crc32fast",
+ "postvorta-fits",
  "postvorta-model",
+ "postvorta-store",
  "rustix",
  "serde",
  "serde_json",
