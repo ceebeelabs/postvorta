@@ -14,4 +14,15 @@ workspace = true
 crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+postvorta-fits = { path = "../fits" }
 postvorta-model = { path = "../model" }
+rustix.workspace = true
+
+[features]
+# The test-only crash hook (docs/06-session-journal.md, "How tests stop the
+# core on each side of the commit"). A release build with it does not compile.
+crash-points = []
+
+[dev-dependencies]
+# This crate again, so that its own tests have the hook.
+postvorta-store = { path = ".", features = ["crash-points"] }

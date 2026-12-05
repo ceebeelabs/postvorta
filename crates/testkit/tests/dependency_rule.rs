@@ -8,7 +8,8 @@ use toml::{Table, Value};
 
 /// Each crate and the crates of ours it may depend on, as in the table of
 /// docs/07-architecture.md, section 1. Any crate may also have `testkit` as a
-/// dev-dependency.
+/// dev-dependency, and itself, by `path = "."`, to turn on a feature for its
+/// own tests.
 const RULE: &[(&str, &[&str])] = &[
     ("postvorta-model", &[]),
     ("postvorta-fits", &["postvorta-model"]),
@@ -123,7 +124,10 @@ fn check_member(manifest: &Table, shared: Option<&Table>, found: &mut Vec<String
                 let ours = RULE.iter().any(|(member, _)| *member == dependency)
                     || entry.get("path").is_some();
                 let testing = kind == "dev-dependencies" && dependency == TESTKIT;
-                if ours && !testing && !allowed.contains(&dependency) {
+                let itself = kind == "dev-dependencies"
+                    && dependency == name
+                    && entry.get("path").and_then(Value::as_str) == Some(".");
+                if ours && !testing && !itself && !allowed.contains(&dependency) {
                     found.push(format!("{name} may not depend on {dependency} ({kind})"));
                 }
             }
@@ -223,6 +227,28 @@ fn testkit_is_for_dev_dependencies_only() {
             )]
         );
     }
+}
+
+#[test]
+fn a_crate_may_take_itself_for_its_own_tests_only() {
+    let itself = "postvorta-store = { path = \".\", features = [\"x\"] }";
+    let dev = format!("[dev-dependencies]\n{itself}");
+    assert!(member("postvorta-store", &dev, "").is_empty());
+    let refused = |kind: &str| {
+        [format!(
+            "postvorta-store may not depend on postvorta-store ({kind})"
+        )]
+    };
+    for kind in ["dependencies", "build-dependencies"] {
+        let rest = format!("[{kind}]\n{itself}");
+        assert_eq!(member("postvorta-store", &rest, ""), refused(kind));
+    }
+    // The name alone does not show that it is this crate.
+    let elsewhere = "[dev-dependencies]\npostvorta-store = { path = \"../other\" }";
+    assert_eq!(
+        member("postvorta-store", elsewhere, ""),
+        refused("dev-dependencies")
+    );
 }
 
 #[test]

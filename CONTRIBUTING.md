@@ -3,9 +3,9 @@
 Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
 types and interfaces, the FITS crate has the header model, writer and reader,
 the INDI crate has the client's control connection, store holds the session
-journal, testkit holds test fakes, the binary loads its configuration, takes the
-instance lock and logs, the other crates are empty and nothing works end to end
-yet. The plan is in
+journal and the frame commit, testkit holds test fakes, the binary loads its
+configuration, takes the instance lock and logs, the other crates are empty and
+nothing works end to end yet. The plan is in
 [docs/charter.md](docs/charter.md). Issues, discussion and pull requests are
 welcome.
 
@@ -52,7 +52,9 @@ also needs cargo-deny:
 cargo install --locked cargo-deny --version 0.22.3
 ```
 
-Then run what the `rust` job in CI runs:
+Then run what the `rust` job in CI runs (it also checks that a release build
+refuses the store's test-only `crash-points` feature, and a `macos` job runs
+the store and binary tests on macOS):
 
 ```sh
 cargo fmt --all --check
@@ -72,7 +74,8 @@ Every crate takes the workspace lints (`[lints] workspace = true` in its
 on is the table in
 [docs/07-architecture.md](docs/07-architecture.md#1-crate-layout). The test
 `crates/testkit/tests/dependency_rule.rs` reads the manifests and fails on any
-other edge or on a crate without the lints; a new crate, or a change to the
+other edge or on a crate without the lints (a crate's dev-dependency on
+itself, which turns on a feature for its own tests, is not an edge); a new crate, or a change to the
 table, changes the test too.
 
 ## Pull requests

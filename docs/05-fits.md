@@ -241,7 +241,8 @@ The allow-list enforces all of this. A test feeds an input containing every keyw
 - The ID is in the name and in `PVFRAME`, so it can be recovered from disk alone, even after a rename. If they disagree, report it and change nothing.
 - `<target>/<filter>/` works as a Siril working directory; add the matching masters or calibration folders.
 - Without a filter wheel, the `<filter>` level is `nofilter`. Without a set temperature, the part is `tnone`.
-- Folder components keep `A-Z a-z 0-9 . _ -`; other characters become `-`; no leading dot. Two names that map to the same folder, ignoring case, are refused at configuration time, as is a target that maps to `quarantine`, `unclaimed` or a journal file name (`journal.*`). Headers keep the original text.
+- `<exp>` and `<settemp>` are written as the shortest decimal that reads back the same (`300`, `0.5`, `-10`), with `-0` as `0`.
+- Folder components keep `A-Z a-z 0-9 . _ -`; other characters become `-`; no leading dot (each one becomes `-`). Two names that map to the same folder, ignoring case, are refused at configuration time, as is a target that maps to `quarantine`, `unclaimed` or a journal file name (`journal.*`). Headers keep the original text.
 - The temporary file sits in the destination folder as `<frame-id>.a<attempt>.part`, so a retry never meets the file an earlier attempt left. The final name has no attempt number.
 - [Part G](06-session-journal.md#the-frame-commit) owns the commit, folder creation and recovery; no step may replace an existing file. [ADR 0021](adr/0021-frame-file-names.md) amends [ADR 0006](adr/0006-frame-commit-protocol.md) for these folders.
 - Names carry no site, serial or person.

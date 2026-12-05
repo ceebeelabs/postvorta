@@ -27,6 +27,10 @@ impl Text {
         }
         Ok(Self(value.to_owned()))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Why a string cannot be written. The message does not repeat the string.
