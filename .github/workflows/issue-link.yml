@@ -1,11 +1,14 @@
 name: issue link
 
-# pull_request_target runs this workflow file from the default branch, and the
-# job below checks out only the base commit, so nothing a pull request changes
-# is executed here. The pull request's own copy of the script is tested in
-# issue-link-self-test.yml.
+# GitHub blocks pull_request_target on public repositories by default, so this
+# check runs on pull_request. The workflow file is then the pull request's own
+# copy, but the job checks out only the base commit, so the script that decides
+# is the base branch's. A pull request that changes this file changes the
+# check for itself: such a change is visible in the diff under .github/, which
+# the maintainer reviews. The pull request's own copy of the script is tested
+# in issue-link-self-test.yml.
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, edited, reopened, synchronize]
 
