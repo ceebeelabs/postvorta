@@ -166,16 +166,12 @@ jobs:
           if head -c 2 "$root/AppRun" | grep -q '#!'; then cat "$root/AppRun"; fi
           ls "$root/apprun-hooks" 2>/dev/null || true
           test -x "$root/usr/bin/siril-cli"
-          # siril-cli with the image's libraries, as AppRun would give them.
+          # The image brings its own loader and libraries, so siril-cli starts
+          # through AppRun, which takes the program's name first. Run with the
+          # runner's loader, it ends in a segmentation fault.
           cat >"$dir/siril-cli" <<WRAPPER
           #!/bin/bash
-          export APPDIR="$root"
-          export LD_LIBRARY_PATH="$root/usr/lib:$root/usr/lib/x86_64-linux-gnu"
-          export XDG_DATA_DIRS="$root/usr/share:/usr/local/share:/usr/share"
-          for hook in "$root"/apprun-hooks/*.sh; do
-            if [ -f "\$hook" ]; then . "\$hook"; fi
-          done
-          exec "$root/usr/bin/siril-cli" "\$@"
+          exec "$root/AppRun" siril-cli "\$@"
           WRAPPER
           chmod +x "$dir/siril-cli"
           echo "SIRIL_CLI=$dir/siril-cli" >>"$GITHUB_ENV"
