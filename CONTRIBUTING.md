@@ -77,14 +77,24 @@ Every commit counts: removing the line in a later commit does not clear the
 finding, so rewrite the branch's commits, and revoke any secret that was
 pushed. To run it locally, install gitleaks (`.github/workflows/ci.yml` pins
 the version), commit, and run `.github/scripts/check-repo.sh`, which checks
-`origin/main..HEAD`; pass a base and a head to check another range.
-`.github/scripts/check-repo.sh --self-test` tests the check itself.
+`origin/main..HEAD` with your checkout's script and `.gitleaks.toml`; pass a
+base and a head to check another range, with that head checked out.
+
+CI runs the base commit's copy of the script and of `.gitleaks.toml`, so a
+change to either takes effect after it merges. A second step runs the pull
+request's copy of the script with `--self-test`, which tests the check itself.
+The workflow file is the pull request's own copy, as for `issue link`; a
+change to it is reviewed as part of the diff.
 
 A file that has to contain such a path or address can be listed in
 `.github/repo-check-allow.txt` as `path # reason`. The entry must be
-committed. It does not exempt the file from gitleaks, whose own exemptions
-(`gitleaks:allow` comments and `.gitleaksignore`) still apply to secrets. The
-check does not cover device serial numbers, site coordinates, people's names or
+committed, and it is read from the pull request, so the diff shows each
+exemption with its reason. It does not exempt the file from gitleaks.
+`gitleaks:allow` comments are ignored, and the check fails if the repository
+root has a `.gitleaksignore`. gitleaks' default rules still skip some paths,
+among them files named `gitleaks.toml` or `.gitleaks.toml` and some binary
+types such as PDF, so look for secrets in those yourself. The check does not
+cover device serial numbers, site coordinates, people's names or
 commit messages; those stay the author's and reviewer's job.
 
 ### Hardware claims

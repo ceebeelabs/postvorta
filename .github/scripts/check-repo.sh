@@ -6,11 +6,16 @@
 # removed by a later one is still found. A merge commit is checked for what it
 # adds on top of git's automatic merge. Only added lines are read.
 #
-# - Secrets: gitleaks with .gitleaks.toml (gitleaks must be on PATH).
+# - Secrets: gitleaks (it must be on PATH) with the .gitleaks.toml that sits
+#   two directories above this script. "gitleaks:allow" comments are ignored,
+#   and a .gitleaksignore at the repository root, on disk or in HEAD, fails.
 # - Paths: a home directory on macOS, Linux or Windows.
 # - Email addresses: any but a GitHub no-reply address or an address under a
 #   reserved example name (RFC 2606): example.com, example.net, example.org,
 #   .test, .example, .invalid or .localhost.
+#
+# CI runs the base commit's copy of this script and of .gitleaks.toml (see
+# .github/workflows/ci.yml), so a pull request cannot change them for itself.
 #
 # .github/repo-check-allow.txt, as committed in HEAD, exempts a file from the
 # path and email rules. It does not exempt it from gitleaks.
@@ -24,6 +29,8 @@ set -u -o pipefail
 export LC_ALL=C
 
 ALLOW_FILE=.github/repo-check-allow.txt
+# Resolved before anything changes directory.
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 2
 
 # A user name starts with an ASCII letter, digit or underscore, or any byte of
 # a non-ASCII character (the C locale matches bytes). Placeholders such as
@@ -176,13 +183,23 @@ check_lines() {
   return $found
 }
 
+# gitleaks always reads a .gitleaksignore at the root of the tree it scans, and
+# no flag turns that off, so there must be none. check_ignore_file HEAD
+check_ignore_file() {
+  local file=.gitleaksignore
+  [ -e "$file" ] || [ -L "$file" ] || git cat-file -e "$1:$file" 2>/dev/null ||
+    return 0
+  echo "$file: not allowed: gitleaks would skip the findings it lists. Delete it."
+  return 1
+}
+
 # check_secrets BASE HEAD
 check_secrets() {
   local out rc=0
   # --text: without it git, and so gitleaks, skips binary files and files
   # marked -diff.
   out=$(gitleaks git --no-banner --no-color --redact --verbose \
-    --config .gitleaks.toml \
+    --config "$SELF_DIR/../../.gitleaks.toml" --ignore-gitleaks-allow \
     --log-opts="--diff-merges=remerge --text $1..$2" . 2>&1) || rc=1
   # Author and Email are dropped from the report for the same reason.
   printf '%s\n' "$out" | sed -E '/^(Author|Email):/d'
@@ -195,7 +212,7 @@ check_secrets() {
 }
 
 check() {
-  local base head top octopus secrets_rc=0 lines_rc=0
+  local base head top octopus secrets_rc=0 lines_rc=0 ignore_rc=0
   top=$(git rev-parse --show-toplevel) || return 2
   cd "$top" || return 2
   # Resolve first: gitleaks must never be handed a range git cannot read.
@@ -217,6 +234,7 @@ check() {
     echo "gitleaks is not on PATH; see CONTRIBUTING.md." >&2
     return 2
   fi
+  check_ignore_file "$head" || ignore_rc=1
   check_lines "$base" "$head" || lines_rc=$?
   [ "$lines_rc" -le 1 ] || return 2
   check_secrets "$base" "$head" || secrets_rc=$?
@@ -226,12 +244,12 @@ check() {
     echo "A secret that was pushed must also be revoked."
     return 1
   fi
+  [ "$ignore_rc" = 0 ] || return 1
   echo "Repo check passed."
 }
 
 self_test() {
-  local config fails=0 u h r d w lw at token
-  config=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/.gitleaks.toml
+  local fails=0 u h r d w lw at token step
   command -v gitleaks >/dev/null || {
     echo "The self-test needs gitleaks on PATH; see CONTRIBUTING.md." >&2
     return 2
@@ -249,7 +267,7 @@ self_test() {
 
   fresh() { # a repository with one base commit, tagged "base"
     cd "$root" && mkdir "$1" && cd "$1" && git init -q -b main . &&
-      cp "$config" .gitleaks.toml && printf 'one\ntwo\n' >file.txt &&
+      printf 'one\ntwo\n' >file.txt &&
       commit base && git tag base || broken "$1"
   }
   broken() { echo "FAIL: could not set up $1" >&2 && exit 2; }
@@ -398,6 +416,58 @@ self_test() {
   }
   fresh stillsecret && add "value $token" && allow "file.txt # sample input" &&
     expect 1 "allowlist does not exempt a secret"
+
+  # gitleaks' own suppressions are off.
+  t 1 "secret with a gitleaks:allow comment" "value $token # gitleaks:allow"
+  ignore() { # silence the secret that the latest commit added to file.txt
+    echo "$(git rev-parse HEAD):file.txt:github-pat:3" >.gitleaksignore
+  }
+  fresh ignored && add "value $token" && ignore && commit ignore &&
+    expect 1 "secret listed in a committed .gitleaksignore" ".gitleaksignore: not allowed"
+  fresh untracked && add "value $token" && ignore &&
+    expect 1 "secret listed in an untracked .gitleaksignore" ".gitleaksignore: not allowed"
+  fresh emptyignore && : >.gitleaksignore && commit ignore &&
+    expect 1 "adding .gitleaksignore fails by itself" ".gitleaksignore: not allowed"
+  fresh headignore && : >.gitleaksignore && commit ignore && rm .gitleaksignore &&
+    expect 1 ".gitleaksignore in HEAD but not on disk" ".gitleaksignore: not allowed"
+
+  # CI runs the base commit's script and configuration. This runs the step from
+  # the workflow against a head that rewrites both to pass everything.
+  step=$(awk '
+    /^      - / { named = /name: Check the added lines$/; run = 0 }
+    named && /^        run: \|$/ { run = 1; next }
+    run && /^          / { print substr($0, 11) }
+  ' "$SELF_DIR/../workflows/ci.yml")
+  from_base() { # from_base STATUS NAME [OUTPUT-SUBSTRING...]
+    local want=$1 name=$2 out rc=0 part missing=0
+    shift 2
+    out=$(BASE=$(git rev-parse base) HEAD=$(git rev-parse HEAD) RUNNER_TEMP=$root \
+      bash -e -c "$step" 2>&1) || rc=$?
+    for part in "$@"; do [[ $out == *"$part"* ]] || missing=1; done
+    if [ -z "$step" ] || [ "$rc" != "$want" ] || [ "$missing" = 1 ]; then
+      echo "FAIL: $name (exit $rc, wanted $want)"
+      printf '%s\n' "$out" | sed 's/^/    /'
+      fails=$((fails + 1))
+    else
+      echo "ok:   $name"
+    fi
+  }
+  committed() { # a repository whose base holds the check itself
+    fresh "$1" && mkdir -p .github/scripts &&
+      cp "$SELF_DIR/check-repo.sh" .github/scripts/ &&
+      cp "$SELF_DIR/../../.gitleaks.toml" . && commit check &&
+      git tag -f base >/dev/null || broken "$1"
+  }
+  weaken() {
+    printf '#!/usr/bin/env bash\nexit 0\n' >.github/scripts/check-repo.sh
+    printf '[extend]\nuseDefault = true\n[allowlist]\npaths = [".*"]\n' >.gitleaks.toml
+    commit weaken
+  }
+  committed tampered && weaken && add "value $token" && add "x $u/alice" &&
+    from_base 1 "a head that rewrites the check still fails" \
+      "RuleID" "file.txt:4: machine-specific"
+  committed harmless && add fine &&
+    from_base 0 "the base's check passes a clean head" "Repo check passed."
 
   # The check fails closed.
   fresh badbase && expect 2 "unknown base" "Unknown base" nosuch

@@ -11,7 +11,7 @@ group_issue_labels = ["task-group"]
 [repository]
 # Required status checks; must match the CI job names. The Rust job joins
 # this list in the pull request that adds the Cargo workspace.
-required_checks = ["issue link", "adr lint"]
+required_checks = ["issue link", "adr lint", "repo"]
 
 [commits]
 # Who workers commit as; every pushed commit must be by this author.

@@ -10,7 +10,9 @@ permissions:
 jobs:
   repo:
     name: repo
-    runs-on: ubuntu-latest
+    # The repository variable CI_RUNS_ON picks the runner (a JSON value, for
+    # example '["self-hosted","Linux","ARM64"]'); unset, GitHub-hosted.
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 10
     steps:
       - name: Check out the pull request's commits
@@ -39,10 +41,21 @@ jobs:
           echo "$sum  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$dir" gitleaks
           echo "$dir" >>"$GITHUB_PATH"
-      - name: Self-test the check
-        run: .github/scripts/check-repo.sh --self-test
+      # The script and .gitleaks.toml that decide are the base commit's, so a
+      # pull request cannot weaken the check for itself. This step comes before
+      # the self-test, which runs the pull request's code. The self-test runs
+      # this step's commands, so keep them in one "run: |" block.
       - name: Check the added lines
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: .github/scripts/check-repo.sh "$BASE" "$HEAD"
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d "$RUNNER_TEMP/base-check.XXXXXX")
+          mkdir -p "$dir/.github/scripts"
+          git cat-file blob "$BASE:.github/scripts/check-repo.sh" >"$dir/.github/scripts/check-repo.sh"
+          git cat-file blob "$BASE:.gitleaks.toml" >"$dir/.gitleaks.toml"
+          bash "$dir/.github/scripts/check-repo.sh" "$BASE" "$HEAD"
+      - name: Self-test the pull request's copy of the check
+        if: ${{ !cancelled() }}
+        run: .github/scripts/check-repo.sh --self-test
