@@ -15,6 +15,10 @@ On no solution or a timeout we will retry the same frame once with a wider
 radius and a longer limit (defaults 10° and 60 s, then 30° and 180 s), then
 stop and ask the operator.
 
+A solve the operator cancels is neither a failure nor a timeout. On any
+attempt, we discard its result, start no retry and stop the step that asked
+for the solve. It never leads to a slew or a sync.
+
 Too few stars, installation errors and unreadable input stop at once. Without
 a trustworthy position hint we stop. A blind (180°) solve runs only when the
 operator asks. A failed or timed-out solve never leads to a slew or a sync.

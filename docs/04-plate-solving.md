@@ -89,7 +89,7 @@ The source says "The search has no time outs" (solving, `solve_image` header com
 
 1. Start the process with stdout and stderr captured and drained, so a full pipe cannot stall it.
 2. At the limit, or when the operator cancels, kill the process and wait for it to exit.
-3. Treat the attempt as timed out and ignore any files it left.
+3. Ignore any files it left. An attempt stopped at the limit is **timed out**. An attempt the operator canceled is **canceled**, a separate outcome that is never treated as a timeout (section 6).
 
 Each attempt gets a new scratch directory, so a stale or orphaned result can never be read as the current one. The solver runs beside capture and never waits on a client.
 
@@ -165,6 +165,7 @@ Solving moves nothing, so repeating a solve of the same frame is safe. A failed 
 | No solution (attempt 1) | Retry the same frame once with the wider radius. |
 | Timed out (attempt 1) | Same as above, with the longer limit. |
 | No solution or timeout (attempt 2) | Stop and ask. |
+| Canceled by the operator (any attempt, including a blind solve) | Discard any result, start no retry, and stop the step that asked for the solve. |
 | Not enough stars | Stop and ask. A wider search does not add stars. |
 | No or unreadable database, unreadable image, binary will not start, unexpected output | Stop and report. No retry. |
 | No trustworthy position hint | Say so and stop. A blind solve runs only if the operator asks. |
