@@ -1,7 +1,8 @@
 //! One test for each row of the two tables of docs/06-session-journal.md,
 //! "Reconciling on restart". The crash rows start from a core stopped at a
 //! named point. Where a row needs a state that no stop of the code written so
-//! far leaves, the test changes the files after the stop and says so.
+//! far leaves, the test makes it by hand, or changes the files after a stop,
+//! and says so.
 
 mod common;
 
@@ -11,7 +12,9 @@ use std::sync::Arc;
 use common::delivery::*;
 use common::stop::*;
 use common::*;
-use postvorta_model::{DeviceRole, ImagingRole, Intent, IntentJournal, Step};
+use postvorta_model::{
+    DeviceRole, ExposureRequest, FrameType, ImagingRole, Intent, IntentJournal, Step,
+};
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Entry, RecordedResult};
@@ -228,23 +231,35 @@ fn a_torn_saved_record_is_repaired_and_the_frame_saved() {
     assert_eq!(saved_records(&root), [true]);
 }
 
-// Row 3q. Nothing writes quarantined files yet, so the file a stop left is
-// moved to where such a stop would leave it.
+// Row 3q. Nothing writes quarantined files yet, so the file and the journal
+// are made by hand: an exposure intent with no outcome and a file under
+// `quarantine/`. The stop at `after_quarantine_rename` belongs to #120, which
+// adds the write.
 #[test]
 fn a_quarantined_file_is_kept() {
-    for (point, name) in [
-        (CrashPoint::MidTempWrite, format!("{}.a1.part", frame(1))),
-        (CrashPoint::AfterTempSync, format!("{}.a1.fits", frame(1))),
-    ] {
-        let root = stopped_at(point);
-        let path = format!("quarantine/{name}");
+    for extension in ["a1.part", "a1.fits"] {
+        let root = TempRoot::new();
+        let journal = root.create(disk()).unwrap();
+        let exposure = Intent {
+            step: Step::Exposure {
+                frame: frame(1),
+                attempt: 1,
+                request: ExposureRequest {
+                    frame_type: FrameType::Light,
+                    seconds: 300.0,
+                    gain: 139,
+                    offset: 21,
+                },
+            },
+            command_id: None,
+            cutoff: false,
+        };
+        wait(journal.step_intent(exposure).1).unwrap();
+        drop(journal);
+        let path = format!("quarantine/{}.{extension}", frame(1));
         fs::create_dir(root.directory().join("quarantine")).unwrap();
-        fs::rename(
-            root.directory().join(part(1, 1)),
-            root.directory().join(&path),
-        )
-        .unwrap();
-        let before = frame_files(&root);
+        fs::write(root.directory().join(&path), b"invented").unwrap();
+
         let report = reconciled_twice(&root);
         let status = only_status(&report);
         assert_eq!(*status, Status::QuarantinedKept { path: path.clone() });
@@ -253,8 +268,10 @@ fn a_quarantined_file_is_kept() {
             "Quarantined file kept. Frame not saved."
         );
         assert_eq!(report.set_aside, std::slice::from_ref(&path));
-        assert_eq!(frame_files(&root), before);
+        assert_eq!(frame_files(&root), [(path.clone(), b"invented".to_vec())]);
         assert_eq!(not_saved_records(&root), [Some(path)]);
+        assert_eq!(unknown_outcomes(&root), [1]);
+        assert!(saved_records(&root).is_empty());
     }
 }
 
