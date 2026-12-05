@@ -1,6 +1,6 @@
 # 0014. PHD2 owns the guide camera, in a profile the operator makes
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
