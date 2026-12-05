@@ -14,6 +14,8 @@ publish = false
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+quick-xml = { version = "0.42", default-features = false, features = ["async-tokio"] }
 crc32fast = "1.5.6"
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 serde = { version = "1.0.229", features = ["derive"] }
