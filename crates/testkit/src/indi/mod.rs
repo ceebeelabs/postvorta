@@ -39,7 +39,9 @@
 //!   and then change at once, with no second correcting slew;
 //! - sync, park, a track change during a go-to and a guide time out of range
 //!   are answered with Alert and move nothing;
-//! - every connect of the mount defines its settings at their defaults.
+//! - every connect of the mount defines its settings at their defaults;
+//! - while the mount is not connected, a property a test defines on it is
+//!   treated like any other and moves nothing.
 //!
 //! Not modeled: the southern hemisphere, the driver's RA and horizon limits,
 //! manual motion, sync data, track modes and rates, guide rates as

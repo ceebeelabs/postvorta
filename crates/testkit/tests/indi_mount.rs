@@ -4,7 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use postvorta_testkit::indi::{FakeIndiServer, MOUNT, PULSE_TIMER_LIMIT_MS, RECONNECT};
+use postvorta_testkit::indi::{
+    FakeIndiServer, Kind, MOUNT, Member, PULSE_TIMER_LIMIT_MS, Property, RECONNECT,
+};
 
 mod client;
 
@@ -468,6 +470,30 @@ fn a_stop_during_a_pulse_leaves_its_timer_to_restart_the_motor() {
     // The timer's own report.
     client.next("TELESCOPE_TIMED_GUIDE_WE");
     assert_eq!(running(&mut client).0, "Ok");
+}
+
+#[test]
+fn a_driver_that_is_not_connected_does_not_move_the_mount() {
+    let server = FakeIndiServer::start().unwrap();
+    // A test's own switch: the driver has not defined one yet.
+    server.define(Property::new(
+        MOUNT,
+        "TELESCOPE_TRACK_STATE",
+        Kind::Switch,
+        "rw",
+        vec![
+            Member::new("TRACK_ON", "Off"),
+            Member::new("TRACK_OFF", "On"),
+        ],
+    ));
+    let mut client = Client::open(&server);
+    client.get_properties();
+    client.switch("TELESCOPE_TRACK_STATE", "TRACK_ON");
+    // Answered like any other property a test defines.
+    let reply = client.until("TELESCOPE_TRACK_STATE", |e| e.starts_with("<set"));
+    assert_eq!(state(&reply), "Ok");
+    client.switch("CONNECTION", "CONNECT");
+    assert_eq!(running(&mut client), ("Busy".into(), "Busy".into()));
 }
 
 #[test]

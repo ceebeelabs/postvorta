@@ -245,8 +245,13 @@ impl Inner {
         self.answer(EQ, state);
     }
 
-    /// False for a property that takes values like any other.
+    /// False for a property that takes values like any other, as every one
+    /// does while the driver is not connected: it has defined none of these
+    /// then and cannot reach the controller, so a test's own stays the test's.
     pub(super) fn mount_command(&mut self, name: &str, values: &[(&str, &str)]) -> bool {
+        if self.mount.driver.next_poll.is_none() {
+            return false;
+        }
         match name {
             EQ => self.go_to(values),
             TRACK => self.set_tracking(values),
