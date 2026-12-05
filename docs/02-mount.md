@@ -167,7 +167,7 @@ If step 1 or 2 has not finished when `H` reaches `H_max`, the core still sends t
 8. Center again from a zero offset (pointing error differs between sides).
 9. Resume guiding (part D). Resume the sequence only after centering succeeds.
 
-Any failure or timeout stops the sequence and makes the mount unknown. **No automatic retry.** A plate solve alone never confirms a flip, because both sides can point at the same sky.
+A failure or timeout in steps 3 to 7, or a motion command that does not reach its expected end (a centering go-to in step 8 included), stops the sequence and makes the mount unknown. A solve that fails, times out or is canceled during step 8 does not: the `flip` step has already ended `done`, [ADR 0023](adr/0023-behavior-on-a-failed-solve.md) applies, the mount stays known, and guiding and the sequence do not resume ([ADR 0026](adr/0026-failed-solve-after-a-flip.md)). **No automatic retry of the flip.** A plate solve alone never confirms a flip, because both sides can point at the same sky.
 
 ### Comparison with Ekos (not a specification)
 
