@@ -1,6 +1,6 @@
 # 0022. ASTAP as the alpha's plate solver
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context

@@ -1,6 +1,6 @@
 # 0023. Behavior on a failed plate solve
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
