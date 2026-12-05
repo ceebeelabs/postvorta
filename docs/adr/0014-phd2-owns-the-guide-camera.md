@@ -9,7 +9,7 @@ Several ZWO cameras are attached. PHD2 stores the camera choice per profile as a
 
 ## Decision
 
-We will let PHD2 alone open the guide camera; Postvorta never opens it through INDI. The operator creates the profile, chooses the camera and starts and quits PHD2. Postvorta selects the profile by name, connects it, and checks the profile and the expected frame size. On a mismatch, or if equipment is connected under another profile, it stops and says so. If PHD2 is not running, it stops with a clear message. If the guide camera has the same model name as another attached camera, the setup is unsupported.
+PHD2 owns the guide camera, as [ADR 0004](0004-device-identity-and-roles.md) decides: Postvorta never connects it in INDI. The INDI driver still briefly opens each new camera to read its serial, so the INDI server starts before PHD2 connects. The operator creates the profile, chooses the camera and starts and quits PHD2. Postvorta selects the profile by name, connects it, and checks the profile and the expected frame size. On a mismatch, or if equipment is connected under another profile, it stops and says so. If PHD2 is not running, it stops with a clear message. If the guide camera has the same model name as another attached camera, the setup is unsupported.
 
 ## Considered options
 

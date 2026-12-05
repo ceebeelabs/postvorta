@@ -46,7 +46,7 @@ On connect the server sends `Version`; then, only when they apply, `LockPosition
 | Check equipment | `get_connected`, `get_current_equipment`, `get_camera_frame_size` | `get_connected` covers camera, mount and aux mount |
 | Check state | `get_app_state`, `get_settling`, `get_paused`, `get_calibrated`, `get_calibration_data` | |
 | Start guiding | `guide` {`settle`, `recalibrate`} | See below |
-| Dither | `dither` {`amount`, `raOnly`, `settle`} | `amount` in pixels |
+| Dither | `dither` {`amount`, `raOnly`, `settle`} | `amount` in pixels, before PHD2's Dither Scale |
 | Pause and resume | `set_paused` [bool, "full"] | |
 | Stop | `stop_capture` | Stops capture and guiding |
 
@@ -63,7 +63,8 @@ Method names are in the table in [`event_server.cpp` at v2.6.14](https://github.
 **`dither`**
 
 - Fails if another guide or dither operation is in progress (`PhdController::Dither`), or if not guiding (`MyFrame::Dither`: "cannot dither if not guiding"; the controller reports "Dither error").
-- The offset is random, up to `amount` pixels on each axis ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)).
+- PHD2 multiplies `amount` by the profile's Dither Scale. The offset is random, up to `amount` × Dither Scale guide camera pixels on each axis ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring#dither-method)). With a scale of 5, an `amount` of 3 allows up to 15 pixels per axis.
+- Postvorta requires a Dither Scale of 1, so that the requested amount is the bound. No method found in this research reads the scale, so the operator sets it in the profile and confirms it to Postvorta. Without that confirmation Postvorta does not dither.
 
 **Ordering.** `Guide()` and `Dither()` run the controller inside the request handler. From the code, `SettleBegin` or even `SettleDone` can be sent before the RPC response. The client and the fake must accept either order (an inference from `phdcontrol.cpp`; bench G3).
 
@@ -111,7 +112,7 @@ So after any loss of the connection, guiding history is unknown. `guide` and `di
 | `time` | Seconds the error must stay in range |
 | `timeout` | Seconds before settling fails |
 
-The settle values and the dither amount are all operator settings. They start at `pixels` 1.5, `time` 10, `timeout` 60 and a dither `amount` of 3 pixels. These starting values are Postvorta's own proposal, not verified PHD2 recommendations; tune them after bench G3.
+The settle values and the dither amount are all operator settings. They start at `pixels` 1.5, `time` 10, `timeout` 60 and a requested dither `amount` of 3, which bounds the offset at 3 guide camera pixels per axis only at a Dither Scale of 1. These starting values are Postvorta's own proposal, not verified PHD2 recommendations; tune them after bench G3.
 
 Events: `SettleBegin`; then `Settling` per frame (`Distance`, `Time`, `SettleTime`, `StarLocked`); then `SettleDone` with `Status` (0 success, 1 failure), `Error` (only on failure), `TotalFrames` and `DroppedFrames`.
 
@@ -143,12 +144,12 @@ What a client can check:
 
 Procedure:
 
-1. The operator creates a profile, preferably with only the guide camera plugged in ([manual](https://openphdguiding.org/man-dev/Basic_use.htm)), and chooses that camera explicitly.
+1. The operator creates a profile, preferably with only the guide camera plugged in ([manual](https://openphdguiding.org/man-dev/Basic_use.htm)), and chooses that camera explicitly. The operator sets the profile's Dither Scale to 1.
 2. The operator gives Postvorta the profile name and the frame size that profile reports.
 3. Postvorta reads the state. If equipment is connected under another profile, it stops and says so. It does not disconnect it.
 4. Otherwise `set_profile`, `set_connected true`, then check `get_profile`, `get_current_equipment` and the frame size. Any mismatch stops with a message.
 
-How the INDI server avoids opening the same camera belongs to part B.
+The INDI ZWO driver briefly opens each new camera, including the guide camera, so the INDI server starts before PHD2 connects ([ADR 0004](adr/0004-device-identity-and-roles.md), [INDI on macOS](01-indi.md#phd2-and-the-indi-server)).
 
 ## 4. Pausing, slews and the meridian flip
 
@@ -165,7 +166,7 @@ Sequence:
 1. Send `stop_capture`.
 2. Wait until `get_app_state` reads `Stopped`. The `0` reply is not completion. If this is not reached in time, do not slew.
 3. Slew, center and, if needed, flip (part C).
-4. When the mount reports it is no longer moving and the pier side is known, check `get_calibrated`.
+4. When the mount reports it is no longer moving and the pier side is known, check `get_calibrated` and the saved calibration's pier side (below).
 5. Send `guide` with `recalibrate: false` and wait for a successful `SettleDone`.
 
 ### Calibration after a flip
@@ -173,12 +174,24 @@ Sequence:
 PHD2 sends guide corrections through the INDI mount, not through an ST-4 cable. This is the only setup the alpha supports, subject to bench G7 and parts B and C.
 
 - With an INDI or ASCOM pointing source, PHD2 flips the calibration itself when guiding starts, if the reported pier side is opposite to the calibration's (`AdjustCalibrationForScopePointing`, [`mount.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/mount.cpp); [manual](https://openphdguiding.org/man-dev/Basic_use.htm)).
-- **If either pier side is unknown, no flip happens.** Postvorta stops if it cannot establish the pier side.
+- **If either pier side is unknown, no flip happens.** PHD2 then warns and carries on with the calibration unflipped, and `get_calibrated` can still be true ([`mount.cpp` at v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/mount.cpp)). Postvorta therefore needs both the current pier side and the saved one before any `guide`.
 - Postvorta does not call `flip_calibration` in this setup. The [manual](https://openphdguiding.org/man-dev/Basic_use.htm) says flipping has no effect with ASCOM or aux-mount connections.
 - With an ST-4 ("on-camera") connection and no aux mount, PHD2 has no pier side and does not adjust ([manual](https://openphdguiding.org/man-dev/Basic_use.htm)). The alpha does not support this.
 - "Reverse Dec output after meridian flip" must be right for the mount ([manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)). Only the real mount can settle it (bench G7).
 - Calibration restore on connect is a per-profile option ([manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)); changing camera clears calibration (`gear_dialog.cpp`). If `get_calibrated` is false, Postvorta asks the operator before any `guide`.
 - A calibration the operator confirmed runs under a configurable overall deadline, because PHD2 has no calibration timeout. The suggested value is 10 minutes, a proposal not taken from any source.
+- When the deadline expires, Postvorta stops the sequence and says that **PHD2 may still be calibrating and moving the mount**. It starts no exposure and sends nothing by itself. It sends `stop_capture` when the operator confirms, and the operator can also stop PHD2 directly.
+
+### Establishing the saved pier side
+
+`get_calibration_data` does not give the pier side the calibration was made on ([`event_server.cpp` at v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/event_server.cpp)), and no other method found in this research does. Postvorta establishes it as follows:
+
+1. Postvorta records a calibration only if it started it, on the operator's confirmation, saw `CalibrationComplete`, and the mount reported the same known pier side before and after.
+2. The operator then checks in PHD2 that the saved calibration shows that pier side, and confirms it. Where PHD2 shows it is not verified (bench G7).
+3. Postvorta stores the profile name, the pier side and the `get_calibration_data` reply.
+4. Before reusing the calibration, the current pier side must be known, a record must exist for the profile, and `get_calibration_data` must equal the stored reply.
+
+If any of these fails, the saved side is not established. Postvorta stops, sends no `guide`, and offers `guide` with `recalibrate: true` for the operator to confirm. This includes a calibration made in PHD2 directly, one the operator could not check, and one whose data has changed. Equal data is taken to mean the same calibration; this is an inference. Whether PHD2's own flip changes the reply is not verified; if it does, the next start after a flip stops here (bench G7).
 
 ## 5. PHD2 on macOS with Apple silicon
 
@@ -199,8 +212,9 @@ It listens on loopback on a free port and is scripted by each test. It shows tha
 - CR LF JSON lines; JSON-RPC results and errors; unknown method gives `-32601`.
 - Catch-up events on connect, matching the scripted state.
 - Several clients, events broadcast to all.
-- Methods: `get_profiles`, `get_profile`, `set_profile`, `get_connected`, `set_connected`, `get_current_equipment`, `get_camera_frame_size`, `get_app_state`, `get_settling`, `get_paused`, `get_calibrated`, `guide`, `dither`, `stop_capture`.
+- Methods: `get_profiles`, `get_profile`, `set_profile`, `get_connected`, `set_connected`, `get_current_equipment`, `get_camera_frame_size`, `get_app_state`, `get_settling`, `get_paused`, `get_calibrated`, `get_calibration_data`, `guide`, `dither`, `stop_capture`.
 - It records every request, so tests can assert what was **not** sent.
+- Dither Scale is a scripted setting, never read over the protocol. The fake records the requested `amount` and keeps each simulated offset within `amount` × scale per axis.
 
 **Events**
 
@@ -208,6 +222,8 @@ It listens on loopback on a free port and is scripted by each test. It shows tha
 
 **Scripted faults**
 
+- calibrated, with calibration data that differs from an earlier reply;
+- calibration that never completes;
 - failed settle; no `SettleDone` at all; events before the response;
 - star lost briefly, then for longer than the limit;
 - guiding stopped without a request;
@@ -248,7 +264,7 @@ All are "not checked on hardware". Each is a proposed issue with the `bench` lab
 1. Capture the raw TCP traffic from connect through `set_profile`, `set_connected`, `guide`, three `dither`s and `stop_capture`.
 2. Repeat `set_connected` with the mount cable unplugged.
 
-**Record:** message order, events arriving before replies, settle times, final distances, error replies.
+**Record:** the profile's Dither Scale, message order, events arriving before replies, the offset of each dither on both axes, settle times, final distances, error replies.
 
 ### G4. `bench`: failed settle
 **Equipment:** full rig, night sky or PHD2's simulator (note which).
@@ -280,8 +296,9 @@ All are "not checked on hardware". Each is a proposed issue with the `bench` lab
 2. Stop, flip, then `guide` with `recalibrate: false`.
 3. Watch RA and Dec for runaway. If Dec runs away, change "Reverse Dec output" and repeat.
 4. Restart PHD2 and reconnect.
+5. After the first calibration, find where PHD2 shows the saved calibration's pier side.
 
-**Record:** pier side before and after, calibration data before and after, the correct Dec setting, whether calibration was restored.
+**Record:** where the saved pier side is shown, if anywhere; pier side before and after, calibration data before and after, the correct Dec setting, whether calibration was restored.
 
 ## Not verified
 
@@ -292,6 +309,8 @@ All are "not checked on hardware". Each is a proposed issue with the `bench` lab
 - What happens when `guide` is called, or a settle is running, while paused.
 - Whether deduced moves send pulses while paused or without a star.
 - The `ScopeINDI` side-of-pier behavior when the driver reports none.
+- Where PHD2 shows the saved calibration's pier side, and whether its own flip changes the `get_calibration_data` reply.
+- The Dither Scale multiplication and the missing pier side in `get_calibration_data` rest on the linked wiki and v2.6.14 source; confirm both against a checkout before code depends on them.
 - Fields of `GuideStep` and `GuidingDithered`; the `Inst` field in the code (the wiki lists it).
 - Any recommended settle values from PHD2 itself.
 - `master` code (guider, mount, camera, gear dialog, event writing) was not compared with the v2.6.14 tag.
