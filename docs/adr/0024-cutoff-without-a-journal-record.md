@@ -1,6 +1,6 @@
 # 0024. Send the tracking cutoff even if it cannot be journaled
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context

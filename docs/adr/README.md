@@ -56,7 +56,7 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0021](0021-frame-file-names.md) | Frame file names and folders | Accepted |
 | [0022](0022-astap-as-the-plate-solver.md) | ASTAP as the alpha's plate solver | Accepted |
 | [0023](0023-behavior-on-a-failed-solve.md) | Behavior on a failed plate solve | Accepted |
-| [0024](0024-cutoff-without-a-journal-record.md) | Send the tracking cutoff even if it cannot be journaled | Proposed |
+| [0024](0024-cutoff-without-a-journal-record.md) | Send the tracking cutoff even if it cannot be journaled | Accepted |
 | [0025](0025-no-automatic-driver-restart.md) | indiserver does not restart drivers | Proposed |
 | [0026](0026-failed-solve-after-a-flip.md) | A failed solve after a flip does not make the mount unknown | Proposed |
 | [0027](0027-crate-layout.md) | Crate layout and dependency rule | Proposed |
