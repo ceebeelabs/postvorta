@@ -1,6 +1,6 @@
 # 0021. Frame file names and folders
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
