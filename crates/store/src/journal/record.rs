@@ -1,11 +1,14 @@
-//! The records of format version 1 (docs/06-session-journal.md, "Form").
+//! The records of format versions 1 and 2 (docs/06-session-journal.md,
+//! "Form"). Version 2 adds the `disconnect` step.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
 
 use std::collections::BTreeMap;
 
-use postvorta_model::{CoolerSetting, DeviceRole, FrameId, FrameType, Settle, Step, StepResult};
+use postvorta_model::{
+    CoolerSetting, DeviceRole, FrameId, FrameType, ImagingRole, Settle, Step, StepResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -89,7 +92,7 @@ pub enum Entry {
     },
 }
 
-/// Every `type` of version 1.
+/// Every `type` of versions 1 and 2.
 pub(super) const TYPES: [&str; 9] = [
     "session_started",
     "run_started",
@@ -108,6 +111,10 @@ pub(super) const TYPES: [&str; 9] = [
 pub enum RecordedStep {
     Connect {
         role: Role,
+    },
+    /// Since format version 2.
+    Disconnect {
+        role: Disconnectable,
     },
     Cooler {
         setting: Cooler,
@@ -155,6 +162,14 @@ pub enum Role {
     FilterWheel,
     Mount,
     Guider,
+}
+
+/// The roles a `disconnect` step may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disconnectable {
+    Camera,
+    FilterWheel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -215,6 +230,12 @@ impl From<Step> for RecordedStep {
                     DeviceRole::FilterWheel => Role::FilterWheel,
                     DeviceRole::Mount => Role::Mount,
                     DeviceRole::Guider => Role::Guider,
+                },
+            },
+            Step::Disconnect(role) => Self::Disconnect {
+                role: match role {
+                    ImagingRole::Camera => Disconnectable::Camera,
+                    ImagingRole::FilterWheel => Disconnectable::FilterWheel,
                 },
             },
             Step::Cooler(setting) => Self::Cooler {

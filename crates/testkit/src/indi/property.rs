@@ -179,21 +179,73 @@ pub(super) fn connection(device: &str) -> Property {
     )
 }
 
-/// What exists before any client connects a device.
-pub(super) fn at_start() -> Vec<Property> {
+/// What a device is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Class {
+    Camera,
+    FilterWheel,
+    Mount,
+}
+
+impl Class {
+    /// `DRIVER_INTERFACE` as the base classes of INDI v2.2.6 number it; the
+    /// mount's driver also takes guide pulses.
+    fn interface(self) -> &'static str {
+        match self {
+            Self::Camera => "2",
+            Self::FilterWheel => "16",
+            Self::Mount => "5",
+        }
+    }
+}
+
+/// One device the server knows.
+#[derive(Debug, Clone)]
+pub(super) struct Device {
+    pub name: String,
+    pub class: Class,
+    /// Published while connected, if there is one.
+    pub serial: Option<String>,
+}
+
+impl Device {
+    pub fn new(name: &str, class: Class) -> Self {
+        Self {
+            name: name.to_string(),
+            class,
+            serial: None,
+        }
+    }
+
+    /// What exists before any client connects the device.
+    pub fn at_start(&self) -> Vec<Property> {
+        let mut info = Property::new(
+            &self.name,
+            "DRIVER_INFO",
+            Kind::Text,
+            "ro",
+            vec![Member::new("DRIVER_INTERFACE", self.class.interface())],
+        );
+        info.state = State::Idle;
+        vec![connection(&self.name), info]
+    }
+}
+
+pub(super) fn devices_at_start() -> Vec<Device> {
     vec![
-        connection(CAMERA),
-        connection(FILTER_WHEEL),
-        connection(MOUNT),
+        Device::new(CAMERA, Class::Camera),
+        Device::new(FILTER_WHEEL, Class::FilterWheel),
+        Device::new(MOUNT, Class::Mount),
     ]
 }
 
 /// What a device defines when it is connected and deletes when disconnected.
-pub(super) fn when_connected(device: &str) -> Vec<Property> {
-    match device {
-        CAMERA => vec![
+pub(super) fn when_connected(device: &Device) -> Vec<Property> {
+    let name = &device.name;
+    let mut properties = match device.class {
+        Class::Camera => vec![
             Property::new(
-                CAMERA,
+                name,
                 "CCD_EXPOSURE",
                 Kind::Number,
                 "rw",
@@ -204,23 +256,23 @@ pub(super) fn when_connected(device: &str) -> Vec<Property> {
                 )],
             ),
             Property::new(
-                CAMERA,
+                name,
                 "CCD1",
                 Kind::Blob,
                 "ro",
                 vec![Member::new("CCD1", "")],
             ),
         ],
-        FILTER_WHEEL => vec![
+        Class::FilterWheel => vec![
             Property::new(
-                FILTER_WHEEL,
+                name,
                 "FILTER_SLOT",
                 Kind::Number,
                 "rw",
                 vec![Member::ranged("FILTER_SLOT_VALUE", "1", (1.0, 3.0, 1.0))],
             ),
             Property::new(
-                FILTER_WHEEL,
+                name,
                 "FILTER_NAME",
                 Kind::Text,
                 "rw",
@@ -231,9 +283,19 @@ pub(super) fn when_connected(device: &str) -> Vec<Property> {
                 ],
             ),
         ],
-        MOUNT => mount(),
-        _ => Vec::new(),
+        Class::Mount => mount(),
+    };
+    // Where the ZWO drivers publish theirs (docs/01-indi.md, "Serial number").
+    if let Some(serial) = &device.serial {
+        properties.push(Property::new(
+            name,
+            "Serial Number",
+            Kind::Text,
+            "ro",
+            vec![Member::new("SN", serial)],
+        ));
     }
+    properties
 }
 
 fn switch(name: &str, perm: &'static str, members: &[(&str, &str)]) -> Property {

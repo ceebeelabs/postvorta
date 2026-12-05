@@ -92,15 +92,17 @@ Only what the reference rig and the accepted ADRs need.
 
 | Trait | Reads | Commands |
 | --- | --- | --- |
-| `Camera` | connection, serial, size, pixel size, Bayer, gain, offset, temperature, cooler, exposure | connect, set cooler, expose (frame type, seconds, gain, offset) into a frame sink, abort |
-| `FilterWheel` | connection, slot, slot names | connect, select |
+| `Camera` | connection, serial, size, pixel size, Bayer, gain, offset, temperature, cooler, exposure | connect, disconnect, set cooler, expose (frame type, seconds, gain, offset) into a frame sink, abort |
+| `FilterWheel` | connection, serial, slot, slot names | connect, disconnect, select |
 | `MountStatus` | the list in [02, section 5](02-mount.md#5-restart-and-unknown-state) | none |
 | `MountControl` | none | connect, go to (epoch of date, then track), tracking off or on, abort |
 | `GuiderStatus` | app state, events, profile, calibration | none |
 | `GuiderControl` | none | connect profile, guide, dither, stop |
 | `Solver` | availability and reason | solve (file, hint), cancel |
 
-There is deliberately **no** sync ([ADR 0012](adr/0012-center-by-offset.md)), park, unpark or mount disconnect ([02](02-mount.md#connection): disconnecting stops both axes).
+There is deliberately **no** sync ([ADR 0012](adr/0012-center-by-offset.md)), park, unpark or mount disconnect ([02](02-mount.md#connection): disconnecting stops both axes). Only the camera and the wheel can be disconnected, which [ADR 0004](adr/0004-device-identity-and-roles.md) needs on a serial mismatch; the journal's `disconnect` step names no other role.
+
+The INDI client also raises an event when a device is removed or appears and when the server connection is lost; the sequence pauses on it ([ADR 0004](adr/0004-device-identity-and-roles.md)).
 
 ### Unknown and busy
 
@@ -117,6 +119,7 @@ enum Reading<T> {
 - `Shown<T>` holds an optional last report that can only be displayed or serialized for the operator.
 - Where the property state **is** the value, the adapter translates it first. The EQMod status lights become `Running` or `Stopped` with the polarity in [02](02-mount.md#properties-the-core-uses); an Idle or Alert light is not a value.
 - Both pier side switches off is `Unknown`.
+- A filter slot in an Idle property is `Unknown`: the driver framework [starts it at Idle with 1](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/indifilterinterface.cpp) before the wheel has said anything. So is a number that is not one of the named slots. A select of a slot with an empty name, or one of spaces, is refused.
 - A command returns `Done`, `Refused` (nothing was sent), `Failed` (the device said so) or `Unknown`. A deadline that passes is `Unknown` ([01](01-indi.md#timeouts)).
 
 ## 3. The motion gate
@@ -200,7 +203,7 @@ Static `index.html`, one stylesheet and plain JavaScript modules, included in th
 
 `postvorta-testkit` holds three fakes. Each server binds `127.0.0.1:0` and reports the port it got. Each records everything it receives, so tests assert what was **not** sent.
 
-- **Fake INDI server:** camera (including a BLOB on a second connection), wheel and mount. It copies the behaviors in [02](02-mount.md#good--better--best): light polarity, tracking off during a slew, a pending RA pulse restarting the motor, pier side chosen at go-to, Idle after a driver restart, silent pulse refusal, auto-reconnect. Faults: `delProperty`, Alert, silence, connection drop, short BLOB.
+- **Fake INDI server:** camera (including a BLOB on a second connection), wheel and mount, more cameras and wheels, serials, devices that go and come back, and `indiserver` passing one client's commands and requested definitions to the others. It copies the behaviors in [02](02-mount.md#good--better--best): light polarity, tracking off during a slew, a pending RA pulse restarting the motor, pier side chosen at go-to, Idle after a driver restart, silent pulse refusal, auto-reconnect. Faults: `delProperty`, Alert, silence, connection drop, short BLOB.
 - **Fake PHD2:** as specified in [03, section 6](03-guiding.md#6-the-fake-event-server).
 - **Fake solver:** a small program that writes a scripted `.ini`, exits with a scripted code, or hangs ([ADR 0022](adr/0022-astap-as-the-plate-solver.md)).
 

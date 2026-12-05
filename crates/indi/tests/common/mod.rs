@@ -1,5 +1,8 @@
 //! What the client's tests share.
 
+// Each test file uses only part of this.
+#![allow(dead_code)]
+
 use std::fmt::Debug;
 use std::time::Duration;
 
