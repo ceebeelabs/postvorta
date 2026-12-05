@@ -113,8 +113,6 @@ Three cameras are easy to confuse: the original ASI120MM (USB 2), the ASI120MM-S
 
 **Original USB 2**
 - ZWO staff [wrote on the ZWO forum](https://bbs.zwoastro.com/d/22029-asi120mm-usb20-update-tool-and-firmware) (2025-04-29) that firmware updates are released only for the old ASI120MM/MC USB 2.0, for some newer computers that do not recognize it, and are unnecessary if the camera works.
-- Search excerpts of ZWO pages say the original ASI120MM/MC is not very compatible with macOS or Linux and is unsupported by ASIAIR. I could not open the page for the first claim.
-- In forum posts, users say the dedicated firmware tool and files are hard to find, and some report cameras that stopped working after flashing.
 - ZWO's general [Firmware Upgrade Tool](https://www.zwoastro.com/software/firmware-upgrade-tool/) is V1.4 (2026-07-07). Its Mac download is labeled Intel, and the page does not say it supports the ASI120.
 - The INDI driver [warns that the firmware might need the "compatible" update](https://raw.githubusercontent.com/indilib/indi-3rdparty/master/indi-asi/asi_base.cpp) when an exposure fails. It also forces 8-bit for 8-bit ASI120 models.
 
@@ -381,6 +379,8 @@ Safety: the mount at home position, balanced, clear of obstructions, with the po
 - Which USB chip and ports the maintainer's mount has.
 - The official EQ6-R Pro manual's statement on USB and baud rate. The INDI EQMod documentation page could not be fetched.
 - Any primary source for ASI120MM-S failures or firmware history on macOS. The ZWO ASI120 manual could not be read.
+- Unconfirmed lead, no source: the original ASI120MM/MC may be not very compatible with macOS or Linux, and unsupported by ASIAIR.
+- Unconfirmed lead, no source: the dedicated firmware tool and files for the original USB 2 model may be hard to find, and some cameras may have stopped working after flashing.
 - The `indiserver` default restart count at `v2.2.6` (the `master` source read gives 10, see [above](#how-a-client-learns-a-device-disconnected)), and what the EQMod driver does when restarted.
 - Astroberry's current release and package versions, and its behavior with this rig.
 - Hardware behavior of every kind above.
