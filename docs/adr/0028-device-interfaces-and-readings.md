@@ -1,6 +1,6 @@
 # 0028. Small device traits and readings that are not values
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
