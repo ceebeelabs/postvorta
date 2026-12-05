@@ -1,6 +1,6 @@
 # 0037. Stop tracking at an operator-set limit on the second side of the pier
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
