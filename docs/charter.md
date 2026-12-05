@@ -69,9 +69,10 @@ In scope:
 - Go to a target: slew, plate solve, correct, and repeat until centered, with
   a bounded number of attempts that stops if the error grows.
 - Guiding, dithering and settling through PHD2, which owns the guide camera.
-- A linear sequence: target, filter, exposure and count, with dithering and an
-  operator-confirmed meridian flip. Postvorta does not start an exposure it
-  cannot finish before the flip is due.
+- A linear sequence: frame type (light, dark or bias), target, filter,
+  exposure and count, with dithering and an operator-confirmed meridian flip.
+  Postvorta does not start an exposure it cannot finish before the flip is
+  due.
 - FITS output, for mono and one-shot-color cameras, full frame and unbinned,
   with headers that Siril groups and calibrates correctly.
 - A browser interface: start a session, see which frame was saved, see why
@@ -102,8 +103,9 @@ The alpha states these plainly in the README and in the interface.
   driver runs and are not protection.
 - **A laptop must stay open and on mains power.** Postvorta asks macOS to stay
   awake during a session, but closing the lid still puts the Mac to sleep.
-- **Verified with Siril only.** Headers follow the conventions PixInsight's
-  WBPP documents, but the alpha is not tested with it.
+- **Verified with Siril only.** Headers use the common keywords PixInsight
+  users report WBPP reading. They are not tested with WBPP and not checked
+  against its documentation.
 - **Verified on one rig.** The hardware table lists only equipment someone has
   run on real hardware. Passing against a simulator does not count.
 - **Cameras that cannot be told apart.** If two connected cameras give no
