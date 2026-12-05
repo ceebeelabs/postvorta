@@ -35,3 +35,7 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-scope-and-positioning-of-the-alpha.md) | Scope and positioning of the Postvorta alpha | Accepted |
+| [0010](0010-unknown-mount-state.md) | When the mount's state is unknown | Proposed |
+| [0011](0011-confirmed-meridian-flip.md) | The meridian flip step and its confirmation | Proposed |
+| [0012](0012-center-by-offset.md) | Center by offset, without sync | Proposed |
+| [0013](0013-coordinate-frames.md) | Coordinate frames and where they are converted | Proposed |

@@ -1,0 +1,312 @@
+# Mount control, the meridian flip and centering
+
+Charter part C. Projects and documents checked on **2026-12-05**. Nothing here was run on hardware or a simulator. Every statement about behavior comes from reading source or vendor documents, and is **not checked on hardware**.
+
+## TL;DR
+
+**Recommendation:** drive the mount only with go-to commands through `indi_eqmod_telescope`. Center by offset without sync. Make the flip a core step that re-sends the target after the meridian and requires a pier-side change. Treat every restart or reconnect as unknown.
+
+The findings that shape the design:
+
+1. **Nothing found stops the mount when the computer is gone.** The motor protocol has no watchdog or limit command. The driver's horizon limits work only while the driver runs. Keep assuming nothing protects the rig.
+2. **A go-to can flip the mount.** The driver chooses the pier side from the target's hour angle at each go-to. After a target crosses the meridian, *any* go-to to it, including a small centering correction, changes sides.
+3. **"Not tracking" can be wrong.** From the source, a restarted driver does not read running motors into its tracking state. It can report tracking off while the axes turn.
+4. **A confident position can be fiction.** Pier side and coordinates come from step counts and an assumed start position. Moving an axis by hand with the clutch loose is not counted.
+5. **The driver reconnects by itself** after a communication error and re-initializes the mount. A connection that came back is still unknown.
+6. **A refused guide pulse looks like a finished one** (the property goes Idle, not Alert).
+7. **`Sync` builds a pointing model in the driver** by default. It does not just correct one position.
+
+## Sources and versions
+
+| Source | State on 2026-12-05 | License |
+| --- | --- | --- |
+| [indi-eqmod](https://github.com/indilib/indi-3rdparty/tree/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod) | last commit to the directory `6cb899c` (2026-11-19); repository release v2.2.6 (2026-12-01); driver version 1.5 | `eqmodbase.cpp` header: GPL-3.0-or-later. A separate program, never linked. |
+| [INDI core](https://github.com/indilib/indi) | release v2.2.6 (2026-12-01); files read from `master` | not re-checked here |
+| [Sky-Watcher Motor Controller Command Set](https://inter-static.skywatcher.com/downloads/skywatcher_motor_controller_command_set.pdf) | listed as 25-08-2021 on the [vendor page](https://skywatcher.com/download/manual/application-development/) | vendor document |
+| [EQ6-R instruction manual](https://inter-static.skywatcher.com/downloads/neq6-r.pdf) | edition `EQ6-R-S-31091815V1-EN` | vendor document |
+| [PHD2](https://github.com/OpenPHDGuiding/phd2) | latest release v2.6.14dev1 (2026-08-30); `scope_indi.cpp` read from `master` | not checked here |
+| [KStars/Ekos](https://github.com/KDE/kstars) (comparison only) | last commit `a2e1734` (2026-12-04) | `meridianflipstate.cpp`: GPL-2.0-or-later |
+| [ASTAP](https://www.hnsky.org/astap.htm) | page lists v2026.11.29 (Windows, Linux), v2026.11.12 (macOS) | see part E |
+
+Short names below: [base.cpp] = `eqmodbase.cpp`, [sky.cpp] = `skywatcher.cpp`, [tel.cpp] = INDI `inditelescope.cpp`.
+
+[base.cpp]: https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/eqmodbase.cpp
+[sky.cpp]: https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/skywatcher.cpp
+[tel.cpp]: https://github.com/indilib/indi/blob/master/libs/indibase/inditelescope.cpp
+
+## 1. What the EQMod driver reports and accepts
+
+### Connection
+
+- The driver's initial connection settings are network (UDP, `192.168.4.1:11880`) ([base.cpp], `initProperties`). For this rig the operator must select the serial port.
+- Connecting initializes the controller if it is not already initialized. Disconnecting sends a stop to both axes and ignores errors ([sky.cpp], `Init`, `Disconnect`). **So `CONNECTION=DISCONNECT` is a tracking change**, and the core never sends it as cleanup.
+
+### Properties the core uses
+
+| Property | Meaning | Notes |
+| --- | --- | --- |
+| `EQUATORIAL_EOD_COORD` | position and go-to or sync command, RA in hours, Dec in degrees, [epoch of date](https://docs.indilib.org/drivers/standard-properties/) | Busy while slewing or parking, Ok while tracking, Idle while stopped or parked ([tel.cpp], `NewRaDec`). Out-of-range values are ignored with no reply. Rejected while parked. |
+| `ON_COORD_SET` | what the next coordinate means: `SLEW`, `TRACK`, `SYNC` | Shared with every client. Set it before **every** coordinate command; a leftover `SYNC` turns a go-to into a sync. |
+| `TELESCOPE_PIER_SIDE` | `PIER_WEST` (pointing east), `PIER_EAST` (pointing west) | Read-only. Both switches off means unknown ([tel.cpp]). |
+| `TELESCOPE_TRACK_STATE`, `_MODE`, `_RATE` | tracking on or off; sidereal (default), solar, lunar, custom | Disabling stops both motors. |
+| `TELESCOPE_PARK` and park position/option | park and unpark | See below. |
+| `TELESCOPE_ABORT_MOTION` | stop | Stops both motors and ends tracking. |
+| `RASTATUS`, `DESTATUS` | lights read from the controller each poll: `*Initialized`, `*Running`, `*Goto`, `*Forward`, `*Highspeed` | The truth about motion. Once initialized, `Running` is **Ok when running and Busy when stopped** ([sky.cpp], `GetRAMotorStatus`). Fakes must copy this. |
+| `TIME_LST` (`LST`) | local sidereal time used by the driver | Published from the status poll ([base.cpp], `ReadScopeStatus`). |
+| `TARGETPIERSIDE` | `AUTO`, `PIER_WEST`, `PIER_EAST` | The driver warns that forcing a side prevents a flip and may cause collisions. The core requires `AUTO` and never changes it. |
+| `TELESCOPE_TIMED_GUIDE_NS`, `_WE`, `GUIDE_RATE` | guide pulses | Section 6. |
+
+Declared capabilities are park, sync, go-to, abort, time, location, pier side, track rate, track mode and track control ([base.cpp], constructor). **There is no flip capability.**
+
+### Tracking and rates
+
+- Tracking is a host-side state in the driver. It starts as Idle ([tel.cpp], `initProperties`). Nothing found on connect sets it from motors that are already running, and `Init` neither stops nor adopts them ([base.cpp]; [sky.cpp], `Init`). This is an inference from source: **bench check 4**.
+- While the state is Idle, the driver refuses guide pulses and `Sync`, and its horizon-limit abort for tracking does not apply.
+- A go-to ends in tracking if the mount was tracking before or `ON_COORD_SET` is `TRACK` ([base.cpp], `ReadScopeStatus`).
+
+### Pier side: derivation and reliability
+
+- Derived from the **Dec axis position only**. In the northern hemisphere, a Dec axis angle above 90° and up to 270° gives `PIER_EAST`, else `PIER_WEST` ([base.cpp], `EncodersToRADec`). Southern-hemisphere logic is mirrored.
+- The "encoder" is a count of motor steps (or motor-shaft encoder ticks) ([command set §3](https://inter-static.skywatcher.com/downloads/skywatcher_motor_controller_command_set.pdf)). The [manual §2.1](https://inter-static.skywatcher.com/downloads/neq6-r.pdf) says the axes can be rotated by hand with the clutches loose. Inference: such motion is not counted.
+- On a freshly powered, unparked mount, the driver writes the home value to the Dec axis, which assumes the mount physically is at home. If parked, it writes the saved park counts to both axes ([sky.cpp], `Init`).
+- Home (Dec axis at 90°) sits on the east/west boundary, so the side reported at home carries no information.
+- Tracking past the meridian does not move the Dec axis, so the side does not change until a go-to flips.
+
+Verdict: reliable only as far as the counts have been continuous since a correct home or park position. The core cannot verify that from INDI.
+
+### Horizon and meridian limits
+
+- **Horizon limits** ([scope-limits.cpp](https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/scope-limits/scope-limits.cpp)) are minimum-altitude points by azimuth, with separate abort switches for tracking, slew and go-to. With no points, the minimum is 0°. They are a floor in alt/az, not an hour-angle limit, and cannot express a counterweight-up or tube-to-tripod limit high in the sky.
+- **RA limits** are applied to go-to targets: about 105° of RA axis either side of the zero position ([base.cpp], `Goto`). A target outside them is rejected **and the driver calls `Abort()`, which stops tracking**. Nothing found applies them while tracking.
+- No meridian tracking limit was found in the INDI driver. The Windows ASCOM EQMOD's limit features are a different program.
+
+### Parking
+
+- Park slews to stored axis counts and sets parked only after the motors stop within a threshold. Unpark only clears the flag; it does not start tracking ([base.cpp], `Park`, `UnPark`, `ReadScopeStatus`).
+- Parked state and position persist in `~/.indi/ParkData.xml`, keyed by device name. With no data, the mount counts as unparked ([tel.cpp], `LoadParkData`, `InitPark`).
+- The default park position is home: pointing at the pole, weights down ([base.cpp], `saveInitialParkPosition`).
+- A stored "parked" says where the mount was left, not where it is now.
+
+The alpha does not park or unpark by itself.
+
+## 2. When the computer is gone
+
+**Nothing was found that stops tracking. Assume nothing does.**
+
+- Firmware: in speed (tracking) mode the host sends "Start" and must send "Stop" to end it ([command set §2](https://inter-static.skywatcher.com/downloads/skywatcher_motor_controller_command_set.pdf)). The command list has no watchdog, timeout, limit or pier-side command (§5). The one automatic stop in the manual is on **low supply voltage** ([manual §4.4](https://inter-static.skywatcher.com/downloads/neq6-r.pdf)).
+- Driver: no watchdog in [sky.cpp]. A clean disconnect stops the motors. A sleeping or crashed Mac, a killed process or a pulled cable cannot deliver that stop.
+- Core gone but INDI server and driver alive: tracking continues. Horizon limits, if configured with abort-on-track, can still stop it, within the limits of section 1.
+- Guide pulses are timed by the driver on the host ([base.cpp], `GuideNorth` and related). Inference: if the host dies during a pulse, the axis keeps the altered rate.
+
+For the charter: rule 1 stays as written. The "Supervised only" limitation says that nothing was found in the firmware or driver that stops the mount, pending bench check 3.
+
+EQMod horizon limits may be recommended to operators as an optional partial backstop that works only while the driver runs. They are not protection.
+
+## 3. The meridian flip
+
+### Trigger and sides
+
+A go-to computes `ha = rangeHA(RA − LST)`, the negative of the hour angle. `ha < 0` (target west) selects `PIER_EAST`, otherwise `PIER_WEST` ([base.cpp], `EncoderTarget`). The switch point is exactly the meridian, evaluated on the target **after** the driver's sync corrections. A flip is therefore a go-to to the same target, sent after it has crossed.
+
+The core defines hour angle `H = LST − RA_of_date`, taking LST from `TIME_LST`, so it needs no site coordinates. It uses the intended target's RA, not the mount's reported RA.
+
+Charter rule 2 covers flipping on the current target. A go-to to a new target that changes pier side is not a meridian flip under that rule: the operator starts or approves it, and the core shows the expected pier side beforehand and verifies it afterward.
+
+Two operator settings, in time past the meridian:
+
+- `H_min`: earliest point the flip is offered. It must clear pointing error and corrections so the go-to really selects the other side. Default 5 minutes past the meridian, adjustable. This is a margin chosen by design, not a measured figure.
+- `H_max`: latest point the rig may track on the first side. Measured on the rig (bench check 7). No safe default exists, so there is none: the sequence refuses to start until the operator sets the measured value. The operator approves it at session start.
+
+### Time budget
+
+Let `T_max` be the seconds until `H` reaches `H_max` (one hour of hour angle is about 3590 s of clock time). Before each exposure, **after** dithering and settling:
+
+```
+start only if exposure_time + margin <= T_max      (while on PIER_WEST with the target to be flipped)
+```
+
+`margin` covers exposure start latency and clock/poll error. Download and save need no tracking limit. If a frame does not fit, the sequence pauses and says so. It waits until `H >= H_min` and then asks for confirmation. A confirmation that arrives early is not queued.
+
+At `H_max` without a confirmed flip, including while the sequence is paused or finished, the core turns tracking off if the state is known. Stopping tracking is not a flip or a slew, and it is the only protection besides the operator. In an unknown state the core only alerts.
+
+**No go-to between the meridian and the flip.** While on `PIER_WEST` with `H >= 0` (plus a margin before 0), the core refuses centering or any other go-to to that target, because it would flip. Guiding and dithering by pulses are unaffected.
+
+### The step
+
+1. Preconditions: state known; not parked; `TARGETPIERSIDE=AUTO`; pier side `PIER_WEST`; tracking; `H >= H_min`; no exposure running.
+2. The operator confirms this one flip. The confirmation expires if any precondition changes.
+3. Stop guiding (part D).
+4. Journal "flip started" before sending (part G).
+5. Set `ON_COORD_SET=TRACK`; send the target, freshly converted to epoch of date.
+6. Wait for `EQUATORIAL_EOD_COORD` to go Busy, then Ok, within a timeout.
+7. **Confirm all of:** pier side is exactly `PIER_EAST`; tracking state on; both `Initialized` lights Ok and `RARunning` Ok.
+8. Center again from a zero offset (pointing error differs between sides).
+9. Resume guiding (part D). Resume the sequence only after centering succeeds.
+
+Any failure or timeout stops the sequence and makes the mount unknown. **No automatic retry.** A plate solve alone never confirms a flip, because both sides can point at the same sky.
+
+### Comparison with Ekos (not a specification)
+
+Ekos plans a flip from an hour-angle offset, treats an unchanged pier side as failure and retries after 4 minutes, up to a 1 hour delay. With unknown pier side it assumes the flip completed ([meridianflipstate.cpp](https://github.com/KDE/kstars/blob/master/kstars/ekos/manager/meridianflipstate.cpp)). Its handbook describes the flip as [unattended](https://kstars-docs.kde.org/en/user_manual/ekos.html). Postvorta differs on all three: confirmation, no retry, unknown is a stop.
+
+## 4. Centering and coordinates
+
+### Frames
+
+| Value | Frame |
+| --- | --- |
+| Target (stored, shown) | J2000 |
+| ASTAP solution (`CRVAL1`, `CRVAL2`, degrees, image center) | J2000 ([ASTAP page](https://www.hnsky.org/astap.htm), `.ini` section) |
+| Mount commands and reports (`EQUATORIAL_EOD_COORD`) | epoch of date, RA in hours ([INDI](https://docs.indilib.org/drivers/standard-properties/)) |
+
+The telescope base class does no J2000 conversion ([tel.cpp]) and none was found in the driver. **The client must convert.** The core converts in one place, the mount adapter, just before each command (and back for display). It applies what INDI's [`J2000toObserved`](https://github.com/indilib/indi/blob/master/libs/indicore/libastro.cpp) applies: precession, nutation and annual aberration. No refraction, proper motion or distortion correction (ASTAP's solution is also uncorrected for these).
+
+Note units: ASTAP gives RA in degrees; INDI takes hours.
+
+### Sync: what it changes
+
+`Sync` is accepted only while tracking. It writes nothing to the motor controller; it changes **driver state** ([base.cpp], `Sync`). The defaults are `ALIGNSYNCMODE=ALIGNAPPENDSYNC`, `ALIGN_METHOD=EQMod Align` ([base.cpp]), and `ALIGNMODE=ALIGNNEAREST` ([indi_align_sk.xml](https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/align/indi_align_sk.xml)).
+
+- Each sync **appends a point**. Reported positions and go-to targets are then corrected by the nearest point ([align.cpp](https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/align/align.cpp)). In a default build, an entry is also added to the INDI Alignment Subsystem database, which is [inactive by default](https://github.com/indilib/indi/blob/master/libs/alignment/MathPluginManagement.cpp).
+- In `ALIGNSTANDARDSYNC` mode a single RA/Dec delta is replaced instead.
+- Points are not saved automatically. A previously written `~/.indi/AlignData.xml` is loaded again.
+
+How sync fails: one wrong solve or wrong epoch is kept and affects later go-tos near it, across targets. It changes the reported position, and near the meridian can change which side a go-to picks. Points left by another program already do this before Postvorta starts. Pier side itself is not changed by a sync.
+
+### Offset without sync (default)
+
+```
+t  = target converted to epoch of date
+c0 = t
+repeat, up to N attempts:
+    go to c_n; expose; solve; s = solution converted to epoch of date
+    e = separation(t, s); if e <= tolerance: done
+    if e grew compared with the previous attempt: stop
+    c_n+1 = c_n displaced by the offset from s to t (computed on the sphere, not by raw RA subtraction)
+```
+
+The only state is the offset, held in the core, and discarded on a new target, flip, restart or unknown state. Nothing in the mount changes beyond the go-to itself.
+
+How it fails: backlash or a residual the mount cannot resolve stops convergence; the error-growth and attempt bounds end it. The mount's reported position stays off by the pointing error, so the core does not treat it as where the telescope points. Every commanded coordinate is checked against the expected pier side before sending, and the side is checked after.
+
+Proposed defaults (design choices, not measured): 5 attempts, 1 arcminute. The manual quotes pointing accuracy as ["up to 5 arc-minutes (RMS)"](https://inter-static.skywatcher.com/downloads/neq6-r.pdf).
+
+The core reads any existing sync data (`ALIGNCOUNT`, `STANDARDSYNC`). If it finds sync points or a sync delta, it reports them and asks the operator to acknowledge them before the session. It never clears them automatically. Offset centering still closes the loop on the plate solve.
+
+## 5. Restart and unknown state
+
+### What the core reads (reads only, no commands)
+
+`CONNECTION`, `TELESCOPE_PARK`, `TELESCOPE_TRACK_STATE`, `RASTATUS`, `DESTATUS`, `TELESCOPE_PIER_SIDE`, `EQUATORIAL_EOD_COORD` and its state, `TIME_LST`, `TARGETPIERSIDE`, `ON_COORD_SET`, sync data.
+
+`EQUATORIAL_EOD_COORD` is only re-sent when it changes beyond a threshold ([tel.cpp]), so its age is not a liveness test. Use `TIME_LST` or the status lights.
+
+### The mount is unknown when
+
+1. The core has just started, whatever the driver reports.
+2. The connection to the INDI server was lost, or `CONNECTION` left Ok at any time, even if it came back.
+3. A motion, park, track or sync command did not reach its expected end: timeout, no reply, Alert, abort, or a journal entry "started" with no "finished".
+4. A required property is missing, or in Alert; pier side has zero or two switches on; status updates have stopped.
+5. Reports contradict each other (for example tracking off while `RARunning` is Ok, or an axis not initialized).
+6. Something changed that the core did not command: pier side, park state, tracking state, a go-to starting, or the position jumping.
+
+In the unknown state the core sends **no** slew, sync, park, unpark, track change, guide pulse, disconnect or automatic abort. It may read, save frames and solve.
+
+### Leaving it
+
+The interface shows the raw reports (including "unknown" and "busy"). The operator looks at the mount, confirms its position and pier side match, and confirms. A plate solve without motion can support this. Confirmation is accepted only if the reports are complete and consistent, and it is never carried across a restart. If the reports are wrong, the operator fixes the mount (for example returns it to home) outside the core.
+
+An operator-pressed **Stop** may send an abort in any state, including unknown: the press is the operator's confirmation. The core never aborts on its own in the unknown state, and the state stays unknown afterward.
+
+### Why a reconnect is not enough
+
+After a communication error the driver disconnects, then reconnects by itself 2 seconds later and runs initialization again ([base.cpp], `abnormalDisconnect`). If the mount lost power meanwhile, initialization writes the home or park counts regardless of where the axes physically are (section 1).
+
+## 6. Guide pulses
+
+Path: **PHD2 → INDI server → `indi_eqmod_telescope` → serial/USB → motor controller.** In PHD2, choose the INDI mount, not "On camera".
+
+PHD2 needs both timed-guide properties, reads `TELESCOPE_PIER_SIDE` and `EQUATORIAL_EOD_COORD`, and waits until the pulse property is no longer Busy ([scope_indi.cpp](https://github.com/OpenPHDGuiding/phd2/blob/master/src/scope_indi.cpp)). Its [manual](https://openphdguiding.org/man/Basic_use.htm) says pointing data lets it adjust calibration, including after a flip.
+
+The driver needs:
+
+- the device connected and its tracking state **on**; otherwise it sets both guide properties **Idle**, logs a warning and drops the pulse ([base.cpp], `ISNewNumber`). Inference: PHD2 sees this as completed. Part D and the core should check tracking state while guiding, not rely on an error;
+- `GUIDE_RATE` (default 0.5 on both axes) and `PULSE_LIMITS` (minimum 10 ms; below 100 ms the driver times the pulse synchronously) ([indi_eqmod_sk.xml](https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/indi_eqmod_sk.xml); [base.cpp]).
+
+If PPEC is on, the driver turns it off during east/west pulses. The alternative path (guide camera ST4 port to the mount's AUTO GUIDE port, [manual §4.2](https://inter-static.skywatcher.com/downloads/neq6-r.pdf)) has its own rate setting and is not the alpha default. PHD2's INDI code can also slew the mount; part D should keep any PHD2 feature that does so out of a session.
+
+## Good / Better / Best
+
+**Good (alpha), as PR-sized pieces.** Each motion path carries a test for the allowed case and for the unknown-state refusal.
+
+1. Coordinate types (J2000, of date) and conversion, tested against published reference values. (S)
+2. Fake INDI mount reproducing the behaviors above: light polarity, pier side chosen at go-to, Idle after driver restart, silent pulse refusal, auto-reconnect. (M)
+3. Read-only mount state and the known/unknown state machine, with operator confirmation. (M)
+4. Go-to with pier-side prediction, meridian guard, timeouts and Stop. (M)
+5. Offset centering with attempt and growth bounds. (M)
+6. Time budget, `H_min`/`H_max`, stop at `H_max`. (M)
+7. Confirmed flip step, including restart during a flip. (L)
+
+**Better (follow-ups):** check image rotation changed by about 180° across a flip as a second confirmation; a minimum-altitude stop after the flip; guided setup of driver horizon limits.
+
+**Best (follow-ups, out of alpha scope):** automatic flips; parking at sequence end; protection independent of the computer.
+
+## Decisions
+
+- [ADR 0010](adr/0010-unknown-mount-state.md): when the mount's state is unknown.
+- [ADR 0011](adr/0011-confirmed-meridian-flip.md): the meridian flip step and its confirmation.
+- [ADR 0012](adr/0012-center-by-offset.md): center by offset, without sync.
+- [ADR 0013](adr/0013-coordinate-frames.md): coordinate frames and where they are converted.
+
+## Bench checks
+
+**Safety for all of them:** supervised, a hand on the mount's power switch, cables slack, start with no camera attached where possible, stop before any contact. Never record site coordinates or serial numbers. Record driver and INDI versions each time. Each item is a proposed issue with the label `bench`.
+
+### B1. `bench`: Connect the EQ6-R Pro by USB on the Mac
+Steps: identify the mount's port; connect `indi_eqmod_telescope` in serial mode; try 115200, then 9600. Disconnect once while tracking.
+Record: macOS version, USB bridge type, whether an extra OS driver was needed, working baud rate, controller firmware version, whether disconnect stopped both axes.
+
+### B2. `bench`: Pier side against the real mount
+Steps: set location and time; start at home; record the reported side. Go to targets east and west of the meridian at several declinations; for each, note counterweight and tube positions. Track one target across the meridian. At home, loosen a clutch, move 30°, tighten, and read.
+Record: reported side against physical side for each; whether the side changed while tracking; whether the manual move was noticed.
+
+### B3. `bench`: What happens when the computer is gone
+Steps: while tracking, one at a time: sleep the Mac; close the lid; kill the driver process; kill the INDI server; stop the INDI server normally; unplug USB; unplug USB during a long guide pulse. Watch each for at least 5 minutes.
+Record: whether each axis kept moving and at what rate; what happened on recovery.
+
+### B4. `bench`: Driver state after restarting while tracking
+Steps: track; kill and restart the driver with the mount powered; reconnect. Read tracking state, `EQUATORIAL_EOD_COORD` state, all status lights, position, pier side, park. Send one guide pulse. Repeat with a go-to in progress.
+Record: all values, and whether the axes were really moving.
+
+### B5. `bench`: Power cycle and reconnect
+Steps: away from home and unparked, switch mount power off and on while the driver stays connected. Repeat while parked. Repeat after moving an axis by hand with power off.
+Record: connection state changes, time to auto-reconnect, reported position and side against reality.
+
+### B6. `bench`: Driver limits and park persistence
+Steps: set horizon points with abort-on-track; approach one while tracking, with no client connected. Restart the driver and check the settings survive. Send a go-to beyond the RA limit. Park, restart the driver, read park state; unpark and read tracking.
+Record: whether and where tracking stopped; which settings persisted; state after the rejected go-to.
+
+### B7. `bench`: Measure the meridian limit and run a flip
+Steps: with the full imaging train, in daylight, step an east-side target past the meridian at several declinations and find where clearance becomes unacceptable. Then, on a target past the meridian, send the same coordinates with `ON_COORD_SET=TRACK`. Also send a go-to 5 minutes and 5 seconds before and after the meridian. Plate-solve before and after a flip at night.
+Record: the safe `H_max`; property state sequence; slew duration and direction (watch for cable and tripod risk); pier side; image rotation difference.
+
+### B8. `bench`: Coordinates, offset centering and sync
+Steps: go to a bright field using J2000 converted by an independent tool, then using unconverted J2000; solve both. Run the offset loop by hand for 5 iterations, including corrections of a few arcseconds. Then sync once and read `ALIGNCOUNT`, mode switches and position; restart the driver and read again.
+Record: errors per iteration, smallest correction that moves the mount, defaults actually seen, what survived restart.
+
+### B9. `bench`: Guide pulses through PHD2
+Steps: calibrate PHD2 with the INDI mount; send pulses of 5, 50 and 500 ms each way; turn tracking off and send one; flip and check calibration.
+Record: star motion, pulse property states, PHD2 messages (especially for the refused pulse), Dec direction after the flip.
+
+## Not verified
+
+- **Method:** source files were read through a page-summarizing fetch tool that returns short quotes, not as raw text. Citations name file and function, not line numbers. Inferences are marked; the code task should confirm the quoted conditions against the raw source.
+- Whether the version installed on the Mac matches the commit read. INDI core, KStars and PHD2 files were read from `master`, not a release tag.
+- The EQ6-R Pro's built-in USB port and its baud rate. The manual edition read shows no USB port, and the [product page](https://skywatcher.com/product/eq6r-pro/) mentions an RS232-to-USB adapter. 115200 baud rests on forum posts only.
+- Any limit or meridian behavior of the SynScan hand controller (its manual was not read), and any firmware behavior the command set does not document.
+- Southern-hemisphere pier-side behavior.
+- Whether the driver loads its saved configuration (limits, modes) automatically.
+- Whether `TIME_LST` is mean or apparent sidereal time, and its effect (small compared with `H_min`/`H_max` margins is expected, not shown). The behavior with an unset location or wrong clock.
+- Whether the nearest-point model takes pier side into account.
+- Whether INDI server shutdown disconnects the device (and so stops the motors).
+- A Rust astronomy library for the conversion (parts A and H).
