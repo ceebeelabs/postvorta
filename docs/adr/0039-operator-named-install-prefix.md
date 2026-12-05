@@ -1,6 +1,6 @@
 # 0039. Install INDI under a prefix the operator names
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
