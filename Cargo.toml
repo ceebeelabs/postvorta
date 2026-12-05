@@ -12,3 +12,6 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
