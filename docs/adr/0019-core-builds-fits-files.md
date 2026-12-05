@@ -1,0 +1,36 @@
+# 0019. The core builds each FITS file
+
+- Status: Proposed
+- Date: 2026-12-05
+
+## Context
+
+The FITS that INDI delivers can contain site coordinates, derived altitude and
+azimuth, and arbitrary custom keywords. It lacks OBJECT, SET-TEMP and our
+frame ID. Raw pixel values must not change.
+
+## Decision
+
+We will treat the delivered FITS as input. The core validates it, copies the
+data unit byte for byte, and writes a new header from the allow-list. The
+delivered blob is never written to disk or logs, and the driver is told to
+upload to the client only. A frame that fails validation is not reported as
+saved; its pixels, if readable, are kept with an allow-list header in
+quarantine and capture stops.
+
+## Considered options
+
+- **Build a new file (chosen).**
+- **Save as delivered.** Leaks data and lacks required keywords.
+- **Edit the delivered header.** Deny-list by another name.
+- **Request native pixel data.** Loses the description that lets us check it.
+
+## Consequences
+
+The core needs a FITS reader as well as a writer. Useful INDI keywords added
+later need a deliberate change.
+
+## References
+
+`docs/05-fits.md`, sections 3 and 4; INDI `indiccd.cpp`; indi-3rdparty
+`indi-asi/asi_base.cpp`.
