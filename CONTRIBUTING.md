@@ -75,7 +75,9 @@ fails on:
   `.test`, `.example`, `.invalid` or `.localhost`.
 
 In a commit message, trailers such as `Signed-off-by` included, it fails on the
-same home directory paths and email addresses. The author and committer email
+same home directory paths and email addresses. A commit with an `encoding`
+header other than UTF-8 fails, because git would decode its message into text
+the check did not read. The author and committer email
 addresses must each be a GitHub no-reply address (`noreply@github.com` or an
 address at `users.noreply.github.com`); any other fails, a reserved example name
 too, so set `git config user.email` to yours before committing. A finding names

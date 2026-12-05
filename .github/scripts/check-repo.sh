@@ -15,8 +15,8 @@
 #   .test, .example, .invalid or .localhost.
 #
 # The path and email rules also apply to each commit's message, trailers
-# included. Its author and committer addresses must be GitHub no-reply
-# addresses; no other passes. Names are not checked, and gitleaks does not read
+# included, and a message in an encoding other than UTF-8 fails. Its author and
+# committer addresses must be GitHub no-reply addresses; no other passes. Names are not checked, and gitleaks does not read
 # messages.
 #
 # CI runs the base commit's copy of this script and of .gitleaks.toml (see
@@ -199,10 +199,11 @@ check_lines() {
   return $found
 }
 
-# check_commits BASE HEAD: each commit's message and author and committer
-# addresses. Findings name the commit and the field, never the matched text.
+# check_commits BASE HEAD: each commit's encoding, message and author and
+# committer addresses. Findings name the commit and the field, never the matched text.
 check_commits() {
-  local commits commit field address message text path email found=0
+  local commits commit field address object headers message text
+  local path email found=0
   commits=$(git rev-list "$1..$2" --) || return 2
   for commit in $commits; do
     for field in author:%ae committer:%ce; do
@@ -213,9 +214,19 @@ check_commits() {
       found=1
     done
     # The raw object, so that a NUL byte does not cut the message short. The
-    # message follows the first empty line.
-    message=$(git cat-file commit "$commit" | tr '\000' ' ' | sed '1,/^$/d') ||
-      return 2
+    # headers end at the first empty line.
+    object=$(git cat-file commit "$commit" | tr '\000' ' ') || return 2
+    # git decodes a message by its encoding header, so its bytes may not show
+    # what it says. Only UTF-8 is read as it is.
+    # Every command here reads all of its input: one that stopped early would
+    # fail the pipeline on a long message, and pipefail would hide the finding.
+    headers=$(printf '%s\n' "$object" | sed -n '1,/^$/p') || return 2
+    if printf '%s\n' "$headers" | grep '^encoding ' |
+      grep -viE '^encoding utf-?8$' >/dev/null; then
+      echo "commit ${commit:0:12}: encoding: not UTF-8"
+      found=1
+    fi
+    message=$(printf '%s\n' "$object" | sed '1,/^$/d') || return 2
     path=0 email=0
     while IFS= read -r text; do
       has_home_path "$text" && path=1
@@ -528,6 +539,34 @@ self_test() {
       "message: machine-specific home directory path" alice
   }
 
+  # git decodes a message by its encoding header, so the bytes alone could hide
+  # an address: in UTF-7, "+AEA-" is an at sign.
+  fresh utf7 &&
+    git -c i18n.commitEncoding=UTF-7 commit -q --allow-empty \
+      -m 'contact alice+AEA-mail.com' &&
+    unprinted "message in another encoding" \
+      "commit $(id): encoding: not UTF-8" alice
+  # Larger than a pipe's buffer: no reader of the commit may stop early.
+  fresh longmsg && {
+    awk 'BEGIN { print "add\n"; for (i = 0; i < 20000; i++) print "filler line" }' |
+      git -c i18n.commitEncoding=ISO-8859-1 commit -q --allow-empty -F - ||
+      broken longmsg
+    expect 1 "other encoding on a long message" "encoding: not UTF-8"
+  }
+  # git writes no header for UTF-8, so these commit objects are written by hand.
+  encoded() { # encoded STATUS NAME ENCODING: one commit with this header
+    local object
+    n=$((n + 1))
+    fresh "case$n" && add fine && object=$({
+      git cat-file commit HEAD | sed '/^$/,$d'
+      printf 'encoding %s\n\nadd\n' "$3"
+    } | git hash-object -t commit -w --stdin) &&
+      git reset -q --soft "$object" || broken "$2"
+    expect "$1" "$2"
+  }
+  encoded 0 "UTF-8 encoding header" UTF-8
+  encoded 0 "utf8 encoding header" utf8
+  encoded 1 "other encoding header" ISO-8859-1
   # Only a GitHub no-reply address passes as author or committer.
   identity() { # identity STATUS NAME ADDRESS: one commit authored by ADDRESS
     n=$((n + 1))
