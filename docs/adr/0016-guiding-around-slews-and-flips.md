@@ -1,6 +1,6 @@
 # 0016. Stop guiding around slews, and calibrate only on confirmation
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
