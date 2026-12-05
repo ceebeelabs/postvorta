@@ -56,3 +56,16 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0021](0021-frame-file-names.md) | Frame file names and folders | Accepted |
 | [0022](0022-astap-as-the-plate-solver.md) | ASTAP as the alpha's plate solver | Accepted |
 | [0023](0023-behavior-on-a-failed-solve.md) | Behavior on a failed plate solve | Accepted |
+| [0024](0024-cutoff-without-a-journal-record.md) | Send the tracking cutoff even if it cannot be journaled | Proposed |
+| [0025](0025-no-automatic-driver-restart.md) | indiserver does not restart drivers | Proposed |
+| [0026](0026-failed-solve-after-a-flip.md) | A failed solve after a flip does not make the mount unknown | Proposed |
+| [0027](0027-crate-layout.md) | Crate layout and dependency rule | Proposed |
+| [0028](0028-device-interfaces-and-readings.md) | Small device traits and readings that are not values | Proposed |
+| [0029](0029-motion-gate.md) | One motion gate owns every command that moves the mount | Proposed |
+| [0030](0030-runtime-and-capture-independence.md) | Tokio, with capture independent of clients | Proposed |
+| [0031](0031-api-snapshots-and-preview.md) | HTTP commands, server-sent snapshots and a PNG preview | Proposed |
+| [0032](0032-network-exposure-and-token.md) | Loopback by default, a token on every request | Proposed |
+| [0033](0033-interface-without-a-build-step.md) | A static interface with no JavaScript toolchain | Proposed |
+| [0034](0034-fakes-and-test-strategy.md) | In-repository fakes, and a night that runs the real binary | Proposed |
+| [0035](0035-keep-awake-with-caffeinate.md) | Keep the Mac awake with caffeinate | Proposed |
+| [0036](0036-configuration-and-data-locations.md) | Configuration, data locations and IDs | Proposed |

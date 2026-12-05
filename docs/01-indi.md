@@ -71,9 +71,10 @@ The README says to install under `/usr/local`. KStars [looks there by default](h
 ### Running
 
 ```sh
-indiserver -v indi_eqmod_telescope indi_asi_ccd indi_asi_wheel
+indiserver -r 0 -v indi_eqmod_telescope indi_asi_ccd indi_asi_wheel
 ```
 
+- `-r 0` stops the server from restarting a driver that closes ([ADR 0025](adr/0025-no-automatic-driver-restart.md)).
 - Default port 7624; `-p` changes it, `-f` takes a FIFO to start and stop drivers, and `-r` caps driver restarts ([usage text](https://raw.githubusercontent.com/indilib/indi/master/indiserver/indiserver.cpp), [docs](https://docs.indilib.org/indiserver/)).
 - **Listen address:** [`TcpServer.cpp` at v2.2.6](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/TcpServer.cpp) binds `INADDR_LOOPBACK` only if `SSH_TUNNEL` is defined, and `INADDR_ANY` otherwise. Neither the [top-level](https://raw.githubusercontent.com/indilib/indi/v2.2.6/CMakeLists.txt) nor the [`indiserver`](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/CMakeLists.txt) CMake file mentions it. The [docs page](https://docs.indilib.org/indiserver/) says only local connections are accepted by default, which conflicts with the source. The usage text lists no authentication option.
 - Compiling core with `-DSSH_TUNNEL` should restrict it to loopback. This is read from the code, not tested, and I did not confirm that the build scripts pass extra compiler flags through.
