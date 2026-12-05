@@ -38,6 +38,10 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0003](0003-indi-on-macos.md) | Build INDI from source for the alpha on macOS | Accepted |
 | [0004](0004-device-identity-and-roles.md) | Identify devices by name and serial, and keep one owner per camera | Accepted |
 | [0005](0005-stream-image-data.md) | Stream image data over a separate INDI connection | Accepted |
+| [0006](0006-frame-commit-protocol.md) | Frame commit protocol | Accepted |
+| [0007](0007-append-only-session-journal.md) | Append-only session journal | Accepted |
+| [0008](0008-steps-needing-confirmation-after-a-crash.md) | Steps needing confirmation after a crash | Accepted |
+| [0009](0009-command-identity.md) | Command identity | Accepted |
 | [0010](0010-unknown-mount-state.md) | When the mount's state is unknown | Proposed |
 | [0011](0011-confirmed-meridian-flip.md) | The meridian flip step and its confirmation | Proposed |
 | [0012](0012-center-by-offset.md) | Center by offset, without sync | Proposed |
