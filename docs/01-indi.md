@@ -58,6 +58,36 @@ Project state: `indi` [last commit 2026-12-04](https://api.github.com/repos/indi
 
 ### Building
 
+#### With the script
+
+> **Not checked on the reference rig.** [`scripts/build-indi.sh`](../scripts/build-indi.sh) has never built INDI: its tests replace git, CMake and the other tools with stand-ins. This marking stays until bench check B1 ([#30](https://github.com/ceebeelabs/postvorta/issues/30)) records a run.
+
+```sh
+scripts/build-indi.sh --dir ~/indi-work --prefix ~/indi-2.2.6 --dry-run   # print the commands
+scripts/build-indi.sh --dir ~/indi-work --prefix ~/indi-2.2.6
+```
+
+**Before running it,** install the Xcode Command Line Tools, and with Homebrew: `cfitsio`, `libnova`, `libusb`, `gsl`, `jpeg`, `fftw` and `libev`. The commands `git`, `cmake`, `make` and `pkg-config` must be on the `PATH`; the v2.2.6 CMake files require `pkg-config`, and Ninja is not used. The script lists what is missing and stops. It also stops if `/usr/local` or Homebrew (other than the prefix itself) already holds INDI headers, which the build could pick up.
+
+**What it does**
+
+- Clones `indi` and `indi-3rdparty` at `v2.2.6` into `--dir`, and stops unless the tag and the checkout are `ac03943d4cb5c54c8e87f07c3e560c788f8891a3` and `69c258c96626728703cc781c081c58346a9342fb`, with no local changes.
+- Builds and installs INDI core, then the ZWO vendor libraries, then the ZWO and EQMod drivers, all for arm64. Every other `WITH_` option of `indi-3rdparty` is off. The two packages also build parts the rig does not use, such as the ZWO focuser and other Sky-Watcher mount drivers.
+- Compiles core with `-DSSH_TUNNEL` (see "Running").
+- Checks that `indiserver` and the three drivers were installed, then prints the versions.
+
+**Limits**
+
+- It never uses `sudo` or runs `brew`. The prefix must be writable by you; whether `/usr/local` is on your Mac is not checked. A prefix other than `/usr/local` is proposed in [ADR 0039](adr/0039-operator-named-install-prefix.md).
+- It writes under `--dir` and `--prefix`, and points `TMPDIR` into `--dir`. Whether git, CMake or Apple's tools also write caches elsewhere is not checked.
+- `--dir/build` must not exist, so every build starts from scratch. The sources are kept and verified again.
+- Neither path may contain spaces.
+- The caller's `CC`, `CXX`, compiler and linker flags, `CMAKE_PREFIX_PATH` and `DESTDIR` are ignored.
+- CMake may use optional libraries it finds on the Mac, such as ERFA for one alignment plugin, so two Macs can differ there.
+- It does not build or run upstream's tests (they download GoogleTest), the Qt client or the examples.
+
+#### By hand
+
 This follows the sequence upstream CI uses ([core workflow](https://raw.githubusercontent.com/indilib/indi/master/.github/workflows/macos.yml), [3rd-party workflow at v2.2.6](https://raw.githubusercontent.com/indilib/indi-3rdparty/v2.2.6/.github/workflows/macos.yml)). **I have not run it.**
 
 1. Install the Xcode Command Line Tools and Homebrew. [`requisites-install.sh`](https://raw.githubusercontent.com/indilib/indi/v2.2.6/scripts/requisites-install.sh) installs the dependencies, including `libusb`, `cfitsio`, `libnova`, `gsl`, `libev` and `qt@5`.
@@ -77,7 +107,8 @@ indiserver -r 0 -v indi_eqmod_telescope indi_asi_ccd indi_asi_wheel
 - `-r 0` stops the server from restarting a driver that closes ([ADR 0025](adr/0025-no-automatic-driver-restart.md)).
 - Default port 7624; `-p` changes it, `-f` takes a FIFO to start and stop drivers, and `-r` caps driver restarts ([usage text](https://raw.githubusercontent.com/indilib/indi/master/indiserver/indiserver.cpp), [docs](https://docs.indilib.org/indiserver/)).
 - **Listen address:** [`TcpServer.cpp` at v2.2.6](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/TcpServer.cpp) binds `INADDR_LOOPBACK` only if `SSH_TUNNEL` is defined, and `INADDR_ANY` otherwise. Neither the [top-level](https://raw.githubusercontent.com/indilib/indi/v2.2.6/CMakeLists.txt) nor the [`indiserver`](https://raw.githubusercontent.com/indilib/indi/v2.2.6/indiserver/CMakeLists.txt) CMake file mentions it. The [docs page](https://docs.indilib.org/indiserver/) says only local connections are accepted by default, which conflicts with the source. The usage text lists no authentication option.
-- Compiling core with `-DSSH_TUNNEL` should restrict it to loopback. This is read from the code, not tested, and I did not confirm that the build scripts pass extra compiler flags through.
+- Compiling core with `-DSSH_TUNNEL` should restrict it to loopback. This is read from the code, not tested. `scripts/build-indi.sh` passes it in `CMAKE_CXX_FLAGS`, which the v2.2.6 CMake files append to; I did not confirm that upstream's build scripts pass extra compiler flags through.
+- With a prefix other than `/usr/local`, put its `bin` directory first on the `PATH` when starting the server, as the build script prints: `indiserver` starts drivers by name ([`LocalDvrInfo.cpp`](https://github.com/indilib/indi/blob/v2.2.6/indiserver/LocalDvrInfo.cpp)). Not run.
 - **Decided on issue #2:** the alpha's server listens on loopback only, verified by [B2](#bench-checks).
 
 ### Which drivers work
@@ -305,12 +336,13 @@ All are **not checked on hardware**. Each is a proposed issue with the `bench` l
 For B8 to B12, use INDI's `indi_getprop` and `indi_setprop` tools ([documented here](https://www.indilib.org/develop/developer-manual/104-indi-protocol.html)), and record INDI, `indi-asi` and PHD2 versions and the macOS version each time.
 
 **B1. `bench`: Build INDI v2.2.6 on the Apple silicon Mac and start the three drivers**
-1. Follow "Building". Start the `indiserver` command above with nothing plugged in.
-2. Record: macOS version, any extra steps or errors, core test results, whether each driver starts, and `file` output for each driver binary (arm64).
+1. Build with `scripts/build-indi.sh` (see [Building](#building)). Start the `indiserver` command above with nothing plugged in.
+2. For the core test results, which the script does not produce: in a separate empty directory, run `scripts/indi-core-build.sh` and then `scripts/indi-core-test.sh` from the script's `indi` checkout, by their full paths. Upstream's build script also needs `qt@5`. Install nothing from this build.
+3. Record: macOS version, the versions the script prints, any extra steps or errors, core test results, whether each driver starts, and `file` output for each driver binary (arm64).
 
 **B2. `bench`: Confirm what `indiserver` listens on**
 1. With `indiserver` running, run `lsof -nP -iTCP:7624 -sTCP:LISTEN`. Try connecting from a second device.
-2. Rebuild core with `-DSSH_TUNNEL` and repeat.
+2. Rebuild core with `-DSSH_TUNNEL` and repeat. `scripts/build-indi.sh` always sets the flag, so build the copy without it by hand.
 3. Record both listen addresses, both connection results and how the flag was passed.
 
 **B3. `bench`: EQ6-R Pro USB connection on macOS**
@@ -373,7 +405,7 @@ Safety: the mount at home position, balanced, clear of obstructions, with the po
 
 ## Not verified
 
-- That the build sequence works on a user's Mac, or on the current macOS release.
+- That the build sequence or `scripts/build-indi.sh` works on a user's Mac, or on the current macOS release.
 - That any of the three drivers works with this rig on Apple silicon.
 - Whether the KStars 3.8.6 arm64 DMG includes the ZWO drivers, or any 3.8.x DMG includes EQMod. The KStars license was not checked.
 - Whether macOS has a built-in driver for either Prolific chip, and whether Prolific's driver supports Apple silicon on the current macOS or the `23d3` chip.
