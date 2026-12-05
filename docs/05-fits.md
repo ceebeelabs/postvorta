@@ -149,12 +149,22 @@ Notes:
 
 That `convert -debayer` honors these header keys for FITS input, under headless default preferences, is **not verified**. PR 5 must show it with the negative control.
 
+**Running it.** The CI job `siril` does this on every pull request. It is not a required check, and its result is the evidence for this section. It runs on x86_64 Linux with Siril's 1.4.5 AppImage, whose checksum the job pins. It also opens each written file with astropy 8.0.3, with checksum verification on, and calls `verify('exception')`. By hand, with Siril 1.4.5 installed:
+
+```sh
+cargo run -p postvorta-fits --example siril_files -- target/siril-frames
+python3 .github/scripts/check-siril.py --siril-cli <path to siril-cli> target/siril-frames
+python3 .github/scripts/check-fits.py target/siril-frames   # needs astropy 8.0.3, Python 3.11 or later
+```
+
+The first command refuses a directory that exists. Besides the `dumpheader` comparison, the script prints, without checking them, the same keywords from a copy that Siril saved.
+
 **Maintainer, with Siril's test images:**
 
 1. Download [Bayer_test_pattern_v6.tar.gz](https://free-astro.org/download/Bayer_test_pattern_v6.tar.gz), linked from the Siril docs: images covering the combinations of `ROWORDER`, `XBAYROFF`, `YBAYROFF`. Do not commit them: I found no license statement for the files.
 2. In Siril 1.4.5, confirm the debayer preferences are at the defaults above.
 3. Open each file with debayering on. Record the keywords, the colors seen and whether they match what the archive intends.
-4. Repeat steps 3 on a synthetic file written by Postvorta with the same pattern.
+4. Repeat steps 3 on a synthetic file written by Postvorta with the same pattern. The `siril_files` example above writes one for each pattern and offset, under `bayer/`.
 
 I did not open the archive, so its contents and expected appearance are not verified. These images prove how Siril interprets the keywords, not what our camera delivers; that is bench check 1.
 

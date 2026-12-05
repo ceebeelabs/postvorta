@@ -64,6 +64,11 @@ cargo test --locked
 .github/scripts/check-licenses.sh
 ```
 
+The separate `siril` job, which is not a required check, reads the FITS
+writer's output with Siril and astropy; to run it by hand, see
+[docs/05-fits.md](docs/05-fits.md#proof). Run it after a change to the header
+or the writer.
+
 Every crate takes the workspace lints (`[lints] workspace = true` in its
 `Cargo.toml`), which forbid `unsafe` code. Which of our crates each may depend
 on is the table in
