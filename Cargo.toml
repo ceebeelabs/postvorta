@@ -12,3 +12,7 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.dependencies]
+tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+quick-xml = { version = "0.42", default-features = false, features = ["async-tokio"] }
