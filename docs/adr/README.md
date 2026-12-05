@@ -35,6 +35,9 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-scope-and-positioning-of-the-alpha.md) | Scope and positioning of the Postvorta alpha | Accepted |
+| [0003](0003-indi-on-macos.md) | Build INDI from source for the alpha on macOS | Accepted |
+| [0004](0004-device-identity-and-roles.md) | Identify devices by name and serial, and keep one owner per camera | Accepted |
+| [0005](0005-stream-image-data.md) | Stream image data over a separate INDI connection | Accepted |
 | [0006](0006-frame-commit-protocol.md) | Frame commit protocol | Accepted |
 | [0007](0007-append-only-session-journal.md) | Append-only session journal | Accepted |
 | [0008](0008-steps-needing-confirmation-after-a-crash.md) | Steps needing confirmation after a crash | Accepted |
