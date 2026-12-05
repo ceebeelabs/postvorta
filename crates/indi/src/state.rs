@@ -1,0 +1,384 @@
+//! What the server reported, and what that makes readable.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use postvorta_model::{IdleOrOk, Reading, Shown, Why};
+use tokio::time::Instant;
+
+use crate::element::{Child, Element};
+
+/// The state of one light. A light's state is its value; the state of the
+/// vector around it is a separate thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightState {
+    Idle,
+    Ok,
+    Busy,
+    Alert,
+}
+
+/// `None` for anything but the four names of the protocol.
+fn light(text: &str) -> Option<LightState> {
+    match text {
+        "Idle" => Some(LightState::Idle),
+        "Ok" => Some(LightState::Ok),
+        "Busy" => Some(LightState::Busy),
+        "Alert" => Some(LightState::Alert),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Text,
+    Number,
+    Switch,
+    Light,
+    Blob,
+}
+
+impl Kind {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Number => "Number",
+            Self::Switch => "Switch",
+            Self::Light => "Light",
+            Self::Blob => "BLOB",
+        }
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        [
+            Self::Text,
+            Self::Number,
+            Self::Switch,
+            Self::Light,
+            Self::Blob,
+        ]
+        .into_iter()
+        .find(|kind| kind.tag() == tag)
+    }
+
+    /// `None` if the text does not say what the value is. A number is read
+    /// only in decimal form.
+    fn value(self, text: &str) -> Option<Value> {
+        match self {
+            Self::Text => Some(Value::Text(text.to_string())),
+            Self::Number => text
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(Value::Number),
+            Self::Switch => match text {
+                "On" => Some(Value::Switch(true)),
+                "Off" => Some(Value::Switch(false)),
+                _ => None,
+            },
+            Self::Light => light(text).map(Value::Light),
+            Self::Blob => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Value {
+    Text(String),
+    Number(f64),
+    Switch(bool),
+    Light(LightState),
+}
+
+/// A command the device has not answered with a final state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pending {
+    pub deadline: Instant,
+    /// The device has reported the property's state since: Busy in an update,
+    /// or a definition that came after the deadline.
+    pub reported: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Property {
+    pub kind: Kind,
+    pub writable: bool,
+    /// `None` if the state reported is not one of the protocol's.
+    pub state: Option<LightState>,
+    /// In the order of the definition. `None` is a value that was reported in
+    /// a form that cannot be read.
+    pub members: Vec<(String, Option<Value>)>,
+    pub pending: Option<Pending>,
+}
+
+impl Property {
+    pub fn has_member(&self, name: &str) -> bool {
+        self.members.iter().any(|(n, _)| n == name)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Link {
+    NeverConnected,
+    Connected,
+    Lost(String),
+}
+
+/// What an element did to a property, for whoever waits on a command.
+pub(crate) enum Change {
+    /// A `set` that carried this state; `None` if it could not be read.
+    Set {
+        device: String,
+        name: String,
+        state: Option<LightState>,
+    },
+    /// The property, or the whole device when `name` is `None`, is gone.
+    Deleted {
+        device: String,
+        name: Option<String>,
+    },
+}
+
+/// Everything the server reported, as it was at one moment. Readings taken
+/// from one snapshot belong together.
+///
+/// A reading is [`Why::NeverReported`] until the property is defined,
+/// [`Why::Deleted`] after `delProperty`, [`Why::ConnectionLost`] once the
+/// connection is gone, [`Why::Stale`] when a command's deadline passed without
+/// any answer, and busy while a command waits for one.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub(crate) link: Link,
+    pub(crate) properties: BTreeMap<(String, String), Property>,
+    deleted: BTreeSet<(String, Option<String>)>,
+}
+
+impl Snapshot {
+    pub(crate) fn new(link: Link) -> Self {
+        Self {
+            link,
+            properties: BTreeMap::new(),
+            deleted: BTreeSet::new(),
+        }
+    }
+
+    /// Whether the connection to the server was up. It says nothing about any
+    /// device.
+    pub fn is_connected(&self) -> bool {
+        matches!(self.link, Link::Connected)
+    }
+
+    /// Why the connection was lost, if it was.
+    pub fn lost_because(&self) -> Option<&str> {
+        match &self.link {
+            Link::Lost(why) => Some(why),
+            Link::NeverConnected | Link::Connected => None,
+        }
+    }
+
+    pub fn text(&self, device: &str, property: &str, member: &str) -> Reading<String> {
+        self.member(device, property, member, |value| match value {
+            Value::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn number(&self, device: &str, property: &str, member: &str) -> Reading<f64> {
+        self.member(device, property, member, |value| match value {
+            Value::Number(number) => Some(*number),
+            _ => None,
+        })
+    }
+
+    /// `true` is On.
+    pub fn switch(&self, device: &str, property: &str, member: &str) -> Reading<bool> {
+        self.member(device, property, member, |value| match value {
+            Value::Switch(on) => Some(*on),
+            _ => None,
+        })
+    }
+
+    pub fn light(&self, device: &str, property: &str, member: &str) -> Reading<LightState> {
+        self.member(device, property, member, |value| match value {
+            Value::Light(state) => Some(*state),
+            _ => None,
+        })
+    }
+
+    /// The names of a property's members, in the order they were defined.
+    pub fn members(&self, device: &str, property: &str) -> Reading<Vec<String>> {
+        match self.property(device, property) {
+            Ok(found) => read(
+                found,
+                Some(found.members.iter().map(|(n, _)| n.clone()).collect()),
+            ),
+            Err(why) => Reading::Unknown(why),
+        }
+    }
+
+    fn property(&self, device: &str, name: &str) -> Result<&Property, Why> {
+        match self.link {
+            Link::NeverConnected => return Err(Why::NeverReported),
+            Link::Lost(_) => return Err(Why::ConnectionLost),
+            Link::Connected => {}
+        }
+        let key = (device.to_string(), name.to_string());
+        self.properties.get(&key).ok_or_else(|| {
+            let whole = (key.0.clone(), None);
+            let one = (key.0.clone(), Some(key.1.clone()));
+            if self.deleted.contains(&one) || self.deleted.contains(&whole) {
+                Why::Deleted
+            } else {
+                Why::NeverReported
+            }
+        })
+    }
+
+    fn member<T>(
+        &self,
+        device: &str,
+        property: &str,
+        member: &str,
+        pick: impl Fn(&Value) -> Option<T>,
+    ) -> Reading<T> {
+        let found = match self.property(device, property) {
+            Ok(found) => found,
+            Err(why) => return Reading::Unknown(why),
+        };
+        let Some((_, value)) = found.members.iter().find(|(n, _)| n == member) else {
+            return Reading::Unknown(Why::NeverReported);
+        };
+        read(found, value.as_ref().and_then(pick))
+    }
+
+    /// Takes in one element from the server. Anything that is not a
+    /// definition, an update or a deletion changes nothing: unknown elements,
+    /// messages and other clients' `new*` echoed by the server among them.
+    pub(crate) fn apply(&mut self, element: &Element) -> Option<Change> {
+        let device = element.attribute("device")?.to_string();
+        let name = element.attribute("name").map(str::to_string);
+        if element.name == "delProperty" {
+            self.delete(&device, name.as_deref());
+            return Some(Change::Deleted { device, name });
+        }
+        let name = name?;
+        let vector = element.name.strip_suffix("Vector")?;
+        if let Some(kind) = vector.strip_prefix("def").and_then(Kind::from_tag) {
+            self.define(device, name, kind, element);
+            return None;
+        }
+        let kind = vector.strip_prefix("set").and_then(Kind::from_tag)?;
+        self.set(device, name, kind, element)
+    }
+
+    fn define(&mut self, device: String, name: String, kind: Kind, element: &Element) {
+        let tag = format!("def{}", kind.tag());
+        let mut members: Vec<(String, Option<Value>)> = Vec::new();
+        for child in element.children.iter().filter(|c| c.name == tag) {
+            let Some(member) = child.attribute("name") else {
+                continue;
+            };
+            if members.iter().all(|(n, _)| n != member) {
+                members.push((member.to_string(), kind.value(&child.text)));
+            }
+        }
+        let key = (device, name);
+        // A definition is repeated whenever any client asks for properties,
+        // so it does not answer a command: the command stays unanswered.
+        let mut pending = self.properties.get(&key).and_then(|old| old.pending);
+        if let Some(pending) = &mut pending {
+            pending.reported |= Instant::now() >= pending.deadline;
+        }
+        self.deleted.remove(&(key.0.clone(), Some(key.1.clone())));
+        let property = Property {
+            kind,
+            writable: matches!(element.attribute("perm"), Some("rw" | "wo")),
+            state: element.attribute("state").and_then(light),
+            members,
+            pending,
+        };
+        self.properties.insert(key, property);
+    }
+
+    fn set(
+        &mut self,
+        device: String,
+        name: String,
+        kind: Kind,
+        element: &Element,
+    ) -> Option<Change> {
+        let key = (device, name);
+        let property = self.properties.get_mut(&key)?;
+        // An absent state means no change.
+        let state = element.attribute("state").map(light);
+        if property.kind == kind {
+            let tag = format!("one{}", kind.tag());
+            for child in element.children.iter().filter(|c| c.name == tag) {
+                update(property, child);
+            }
+            if let Some(state) = state {
+                property.state = state;
+            }
+        } else {
+            // The update contradicts the definition.
+            property.state = None;
+        }
+        let state = if property.kind == kind { state? } else { None };
+        match (state, &mut property.pending) {
+            (Some(LightState::Busy), Some(pending)) => pending.reported = true,
+            (_, pending) => *pending = None,
+        }
+        Some(Change::Set {
+            device: key.0,
+            name: key.1,
+            state,
+        })
+    }
+
+    fn delete(&mut self, device: &str, name: Option<&str>) {
+        let gone: Vec<(String, String)> = self
+            .properties
+            .keys()
+            .filter(|(d, n)| d == device && name.is_none_or(|name| n == name))
+            .cloned()
+            .collect();
+        for key in gone {
+            self.properties.remove(&key);
+            self.deleted.insert((key.0, Some(key.1)));
+        }
+        self.deleted
+            .insert((device.to_string(), name.map(str::to_string)));
+    }
+}
+
+fn update(property: &mut Property, child: &Child) {
+    let kind = property.kind;
+    if let Some(name) = child.attribute("name")
+        && let Some((_, value)) = property.members.iter_mut().find(|(n, _)| n == name)
+    {
+        *value = kind.value(&child.text);
+    }
+}
+
+/// The reading a property's state makes of one of its values.
+fn read<T>(property: &Property, value: Option<T>) -> Reading<T> {
+    let shown = |value: Option<T>| value.map_or_else(Shown::nothing, Shown::last);
+    if let Some(pending) = property.pending {
+        if Instant::now() < pending.deadline {
+            return Reading::Busy(shown(value));
+        }
+        if !pending.reported {
+            return Reading::Unknown(Why::Stale);
+        }
+    }
+    let settled = match property.state {
+        None => return Reading::Unknown(Why::Unreadable),
+        Some(LightState::Busy) => return Reading::Busy(shown(value)),
+        Some(LightState::Alert) => return Reading::Alert(shown(value)),
+        Some(LightState::Idle) => IdleOrOk::Idle,
+        Some(LightState::Ok) => IdleOrOk::Ok,
+    };
+    match value {
+        Some(value) => Reading::reported(value, settled),
+        None => Reading::Unknown(Why::Unreadable),
+    }
+}

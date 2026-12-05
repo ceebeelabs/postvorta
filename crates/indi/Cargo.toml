@@ -11,5 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+postvorta-model = { path = "../model" }
 quick-xml.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+postvorta-testkit = { path = "../testkit" }

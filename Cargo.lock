@@ -57,6 +57,8 @@ version = "0.0.0"
 name = "postvorta-indi"
 version = "0.0.0"
 dependencies = [
+ "postvorta-model",
+ "postvorta-testkit",
  "quick-xml",
  "tokio",
 ]
