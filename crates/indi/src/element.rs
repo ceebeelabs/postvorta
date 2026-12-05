@@ -103,7 +103,10 @@ impl<R: AsyncRead + Unpin> Elements<R> {
 
     /// The next top-level element; `None` when the stream ends between two.
     /// An error means that nothing more can be read from this stream.
-    pub async fn next(&mut self) -> Result<Option<Element>, String> {
+    ///
+    /// An error says only what kind of fault it was. The XML reader's own
+    /// messages quote what the server sent, which can be a serial number.
+    pub async fn next(&mut self) -> Result<Option<Element>, &'static str> {
         let mut element = Element::default();
         let mut child = Child::default();
         // 0 between elements, 1 inside one, 2 inside a child.
@@ -113,11 +116,15 @@ impl<R: AsyncRead + Unpin> Elements<R> {
             if depth == 0 {
                 self.reader.get_mut().used = 0;
             }
-            let event = self
-                .reader
-                .read_event_into_async(&mut self.buffer)
-                .await
-                .map_err(|e| format!("the stream could not be read: {e}"))?;
+            let read = self.reader.read_event_into_async(&mut self.buffer).await;
+            let event = match read {
+                Ok(event) => event,
+                Err(_) if self.reader.get_ref().used > MAX_ELEMENT => {
+                    return Err("an element is too long");
+                }
+                Err(quick_xml::Error::Io(_)) => return Err("the stream could not be read"),
+                Err(_) => return Err("the stream is not well-formed XML"),
+            };
             match event {
                 Event::Start(start) => {
                     match depth {
@@ -158,7 +165,7 @@ impl<R: AsyncRead + Unpin> Elements<R> {
                 Event::GeneralRef(reference) if depth == 2 => {
                     let resolved = reference
                         .resolve_char_ref()
-                        .map_err(|e| format!("a bad character reference: {e}"))?;
+                        .map_err(|_| "a bad character reference")?;
                     match resolved {
                         Some(character) => child.text.push(character),
                         None => child.text.push_str(
@@ -167,7 +174,7 @@ impl<R: AsyncRead + Unpin> Elements<R> {
                     }
                 }
                 Event::Eof if depth == 0 => return Ok(None),
-                Event::Eof => return Err("the stream ended inside an element".to_string()),
+                Event::Eof => return Err("the stream ended inside an element"),
                 // Declarations, comments and character data nobody uses.
                 _ => {}
             }
@@ -177,14 +184,14 @@ impl<R: AsyncRead + Unpin> Elements<R> {
 
 type Opened = (String, Vec<(String, String)>);
 
-fn open(start: &BytesStart<'_>) -> Result<Opened, String> {
+fn open(start: &BytesStart<'_>) -> Result<Opened, &'static str> {
     let name = start.name().as_ref().to_string();
     let mut attributes = Vec::new();
     for attribute in start.attributes() {
-        let attribute = attribute.map_err(|e| format!("a bad attribute: {e}"))?;
+        let attribute = attribute.map_err(|_| "a bad attribute")?;
         let value = attribute
             .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|e| format!("a bad attribute value: {e}"))?;
+            .map_err(|_| "a bad attribute value")?;
         attributes.push((attribute.key.as_ref().to_string(), value.into_owned()));
     }
     Ok((name, attributes))
@@ -215,7 +222,7 @@ mod tests {
         }
     }
 
-    async fn all(input: &[u8], step: usize) -> Result<Vec<Element>, String> {
+    async fn all(input: &[u8], step: usize) -> Result<Vec<Element>, &'static str> {
         let mut elements = Elements::new(Trickle {
             bytes: input.iter().copied().collect(),
             step,
@@ -283,6 +290,25 @@ mod tests {
         // Not UTF-8: nothing is made up for the bytes.
         assert!(run(all(b"<a><b>\xff</b></a>", 3)).is_err());
         assert!(run(all(b"<a x='\xff'/>", 3)).is_err());
+    }
+
+    #[test]
+    fn an_error_quotes_nothing_from_the_stream() {
+        for broken in [
+            "<SECRET></wrong>",
+            "<a></SECRET>",
+            "</SECRET>",
+            "<a><b>&SECRET;</b></a>",
+            "<a><b>&#SECRET;</b></a>",
+            "<a SECRET=1/>",
+            "<a SECRET='1' SECRET='2'/>",
+            "<a x='&SECRET;'/>",
+            "<a><!SECRET></a>",
+            "<a><b>SECRET",
+        ] {
+            let error = run(all(broken.as_bytes(), 3)).unwrap_err();
+            assert!(!error.contains("SECRET"), "{broken}: {error}");
+        }
     }
 
     #[test]

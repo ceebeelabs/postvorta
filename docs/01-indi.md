@@ -305,6 +305,17 @@ The driver can rename a device by nickname, keyed by serial, stored in `~/.indi/
 
 The operator assigns each role to a device name plus its serial. See [ADR 0004](adr/0004-device-identity-and-roles.md). The serial is private: it stays in local configuration and never appears in logs, FITS headers or fixtures. The mount's identity depends on its serial port, which this document does not settle and is not verified.
 
+### How Postvorta checks a role
+
+From source reading at v2.2.6, not run against a driver:
+
+- **Kind.** `DRIVER_INFO.DRIVER_INTERFACE` must carry the camera or filter bit and not the telescope bit ([`basedevice.h`](https://github.com/indilib/indi/blob/v2.2.6/libs/indidevice/basedevice.h)), so that a mount named by mistake is never connected or disconnected.
+- **When the serial has arrived.** The driver answers `CONNECTION` with `Ok` first and defines the connected device's properties after it ([`defaultdevice.cpp`](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/defaultdevice.cpp)). It handles one message at a time ([`indidrivermain.c`](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/indidrivermain.c)), so the client then sends `getProperties` for the device, and once `CONNECTION` is defined again, a `Serial Number` that is not there was not published.
+- **Model.** The model is the device name without a trailing number (see "Names"). A nickname hides the model, so two cameras of one model are not detected if either has one.
+- **Device list.** The protocol does not say when it is complete. The check looks before connecting and again afterwards.
+
+A device that publishes a serial when none was assigned to the role is a mismatch: the assignment records the serial where one is published.
+
 ## PHD2 and the INDI server
 
 ### What each process opens
