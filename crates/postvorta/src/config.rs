@@ -1,0 +1,511 @@
+//! The configuration file (ADR 0036; docs/07-architecture.md, section 10).
+//! The keys are those of docs/config.example.toml.
+//!
+//! The file is read by hand rather than into a derived type: a refusal names
+//! the key and never repeats its value, which may be a serial.
+
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use postvorta_model::{FrameSize, Serial, Settle};
+use toml::{Table, Value};
+
+/// Every key, by table; the first entry is the file's top level.
+const KEYS: &[(&str, &[&str])] = &[
+    ("", &["data_root", "listen"]),
+    ("camera", &["device", "serial"]),
+    ("filter_wheel", &["device", "serial"]),
+    ("mount", &["device", "serial"]),
+    ("indi", &["address"]),
+    (
+        "phd2",
+        &[
+            "address",
+            "profile",
+            "frame_width",
+            "frame_height",
+            "settle_pixels",
+            "settle_time_seconds",
+            "settle_timeout_seconds",
+            "dither_pixels",
+        ],
+    ),
+    (
+        "solver",
+        &[
+            "path",
+            "database_dir",
+            "database",
+            "field_height_degrees",
+            "focal_length_mm",
+        ],
+    ),
+    (
+        "meridian",
+        &["h_min_seconds", "h_max_seconds", "cutoff_lead_seconds"],
+    ),
+];
+
+/// INDI's default port (docs/01-indi.md).
+const INDI_PORT: u16 = 7624;
+/// The port of PHD2's first instance (docs/03-guiding.md, section 1).
+const PHD2_PORT: u16 = 4400;
+/// ADR 0022.
+const SOLVER_PATH: &str = "/usr/local/bin/astap_cli";
+const SOLVER_DATABASES: &str = "/usr/local/opt/astap/";
+/// Settling and dithering (docs/03-guiding.md, section 2).
+const SETTLE: Settle = Settle {
+    pixels: 1.5,
+    time_seconds: 10.0,
+    timeout_seconds: 60.0,
+};
+const DITHER_PIXELS: f64 = 3.0;
+/// ADR 0011.
+const H_MIN: Duration = Duration::from_secs(5 * 60);
+/// Hour angles are under 12 hours (ADR 0011).
+const HALF_DAY_SECONDS: f64 = 12.0 * 3600.0;
+
+/// A device role (ADR 0004).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// Its INDI device name, exactly as written.
+    pub device: String,
+    /// `None` if the device published none when it was assigned.
+    pub serial: Option<Serial>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Phd2 {
+    pub address: SocketAddr,
+    pub profile: Option<String>,
+    pub frame_size: Option<FrameSize>,
+    pub settle: Settle,
+    pub dither_pixels: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Solver {
+    pub path: PathBuf,
+    pub database_dir: PathBuf,
+    pub database: Option<String>,
+    pub field_height_degrees: Option<f64>,
+    pub focal_length_mm: Option<f64>,
+}
+
+/// Times past the meridian (ADR 0011).
+#[derive(Clone, Copy, Debug)]
+pub struct Meridian {
+    pub h_min: Duration,
+    /// No default: measured on the rig.
+    pub h_max: Option<Duration>,
+    /// No default.
+    pub cutoff_lead: Option<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// No default. The folder existed when the file was read.
+    pub data_root: PathBuf,
+    /// `None` means loopback only.
+    pub listen: Option<SocketAddr>,
+    pub camera: Option<Device>,
+    pub filter_wheel: Option<Device>,
+    pub mount: Option<Device>,
+    pub indi_address: SocketAddr,
+    pub phd2: Phd2,
+    pub solver: Solver,
+    pub meridian: Meridian,
+}
+
+/// Why the configuration is refused. It holds no value from the file.
+///
+/// Shown with `Display`, to the operator, it names an unknown key as the file
+/// spells it. That name is the operator's text, so the log takes
+/// [`ConfigError::for_log`] instead.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    /// For a file that is not TOML.
+    line: Option<usize>,
+    /// The table of `key` or of `unknown`; empty for the top level.
+    table: &'static str,
+    /// A key or table of ours.
+    key: Option<&'static str>,
+    /// A key or table that is not ours, escaped.
+    unknown: Option<String>,
+    problem: &'static str,
+}
+
+impl ConfigError {
+    /// Only line numbers, names from [`KEYS`] and fixed reasons.
+    pub(crate) fn for_log(&self) -> String {
+        match (&self.unknown, self.table) {
+            (None, _) => self.to_string(),
+            (Some(_), "") => self.problem.to_string(),
+            (Some(_), table) => format!("{} in `{table}`", self.problem),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.unknown.as_deref().or(self.key);
+        if let Some(line) = self.line {
+            write!(f, "line {line}")?;
+            if name.is_some() {
+                f.write_str(", ")?;
+            }
+        }
+        if let Some(name) = name {
+            let dot = if self.table.is_empty() { "" } else { "." };
+            write!(f, "`{}{dot}{name}`", self.table)?;
+        }
+        write!(f, ": {}", self.problem)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn refused(table: &'static str, key: &'static str, problem: &'static str) -> ConfigError {
+    ConfigError {
+        line: None,
+        table,
+        key: Some(key),
+        unknown: None,
+        problem,
+    }
+}
+
+fn unknown_key(table: &'static str, name: &str) -> ConfigError {
+    ConfigError {
+        line: None,
+        table,
+        key: None,
+        unknown: Some(name.escape_debug().to_string()),
+        problem: "unknown key",
+    }
+}
+
+impl Config {
+    /// Reads the text of a configuration file. It looks at the disk only to
+    /// see that the data root is there.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let mut file: Table = text.parse().map_err(|error: toml::de::Error| {
+            // The parser's message and excerpt can hold values.
+            not_toml(text, error.span().map(|span| span.start))
+        })?;
+        refuse_unknown(&file)?;
+
+        let mut top = Section::top(&mut file);
+        let data_root = top
+            .folder_or_file("data_root")?
+            .ok_or_else(|| top.refuse("data_root", "is required and has no default"))?;
+        if !data_root.is_dir() {
+            return Err(top.refuse("data_root", "must be a folder that exists"));
+        }
+        let listen = top.address("listen")?;
+
+        let camera = device(&mut file, "camera")?;
+        let filter_wheel = device(&mut file, "filter_wheel")?;
+        let mount = device(&mut file, "mount")?;
+
+        let mut indi = Section::take(&mut file, "indi")?;
+        let indi_address = indi.server("address", INDI_PORT)?;
+
+        let mut phd2 = Section::take(&mut file, "phd2")?;
+        let address = phd2.server("address", PHD2_PORT)?;
+        if !address.ip().is_loopback() {
+            // docs/03-guiding.md, section 1.
+            return Err(phd2.refuse("address", "must be a loopback address"));
+        }
+        let frame_size = match (phd2.pixels("frame_width")?, phd2.pixels("frame_height")?) {
+            (Some(width), Some(height)) => Some(FrameSize { width, height }),
+            (None, None) => None,
+            (None, _) => return Err(phd2.refuse("frame_width", "is required with frame_height")),
+            (_, None) => return Err(phd2.refuse("frame_height", "is required with frame_width")),
+        };
+        let phd2 = Phd2 {
+            address,
+            profile: phd2.name("profile")?,
+            frame_size,
+            settle: Settle {
+                pixels: phd2.positive("settle_pixels")?.unwrap_or(SETTLE.pixels),
+                time_seconds: phd2
+                    .not_negative("settle_time_seconds")?
+                    .unwrap_or(SETTLE.time_seconds),
+                timeout_seconds: phd2
+                    .positive("settle_timeout_seconds")?
+                    .unwrap_or(SETTLE.timeout_seconds),
+            },
+            dither_pixels: phd2.positive("dither_pixels")?.unwrap_or(DITHER_PIXELS),
+        };
+
+        let mut solver = Section::take(&mut file, "solver")?;
+        let field = solver.positive("field_height_degrees")?;
+        if field.is_some_and(|degrees| degrees >= 180.0) {
+            return Err(solver.refuse("field_height_degrees", "must be under 180"));
+        }
+        let solver = Solver {
+            path: solver
+                .folder_or_file("path")?
+                .unwrap_or_else(|| SOLVER_PATH.into()),
+            database_dir: solver
+                .folder_or_file("database_dir")?
+                .unwrap_or_else(|| SOLVER_DATABASES.into()),
+            database: solver.name("database")?,
+            field_height_degrees: field,
+            focal_length_mm: solver.positive("focal_length_mm")?,
+        };
+
+        let mut meridian = Section::take(&mut file, "meridian")?;
+        let meridian = Meridian {
+            h_min: meridian.hour_angle("h_min_seconds")?.unwrap_or(H_MIN),
+            h_max: meridian.hour_angle("h_max_seconds")?,
+            cutoff_lead: match meridian.hour_angle("cutoff_lead_seconds")? {
+                Some(lead) if lead.is_zero() => {
+                    return Err(meridian.refuse("cutoff_lead_seconds", "must be above 0"));
+                }
+                lead => lead,
+            },
+        };
+
+        Ok(Self {
+            data_root,
+            listen,
+            camera,
+            filter_wheel,
+            mount,
+            indi_address,
+            phd2,
+            solver,
+            meridian,
+        })
+    }
+}
+
+/// The entry of [`KEYS`] for `table`.
+fn table_of(table: &str) -> Option<(&'static str, &'static [&'static str])> {
+    KEYS.iter().find(|(name, _)| *name == table).copied()
+}
+
+fn keys_of(table: &str) -> Option<&'static [&'static str]> {
+    table_of(table).map(|(_, keys)| keys)
+}
+
+/// Looked at before any value, so that a misspelled key is named as such and
+/// not as the key it leaves missing.
+fn refuse_unknown(file: &Table) -> Result<(), ConfigError> {
+    let top = keys_of("").unwrap_or_default();
+    for (name, value) in file {
+        if top.contains(&name.as_str()) {
+            continue;
+        }
+        let Some((table, keys)) = table_of(name).filter(|_| !name.is_empty()) else {
+            return Err(unknown_key("", name));
+        };
+        // A value that is no table is refused when the table is read.
+        for key in value.as_table().into_iter().flat_map(Table::keys) {
+            if !keys.contains(&key.as_str()) {
+                return Err(unknown_key(table, key));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Names the line where parsing stopped and, if that line sets a key of ours,
+/// the key. Nothing else of the file is repeated.
+fn not_toml(text: &str, at: Option<usize>) -> ConfigError {
+    let line = at.and_then(|at| {
+        let before = text.as_bytes().get(..at)?;
+        Some(before.iter().filter(|&&byte| byte == b'\n').count() + 1)
+    });
+    let (table, key) = line
+        .and_then(|line| key_set_on(text, line))
+        .map_or(("", None), |(table, key)| (table, Some(key)));
+    ConfigError {
+        line,
+        table,
+        key,
+        unknown: None,
+        problem: "cannot be read as TOML",
+    }
+}
+
+/// The table and key of ours that line `line` sets, however TOML lets them be
+/// spelled: bare, quoted or dotted.
+fn key_set_on(text: &str, line: usize) -> Option<(&'static str, &'static str)> {
+    let mut header = "";
+    let mut set = None;
+    for (number, content) in text.lines().take(line).enumerate() {
+        let content = content.trim();
+        if let Some(rest) = content.strip_prefix('[') {
+            header = rest.split(']').next().unwrap_or_default();
+        } else if number + 1 == line {
+            set = content.split_once('=').map(|(key, _)| key);
+        }
+    }
+    let mut path: Vec<&str> = header
+        .split('.')
+        .filter(|_| !header.is_empty())
+        .chain(set?.split('.'))
+        .map(unquoted)
+        .collect();
+    let name = path.pop()?;
+    let (table, keys) = match path[..] {
+        [] => table_of("")?,
+        [table] if !table.is_empty() => table_of(table)?,
+        _ => return None,
+    };
+    let key = keys.iter().find(|key| **key == name)?;
+    Some((table, key))
+}
+
+/// One part of a dotted key, without the spaces and quotes around it.
+fn unquoted(part: &str) -> &str {
+    let part = part.trim();
+    ['"', '\'']
+        .iter()
+        .find_map(|&quote| part.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(part)
+}
+
+fn device(file: &mut Table, role: &'static str) -> Result<Option<Device>, ConfigError> {
+    if !file.contains_key(role) {
+        return Ok(None);
+    }
+    let mut section = Section::take(file, role)?;
+    let device = section
+        .name("device")?
+        .ok_or_else(|| section.refuse("device", "is required for this role"))?;
+    let serial = section.name("serial")?.map(Serial::new);
+    Ok(Some(Device { device, serial }))
+}
+
+/// The values of one table, taken one at a time.
+struct Section {
+    name: &'static str,
+    values: Table,
+}
+
+impl Section {
+    fn top(file: &mut Table) -> Self {
+        let mut values = Table::new();
+        for key in keys_of("").unwrap_or_default() {
+            if let Some(value) = file.remove(*key) {
+                values.insert((*key).to_string(), value);
+            }
+        }
+        Self { name: "", values }
+    }
+
+    /// An absent table is an empty one.
+    fn take(file: &mut Table, name: &'static str) -> Result<Self, ConfigError> {
+        let values = match file.remove(name) {
+            None => Table::new(),
+            Some(Value::Table(values)) => values,
+            Some(_) => return Err(refused("", name, "must be a table")),
+        };
+        Ok(Self { name, values })
+    }
+
+    fn refuse(&self, key: &'static str, problem: &'static str) -> ConfigError {
+        refused(self.name, key, problem)
+    }
+
+    /// A string that is not empty or all spaces.
+    fn name(&mut self, key: &'static str) -> Result<Option<String>, ConfigError> {
+        match self.values.remove(key) {
+            None => Ok(None),
+            Some(Value::String(text)) if text.trim().is_empty() => {
+                Err(self.refuse(key, "must not be empty"))
+            }
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(self.refuse(key, "must be a string")),
+        }
+    }
+
+    /// An absolute path: a relative one would depend on where the core was
+    /// started.
+    fn folder_or_file(&mut self, key: &'static str) -> Result<Option<PathBuf>, ConfigError> {
+        let Some(path) = self.name(key)?.map(PathBuf::from) else {
+            return Ok(None);
+        };
+        if !path.is_absolute() {
+            return Err(self.refuse(key, "must be an absolute path"));
+        }
+        Ok(Some(path))
+    }
+
+    fn address(&mut self, key: &'static str) -> Result<Option<SocketAddr>, ConfigError> {
+        let Some(text) = self.name(key)? else {
+            return Ok(None);
+        };
+        text.parse()
+            .map(Some)
+            .map_err(|_| self.refuse(key, "must be an IP address and a port"))
+    }
+
+    /// The address of a server to connect to; loopback by default.
+    fn server(&mut self, key: &'static str, port: u16) -> Result<SocketAddr, ConfigError> {
+        let address = self
+            .address(key)?
+            .unwrap_or_else(|| (Ipv4Addr::LOCALHOST, port).into());
+        if address.port() == 0 {
+            return Err(self.refuse(key, "must name a port above 0"));
+        }
+        Ok(address)
+    }
+
+    /// A finite number, written as an integer or not.
+    fn number(&mut self, key: &'static str) -> Result<Option<f64>, ConfigError> {
+        let number = match self.values.remove(key) {
+            None => return Ok(None),
+            Some(Value::Integer(number)) => number as f64,
+            Some(Value::Float(number)) => number,
+            Some(_) => return Err(self.refuse(key, "must be a number")),
+        };
+        if !number.is_finite() {
+            return Err(self.refuse(key, "must be a finite number"));
+        }
+        Ok(Some(number))
+    }
+
+    fn positive(&mut self, key: &'static str) -> Result<Option<f64>, ConfigError> {
+        match self.number(key)? {
+            Some(number) if number <= 0.0 => Err(self.refuse(key, "must be above 0")),
+            number => Ok(number),
+        }
+    }
+
+    fn not_negative(&mut self, key: &'static str) -> Result<Option<f64>, ConfigError> {
+        match self.number(key)? {
+            Some(number) if number < 0.0 => Err(self.refuse(key, "must not be negative")),
+            number => Ok(number),
+        }
+    }
+
+    /// Seconds from 0 up to, not including, 12 hours.
+    fn hour_angle(&mut self, key: &'static str) -> Result<Option<Duration>, ConfigError> {
+        match self.not_negative(key)? {
+            Some(seconds) if seconds >= HALF_DAY_SECONDS => {
+                Err(self.refuse(key, "must be under 12 hours"))
+            }
+            seconds => Ok(seconds.map(Duration::from_secs_f64)),
+        }
+    }
+
+    /// A whole number of pixels above 0.
+    fn pixels(&mut self, key: &'static str) -> Result<Option<u32>, ConfigError> {
+        match self.values.remove(key) {
+            None => Ok(None),
+            Some(Value::Integer(number)) => u32::try_from(number)
+                .ok()
+                .filter(|&number| number > 0)
+                .map(Some)
+                .ok_or_else(|| self.refuse(key, "must be a number of pixels above 0")),
+            Some(_) => Err(self.refuse(key, "must be a whole number")),
+        }
+    }
+}

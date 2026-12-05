@@ -9,3 +9,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+postvorta-model = { path = "../model" }
+postvorta-store = { path = "../store" }
+toml.workspace = true

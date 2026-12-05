@@ -1,0 +1,330 @@
+//! What the configuration takes and what it refuses (ADR 0036;
+//! docs/07-architecture.md, section 10).
+
+mod common;
+
+use std::time::Duration;
+
+use common::TempHome;
+use postvorta::config::{Config, ConfigError};
+
+fn parse(home: &TempHome, rest: &str) -> Result<Config, ConfigError> {
+    Config::parse(&format!("{}{rest}", home.data_root_line()))
+}
+
+/// The message of the refusal of `rest`.
+fn refusal(rest: &str) -> String {
+    let home = TempHome::new();
+    parse(&home, rest).expect_err(rest).to_string()
+}
+
+#[test]
+fn the_smallest_configuration_gets_the_documented_defaults_and_no_others() {
+    let home = TempHome::new();
+    let config = parse(&home, "").unwrap();
+    assert_eq!(config.data_root, home.path().join("data"));
+    assert_eq!(config.indi_address, "127.0.0.1:7624".parse().unwrap());
+    assert_eq!(config.phd2.address, "127.0.0.1:4400".parse().unwrap());
+    let settle = config.phd2.settle;
+    assert_eq!(
+        (settle.pixels, settle.time_seconds, settle.timeout_seconds),
+        (1.5, 10.0, 60.0)
+    );
+    assert_eq!(config.phd2.dither_pixels, 3.0);
+    assert_eq!(
+        config.solver.path.to_str(),
+        Some("/usr/local/bin/astap_cli")
+    );
+    assert_eq!(
+        config.solver.database_dir.to_str(),
+        Some("/usr/local/opt/astap/")
+    );
+    assert_eq!(config.meridian.h_min, Duration::from_secs(300));
+
+    assert_eq!(config.meridian.h_max, None);
+    assert_eq!(config.meridian.cutoff_lead, None);
+    assert_eq!(config.listen, None);
+    assert_eq!(config.camera, None);
+    assert_eq!(config.filter_wheel, None);
+    assert_eq!(config.mount, None);
+    assert_eq!(config.phd2.profile, None);
+    assert_eq!(config.phd2.frame_size, None);
+    assert_eq!(config.solver.database, None);
+    assert_eq!(config.solver.field_height_degrees, None);
+    assert_eq!(config.solver.focal_length_mm, None);
+}
+
+#[test]
+fn the_example_file_is_read_and_sets_neither_h_max_nor_the_lead() {
+    let home = TempHome::new();
+    let example = include_str!("../../../docs/config.example.toml");
+    let data = home.path().join("data");
+    let text = example.replace("/Volumes/Astro/Postvorta", data.to_str().unwrap());
+    let config = Config::parse(&text).unwrap();
+    assert_eq!(config.meridian.h_max, None);
+    assert_eq!(config.meridian.cutoff_lead, None);
+
+    // With every commented key switched on, it is read too.
+    let all: String = text
+        .lines()
+        .map(|line| {
+            line.strip_prefix('#')
+                .filter(|l| !l.starts_with(' '))
+                .unwrap_or(line)
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let config = Config::parse(&all).unwrap();
+    assert!(config.meridian.h_max.is_some());
+    assert!(config.meridian.cutoff_lead.is_some());
+    assert!(config.camera.unwrap().serial.is_some());
+}
+
+#[test]
+fn every_value_that_is_written_is_read() {
+    let home = TempHome::new();
+    let config = parse(
+        &home,
+        r#"
+listen = "0.0.0.0:9000"
+[camera]
+device = "Test Camera"
+serial = "TEST-SERIAL-1"
+[filter_wheel]
+device = "Test Wheel"
+[mount]
+device = "Test Mount"
+[indi]
+address = "127.0.0.1:1"
+[phd2]
+address = "[::1]:2"
+profile = "Test profile"
+frame_width = 1280
+frame_height = 960
+settle_pixels = 2
+settle_time_seconds = 0
+settle_timeout_seconds = 90
+dither_pixels = 4.5
+[solver]
+path = "/opt/test/astap_cli"
+database_dir = "/opt/test/db"
+database = "d50"
+field_height_degrees = 1.3
+focal_length_mm = 500
+[meridian]
+h_min_seconds = 0
+h_max_seconds = 1800
+cutoff_lead_seconds = 90.5
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.listen, Some("0.0.0.0:9000".parse().unwrap()));
+    let camera = config.camera.unwrap();
+    assert_eq!(camera.device, "Test Camera");
+    assert_eq!(camera.serial.unwrap().expose(), "TEST-SERIAL-1");
+    assert_eq!(config.filter_wheel.unwrap().serial, None);
+    assert_eq!(config.mount.unwrap().device, "Test Mount");
+    assert_eq!(config.indi_address.port(), 1);
+    assert_eq!(config.phd2.address, "[::1]:2".parse().unwrap());
+    assert_eq!(config.phd2.profile.as_deref(), Some("Test profile"));
+    let size = config.phd2.frame_size.unwrap();
+    assert_eq!((size.width, size.height), (1280, 960));
+    assert_eq!(config.phd2.settle.pixels, 2.0);
+    assert_eq!(config.phd2.settle.time_seconds, 0.0);
+    assert_eq!(config.phd2.settle.timeout_seconds, 90.0);
+    assert_eq!(config.phd2.dither_pixels, 4.5);
+    assert_eq!(config.solver.database.as_deref(), Some("d50"));
+    assert_eq!(config.solver.field_height_degrees, Some(1.3));
+    assert_eq!(config.solver.focal_length_mm, Some(500.0));
+    assert_eq!(config.meridian.h_min, Duration::ZERO);
+    assert_eq!(config.meridian.h_max, Some(Duration::from_secs(1800)));
+    assert_eq!(
+        config.meridian.cutoff_lead,
+        Some(Duration::from_millis(90_500))
+    );
+}
+
+#[test]
+fn minus_zero_is_zero() {
+    let home = TempHome::new();
+    let config = parse(&home, "[meridian]\nh_min_seconds = -0.0").unwrap();
+    assert_eq!(config.meridian.h_min, Duration::ZERO);
+}
+
+#[test]
+fn an_unknown_key_is_refused_by_name() {
+    for (rest, name) in [
+        ("data_rot = 'x'", "data_rot"),
+        ("[camera]\ndevice = 'c'\nserail = 'x'", "camera.serail"),
+        ("[guide_camera]\ndevice = 'g'", "guide_camera"),
+        ("[meridian]\nh_max = 1", "meridian.h_max"),
+        ("\"two\\nlines\" = 1", "two\\nlines"),
+    ] {
+        assert_eq!(refusal(rest), format!("`{name}`: unknown key"), "{rest}");
+    }
+}
+
+#[test]
+fn there_is_no_key_for_site_coordinates() {
+    for key in ["latitude", "longitude", "elevation", "site_latitude"] {
+        assert_eq!(
+            refusal(&format!("{key} = 1.25")),
+            format!("`{key}`: unknown key")
+        );
+    }
+    assert_eq!(refusal("[site]\nlatitude = 1.25"), "`site`: unknown key");
+}
+
+#[test]
+fn the_data_root_has_no_default() {
+    let refused = |text: &str| Config::parse(text).expect_err(text).to_string();
+    assert_eq!(refused(""), "`data_root`: is required and has no default");
+    assert_eq!(refused("data_root = ''"), "`data_root`: must not be empty");
+    assert_eq!(
+        refused("data_root = 'relative/folder'"),
+        "`data_root`: must be an absolute path"
+    );
+    let home = TempHome::new();
+    let missing = home.path().join("missing");
+    assert_eq!(
+        refused(&format!("data_root = '{}'", missing.display())),
+        "`data_root`: must be a folder that exists"
+    );
+    // It is not made on the way.
+    assert!(!missing.exists());
+    std::fs::write(home.path().join("file"), "").unwrap();
+    assert_eq!(
+        refused(&format!(
+            "data_root = '{}'",
+            home.path().join("file").display()
+        )),
+        "`data_root`: must be a folder that exists"
+    );
+}
+
+#[test]
+fn an_unreadable_value_is_refused_by_name() {
+    for (rest, name) in [
+        // Names: never empty.
+        ("[camera]\ndevice = ''", "camera.device"),
+        ("[camera]\ndevice = '  '", "camera.device"),
+        ("[filter_wheel]\ndevice = ''", "filter_wheel.device"),
+        ("[mount]\ndevice = ''", "mount.device"),
+        ("[camera]\ndevice = 'c'\nserial = ''", "camera.serial"),
+        ("[phd2]\nprofile = ''", "phd2.profile"),
+        ("[solver]\ndatabase = ''", "solver.database"),
+        // A role without a device.
+        ("[camera]\nserial = 's'", "camera.device"),
+        ("[mount]", "mount.device"),
+        // Wrong types.
+        ("camera = 'c'", "camera"),
+        ("[[camera]]\ndevice = 'c'", "camera"),
+        ("[camera]\ndevice = 1", "camera.device"),
+        ("[meridian]\nh_max_seconds = '60'", "meridian.h_max_seconds"),
+        // Addresses.
+        ("listen = '127.0.0.1'", "listen"),
+        ("[indi]\naddress = 'localhost:7624'", "indi.address"),
+        ("[indi]\naddress = '127.0.0.1:0'", "indi.address"),
+        ("[phd2]\naddress = '192.0.2.1:4400'", "phd2.address"),
+        // Numbers out of range.
+        ("[meridian]\nh_min_seconds = -1", "meridian.h_min_seconds"),
+        (
+            "[meridian]\nh_max_seconds = 43200",
+            "meridian.h_max_seconds",
+        ),
+        ("[meridian]\nh_max_seconds = nan", "meridian.h_max_seconds"),
+        (
+            "[meridian]\ncutoff_lead_seconds = 0",
+            "meridian.cutoff_lead_seconds",
+        ),
+        (
+            "[meridian]\ncutoff_lead_seconds = inf",
+            "meridian.cutoff_lead_seconds",
+        ),
+        ("[phd2]\nsettle_pixels = 0", "phd2.settle_pixels"),
+        (
+            "[phd2]\nsettle_time_seconds = -1",
+            "phd2.settle_time_seconds",
+        ),
+        (
+            "[phd2]\nsettle_timeout_seconds = 0",
+            "phd2.settle_timeout_seconds",
+        ),
+        ("[phd2]\ndither_pixels = 0", "phd2.dither_pixels"),
+        (
+            "[phd2]\nframe_width = 0\nframe_height = 1",
+            "phd2.frame_width",
+        ),
+        ("[phd2]\nframe_width = 1", "phd2.frame_height"),
+        ("[phd2]\nframe_height = 1", "phd2.frame_width"),
+        ("[solver]\npath = 'astap_cli'", "solver.path"),
+        ("[solver]\ndatabase_dir = ''", "solver.database_dir"),
+        (
+            "[solver]\nfield_height_degrees = 180",
+            "solver.field_height_degrees",
+        ),
+        ("[solver]\nfocal_length_mm = 0", "solver.focal_length_mm"),
+    ] {
+        let message = refusal(rest);
+        assert!(
+            message.starts_with(&format!("`{name}`: ")),
+            "{rest}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_is_not_toml_is_refused_by_line_and_known_key() {
+    // The data root line is line 1.
+    assert_eq!(
+        refusal("[meridian]\nh_max_seconds = soon"),
+        "line 3, `meridian.h_max_seconds`: cannot be read as TOML"
+    );
+    assert_eq!(
+        refusal("[camera]\ndevice = 'c'\ndevice = 'd'"),
+        "line 4, `camera.device`: cannot be read as TOML"
+    );
+    // Dotted and quoted spellings of a known key name it too.
+    for (rest, name) in [
+        ("camera.device = soon", "camera.device"),
+        ("camera . \"device\" = soon", "camera.device"),
+        ("'listen' = soon", "listen"),
+        (
+            "[\"meridian\"]\n'h_max_seconds' = soon",
+            "meridian.h_max_seconds",
+        ),
+    ] {
+        let line = 1 + rest.lines().count();
+        assert_eq!(
+            refusal(rest),
+            format!("line {line}, `{name}`: cannot be read as TOML"),
+            "{rest}"
+        );
+    }
+    // One quoted key with a dot in it is not the dotted key.
+    assert_eq!(
+        refusal("\"camera.device\" = soon"),
+        "line 2: cannot be read as TOML"
+    );
+    // What is not a known key is not repeated: it may be a value.
+    assert_eq!(
+        refusal("TEST-SERIAL-1 = = 2"),
+        "line 2: cannot be read as TOML"
+    );
+}
+
+#[test]
+fn a_refusal_never_repeats_a_value() {
+    for rest in [
+        "[camera]\ndevice = 'c'\nserial = 91827364",
+        "[camera]\ndevice = 'c'\nserial = '91827364",
+        "[camera]\ndevice = 'c'\nserial = 91827364x",
+        "[camera]\ndevice = '''\n91827364 = ''' = 1",
+        "listen = '91827364'",
+        "latitude = 9.1827364",
+    ] {
+        let message = refusal(rest);
+        assert!(!message.contains("9182"), "{rest}: {message}");
+        assert!(!message.contains("9.18"), "{rest}: {message}");
+    }
+}

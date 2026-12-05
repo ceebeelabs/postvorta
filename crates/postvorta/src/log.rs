@@ -1,0 +1,58 @@
+//! The log file.
+//!
+//! Logs never hold serials, the token, FITS header values (device, target and
+//! filter names among them), site coordinates or raw protocol messages
+//! (docs/07-architecture.md, section 10). So nothing here takes free text: a
+//! line is made from an [`Event`], and a new event carries only what is safe
+//! to write.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::Path;
+use std::time::SystemTime;
+
+use crate::config::ConfigError;
+
+const NAME: &str = "postvorta.log";
+
+pub(crate) enum Event<'a> {
+    Started,
+    AlreadyRunning,
+    LockFailed(ErrorKind),
+    ConfigUnreadable(ErrorKind),
+    /// Written as [`ConfigError::for_log`] gives it.
+    ConfigRefused(&'a ConfigError),
+    ConfigRead,
+}
+
+#[derive(Debug)]
+pub struct Log(File);
+
+impl Log {
+    /// Appends to the log in `folder`, which must exist.
+    pub(crate) fn open(folder: &Path) -> io::Result<Self> {
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(folder.join(NAME))
+            .map(Self)
+    }
+
+    /// One line, in one write.
+    pub(crate) fn write(&mut self, event: Event<'_>) -> io::Result<()> {
+        // A clock that gives no time is said so, not replaced.
+        let at = postvorta_store::journal::utc(SystemTime::now())
+            .unwrap_or_else(|| "time-unknown".to_string());
+        let what = match event {
+            Event::Started => format!("started, version {}", env!("CARGO_PKG_VERSION")),
+            Event::AlreadyRunning => "stopped: another instance holds the lock".to_string(),
+            Event::LockFailed(kind) => format!("stopped: the instance lock failed: {kind}"),
+            Event::ConfigUnreadable(kind) => {
+                format!("stopped: the configuration file could not be read: {kind}")
+            }
+            Event::ConfigRefused(error) => format!("stopped: configuration: {}", error.for_log()),
+            Event::ConfigRead => "configuration read".to_string(),
+        };
+        self.0.write_all(format!("{at} {what}\n").as_bytes())
+    }
+}
