@@ -19,7 +19,7 @@ We will store targets and solutions in J2000, with distinct types for J2000 and 
 
 ## Consequences
 
-The core needs a tested astronomy routine under a compatible license (parts A and H). Differences from other clients' conventions are visible at the arcsecond level at most is an expectation to test, not a verified claim.
+The core needs a tested astronomy routine under a compatible license (parts A and H). We expect differences from other clients' conventions to be at the arcsecond level at most; this is to be tested, not a verified claim.
 
 ## References
 

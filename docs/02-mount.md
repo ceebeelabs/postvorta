@@ -108,7 +108,18 @@ EQMod horizon limits may be recommended to operators as an optional partial back
 
 A go-to computes `ha = rangeHA(RA − LST)`, the negative of the hour angle. `ha < 0` (target west) selects `PIER_EAST`, otherwise `PIER_WEST` ([base.cpp], `EncoderTarget`). The switch point is exactly the meridian, evaluated on the target **after** the driver's sync corrections. A flip is therefore a go-to to the same target, sent after it has crossed.
 
-The core defines hour angle `H = LST − RA_of_date`, taking LST from `TIME_LST`, so it needs no site coordinates. It uses the intended target's RA, not the mount's reported RA.
+The core defines hour angle `H` as the signed difference `LST − RA_of_date`, normalized to −12 h ≤ `H` < +12 h:
+
+```
+H = ((LST − RA_of_date + 12 h) mod 24 h) − 12 h      (mod returns a value from 0 h up to, not including, 24 h)
+```
+
+| `RA_of_date` | `TIME_LST` | raw difference | `H` |
+| --- | --- | --- | --- |
+| 23:59 | 00:05 | −23:54 | +00:06 (6 minutes past the meridian) |
+| 00:05 | 23:59 | +23:54 | −00:06 (6 minutes before it) |
+
+Negative is before the meridian, positive is past it. The meridian guard, flip eligibility, the exposure budget and the tracking cutoff all use this `H`, never the raw difference. LST comes from `TIME_LST`, so the core needs no site coordinates. RA is the intended target's, not the mount's reported RA.
 
 Charter rule 2 covers flipping on the current target. A go-to to a new target that changes pier side is not a meridian flip under that rule: the operator starts or approves it, and the core shows the expected pier side beforehand and verifies it afterward.
 
@@ -119,7 +130,7 @@ Two operator settings, in time past the meridian:
 
 ### Time budget
 
-Let `T_max` be the seconds until `H` reaches `H_max` (one hour of hour angle is about 3590 s of clock time). Before each exposure, **after** dithering and settling:
+Let `L` be the cutoff lead (below) and `T_max` the seconds until `H` reaches `H_max − L`: `(H_max − L − H)` in hours times about 3590 s of clock time. Zero or less means no time is left. Before each exposure, **after** dithering and settling:
 
 ```
 start only if exposure_time + margin <= T_max      (while on PIER_WEST with the target to be flipped)
@@ -127,7 +138,20 @@ start only if exposure_time + margin <= T_max      (while on PIER_WEST with the 
 
 `margin` covers exposure start latency and clock/poll error. Download and save need no tracking limit. If a frame does not fit, the sequence pauses and says so. It waits until `H >= H_min` and then asks for confirmation. A confirmation that arrives early is not queued.
 
-At `H_max` without a confirmed flip, including while the sequence is paused or finished, the core turns tracking off if the state is known. Stopping tracking is not a flip or a slew, and it is the only protection besides the operator. In an unknown state the core only alerts.
+### Tracking cutoff
+
+Without a confirmed flip, including while the sequence is paused or finished, the core turns tracking off no later than `H_max` if the state is known. Stopping tracking is not a flip or a slew, and it is the only protection besides the operator. In an unknown state the core only alerts.
+
+One tracking-off command is not enough while guiding. In the driver, turning tracking off ([base.cpp], `SetTrackEnabled`) leaves the timer of a pending RA guide pulse running, and its callback (`timedguideWECallback`) then restarts the RA motor. This is source reading, not checked on hardware (bench check 9). The cutoff therefore starts at `H = H_max − L`:
+
+1. Withdraw any flip offer. Stop PHD2 guiding and dithering (part D) and wait for PHD2 to confirm it.
+2. Wait until neither `TELESCOPE_TIMED_GUIDE_NS` nor `_WE` is Busy.
+3. Turn tracking off.
+4. Confirm that tracking is off and both `Running` lights show stopped, and that they stay so for longer than the longest pulse the setup allows.
+
+If step 1 or 2 has not finished when `H` reaches `H_max`, the core still sends tracking off then, and alerts. If step 4 fails, the core alerts the operator that the mount may still be moving and treats it as unknown.
+
+`L` must cover steps 1 to 4. Its value is not set here: it depends on how PHD2 stops (part D) and on bench check 9. The sequence refuses to start unless `H_min` is earlier than `H_max − L`.
 
 **No go-to between the meridian and the flip.** While on `PIER_WEST` with `H >= 0` (plus a margin before 0), the core refuses centering or any other go-to to that target, because it would flip. Guiding and dithering by pulses are unaffected.
 
@@ -135,7 +159,7 @@ At `H_max` without a confirmed flip, including while the sequence is paused or f
 
 1. Preconditions: state known; not parked; `TARGETPIERSIDE=AUTO`; pier side `PIER_WEST`; tracking; `H >= H_min`; no exposure running.
 2. The operator confirms this one flip. The confirmation expires if any precondition changes.
-3. Stop guiding (part D).
+3. Stop guiding (part D) and wait until neither guide pulse property is Busy.
 4. Journal "flip started" before sending (part G).
 5. Set `ON_COORD_SET=TRACK`; send the target, freshly converted to epoch of date.
 6. Wait for `EQUATORIAL_EOD_COORD` to go Busy, then Ok, within a timeout.
@@ -207,8 +231,19 @@ The core reads any existing sync data (`ALIGNCOUNT`, `STANDARDSYNC`). If it find
 2. The connection to the INDI server was lost, or `CONNECTION` left Ok at any time, even if it came back.
 3. A motion, park, track or sync command did not reach its expected end: timeout, no reply, Alert, abort, or a journal entry "started" with no "finished".
 4. A required property is missing, or in Alert; pier side has zero or two switches on; status updates have stopped.
-5. Reports contradict each other (for example tracking off while `RARunning` is Ok, or an axis not initialized).
-6. Something changed that the core did not command: pier side, park state, tracking state, a go-to starting, or the position jumping.
+5. Reports contradict the current motion phase (below), or an axis is not initialized.
+6. Something changed that no command from the core explains: pier side, park state, tracking state, a go-to starting, or the position jumping.
+
+Which reports agree depends on what the core has commanded. During a slew the INDI telescope base reports tracking off ([tel.cpp], `NewRaDec`) while the motors run.
+
+| Motion phase | Expected | Unknown if |
+| --- | --- | --- |
+| Stopped, no command in progress | tracking off, both axes stopped | either axis is running |
+| Tracking, no command in progress | tracking on, `RARunning` Ok | `RARunning` shows stopped |
+| Go-to or flip the core sent, until its expected end or timeout | `EQUATORIAL_EOD_COORD` Busy; tracking may read off while either axis runs; pier side may change | it does not end as expected (item 3) |
+| Tracking off or Stop the core sent, until confirmed or timeout | axes may still be running | they have not stopped by the timeout |
+
+The exception for a go-to or stop starts with the core's own command and ends with it. The same reports with no such command, including after a core restart, are unexplained motion. The timing of these reports is not checked on hardware (bench checks 7 and 9).
 
 In the unknown state the core sends **no** slew, sync, park, unpark, track change, guide pulse, disconnect or automatic abort. It may read, save frames and solve.
 
@@ -240,11 +275,11 @@ If PPEC is on, the driver turns it off during east/west pulses. The alternative 
 **Good (alpha), as PR-sized pieces.** Each motion path carries a test for the allowed case and for the unknown-state refusal.
 
 1. Coordinate types (J2000, of date) and conversion, tested against published reference values. (S)
-2. Fake INDI mount reproducing the behaviors above: light polarity, pier side chosen at go-to, Idle after driver restart, silent pulse refusal, auto-reconnect. (M)
+2. Fake INDI mount reproducing the behaviors above: light polarity, tracking off during a slew, a pending RA pulse restarting the motor after tracking off, pier side chosen at go-to, Idle after driver restart, silent pulse refusal, auto-reconnect. (M)
 3. Read-only mount state and the known/unknown state machine, with operator confirmation. (M)
 4. Go-to with pier-side prediction, meridian guard, timeouts and Stop. (M)
 5. Offset centering with attempt and growth bounds. (M)
-6. Time budget, `H_min`/`H_max`, stop at `H_max`. (M)
+6. Time budget, `H_min`/`H_max`, coordinated tracking cutoff by `H_max`. (M)
 7. Confirmed flip step, including restart during a flip. (L)
 
 **Better (follow-ups):** check image rotation changed by about 180° across a flip as a second confirmation; a minimum-altitude stop after the flip; guided setup of driver horizon limits.
@@ -288,7 +323,7 @@ Record: whether and where tracking stopped; which settings persisted; state afte
 
 ### B7. `bench`: Measure the meridian limit and run a flip
 Steps: with the full imaging train, in daylight, step an east-side target past the meridian at several declinations and find where clearance becomes unacceptable. Then, on a target past the meridian, send the same coordinates with `ON_COORD_SET=TRACK`. Also send a go-to 5 minutes and 5 seconds before and after the meridian. Plate-solve before and after a flip at night.
-Record: the safe `H_max`; property state sequence; slew duration and direction (watch for cable and tripod risk); pier side; image rotation difference.
+Record: the safe `H_max`; property state sequence, including tracking state and both `Running` lights during each slew; slew duration and direction (watch for cable and tripod risk); pier side; image rotation difference.
 
 ### B8. `bench`: Coordinates, offset centering and sync
 Steps: go to a bright field using J2000 converted by an independent tool, then using unconverted J2000; solve both. Run the offset loop by hand for 5 iterations, including corrections of a few arcseconds. Then sync once and read `ALIGNCOUNT`, mode switches and position; restart the driver and read again.
@@ -297,6 +332,9 @@ Record: errors per iteration, smallest correction that moves the mount, defaults
 ### B9. `bench`: Guide pulses through PHD2
 Steps: calibrate PHD2 with the INDI mount; send pulses of 5, 50 and 500 ms each way; turn tracking off and send one; flip and check calibration.
 Record: star motion, pulse property states, PHD2 messages (especially for the refused pulse), Dec direction after the flip.
+
+Stopping during a pulse, well away from any limit and with a hand on the power switch: send a pulse of several seconds west and turn tracking off halfway; repeat east; repeat both with Stop (abort). Then, while PHD2 is guiding, stop PHD2, wait until neither pulse property is Busy, and turn tracking off. Watch the axes for at least a minute each time.
+Record: whether RA stopped and whether it started again when the pulse timer ran out; tracking state, `Running` lights and pulse property states; how long PHD2 took to confirm it stopped and the pulses to drain (these set the cutoff lead `L`).
 
 ## Not verified
 
@@ -307,6 +345,8 @@ Record: star motion, pulse property states, PHD2 messages (especially for the re
 - Southern-hemisphere pier-side behavior.
 - Whether the driver loads its saved configuration (limits, modes) automatically.
 - Whether `TIME_LST` is mean or apparent sidereal time, and its effect (small compared with `H_min`/`H_max` margins is expected, not shown). The behavior with an unset location or wrong clock.
+- The pending-pulse behavior of `SetTrackEnabled` and `timedguideWECallback`, and the tracking state reported during a slew by `NewRaDec`, were not observed running. The raw source could not be re-read when the cutoff and motion phases were written; both rest on a review's reading of the linked files.
+- The cutoff lead `L`, and the longest guide pulse PHD2 will send (part D).
 - Whether the nearest-point model takes pier side into account.
 - Whether INDI server shutdown disconnects the device (and so stops the motors).
 - A Rust astronomy library for the conversion (parts A and H).

@@ -9,7 +9,7 @@ The charter forbids moving the mount from an unknown state. The EQMod driver der
 
 ## Decision
 
-We will treat the mount as unknown on core start; on any loss of the server or device connection; on any motion-related command that does not reach its expected end; on missing, Alert, stale or contradictory reports; and on any change the core did not command. In that state the core sends no slew, sync, park, unpark, tracking change, guide pulse, disconnect or automatic abort. Only an operator confirmation, given against complete and consistent reports, makes the state known, and it does not survive a restart. An operator-pressed Stop is always sent: the press is the operator's confirmation, and the state stays unknown afterward.
+We will treat the mount as unknown on core start; on any loss of the server or device connection; on any motion-related command that does not reach its expected end; on missing, Alert, stale or contradictory reports; and on any change no command from the core explains. Reports are judged against the motion phase: while a go-to or stop the core sent is in progress, tracking may read off while motors run. In that state the core sends no slew, sync, park, unpark, tracking change, guide pulse, disconnect or automatic abort. Only an operator confirmation, given against complete and consistent reports, makes the state known, and it does not survive a restart. An operator-pressed Stop is always sent: the press is the operator's confirmation, and the state stays unknown afterward.
 
 ## Considered options
 
