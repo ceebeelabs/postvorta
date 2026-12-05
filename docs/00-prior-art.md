@@ -8,6 +8,11 @@ All projects, versions and licenses below were checked on **2026-12-05**. This i
 
 The Ekos and CCDciel save and resume findings have not been reproduced. Reproducing them with simulators is [issue #18](https://github.com/ceebeelabs/postvorta/issues/18).
 
+Follow-ups for issue #18, in order:
+
+1. Reproduce the Ekos and CCDciel findings.
+2. As a second, separate step: reproduce the [INDIGO findings](#indigo-save-and-resume-paths) with simulators, with a failed local save and a server kill in mid-batch.
+
 ## What the existing tools do for a Mac user
 
 | Tool | Last release | Last commit | License | Apple silicon |
@@ -42,7 +47,32 @@ The Ekos and CCDciel save and resume findings have not been reproduced. Reproduc
 
 ### N.I.N.A.
 
-It does not serve a Mac user: it [requires Windows](https://nighttime-imaging.eu/docs/master/site/requirements/). It has an advanced sequencer with a [meridian flip trigger](https://nighttime-imaging.eu/docs/master/site/sequencer/advanced/triggers/) and manual [sequence save and load](https://nighttime-imaging.eu/docs/master/site/sequencer/advanced/advanced/). The documentation read does not say what happens to progress after a crash. Remote control through third-party plugins appears in search results only, which is a lead, not evidence.
+It does not serve a Mac user: it [requires Windows](https://nighttime-imaging.eu/docs/master/site/requirements/). It has an advanced sequencer with a [meridian flip trigger](https://nighttime-imaging.eu/docs/master/site/sequencer/advanced/triggers/) and manual [sequence save and load](https://nighttime-imaging.eu/docs/master/site/sequencer/advanced/advanced/). Its save and resume paths are described below. Remote control through third-party plugins appears in search results only, which is a lead, not evidence.
+
+#### N.I.N.A.: save and resume paths
+
+Read on 2026-12-05 at [`2d0b43c`](https://github.com/isbeorn/nina/commit/2d0b43cc9e51c83f754f5752881a2eee5b74a974) (2026-12-05, development branch). The latest GitHub release is Version-3.2, published 2025-11-27, tagged at [`2393eae`](https://github.com/isbeorn/nina/commit/2393eae581145ed5b8114bf07c48ca2580540fd5). License MPL-2.0. Source reading only.
+
+**Counted before written.**
+
+1. [`TakeExposure.Execute`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Sequencer/SequenceItem/Imaging/TakeExposure.cs) awaits the capture, starts `ProcessImageData` without awaiting it, and increments `ExposureCount`. The next exposure awaits that task, but the task ends when the frame is **queued** for saving.
+2. The loop's `CompletedIterations` ([`LoopCondition`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Sequencer/Conditions/LoopCondition.cs)) goes up when a pass through the instructions finishes ([`SequentialStrategy`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Sequencer/Container/ExecutionStrategy/SequentialStrategy.cs)). It does not wait for the save.
+3. [`ImageSaveController`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA/ViewModel/ImageSaveController.cs) takes frames from a bounded in-memory queue and tries `SaveToDisk` up to three times. A failure is logged and shown to the user. The development branch also raises `ImageSaveFailed`; [3.2](https://github.com/isbeorn/nina/blob/2393eae581145ed5b8114bf07c48ca2580540fd5/NINA/ViewModel/ImageSaveController.cs) does not have that event there. 3.2 also counts before the save finishes ([`TakeExposure`](https://github.com/isbeorn/nina/blob/2393eae581145ed5b8114bf07c48ca2580540fd5/NINA.Sequencer/SequenceItem/Imaging/TakeExposure.cs)).
+
+**How a file is written.** [`BaseImageData`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Image/ImageData/BaseImageData.cs) picks a name that does not exist yet ([`GetUniqueFilePath`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Core/Utility/CoreUtil.cs)) and writes to it directly. The default FITS writer creates the final path with CFITSIO ([`CFitsioFITS`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Image/FileFormat/FITS/CFitsioFITS.cs)). I saw no temporary file or flush-to-disk call. (A DSLR file with a missing sensor temperature is renamed afterwards, which is not a commit step.) In `CFitsioFITS`, header and checksum write errors are only logged.
+
+**Restart.**
+
+- Saving a sequence is a user action in the [documentation](https://nighttime-imaging.eu/docs/master/site/sequencer/advanced/advanced/). I found no autosave in [`Sequence2VM`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA/ViewModel/Sequencer/Sequence2/Sequence2VM.cs) or [`SequenceRootContainer`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Sequencer/Container/SequenceRootContainer.cs). At startup, `Sequence2VM` can load a configured template or a sequence file given on the command line.
+- `CompletedIterations` is serialized into the sequence file. An item's `Status` is not ([`SequenceItem`](https://github.com/isbeorn/nina/blob/2d0b43cc9e51c83f754f5752881a2eee5b74a974/NINA.Sequencer/SequenceItem/SequenceItem.cs)).
+
+**Inferred, not tested:**
+
+- After a crash, reloading a sequence restores the counts from its last save. Frames taken after that save would be captured again, under new names.
+- Frames covered by a saved count would be skipped whether or not their files exist or are complete. This includes a frame still queued when the file was saved and then lost in a crash.
+- A failed save would not lower the count. I found no sequencer code that reacts to it, but did not search the whole repository.
+- With the default "continue on error" behavior, a pass containing a failed instruction would still advance the loop count.
+- Frames still queued when the program exits may not be written. A code comment says they will be, but the loop shown does not clearly drain the queue.
 
 ### INDIGO-based imagers
 
@@ -52,7 +82,38 @@ It does not serve a Mac user: it [requires Windows](https://nighttime-imaging.eu
 
 **This already covers "start on the Mac, check from a tablet".**
 
-**Restart and flip.** The pages read describe neither recovery after a server crash or restart nor a meridian flip. That is not evidence that they are missing.
+**Restart and flip.** Save and restart behavior is described below. The sequencer script has [meridian flip handling](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_drivers/agent_scripting/library/Sequencer.md), which was not assessed.
+
+#### INDIGO: save and resume paths
+
+Read on 2026-12-05 at [`05d135b`](https://github.com/indigo-astronomy/indigo/commit/05d135b70f46ab50679ce694edf02abf28a55dc3) (2026-12-05, `master`). Latest tag 3.0-11 ([`e0280e6`](https://github.com/indigo-astronomy/indigo/commit/e0280e6506511cdf15b17d19a980bcd088d76c40), tagged commit 2026-11-11). License: [INDIGO Astronomy 3.0](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/LICENSE.md). Source reading only.
+
+**Who saves.** The camera driver saves on its own host, not the imager agent ([agent README](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_drivers/agent_imager/README.md)). The driver's default upload mode is client only; "Save on server" and "Upload and save" are options ([`indigo_ccd_driver.c`](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_libs/indigo_ccd_driver.c), `indigo_ccd_attach`). The sequencer script sets "Upload and save" for batches ([`Sequencer.js`](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_drivers/agent_scripting/library/Sequencer.js)). Saving by client applications was not read.
+
+**How a file is written.**
+
+- `indigo_process_image` creates the final name, writes once and closes. [`indigo_uni_create_file`](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_libs/indigo_uni_io.c) opens with `O_CREAT | O_TRUNC`. There is no temporary file, rename or `fsync` in this path, although the library has helpers for sync and atomic replace. The close result is not checked. [3.0-11](https://github.com/indigo-astronomy/indigo/blob/3.0-11/indigo_libs/indigo_ccd_driver.c) also writes directly.
+- A failed or short write sets `CCD_IMAGE_FILE` to Alert and removes the partial file.
+- The default name template, `IMAGE_XXX`, is numbered and skips existing names. **Inferred:** a custom template with no sequence token could overwrite an existing file.
+
+**When it is counted.**
+
+- In [`indigo_ccd_asi.c`](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_drivers/ccd_asi/indigo_ccd_asi.c), `acquisition_finalizer` calls `indigo_process_image` and then `acquisition_finish`, which sets `CCD_EXPOSURE` to OK without reading `CCD_IMAGE_FILE`. Only this driver was read.
+- The imager agent's [`exposure_batch`](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_drivers/agent_imager/indigo_agent_imager.c) judges a frame by the exposure state. Its `FRAME` statistic goes up when a frame **starts**. The agent's use of `CCD_IMAGE_FILE` that I found refreshes the file list.
+- **Inferred:** a failed local save would not stop the batch or add a replacement frame. A client could still see the Alert.
+
+**Restart.**
+
+- **Imager agent.** The saved configuration includes the batch settings, not batch progress, and a new batch starts its frame number from zero (same file, `save_config` and `exposure_batch`). **Inferred:** starting again after a restart captures the full count.
+- **Sequencer script.** [`Sequencer.js`](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_drivers/agent_scripting/library/Sequencer.js) treats a batch as done when the imager's process reports OK. In the part read, running state is held in memory. **Inferred:** a server restart loses the position in the sequence.
+- **Scheduler agent.** This is on `master` and not in 3.0-11. Its [documentation](https://github.com/indigo-astronomy/indigo/blob/05d135b70f46ab50679ce694edf02abf28a55dc3/indigo_drivers/agent_scheduler/doc/SCHEDULER.md) says:
+  - Finished tasks are not repeated.
+  - A task that was running is restored for retry.
+  - The scheduler starts stopped and waits for `START`.
+  - A re-queued task reruns its sequence from the beginning. Frames saved by a preempted run stay on disk and are not counted.
+  - A sequence that ends OK counts as a successful run, even if it ended early.
+
+  So it records progress by **task**, not by frame.
 
 ### CCDciel
 
@@ -129,12 +190,14 @@ Reasons not to say **go** without qualification:
 - INDIGO A1 already offers a Mac-native session checked from another Apple device.
 
 Reasons not to say **no-go**:
-- In the two open-source Mac options whose source was read, saving is a direct write and resume does not verify file contents.
+- In the Mac options whose source was read (Ekos, CCDciel and INDIGO), saving is a direct write, and no resume path found verifies file contents.
 - Crash-safe capture and reconciliation are a bounded piece of work with testable behavior.
 
 **What is narrowed:** the claim, not the charter's feature list. The alpha does not compete on features. Work that does not serve frame accounting or the supervised session around it waits.
 
 **Reconsider if:** the findings above do not reproduce with simulators; Ekos gains validated, atomic saving and verified resume; or INDIGO is shown to reconcile frames after a restart.
+
+> **Follow-up reading (issue #28).** The INDIGO and N.I.N.A. save and resume paths do not change [ADR 0002](adr/0002-scope-and-positioning-of-the-alpha.md). Both write frames to their final names. N.I.N.A. counts a frame before its file is written, and the INDIGO imager agent advances without consulting the save result. I found no reconciliation of planned frames with files after a restart. Some behavior is stronger than a bare direct write: N.I.N.A. avoids existing names and reports save failures, INDIGO removes a partial file after a reported write error, and INDIGO's scheduler keeps task state and starts stopped. None of these shows which planned exposures are usable. This is source reading, partly inferred, and not reproduced.
 
 ## Bench checks
 
@@ -184,13 +247,28 @@ None has been run. These use real equipment. Keep serial numbers, coordinates an
 
 **Record:** app version; planned, shown and usable counts; whether anything resumed or repeated without confirmation; whether a flip option exists in the interface.
 
+### Proposed issue: "Bench: what INDIGO keeps and recaptures after a failed save or a server restart" (`bench`)
+
+This extends the INDIGO A1 check above. No mount is needed; leave it disconnected.
+
+**Equipment:** Mac, ASI1600MM Pro, an INDIGO server with the imager agent. A small disposable volume for the image directory.
+
+**Steps:**
+1. Set "Upload and save" and run a ten-frame batch.
+2. Fill the disposable volume so a later save fails. Run the batch again.
+3. Kill the server during a download. List the files and sizes and try to open each.
+4. Restart the server. Record what resumes by itself, then start the batch again.
+5. Run the same through the sequencer, and through the scheduler if the version has it.
+
+**Record:** server and app versions; upload mode and name template; planned, shown and usable counts; `CCD_IMAGE_FILE` and batch states and messages; partial files; anything repeated without confirmation.
+
 ## Not verified
 
 - **No program was run.** The save and resume findings are source reading only.
-- **How the source was read.** Through a web fetch tool that extracts from pages. Large files were only partly read, and line numbers are not available. Links to `master` may move.
+- **How the source was read.** Through a web fetch tool that extracts from pages. Large files were only partly read, and line numbers are not available. Links to `master` may move. The same applies to the INDIGO and N.I.N.A. readings: findings are cited by function, without line numbers.
 - **Ekos.** Handling elsewhere of partial files, free-space checks or write errors; behavior of the scheduler's recount after a failed save; saving by the INDI driver in Remote or Both upload modes; running without a graphical session; EkosLive offline setup and account needs; mount behavior after a restart; notarization and bundled drivers on macOS.
-- **N.I.N.A.** Saving and crash recovery. Its source was not read.
-- **INDIGO.** Imager agent save path, restart behavior and meridian flip. INDIGO A1's source availability, processor support and release year.
+- **N.I.N.A.** Not run. The legacy sequencer's progress saving. The default save queue size. Whether CFITSIO syncs on close. Whether any code outside the files read reacts to a save failure or autosaves a sequence. Whether loading a file resets loop counts somewhere not read. Resume in 3.2 beyond the capture and save paths.
+- **INDIGO.** Not run. Camera drivers other than ASI. Saving by clients, including INDIGO A1, and which INDIGO version it contains. The end of `Sequencer.js`. Much of the scheduler's code and documentation. Meridian flip behavior. INDIGO A1's source availability, processor support and release year.
 - **CCDciel.** Any file check in the unread part of the source; headless operation; which address the remote interface listens on.
 - **Crates.** None was built or tested. Last commit dates were checked only for `twinkle` and `rust-fitsio`. Licenses marked "not checked" were not read. Transitive dependency licenses were not checked.
 - **Other projects.** This covers the tools the charter names. It is not a survey of all Mac capture software.
