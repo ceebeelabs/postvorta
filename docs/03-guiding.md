@@ -1,0 +1,298 @@
+# Guiding through PHD2
+
+Research for section D of the [charter](charter.md). Decisions: [ADR 0014](adr/0014-phd2-owns-the-guide-camera.md), [ADR 0015](adr/0015-guider-loss-pauses-the-sequence.md), [ADR 0016](adr/0016-guiding-around-slews-and-flips.md).
+
+## Sources and versions
+
+Checked 2026-12-05.
+
+| Item | State |
+| --- | --- |
+| Latest stable release | [v2.6.14](https://github.com/OpenPHDGuiding/phd2/releases/tag/v2.6.14), 2025-12-10 ([downloads](https://openphdguiding.org/downloads/)) |
+| Latest development snapshot | 2.6.14dev1, published 2026-08-29/30 ([snapshots](https://openphdguiding.org/development-snapshots/)) |
+| Latest commit seen on `master` | [`9174a18`](https://github.com/OpenPHDGuiding/phd2/commit/9174a18034f2423a5365bffea421b282a08f280c), 2026-11-16 |
+| License | [BSD 3-Clause](https://github.com/OpenPHDGuiding/phd2/blob/master/LICENSE.txt). Postvorta only talks to it over TCP |
+
+Source links below point to `master` at `9174a18` unless they name `v2.6.14`. Behavior read only on `master` may differ in the release. Functions are named instead of line numbers.
+
+Short names for links:
+
+- Wiki: [EventMonitoring](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)
+- [`event_server.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/event_server.cpp) and [at v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/event_server.cpp)
+- [`phdcontrol.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/phdcontrol.cpp) and [at v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/phdcontrol.cpp)
+
+## 1. The event server
+
+### Connecting
+
+- TCP, port 4400 for instance 1, `4400 + instance - 1` in general (`EventServerStart`, `event_server.cpp`).
+- The server is on by default (`DefaultServerMode`, [`myframe.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/myframe.cpp)). The operator can switch it off.
+- No authentication step appears in the [wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring) or in the handlers read. The code sets a port but no host on the listening socket, so which interfaces it listens on is **not verified** (bench G1). Postvorta connects to loopback only.
+- Messages are JSON objects, one per line, ending CR LF ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)).
+- Requests are JSON-RPC 2.0. `params` may be an array or an object. A request without `id` runs but gets no response (`handle_request`, `event_server.cpp`).
+- A request line must fit a 1024-byte buffer (`ClientReadBuf::SIZE`).
+- Event writes are non-blocking. A short write is only logged, not retried (`send_buf`). A client that reads slowly can therefore receive a truncated line. Postvorta must read continuously on its own task, and treat an unparsable line as lost information.
+- Events go to every client. They carry no request `id`, so a `SettleDone` cannot be tied to a request by the protocol.
+
+On connect the server sends `Version`; then, only when they apply, `LockPositionSet`, `StarSelected`, `CalibrationComplete`, and one of `StartGuiding`, `StartCalibration` or `Paused`; then `AppState` (`send_catchup_events`, [v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/event_server.cpp)). `Version` carries `PHDVersion`, `PHDSubver`, `OverlapSupport` and `MsgVersion` (1).
+
+### Messages Postvorta needs
+
+| Purpose | Method | Notes |
+| --- | --- | --- |
+| List and read profiles | `get_profiles`, `get_profile` | `{id, name}`; the list marks `selected` |
+| Select a profile | `set_profile` [id] | Fails while any equipment is connected, unless the id is already current (`GearDialog::SetProfile`) |
+| Connect or disconnect | `set_connected` [bool] | All of the profile's equipment at once. The reply comes after the attempt. Errors name what failed. Refused while capture is active |
+| Check equipment | `get_connected`, `get_current_equipment`, `get_camera_frame_size` | `get_connected` covers camera, mount and aux mount |
+| Check state | `get_app_state`, `get_settling`, `get_paused`, `get_calibrated`, `get_calibration_data` | |
+| Start guiding | `guide` {`settle`, `recalibrate`} | See below |
+| Dither | `dither` {`amount`, `raOnly`, `settle`} | `amount` in pixels |
+| Pause and resume | `set_paused` [bool, "full"] | |
+| Stop | `stop_capture` | Stops capture and guiding |
+
+Method names are in the table in [`event_server.cpp` at v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/event_server.cpp). Connection and profile behavior is from [`gear_dialog.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/gear_dialog.cpp). `set_connected` and `set_profile` also fail while the Connect Equipment dialog is open.
+
+**`guide`**
+
+- The handler checks that all equipment is connected, then starts and returns `0`. A `0` means accepted, not guiding.
+- PHD2 starts capture, selects a star if needed, **calibrates if the mount is not calibrated**, starts guiding and settles (`UpdateControllerState`, `phdcontrol.cpp`).
+- `recalibrate: true` clears the calibration first. Postvorta sends `false` unless the operator asks.
+- The calibration wait has **no timeout** ([`phdcontrol.cpp` at v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/phdcontrol.cpp)). Postvorta needs its own deadline.
+- If already guiding, it only settles again ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)).
+
+**`dither`**
+
+- Fails if another guide or dither operation is in progress (`PhdController::Dither`), or if not guiding (`MyFrame::Dither`: "cannot dither if not guiding"; the controller reports "Dither error").
+- The offset is random, up to `amount` pixels on each axis ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)).
+
+**Ordering.** `Guide()` and `Dither()` run the controller inside the request handler. From the code, `SettleBegin` or even `SettleDone` can be sent before the RPC response. The client and the fake must accept either order (an inference from `phdcontrol.cpp`; bench G3).
+
+### Events that report trouble
+
+| Event | Meaning | Fields |
+| --- | --- | --- |
+| `StarLost` | A frame was dropped. Sent per frame. Guiding does **not** stop | `Frame`, `Time`, `StarMass`, `SNR`, `HFD`, `AvgDist`, sometimes `ErrorCode`, `Status` |
+| `LockPositionLost` | The lock position was invalidated | none |
+| `GuidingStopped` | Guiding ended | none, so no reason |
+| `LoopingExposuresStopped` | Capture ended, including after a camera error | none |
+| `CalibrationFailed` | | `Reason` |
+| `Paused`, `Resumed` | | |
+| `Alert` | A message PHD2 showed | `Msg`, `Type` (`info`, `question`, `warning`, `error`) |
+| `SettleDone` | End of a settle | section 2 |
+
+- `get_app_state` returns `Stopped`, `Selected`, `Calibrating`, `Guiding`, `LostLock`, `Paused` or `Looping` ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)). Paused takes priority; inactive capture reads as `Stopped` ([`GetExposedState`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/guider.cpp)). `Guiding` does not mean settled.
+- While guiding without a star, PHD2 keeps issuing "deduced" moves to the mount and does not stop by itself (`UpdateGuideState`, `guider.cpp`). After 20 seconds without a star it treats the error as large (`CurrentError`, `THRESHOLD_SECONDS`).
+- No equipment-disconnected event is listed in the [wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring).
+- **Camera capture error:** PHD2 stops capture and guiding, sends `LoopingExposuresStopped`, and aborts a settle in progress (`OnExposeComplete`, [`myframe_events.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/myframe_events.cpp)).
+- **Hung camera:** PHD2 disconnects it, raises an alert and tries to reconnect, at most 3 times a minute; on success capture resumes by itself ([`camera.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/camera.cpp) `DisconnectWithAlert`; `DoTryReconnect` in `myframe.cpp`; [manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)).
+- **INDI mount:** on losing the INDI server, PHD2 alerts "INDI server disconnected" in one code path ([`scope_indi.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/scope_indi.cpp)). `Alert` is sent only to clients connected at that moment (`NotifyAlert`).
+
+### After reconnecting
+
+**Can learn:** the app state, whether it is settling, paused, connected or calibrated, the current profile and equipment, and the catch-up events.
+
+**Cannot learn** from anything found in the catch-up events or the method table:
+
+- the result of a settle that ended while disconnected;
+- whether a request sent just before the loss was carried out;
+- why guiding stopped;
+- alerts and `StarLost` events that were missed;
+- whether the current settle is the one Postvorta asked for.
+
+So after any loss of the connection, guiding history is unknown. `guide` and `dither` move the mount, so neither is sent again without the operator's confirmation.
+
+## 2. Settling
+
+`settle` is an object with three required members (`parse_settle`, [v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/event_server.cpp)). A missing one gives "invalid settle params".
+
+| Member | Meaning |
+| --- | --- |
+| `pixels` | Largest guide error, in guide camera pixels, that counts as in range |
+| `time` | Seconds the error must stay in range |
+| `timeout` | Seconds before settling fails |
+
+The settle values and the dither amount are all operator settings. They start at `pixels` 1.5, `time` 10, `timeout` 60 and a dither `amount` of 3 pixels. These starting values are Postvorta's own proposal, not verified PHD2 recommendations; tune them after bench G3.
+
+Events: `SettleBegin`; then `Settling` per frame (`Distance`, `Time`, `SettleTime`, `StarLocked`); then `SettleDone` with `Status` (0 success, 1 failure), `Error` (only on failure), `TotalFrames` and `DroppedFrames`.
+
+- A lost star does not fail a settle at once. The frame counts as dropped and out of range.
+- Timeout gives `Error`: "timed-out waiting for guider to settle".
+- Other error strings: "all equipment must be connected first", "unable to start capturing", "failed to find a suitable guide star", "could not start calibration", "could not start guiding". An abort gives "Stopped capturing", "Image capture stopped" or "Error reported capturing image".
+- The timeout is checked only when the controller runs, which during settling is once per guide frame (`OnExposeComplete`). If frames stop arriving, `SettleDone` may be late. **Postvorta keeps its own deadline**: `timeout` plus a margin for the guide exposure.
+- On a failed settle, the finishing state restores the Dec guide mode and notifies. No step that stops guiding was seen there (bench G4).
+
+## 3. Profiles and camera selection
+
+- Settings, calibration data and camera choice are stored per equipment profile ([manual](https://openphdguiding.org/man-dev/Basic_use.htm), [`gear_dialog.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/gear_dialog.cpp)).
+- The method table has no method that creates a profile or chooses a camera. The operator does both in PHD2.
+- A new profile takes the lowest unused id (`CreateProfile`, [`phdconfig.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/phdconfig.cpp)), so ids can be reused. Postvorta stores the **name** and looks up the id each time.
+
+How the ZWO driver in PHD2 picks a camera ([`cam_zwo.cpp` at v2.6.14](https://github.com/OpenPHDGuiding/phd2/blob/v2.6.14/src/cam_zwo.cpp)):
+
+- The stored selection is `"<CameraID>,<model name>"`. No serial number is read.
+- With **no stored selection, PHD2 opens the first ZWO camera**. That could be the imaging camera.
+- With a stored selection it matches the model at that position, else the first camera with that model name. If none matches, it fails with "Camera ... not found".
+- Listing cameras reads their properties without opening them; only the selected one is opened.
+- Two cameras of the same model cannot be told apart this way.
+- A position and the SDK's `CameraID` appear to be used interchangeably in this code. Whether that can pick the wrong camera is not verified (bench G2).
+
+What a client can check:
+
+- `get_current_equipment` gives the camera name and connected flag. For this driver the name is always "ZWO ASI Camera", so it does **not** identify the camera.
+- `get_camera_frame_size` gives the frame size, which depends on binning and any frame limit. It separates cameras only if their sizes differ, and only after the camera is open.
+
+Procedure:
+
+1. The operator creates a profile, preferably with only the guide camera plugged in ([manual](https://openphdguiding.org/man-dev/Basic_use.htm)), and chooses that camera explicitly.
+2. The operator gives Postvorta the profile name and the frame size that profile reports.
+3. Postvorta reads the state. If equipment is connected under another profile, it stops and says so. It does not disconnect it.
+4. Otherwise `set_profile`, `set_connected true`, then check `get_profile`, `get_current_equipment` and the frame size. Any mismatch stops with a message.
+
+How the INDI server avoids opening the same camera belongs to part B.
+
+## 4. Pausing, slews and the meridian flip
+
+### Pause is not a safe stop
+
+`set_paused true` pauses guide output; with `"full"` it also pauses looping ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)). While paused and guiding, the code still schedules a zero-offset "deduced" move for each frame it processes (`UpdateGuideState`). Whether that produces pulses depends on the guide algorithms and was not verified. Postvorta does not use pause around motion.
+
+### Slews
+
+The manual says "Stop guiding when mount slews" applies to ASCOM or INDI mounts ([manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)). In the source, `ScopeINDI::Guide` showed no slewing check, and no other INDI path that acts on that setting was found. Postvorta does not rely on it (bench G6).
+
+Sequence:
+
+1. Send `stop_capture`.
+2. Wait until `get_app_state` reads `Stopped`. The `0` reply is not completion. If this is not reached in time, do not slew.
+3. Slew, center and, if needed, flip (part C).
+4. When the mount reports it is no longer moving and the pier side is known, check `get_calibrated`.
+5. Send `guide` with `recalibrate: false` and wait for a successful `SettleDone`.
+
+### Calibration after a flip
+
+PHD2 sends guide corrections through the INDI mount, not through an ST-4 cable. This is the only setup the alpha supports, subject to bench G7 and parts B and C.
+
+- With an INDI or ASCOM pointing source, PHD2 flips the calibration itself when guiding starts, if the reported pier side is opposite to the calibration's (`AdjustCalibrationForScopePointing`, [`mount.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/mount.cpp); [manual](https://openphdguiding.org/man-dev/Basic_use.htm)).
+- **If either pier side is unknown, no flip happens.** Postvorta stops if it cannot establish the pier side.
+- Postvorta does not call `flip_calibration` in this setup. The [manual](https://openphdguiding.org/man-dev/Basic_use.htm) says flipping has no effect with ASCOM or aux-mount connections.
+- With an ST-4 ("on-camera") connection and no aux mount, PHD2 has no pier side and does not adjust ([manual](https://openphdguiding.org/man-dev/Basic_use.htm)). The alpha does not support this.
+- "Reverse Dec output after meridian flip" must be right for the mount ([manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)). Only the real mount can settle it (bench G7).
+- Calibration restore on connect is a per-profile option ([manual](https://openphdguiding.org/man-dev/Advanced_settings.htm)); changing camera clears calibration (`gear_dialog.cpp`). If `get_calibrated` is false, Postvorta asks the operator before any `guide`.
+- A calibration the operator confirmed runs under a configurable overall deadline, because PHD2 has no calibration timeout. The suggested value is 10 minutes, a proposal not taken from any source.
+
+## 5. PHD2 on macOS with Apple silicon
+
+- Release 2.6.14 offers two Mac ZIPs, "Sonoma+" and "Ventura and older", both labeled `OSX-64` ([downloads](https://openphdguiding.org/downloads/)). Neither the page nor the [snapshots page](https://openphdguiding.org/development-snapshots/) states an architecture. **Whether the release is native Apple silicon is not verified** (bench G1).
+- [PR #1453](https://github.com/OpenPHDGuiding/phd2/pull/1453), for an Apple silicon build, was open when checked. A tester reports an arm64 build working with simulators; real cameras, mounts and signing were not tested. This is not a release.
+- Command-line options: `-i` instance number, `-l` load settings and exit, `-s` save settings and exit, `-R` reset, `-v` version, `-?` help ([`phd.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/phd.cpp)). No headless option is among them.
+- A second copy with the same instance number refuses to start (same file).
+- Another program can ask it to quit with the `shutdown` method. How another program should launch the app bundle on macOS, and whether `shutdown` can be blocked by a dialog, are not verified.
+
+**Alpha:** the operator starts and quits PHD2, and creates the guiding profile. Postvorta never launches it or calls `shutdown`. It connects, selects the profile by name, and stops with a clear message if PHD2 is not running.
+
+## 6. The fake event server
+
+It listens on loopback on a free port and is scripted by each test. It shows that client and fake agree, nothing about PHD2.
+
+**Protocol**
+
+- CR LF JSON lines; JSON-RPC results and errors; unknown method gives `-32601`.
+- Catch-up events on connect, matching the scripted state.
+- Several clients, events broadcast to all.
+- Methods: `get_profiles`, `get_profile`, `set_profile`, `get_connected`, `set_connected`, `get_current_equipment`, `get_camera_frame_size`, `get_app_state`, `get_settling`, `get_paused`, `get_calibrated`, `guide`, `dither`, `stop_capture`.
+- It records every request, so tests can assert what was **not** sent.
+
+**Events**
+
+`Version`, `AppState`, `StartCalibration`, `CalibrationComplete`, `CalibrationFailed`, `StartGuiding`, `GuideStep`, `GuidingDithered`, `SettleBegin`, `Settling`, `SettleDone`, `StarLost`, `LockPositionLost`, `GuidingStopped`, `LoopingExposuresStopped`, `Paused`, `Alert`.
+
+**Scripted faults**
+
+- failed settle; no `SettleDone` at all; events before the response;
+- star lost briefly, then for longer than the limit;
+- guiding stopped without a request;
+- connection dropped during an exposure, during a settle, and between a request and its response;
+- server absent, then back in a different state;
+- truncated line; a line split across reads; unknown event; unknown app state;
+- error replies to `set_profile`, `set_connected`, `guide`, `dither`;
+- wrong profile or frame size; not calibrated; `stop_capture` that never reaches `Stopped`.
+
+**Fixtures** are small hand-written lines, labeled as derived from the source above. Real PHD2 events carry `Host`, the machine's name ([`event_server.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/event_server.cpp)), so captured logs must be scrubbed. `GuideStep` and `GuidingDithered` field names were not checked; the client must not depend on them without checking.
+
+## Bench checks
+
+All are "not checked on hardware". Each is a proposed issue with the `bench` label. Do mount steps with the operator at the mount, clear of the pier and with a way to cut power.
+
+### G1. `bench`: PHD2 on Apple silicon: build, start, listen address, quit
+**Equipment:** the Mac.
+1. Install 2.6.14 (Sonoma+ ZIP, or the one matching the OS).
+2. Run `file` on the executable and the bundled ZWO library.
+3. Start it from Finder, then from a terminal with `open -a PHD2`.
+4. Run `lsof -nP -iTCP:4400 -sTCP:LISTEN`. From another machine, try port 4400.
+5. Send `shutdown`, once idle and once while looping.
+
+**Record:** architecture, macOS prompts, listen address, whether the remote connection works, whether quitting was clean or showed a dialog.
+
+### G2. `bench`: PHD2 opens only the guide camera
+**Equipment:** Mac, ASI120MM, ASI1600MM Pro, the color ZWO camera.
+1. Make a profile with only the ASI120MM plugged in and choose it explicitly.
+2. Plug in all cameras. Connect through `set_connected`.
+3. Repeat after changing USB ports and plug order, and after a reboot.
+4. Repeat with the ASI120MM unplugged.
+5. With the imaging camera held open by the INDI server, repeat in both start orders.
+
+**Record:** which camera opened (cover one at a time), `get_current_equipment`, frame size, error text, debug log lines on camera selection (scrubbed).
+
+### G3. `bench`: connect, select profile, guide, dither, settle
+**Equipment:** full rig, night sky.
+1. Capture the raw TCP traffic from connect through `set_profile`, `set_connected`, `guide`, three `dither`s and `stop_capture`.
+2. Repeat `set_connected` with the mount cable unplugged.
+
+**Record:** message order, events arriving before replies, settle times, final distances, error replies.
+
+### G4. `bench`: failed settle
+**Equipment:** full rig, night sky or PHD2's simulator (note which).
+1. Dither with `pixels` very small and `timeout` short.
+2. Dither, then cover the guide scope.
+
+**Record:** `SettleDone`, its delay past `timeout`, and whether guiding continues afterward.
+
+### G5. `bench`: losing the star, camera, mount and PHD2
+**Equipment:** full rig.
+1. While guiding, cover the guide scope for 10 s, then 2 min.
+2. Unplug the guide camera. Replug.
+3. Stop the INDI server, then separately unplug the mount.
+4. Quit PHD2, then force-kill it. Restart it.
+5. Pause with `"full"` and without; during each, watch for guide pulses. Call `guide` while paused.
+
+**Record:** every event with timing, `get_app_state`, `get_connected`, whether anything resumed by itself, pulses while lost or paused.
+
+### G6. `bench`: stop before a slew
+**Equipment:** mount, guide camera.
+1. While guiding, send `stop_capture` and poll until `Stopped`. Check in the INDI log that no pulse follows.
+2. With the operator ready, start a small slew while guiding, with "Stop guiding when mount slews" on.
+
+**Record:** time to `Stopped`, any later pulse, whether PHD2 stopped on its own in step 2.
+
+### G7. `bench`: calibration across a meridian flip
+**Equipment:** full rig, night sky. Needs part C's flip bench check.
+1. With PHD2's mount set to the INDI mount, calibrate on one side. Record `get_calibration_data` and the pier side.
+2. Stop, flip, then `guide` with `recalibrate: false`.
+3. Watch RA and Dec for runaway. If Dec runs away, change "Reverse Dec output" and repeat.
+4. Restart PHD2 and reconnect.
+
+**Record:** pier side before and after, calibration data before and after, the correct Dec setting, whether calibration was restored.
+
+## Not verified
+
+- Which interfaces the event server listens on.
+- Architecture of the official Mac builds; whether they run natively on Apple silicon.
+- Whether PHD2's INDI mount connection works in the official Mac build with the EQ6-R Pro.
+- How to launch PHD2 from another program, and where it stores settings on macOS.
+- What happens when `guide` is called, or a settle is running, while paused.
+- Whether deduced moves send pulses while paused or without a star.
+- The `ScopeINDI` side-of-pier behavior when the driver reports none.
+- Fields of `GuideStep` and `GuidingDithered`; the `Inst` field in the code (the wiki lists it).
+- Any recommended settle values from PHD2 itself.
+- `master` code (guider, mount, camera, gear dialog, event writing) was not compared with the v2.6.14 tag.
+- Source and documents were read through a web-fetch tool that returns extracts and summaries, not whole files. Quoted identifiers and strings, and especially "nothing found" statements, should be confirmed against a checkout before code depends on them.
