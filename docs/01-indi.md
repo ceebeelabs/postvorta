@@ -251,7 +251,7 @@ Blobs are off until the client sends `enableBLOB`, for a device or one property 
 
 Control updates then never queue behind a frame. The two streams have no ordering between them.
 
-**The image connection gets more than images.** In the v2.2.6 source ([`ClInfo.cpp`](https://github.com/indilib/indi/blob/v2.2.6/indiserver/ClInfo.cpp)), an `enableBLOB` with a property name sets that property's mode and leaves the connection's at `Never`, and only a connection-wide `Only` withholds other messages. So the camera's other definitions, updates and deletions reach the image connection too, `Only` notwithstanding. The reader reads and drops them. [ADR 0005](adr/0005-stream-image-data.md) stands: `CCD1` is still the only BLOB enabled, and the control connection still carries none. Not run against a server.
+**The image connection gets more than images.** In the v2.2.6 source ([`ClInfo.cpp`](https://github.com/indilib/indi/blob/v2.2.6/indiserver/ClInfo.cpp)), an `enableBLOB` with a property name sets that property's mode and leaves the connection's at `Never`, and only a connection-wide `Only` withholds other messages. So the camera's other definitions, updates and deletions, and other clients' `new*` commands to it, reach the image connection too, `Only` notwithstanding. The reader reads and drops them. [ADR 0005](adr/0005-stream-image-data.md) stands: `CCD1` is still the only BLOB enabled, and the control connection still carries none. Not run against a server.
 
 **Knowing the subscription took effect.** The two connections have no ordering, so an exposure sent on one could be answered before the server has read the `enableBLOB` on the other. The server answers a client's `pingRequest` itself with a `pingReply`, handling a client's messages in the order read (same file). The image connection sends one after `enableBLOB` and counts as open only once the reply arrives. Not run against a server.
 
@@ -308,6 +308,17 @@ The driver can rename a device by nickname, keyed by serial, stored in `~/.indi/
 ### Roles
 
 The operator assigns each role to a device name plus its serial. See [ADR 0004](adr/0004-device-identity-and-roles.md). The serial is private: it stays in local configuration and never appears in logs, FITS headers or fixtures. The mount's identity depends on its serial port, which this document does not settle and is not verified.
+
+### How Postvorta checks a role
+
+From source reading at v2.2.6, not run against a driver:
+
+- **Kind.** `DRIVER_INFO.DRIVER_INTERFACE` must carry the camera or filter bit and not the telescope bit ([`basedevice.h`](https://github.com/indilib/indi/blob/v2.2.6/libs/indidevice/basedevice.h)), so that a mount named by mistake is never connected or disconnected.
+- **When the serial has arrived.** The driver answers `CONNECTION` with `Ok` first and defines the connected device's properties after it ([`defaultdevice.cpp`](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/defaultdevice.cpp)). It handles one message at a time ([`indidrivermain.c`](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/indidrivermain.c)), so the client then sends `getProperties` for the device, and once `CONNECTION` is defined again, a `Serial Number` that is not there was not published.
+- **Model.** The model is the device name without a trailing number (see "Names"). A nickname hides the model, so two cameras of one model are not detected if either has one.
+- **Device list.** The protocol does not say when it is complete. The check looks before connecting and again afterwards.
+
+A device that publishes a serial when none was assigned to the role is a mismatch: the assignment records the serial where one is published.
 
 ## PHD2 and the INDI server
 

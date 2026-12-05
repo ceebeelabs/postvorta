@@ -2,10 +2,11 @@
 
 Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
 types and interfaces, the FITS crate has the header model, writer and reader,
-the INDI crate has the client's control and image connections, store holds the
-session journal and the frame commit, testkit holds test fakes, the binary
-loads its configuration, takes the instance lock and logs, the other crates are
-empty and nothing works end to end yet. The plan is in
+the INDI crate has the client's control and image connections, the camera and
+filter wheel role checks and the filter wheel adapter, store holds the session
+journal and the frame commit, testkit holds test fakes, the binary loads its
+configuration, takes the instance lock and logs, the other crates are empty and
+nothing works end to end yet. The plan is in
 [docs/charter.md](docs/charter.md). Issues, discussion and pull requests are
 welcome.
 
@@ -63,6 +64,11 @@ cargo test --locked
 .github/scripts/check-licenses.sh --self-test
 .github/scripts/check-licenses.sh
 ```
+
+The separate `siril` job, which is not a required check, reads the FITS
+writer's output with Siril and astropy; to run it by hand, see
+[docs/05-fits.md](docs/05-fits.md#proof). Run it after a change to the header
+or the writer.
 
 Every crate takes the workspace lints (`[lints] workspace = true` in its
 `Cargo.toml`), which forbid `unsafe` code. Which of our crates each may depend

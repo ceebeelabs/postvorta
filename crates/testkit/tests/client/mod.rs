@@ -62,6 +62,18 @@ impl Client {
         }
     }
 
+    // Not every test file that has this module uses it.
+    #[allow(dead_code)]
+    /// The next element named `tag` about the property `name`, skipping others.
+    pub fn expect_property(&mut self, tag: &str, name: &str) -> String {
+        loop {
+            let element = self.expect(tag);
+            if element.contains(&format!(r#"name="{name}""#)) {
+                return element;
+            }
+        }
+    }
+
     /// The fake ends each top-level element with a newline and indents
     /// everything inside it.
     pub fn take(&mut self) -> Option<String> {

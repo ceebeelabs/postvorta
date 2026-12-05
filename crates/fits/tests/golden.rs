@@ -256,6 +256,46 @@ fn color_bias() {
     );
 }
 
+/// 3 x 3 pixels, as delivered: an odd count, so the 18 bytes of data end in
+/// the middle of a 32-bit word. They are the unsigned values 1, 2, 3, 65535,
+/// 32767, 32768, 4660, 256 and 16606.
+const ODD_DATA: [u8; 18] = [
+    0x80, 0x01, 0x80, 0x02, 0x80, 0x03, //
+    0x7f, 0xff, 0xff, 0xff, 0x00, 0x00, //
+    0x92, 0x34, 0x81, 0x00, 0xc0, 0xde,
+];
+
+/// The big-endian words 80018002, 80037FFF, FFFF0000, 92348100 and C0DE0000
+/// (the last one completed by the zero padding) add up to 0x3_5316_8101.
+/// Adding the carry, 3, back in gives 0x5316_8104.
+const ODD_DATASUM_CARD: &str = "DATASUM = '1393983748'";
+
+#[test]
+fn an_odd_pixel_count_has_the_known_checksum() {
+    let header = Header {
+        width: 3,
+        height: 3,
+        ..bare()
+    };
+    // The same bytes in two writes that split a pixel, and so a word.
+    for split in [0, 7] {
+        let mut writer = Writer::new(Cursor::new(Vec::new()), &header).unwrap();
+        writer.write(&ODD_DATA[..split]).unwrap();
+        writer.write(&ODD_DATA[split..]).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let card = format!("{ODD_DATASUM_CARD:<80}");
+        assert!(
+            bytes[..2880]
+                .chunks(80)
+                .any(|found| found == card.as_bytes())
+        );
+        assert_eq!(bytes.len(), 5760);
+        assert_eq!(bytes[2880..2898], ODD_DATA);
+        assert!(bytes[2898..].iter().all(|&byte| byte == 0));
+    }
+}
+
 #[test]
 fn every_bayer_pattern_is_spelled_out() {
     for (pattern, card) in [

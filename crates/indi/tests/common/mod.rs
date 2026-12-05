@@ -1,6 +1,6 @@
 //! What the client's tests share.
 
-// Not every test file uses all of it.
+// Each test file uses only part of this.
 #![allow(dead_code)]
 
 use std::fmt::Debug;

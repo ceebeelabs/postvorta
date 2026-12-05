@@ -15,10 +15,28 @@ pub enum DeviceRole {
     Guider,
 }
 
+/// The devices the core may disconnect. The mount is not one: disconnecting it
+/// stops both axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImagingRole {
+    Camera,
+    FilterWheel,
+}
+
+impl From<ImagingRole> for DeviceRole {
+    fn from(role: ImagingRole) -> Self {
+        match role {
+            ImagingRole::Camera => Self::Camera,
+            ImagingRole::FilterWheel => Self::FilterWheel,
+        }
+    }
+}
+
 /// A device command and its parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     Connect(DeviceRole),
+    Disconnect(ImagingRole),
     Cooler(CoolerSetting),
     Filter {
         slot: u32,
@@ -52,6 +70,7 @@ impl Step {
     pub fn kind(&self) -> StepKind {
         match self {
             Self::Connect(_) => StepKind::Connect,
+            Self::Disconnect(_) => StepKind::Disconnect,
             Self::Cooler(_) => StepKind::Cooler,
             Self::Filter { .. } => StepKind::Filter,
             Self::Exposure { .. } => StepKind::Exposure,
@@ -71,6 +90,7 @@ impl Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
     Connect,
+    Disconnect,
     Cooler,
     Filter,
     Exposure,
@@ -89,6 +109,7 @@ impl StepKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Connect => "connect",
+            Self::Disconnect => "disconnect",
             Self::Cooler => "cooler",
             Self::Filter => "filter",
             Self::Exposure => "exposure",

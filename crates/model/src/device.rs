@@ -1,7 +1,8 @@
 //! The device interfaces of docs/07-architecture.md, section 2 (ADR 0028).
 //!
 //! Reading and commanding are apart where the motion gate needs them to be.
-//! There is no sync, park, unpark or mount disconnect.
+//! There is no sync, park, unpark or mount disconnect. Only the camera and the
+//! filter wheel can be disconnected.
 //!
 //! A `report` is what the adapter holds now; it does not wait for the device.
 //! Commands return a future, so that the caller can stop waiting, and take
@@ -56,6 +57,27 @@ impl fmt::Debug for Serial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Serial(..)")
     }
+}
+
+// Devices coming and going
+
+/// A change in which devices there are (ADR 0004). The sequence pauses on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceEvent {
+    /// The server took a whole device away, as it does when its driver dies or
+    /// the device is unplugged.
+    Removed { device: String },
+    /// A device that was not there is now.
+    Appeared { device: String },
+    /// The connection to the server is gone, so what the devices do is not
+    /// known. No more events follow.
+    Lost { reason: String },
+}
+
+pub trait DeviceEvents: Send {
+    /// Waits for the next event. They arrive in order, and none is dropped
+    /// while this is not being awaited.
+    fn next_event(&mut self) -> impl Future<Output = DeviceEvent> + Send;
 }
 
 // Camera
@@ -154,6 +176,8 @@ pub trait UnclaimedImages: Send + Sync {
 pub trait Camera: Send + Sync {
     fn report(&self) -> CameraReport;
     fn connect(&self) -> impl Future<Output = Outcome> + Send;
+    /// Closes the device in its driver (ADR 0004).
+    fn disconnect(&self) -> impl Future<Output = Outcome> + Send;
     fn set_cooler(&self, setting: CoolerSetting) -> impl Future<Output = Outcome> + Send;
     /// Takes one exposure and delivers its image into `sink`. `Done` only
     /// once the delivery has finished; it does not mean a frame is saved.
@@ -173,6 +197,7 @@ pub trait Camera: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct FilterWheelReport {
     pub connection: Reading<Link>,
+    pub serial: Reading<Serial>,
     /// The slot number the device reports.
     pub slot: Reading<u32>,
     pub slot_names: Reading<Vec<String>>,
@@ -181,6 +206,8 @@ pub struct FilterWheelReport {
 pub trait FilterWheel: Send + Sync {
     fn report(&self) -> FilterWheelReport;
     fn connect(&self) -> impl Future<Output = Outcome> + Send;
+    /// Closes the device in its driver (ADR 0004).
+    fn disconnect(&self) -> impl Future<Output = Outcome> + Send;
     fn select(&self, slot: u32) -> impl Future<Output = Outcome> + Send;
 }
 

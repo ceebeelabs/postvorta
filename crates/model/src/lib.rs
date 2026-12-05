@@ -15,6 +15,7 @@ pub use device::*;
 pub use hour_angle::HourAngle;
 pub use id::{FrameId, ParseIdError, SessionId, UtcSecond};
 pub use journal::{
-    DeviceRole, Intent, IntentJournal, JournalError, Step, StepId, StepKind, StepResult,
+    DeviceRole, ImagingRole, Intent, IntentJournal, JournalError, Step, StepId, StepKind,
+    StepResult,
 };
 pub use reading::{IdleOrOk, Reading, Settled, Shown, Why};

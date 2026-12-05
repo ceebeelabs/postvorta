@@ -5,7 +5,9 @@
 //! hardware. Camera and wheel names follow captured INDI simulator traffic
 //! published as test data in the third-party `indi` crate 5.1.1; the
 //! connection states, image framing and two-connection use follow
-//! docs/01-indi.md.
+//! docs/01-indi.md. A serial is published as the property `Serial Number`
+//! while the device is connected, as the ZWO drivers do. `indiserver` passes
+//! one client's commands, and the definitions it asked for, on to the others.
 //!
 //! These follow a reading of the INDI sources at v2.2.6 (`indiserver`, the
 //! telescope, guider and filter base classes, the CCD base class) and of
@@ -32,7 +34,8 @@
 //!
 //! These are the fake's own and are not confirmed against a driver or a mount:
 //!
-//! - a filter move takes [`FILTER_MOVE`];
+//! - a filter move takes [`FILTER_MOVE`], and so does the wheel's first
+//!   report of its slot after a connect;
 //! - a new exposure replaces a running one;
 //! - any other writable property takes the values sent and answers Ok;
 //! - the mount polls every [`MOUNT_POLL`] and every go-to takes
@@ -46,10 +49,8 @@
 //!
 //! Not modeled: the southern hemisphere, the driver's RA and horizon limits,
 //! manual motion, sync data, track modes and rates, guide rates as
-//! properties, and saved driver settings. Nor is `indiserver` passing one
-//! client's commands, or the definitions it asked for, on to the others. A
-//! value a test writes to a property the mount reports is replaced by its next
-//! report.
+//! properties, and saved driver settings. A value a test writes to a property
+//! the mount reports is replaced by its next report.
 
 mod blob;
 mod property;
