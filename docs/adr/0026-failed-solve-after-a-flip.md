@@ -1,6 +1,6 @@
 # 0026. A failed solve after a flip does not make the mount unknown
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context
