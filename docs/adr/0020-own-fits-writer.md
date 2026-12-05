@@ -1,6 +1,6 @@
 # 0020. Our own minimal FITS writer and reader
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-05
 
 ## Context

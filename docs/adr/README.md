@@ -45,5 +45,5 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0017](0017-fits-header-set.md) | FITS header set | Accepted |
 | [0018](0018-fits-row-order-and-bayer.md) | FITS row order and Bayer handling | Accepted |
 | [0019](0019-core-builds-fits-files.md) | The core builds each FITS file | Accepted |
-| [0020](0020-own-fits-writer.md) | Our own minimal FITS writer and reader | Proposed |
+| [0020](0020-own-fits-writer.md) | Our own minimal FITS writer and reader | Accepted |
 | [0021](0021-frame-file-names.md) | Frame file names and folders | Proposed |
