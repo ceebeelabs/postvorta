@@ -19,7 +19,7 @@ All projects and pages were checked on **2026-12-05**. This is research from doc
 ### Protocol, image data, identity and sharing the camera
 
 - **Protocol.** INDI is an asynchronous XML stream with no request and response pairing. A property's `timeout` is not a usable deadline: `CCD_EXPOSURE` declares 60 s but accepts up to 3600 s. Postvorta needs its own deadlines, and treats everything as unknown after any connection loss.
-- **Image data.** Over TCP a frame arrives as base64. A 4656×3520 16-bit FITS frame is about **44.3 MB on the wire** and 32.8 MB decoded. It can be decoded straight into the temporary file with small fixed buffers. By default `indiserver` shuts down a client that falls more than 128 MiB behind, about three unread frames.
+- **Image data.** Over TCP a frame arrives as base64. A 4656×3520 16-bit FITS frame is about **44.3 MB on the wire** and 32.8 MB decoded. It can be decoded into the temporary file with bounded buffers, the header rebuilt on the way ([ADR 0019](adr/0019-core-builds-fits-files.md)). By default `indiserver` shuts down a client that falls more than 128 MiB behind, about three unread frames.
 - **Identity.** Names come from the model, plus ` 1`, ` 2` for duplicates, so they are not identity. The ZWO driver exposes `Serial Number.SN` when the SDK returns one, and only while the device is connected. Assign roles by device name and verify by serial. Stop on any mismatch.
 - **Sharing.** I found no lock between PHD2 and INDI in the files I read. The INDI ZWO driver **briefly opens every new camera it finds** to read its serial, including the guide camera. For the alpha: PHD2 uses its own ZWO support, Postvorta never connects the guide camera in INDI, and the INDI server starts first. This rests on a bench check that has not run ([B10](#bench-checks)).
 
@@ -242,11 +242,11 @@ The ASI1600MM is 4656×3520 with a 12-bit or 10-bit ADC ([ZWO manual, hosted by 
 
 ### Streaming
 
-Yes. `name`, `size` and `format` precede the content, and base64 contains no XML markup. The reader can decode in chunks into the temporary file, skipping whitespace. It accepts the frame only if the element closes properly, the decoded length equals `size` and the FITS validates. A truncated transfer is never committed. An XML library that returns a whole text node at once would defeat this; crate behavior belongs to the prior-art research and was not checked here.
+Yes. `name`, `size` and `format` precede the content, and base64 contains no XML markup. The reader can decode in chunks, skipping whitespace. The delivered header stays in memory and is never written to disk; the temporary file receives a rebuilt header and then the data ([ADR 0019](adr/0019-core-builds-fits-files.md), [docs/05-fits.md](05-fits.md#rebuilding-the-header-while-the-image-streams-in)). This also covers an interrupted transfer. It accepts the frame only if the element closes properly, the decoded length equals `size` and the FITS validates. A truncated transfer is never committed. An XML library that returns a whole text node at once would defeat this; crate behavior belongs to the prior-art research and was not checked here.
 
 ### Privacy note for `docs/05-fits.md`
 
-The driver writes `SITELAT` and `SITELONG` into FITS headers when it has them from the mount it snoops ([`indiccd.cpp`](https://github.com/indilib/indi/blob/master/libs/indibase/indiccd.cpp), `addFITSKeywords`, `ISSnoopDevice`). The charter forbids writing site coordinates without the operator's choice, so saving the driver's bytes unchanged is not enough. **Decided on issue #2:** the committed file has them removed unless the operator opts in, and `docs/05-fits.md` settles the exact header rewrite and validation before the capture code is written. Whether the headers also carry serial numbers was not checked.
+The driver writes `SITELAT` and `SITELONG` into FITS headers when it has them from the mount it snoops ([`indiccd.cpp`](https://github.com/indilib/indi/blob/master/libs/indibase/indiccd.cpp), `addFITSKeywords`, `ISSnoopDevice`). The charter forbids writing site coordinates without the operator's choice, so saving the driver's bytes unchanged is not enough. **Decided on issue #2:** the committed file has them removed unless the operator opts in. **Decided on issue #6:** the alpha has no opt-in. [docs/05-fits.md](05-fits.md) gives the header rewrite and validation. Whether the headers also carry serial numbers was not checked.
 
 ## Device identity
 

@@ -49,3 +49,8 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0014](0014-phd2-owns-the-guide-camera.md) | PHD2 owns the guide camera, in a profile the operator makes | Accepted |
 | [0015](0015-guider-loss-pauses-the-sequence.md) | Loss of the guider pauses the sequence for the operator | Accepted |
 | [0016](0016-guiding-around-slews-and-flips.md) | Stop guiding around slews, and calibrate only on confirmation | Accepted |
+| [0017](0017-fits-header-set.md) | FITS header set | Accepted |
+| [0018](0018-fits-row-order-and-bayer.md) | FITS row order and Bayer handling | Accepted |
+| [0019](0019-core-builds-fits-files.md) | The core builds each FITS file | Accepted |
+| [0020](0020-own-fits-writer.md) | Our own minimal FITS writer and reader | Accepted |
+| [0021](0021-frame-file-names.md) | Frame file names and folders | Accepted |
