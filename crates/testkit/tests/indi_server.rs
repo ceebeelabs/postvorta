@@ -1,102 +1,21 @@
-//! The fake INDI server, driven over its socket by a client that only matches
-//! strings, so these tests share no parsing with the fake.
+//! The fake INDI server, driven over its socket.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use postvorta_testkit::indi::{
     CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, Member, Property, State,
 };
 
-const DEADLINE: Duration = Duration::from_secs(10);
-/// How long a test listens before it concludes that nothing is coming.
-const QUIET: Duration = Duration::from_millis(300);
+mod client;
 
-struct Client {
-    stream: TcpStream,
-    unread: String,
-}
+use client::{Client, DEADLINE};
 
 impl Client {
-    fn open(server: &FakeIndiServer) -> Self {
-        let stream = TcpStream::connect(server.address()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        Self {
-            stream,
-            unread: String::new(),
-        }
-    }
-
-    fn send(&mut self, xml: &str) {
-        self.stream.write_all(xml.as_bytes()).unwrap();
-    }
-
-    /// Reads once; false when the server closed the connection.
-    fn fill(&mut self) -> bool {
-        let mut chunk = [0; 4096];
-        match self.stream.read(&mut chunk) {
-            Ok(0) => false,
-            Ok(n) => {
-                self.unread
-                    .push_str(std::str::from_utf8(&chunk[..n]).unwrap());
-                true
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => false,
-            Err(e) => panic!("read failed: {e}"),
-        }
-    }
-
-    /// The next whole top-level element named `tag`, skipping others.
-    fn expect(&mut self, tag: &str) -> String {
-        let start = Instant::now();
-        loop {
-            while let Some(element) = self.take() {
-                if element.starts_with(&format!("<{tag} ")) {
-                    return element;
-                }
-            }
-            assert!(start.elapsed() < DEADLINE, "no <{tag}>: {}", self.unread);
-            assert!(self.fill(), "closed before <{tag}>: {}", self.unread);
-        }
-    }
-
-    /// The fake ends each top-level element with a newline and indents
-    /// everything inside it.
-    fn take(&mut self) -> Option<String> {
-        let mut end = 0;
-        for line in self.unread.split_inclusive('\n') {
-            end += line.len();
-            let top_level_end = line.starts_with("</") || line.trim_end().ends_with("/>");
-            if top_level_end && !line.starts_with(' ') && line.ends_with('\n') {
-                let element = self.unread[..end].to_string();
-                self.unread.drain(..end);
-                return Some(element);
-            }
-        }
-        None
-    }
-
-    fn assert_quiet(&mut self) {
-        let start = Instant::now();
-        while start.elapsed() < QUIET {
-            assert!(self.fill(), "the connection closed");
-        }
-        assert_eq!(self.unread, "");
-    }
-
     fn assert_closed(&mut self) {
         let start = Instant::now();
         while self.fill() {
             assert!(start.elapsed() < DEADLINE, "still open");
         }
-    }
-
-    fn get_properties(&mut self) {
-        self.send(r#"<getProperties version="1.7"/>"#);
     }
 
     fn connect(&mut self, device: &str) {
@@ -550,4 +469,65 @@ fn writing_a_switch_turns_the_others_off() {
     let property = server.property(CAMERA, "UPLOAD_MODE").unwrap();
     let values: Vec<&str> = property.members.iter().map(|m| m.value.as_str()).collect();
     assert_eq!(values, ["Off", "On"]);
+}
+
+#[test]
+fn naming_a_device_subscribes_without_get_properties() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = Client::open(&server);
+    client.connect(FILTER_WHEEL);
+    // A later request for everything does not widen what was named.
+    client.get_properties();
+    let names = client.expect("defTextVector");
+    assert!(names.contains("FILTER_NAME"), "{names}");
+    client.unread.clear();
+    client.assert_quiet();
+    server.update(CAMERA, "CONNECTION", State::Ok, &[]);
+    client.assert_quiet();
+}
+
+#[test]
+fn only_for_one_property_withholds_nothing_else() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    control.expose("0.01");
+    image.expect("setBLOBVector");
+    // The exposure's other updates reach the image connection too.
+    let ok = image.expect("setNumberVector");
+    assert!(ok.contains(r#"name="CCD_EXPOSURE""#), "{ok}");
+}
+
+#[test]
+fn only_without_a_name_withholds_every_other_message_of_the_connection() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = Client::open(&server);
+    client.get_properties();
+    client.connect(FILTER_WHEEL);
+    client.expect("defTextVector");
+    client.send(r#"<enableBLOB device="Fake Camera">Only</enableBLOB>"#);
+    assert!(server.wait_for(DEADLINE, |log| log.len() == 3));
+    client.unread.clear();
+    // Another device's update and a new definition are withheld as well.
+    server.update(FILTER_WHEEL, "FILTER_SLOT", State::Busy, &[]);
+    server.define(Property::new(CAMERA, "X", Kind::Text, "ro", Vec::new()));
+    client.get_properties();
+    client.assert_quiet();
+}
+
+#[test]
+fn a_fractional_filter_slot_is_cut_to_a_whole_one_before_the_range_check() {
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, _image) = session(&server);
+    let send = |client: &mut Client, slot: &str| {
+        client.send(&format!(
+            r#"<newNumberVector device="Fake Filter Wheel" name="FILTER_SLOT"><oneNumber name="FILTER_SLOT_VALUE">{slot}</oneNumber></newNumberVector>"#
+        ));
+    };
+    send(&mut control, "3.9");
+    control.expect("setNumberVector");
+    let ok = control.expect("setNumberVector");
+    assert!(ok.contains(r#"state="Ok""#) && ok.contains("\n3\n"), "{ok}");
+    send(&mut control, "0.9");
+    let refused = control.expect("setNumberVector");
+    assert!(refused.contains(r#"state="Alert""#), "{refused}");
 }

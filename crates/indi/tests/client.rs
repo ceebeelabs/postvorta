@@ -13,7 +13,8 @@ use postvorta_testkit::indi::{
 use tokio::time::{Instant, sleep};
 
 const SHORT: Duration = Duration::from_millis(200);
-/// A mount only in name: the fake has none, so the test defines one switch.
+/// The fake's mount. `rig` never connects it, so the switch the test defines
+/// is a plain one, answered Ok.
 const MOUNT: &str = "Fake Mount";
 const TRACK: &str = "TELESCOPE_TRACK_STATE";
 
@@ -335,6 +336,34 @@ fn a_mount_command_is_sent_only_when_the_property_is_known() {
         connect(&rig.client).await;
         refused(rig.mount.send(TRACK, track_on(), LONG).await);
         exactly_commands(&rig.server, 1).await;
+    });
+}
+
+/// A connected EQMod driver answers tracking on with Busy and never follows it
+/// with Ok, so the answer alone does not complete the command.
+#[test]
+fn tracking_on_to_a_connected_mount_is_sent_once_and_ends_unknown() {
+    runtime(async {
+        let rig = rig();
+        connect(&rig.client).await;
+        until(&rig.client, |s| {
+            s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
+        })
+        .await;
+        let connected = rig.mount.send("CONNECTION", connect_switch(), LONG).await;
+        assert_eq!(connected, Outcome::Done);
+        // The driver has read the controller.
+        until(&rig.client, |s| {
+            s.number(MOUNT, "TIME_LST", "LST").settled().is_some()
+        })
+        .await;
+
+        let outcome = rig.mount.send(TRACK, track_on(), SHORT * 5).await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        // Answered, not ignored.
+        let reading = rig.client.snapshot().switch(MOUNT, TRACK, "TRACK_ON");
+        assert!(matches!(reading, Reading::Busy(_)), "{reading:?}");
+        exactly_commands(&rig.server, 2).await;
     });
 }
 

@@ -12,8 +12,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::blob::{self, BlobFault};
-use super::property::{self, Kind, Property, State};
+use super::property::{self, Kind, MOUNT, Property, State};
 use super::xml::{self, Element, Stop, escape};
+
+mod mount;
+
+pub use mount::{GOTO_TIME, MOUNT_POLL, PULSE_TIMER_LIMIT_MS, RECONNECT};
 
 /// How long the filter wheel stays Busy.
 pub const FILTER_MOVE: Duration = Duration::from_millis(50);
@@ -61,33 +65,82 @@ enum Outgoing {
     Close,
 }
 
+/// A device, or one of its properties, that a connection has named.
+struct Subscription {
+    device: String,
+    name: Option<String>,
+    blobs: BlobMode,
+}
+
 struct Connection {
     id: u64,
     stream: TcpStream,
     queue: Sender<Outgoing>,
-    /// What `getProperties` asked for: device and property, `None` for all.
-    interest: Vec<(Option<String>, Option<String>)>,
-    blobs: Vec<(Scope, BlobMode)>,
+    /// Asked for every device with a `getProperties` that named none.
+    everything: bool,
+    subscriptions: Vec<Subscription>,
+    /// Set by an `enableBLOB` without a name.
+    blobs: BlobMode,
 }
 
 impl Connection {
-    /// `name` is `None` for a message about a whole device.
+    /// `name` is `None` for a message about a whole device, which a
+    /// subscription to one property does not cover.
     fn wants(&self, device: &str, name: Option<&str>) -> bool {
-        self.interest.iter().any(|(d, n)| {
-            d.as_deref().is_none_or(|d| d == device)
-                && n.as_deref()
-                    .is_none_or(|n| name.is_none_or(|name| n == name))
-        })
+        self.everything
+            || self
+                .subscriptions
+                .iter()
+                .any(|s| s.device == device && s.name.as_deref().is_none_or(|n| Some(n) == name))
     }
 
-    fn blob_mode(&self, device: &str, name: Option<&str>) -> BlobMode {
-        let find = |wanted: Option<&str>| {
-            self.blobs
-                .iter()
-                .find(|(s, _)| s.device == device && s.name.as_deref() == wanted)
-                .map(|(_, mode)| *mode)
+    /// Any message that names a device subscribes to what it names.
+    fn subscribe(&mut self, device: &str, name: Option<&str>) {
+        if !self.wants(device, name) {
+            self.add(device, name);
+        }
+    }
+
+    fn add(&mut self, device: &str, name: Option<&str>) {
+        self.subscriptions.push(Subscription {
+            device: device.to_string(),
+            name: name.map(str::to_string),
+            blobs: BlobMode::Never,
+        });
+    }
+
+    /// With a name the mode is that property's. Without one it is the whole
+    /// connection's, whatever device the message names, and replaces the mode
+    /// of everything subscribed so far.
+    fn enable_blobs(&mut self, device: Option<&str>, name: Option<&str>, mode: BlobMode) {
+        let Some(name) = name else {
+            self.blobs = mode;
+            self.subscriptions.iter_mut().for_each(|s| s.blobs = mode);
+            return;
         };
-        find(name).or_else(|| find(None)).unwrap_or(BlobMode::Never)
+        let Some(device) = device else { return };
+        let exact = |s: &Subscription| s.device == device && s.name.as_deref() == Some(name);
+        if !self.subscriptions.iter().any(exact) {
+            self.add(device, Some(name));
+        }
+        if let Some(found) = self.subscriptions.iter_mut().find(|s| exact(s)) {
+            found.blobs = mode;
+        }
+    }
+
+    /// Only the connection's own mode withholds other messages; a property's
+    /// `Only` does not.
+    fn takes_other_messages(&self) -> bool {
+        self.blobs != BlobMode::Only
+    }
+
+    fn takes_blob(&self, device: &str, name: &str) -> bool {
+        let mode = self
+            .subscriptions
+            .iter()
+            .find(|s| s.device == device && s.name.as_deref() == Some(name))
+            .map_or(self.blobs, |s| s.blobs);
+        self.wants(device, Some(name)) && mode != BlobMode::Never
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -120,6 +173,7 @@ struct Inner {
     received: Vec<Received>,
     malformed: Vec<(u64, &'static str)>,
     jobs: Vec<Job>,
+    mount: mount::Mount,
     silenced: Vec<Scope>,
     alerts: Vec<Scope>,
     blob_fault: Option<BlobFault>,
@@ -141,9 +195,7 @@ impl Inner {
     /// Sends a message that is not a BLOB to everyone who asked for it.
     fn publish(&self, device: &str, name: Option<&str>, bytes: &[u8]) {
         for connection in &self.connections {
-            if connection.wants(device, name)
-                && connection.blob_mode(device, name) != BlobMode::Only
-            {
+            if connection.wants(device, name) && connection.takes_other_messages() {
                 connection.send(bytes.to_vec());
             }
         }
@@ -159,12 +211,7 @@ impl Inner {
         if self.is_silent(&device, &name) {
             return;
         }
-        // A definition reaches a connection whatever its BLOB mode.
-        for connection in &self.connections {
-            if connection.wants(&device, Some(&name)) {
-                connection.send(bytes.clone());
-            }
-        }
+        self.publish(&device, Some(&name), &bytes);
     }
 
     fn update(&mut self, device: &str, name: &str, state: State, values: &[(&str, &str)]) {
@@ -202,6 +249,14 @@ impl Inner {
     fn handle(&mut self, id: u64, element: &Element) {
         let device = element.attribute("device");
         let name = element.attribute("name");
+        let Some(connection) = self.connections.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        if let Some(device) = device {
+            connection.subscribe(device, name);
+        } else if element.name == "getProperties" && connection.subscriptions.is_empty() {
+            connection.everything = true;
+        }
         match element.name.as_str() {
             "getProperties" => self.get_properties(id, device, name),
             "enableBLOB" => {
@@ -211,14 +266,7 @@ impl Inner {
                     "Only" => BlobMode::Only,
                     _ => return,
                 };
-                let (Some(device), Some(connection)) =
-                    (device, self.connections.iter_mut().find(|c| c.id == id))
-                else {
-                    return;
-                };
-                let scope = Scope::new(device, name);
-                connection.blobs.retain(|(s, _)| *s != scope);
-                connection.blobs.push((scope, mode));
+                connection.enable_blobs(device, name, mode);
             }
             "newTextVector" | "newNumberVector" | "newSwitchVector" => {
                 if let (Some(device), Some(name)) = (device, name) {
@@ -230,17 +278,18 @@ impl Inner {
     }
 
     fn get_properties(&mut self, id: u64, device: Option<&str>, name: Option<&str>) {
-        let Some(at) = self.connections.iter().position(|c| c.id == id) else {
+        let Some(connection) = self.connections.iter().find(|c| c.id == id) else {
             return;
         };
-        let interest = (device.map(str::to_string), name.map(str::to_string));
-        self.connections[at].interest.push(interest);
+        if !connection.takes_other_messages() {
+            return;
+        }
         for property in &self.properties {
             if device.is_none_or(|d| d == property.device)
                 && name.is_none_or(|n| n == property.name)
                 && !self.is_silent(&property.device, &property.name)
             {
-                self.connections[at].send(property.definition());
+                connection.send(property.definition());
             }
         }
     }
@@ -273,6 +322,9 @@ impl Inner {
             .iter()
             .filter_map(|c| Some((c.attribute("name")?, c.text.as_str())))
             .collect();
+        if device == MOUNT && self.mount_command(name, &values) {
+            return;
+        }
         match name {
             "CONNECTION" => self.connect(device, &values),
             "CCD_EXPOSURE" => self.expose(device, &values),
@@ -309,6 +361,12 @@ impl Inner {
         } else {
             ("DISCONNECT", "CONNECT", State::Idle)
         };
+        let was_connected = self
+            .find(device, "CONNECTION")
+            .is_some_and(|p| p.state == State::Ok);
+        if device == MOUNT && !connect && was_connected {
+            self.mount_disconnected();
+        }
         if !connect {
             for property in property::when_connected(device) {
                 self.delete(device, Some(&property.name));
@@ -321,6 +379,9 @@ impl Inner {
                     self.define(property);
                 }
             }
+        }
+        if device == MOUNT && connect && !was_connected {
+            self.mount_connected();
         }
     }
 
@@ -346,9 +407,11 @@ impl Inner {
         let Some(&(_, value)) = values.first() else {
             return;
         };
-        let slot = self
-            .in_range(device, "FILTER_SLOT", value)
-            .filter(|slot| slot.fract() == 0.0);
+        // The whole part is what gets checked and selected.
+        let whole = value.parse::<f64>().map(|v| v.trunc().to_string());
+        let slot = whole
+            .ok()
+            .and_then(|whole| self.in_range(device, "FILTER_SLOT", &whole));
         self.cancel(device, "FILTER_SLOT");
         let Some(slot) = slot else {
             self.update(device, "FILTER_SLOT", State::Alert, &[]);
@@ -385,9 +448,7 @@ impl Inner {
         let takers: Vec<&Connection> = self
             .connections
             .iter()
-            .filter(|c| {
-                c.wants(device, Some(name)) && c.blob_mode(device, Some(name)) != BlobMode::Never
-            })
+            .filter(|c| c.takes_blob(device, name))
             .collect();
         // A scripted fault waits for a delivery to spoil.
         if takers.is_empty() {
@@ -444,6 +505,7 @@ impl FakeIndiServer {
                 received: Vec::new(),
                 malformed: Vec::new(),
                 jobs: Vec::new(),
+                mount: mount::Mount::new(),
                 silenced: Vec::new(),
                 alerts: Vec::new(),
                 blob_fault: None,
@@ -599,8 +661,9 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
             id,
             stream,
             queue,
-            interest: Vec::new(),
-            blobs: Vec::new(),
+            everything: false,
+            subscriptions: Vec::new(),
+            blobs: BlobMode::Never,
         });
         thread::spawn(move || {
             for outgoing in queued {
@@ -665,12 +728,19 @@ fn run_jobs(shared: &Shared) {
     let mut inner = shared.lock();
     while !inner.stopping {
         let now = Instant::now();
+        inner.run_mount(now);
         if let Some(at) = inner.jobs.iter().position(|j| j.due <= now) {
             let job = inner.jobs.remove(at);
             inner.finish(job);
             continue;
         }
-        let next = inner.jobs.iter().map(|j| j.due - now).min();
+        let next = inner
+            .jobs
+            .iter()
+            .map(|j| j.due)
+            .chain(inner.mount.next_due())
+            .map(|due| due.saturating_duration_since(now))
+            .min();
         inner = match next {
             Some(wait) => {
                 shared
