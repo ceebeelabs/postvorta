@@ -1,12 +1,16 @@
 //! Mount state machine, motion gate, flip and tracking cutoff.
 //!
-//! Pure: no I/O, and the only time is the injected [`Clock`]'s.
+//! No I/O of its own, and the only time is the injected [`Clock`]'s. The
+//! [`MotionGate`] reaches the mount and the journal only through the traits
+//! of `postvorta-model`.
 
 mod cause;
+mod gate;
 mod pose;
 mod state;
 
 pub use cause::{Cause, Change, Contradiction, Ending, Item};
+pub use gate::{ConnectPrompt, Deadlines, Executed, MotionGate, Refusal, StatePrompt, SyncData};
 pub use state::{
     Clock, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, Sent, State,
 };

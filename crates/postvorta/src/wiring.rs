@@ -9,12 +9,15 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use postvorta_core::{Aside, Capture, History};
 use postvorta_indi::{
-    CameraDeadlines, Client, ConnectError, IndiCamera, IndiFilterWheel, RoleStop, WheelDeadlines,
+    CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
+    IndiMountControl, IndiMountStatus, MountDeadlines, RoleStop, WheelDeadlines,
 };
 use postvorta_model::{Camera, SessionId};
+use postvorta_motion::{Clock, Deadlines as GateDeadlines, Limits, MotionGate};
 use postvorta_store::DataLock;
 use postvorta_store::commit::{Frames, Unclaimed};
 use postvorta_store::fs::FileSystem;
@@ -355,4 +358,76 @@ pub fn capture(
         devices.wheel,
         BlockingThreads,
     )
+}
+
+/// The monotonic clock of the operating system.
+pub struct MonotonicClock;
+
+impl Clock for MonotonicClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// The only holder of the mount's commands (ADR 0029).
+pub type MountGate = MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock>;
+
+/// The motion gate for the mount, with the mount's send handle moved into it.
+/// The mount is unknown until the operator confirms it. Nothing is sent.
+///
+/// `handle` is the mount's one send handle, from the claims of the client
+/// that `client` reads.
+///
+/// The client reads a property busy until the deadline of the command sent to
+/// it, so the reports cannot show that a tracking command worked before then.
+/// The gate therefore gives each command `settle` more than the adapter
+/// waits for its answer, to be read from the reports. There is no default:
+/// no figure is measured on hardware.
+pub fn mount_gate(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    limits: Limits,
+) -> MountGate {
+    let device = handle.device().to_owned();
+    let gate_deadlines = GateDeadlines {
+        tracking: deadlines.tracking + settle,
+        stop: deadlines.abort + settle,
+    };
+    MotionGate::new(
+        IndiMountControl::new(handle, deadlines),
+        journal,
+        IndiMountStatus::new(client, &device),
+        MonotonicClock,
+        limits,
+        gate_deadlines,
+    )
+}
+
+/// Passes every change of the mount's reports to the gate, and looks again at
+/// least every `every`, so that a deadline that passes is noticed without a
+/// change. It sends nothing and waits for nothing but the next change.
+pub fn keep_current(
+    gate: Arc<MountGate>,
+    client: &Client,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let mut changes = client.changes();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {}
+            }
+            // A journal that cannot be written shows at the next command.
+            let _ = gate.refresh().await;
+        }
+    })
 }
