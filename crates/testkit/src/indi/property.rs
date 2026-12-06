@@ -351,7 +351,12 @@ fn mount() -> Vec<Property> {
             "rw",
             &[("TRACK_ON", "Off"), ("TRACK_OFF", "On")],
         ),
-        switch("TELESCOPE_PARK", "rw", &[("PARK", "Off"), ("UNPARK", "On")]),
+        // Neither, until the driver has loaded what it saved.
+        switch(
+            "TELESCOPE_PARK",
+            "rw",
+            &[("PARK", "Off"), ("UNPARK", "Off")],
+        ),
         Property {
             rule: "AtMostOne",
             ..switch("TELESCOPE_PIER_SIDE", "ro", &off)
@@ -369,6 +374,22 @@ fn mount() -> Vec<Property> {
         numbers("TIME_LST", "ro", &[("LST", (0.0, 24.0, 0.0))]),
         motor_status("RASTATUS", "RA"),
         motor_status("DESTATUS", "DE"),
+        numbers(
+            "ALIGNCOUNT",
+            "ro",
+            &[
+                ("ALIGNCOUNT_POINTS", (0.0, 10000.0, 1.0)),
+                ("ALIGNCOUNT_TRIANGLES", (0.0, 1_000_000.0, 1.0)),
+            ],
+        ),
+        numbers(
+            "STANDARDSYNC",
+            "ro",
+            &[
+                ("STANDARDSYNC_RA", (0.0, 24.0, 0.0)),
+                ("STANDARDSYNC_DE", (-90.0, 90.0, 0.0)),
+            ],
+        ),
         switch(
             "TARGETPIERSIDE",
             "rw",

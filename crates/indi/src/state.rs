@@ -440,7 +440,7 @@ fn update(property: &mut Property, child: &Child) {
 }
 
 /// The reading a property's state makes of one of its values.
-fn read<T>(property: &Property, value: Option<T>) -> Reading<T> {
+pub(crate) fn read<T>(property: &Property, value: Option<T>) -> Reading<T> {
     let shown = |value: Option<T>| value.map_or_else(Shown::nothing, Shown::last);
     if let Some(pending) = property.pending {
         if Instant::now() < pending.deadline {

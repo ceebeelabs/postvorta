@@ -506,3 +506,17 @@ fn a_silenced_mount_reports_nothing_more() {
     client.go_to(1.0, 0.0);
     client.assert_quiet();
 }
+
+#[test]
+fn a_parked_mount_refuses_a_go_to_and_tracking() {
+    let server = FakeIndiServer::start().unwrap();
+    server.set_mount_parked(true);
+    let mut client = connect(&server);
+    client.next("RASTATUS");
+    client.go_to(3.0, 20.0);
+    client.switch("TELESCOPE_TRACK_STATE", "TRACK_ON");
+    client.gather(SETTLE);
+    assert_eq!(running(&mut client), ("Busy".into(), "Busy".into()));
+    let park = server.property(MOUNT, "TELESCOPE_PARK").unwrap();
+    assert_eq!(park.members[0].value, "On");
+}
