@@ -118,7 +118,9 @@ enum Reading<T> {
 - `settled()` is the only way to get a `T`; matching on the `Settled` case does not give it. `Reading` has no `Default`, no `unwrap_or` and no conversion to `T`.
 - `Shown<T>` holds an optional last report that can only be displayed or serialized for the operator.
 - Where the property state **is** the value, the adapter translates it first. The EQMod status lights become `Running` or `Stopped` with the polarity in [02](02-mount.md#properties-the-core-uses); an Idle or Alert light is not a value.
-- Both pier side switches off is `Unknown`.
+- Both pier side switches off is `Unknown`, as is any mount switch of which one member must be on and none or several are.
+- The EQMod tracking switch is Busy [for as long as tracking is on](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/inditelescope.cpp) and is never answered Ok, so Busy with tracking on reads as tracking on. A tracking command therefore ends `Unknown`; what it did is read from the switch and the axis lights.
+- A mount's sidereal time in an Idle property is `Unknown`: the driver holds a start value until its poll answers Ok. So is an Idle position while there is no sidereal time.
 - A filter slot in an Idle property is `Unknown`: the driver framework [starts it at Idle with 1](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/indifilterinterface.cpp) before the wheel has said anything. So is a number that is not one of the named slots. A select of a slot with an empty name, or one of spaces, is refused.
 - A command returns `Done`, `Refused` (nothing was sent), `Failed` (the device said so) or `Unknown`. A deadline that passes is `Unknown` ([01](01-indi.md#timeouts)).
 
