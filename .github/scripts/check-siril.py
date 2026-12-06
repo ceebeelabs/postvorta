@@ -15,9 +15,11 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 SIRIL_VERSION = "1.4.5"
 
@@ -53,26 +55,52 @@ class Failure(Exception):
     pass
 
 
+def reap_group(pid):
+    """Waits for every process Siril started, then ends any that stay.
+
+    Siril may leave a child writing a Python venv under the home directory
+    after it exits; removing the directory meanwhile fails.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.2)
+    print(f"note: processes of siril-cli ({pid}) still running after 30 s, ending them")
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    time.sleep(0.5)
+
+
 def run_siril(siril, directory, commands, environment):
     """Runs a script in `directory` and returns everything Siril printed."""
     script = directory / "check.ssf"
     script.write_text("".join(f"{line}\n" for line in [f"requires {SIRIL_VERSION}", *commands]))
+    # Its own process group, so that its children can be waited for.
+    process = subprocess.Popen(
+        [siril, "-d", str(directory), "-s", str(script)],
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
     try:
-        done = subprocess.run(
-            [siril, "-d", str(directory), "-s", str(script)],
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=120,
-            check=False,
-        )
+        stdout, _ = process.communicate(timeout=120)
     except subprocess.TimeoutExpired as error:
-        output = (error.stdout or b"").decode(errors="replace")
+        os.killpg(process.pid, signal.SIGKILL)
+        stdout, _ = process.communicate()
+        output = stdout.decode(errors="replace")
         raise Failure(f"siril-cli did not finish in 120 s:\n{output}") from error
-    output = done.stdout.decode(errors="replace")
-    if done.returncode != 0:
-        raise Failure(f"siril-cli exited with {done.returncode}:\n{output}")
+    finally:
+        reap_group(process.pid)
+    output = stdout.decode(errors="replace")
+    if process.returncode != 0:
+        raise Failure(f"siril-cli exited with {process.returncode}:\n{output}")
     return output
 
 
@@ -201,7 +229,9 @@ def main():
     siril = os.path.abspath(siril)
 
     failed = []
-    with tempfile.TemporaryDirectory() as temporary:
+    # Not TemporaryDirectory: a failure to remove it must not fail the checks.
+    temporary = tempfile.mkdtemp()
+    try:
         temporary = pathlib.Path(temporary)
         home = temporary / "home"
         home.mkdir()
@@ -269,6 +299,11 @@ def main():
                     siril, copy(f"header/{case}"), expected, environment
                 ),
             )
+
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+        if os.path.exists(temporary):
+            print(f"note: could not remove {temporary}; the checks above stand")
 
     total = len(BAYER_CASES) + 1 + len(HEADER_CASES)
     print(f"{total} checks, {len(failed)} failed")
