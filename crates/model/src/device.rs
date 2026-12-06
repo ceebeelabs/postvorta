@@ -452,8 +452,21 @@ pub trait GuiderControl: Send + Sync {
     fn guide(&self, settle: Settle, recalibrate: bool) -> impl Future<Output = Outcome> + Send;
     /// `Done` once guiding has settled again.
     fn dither(&self, amount_pixels: f64, settle: Settle) -> impl Future<Output = Outcome> + Send;
-    /// `Done` once capture and guiding have stopped.
+    /// `Done` once capture and guiding have stopped: the guider reported
+    /// `Stopped`. Anything else is not `Done`, and a go-to must not follow.
     fn stop(&self) -> impl Future<Output = Outcome> + Send;
+    /// Records the operator's confirmation that the guider's equipment may be
+    /// connected, on the current connection. Only the gate calls it, from the
+    /// operator's answer. The error says why it was not recorded.
+    fn confirm_connect(&self) -> Result<(), String>;
+    /// Records the operator's confirmation that `guide` and `dither` may be
+    /// sent on the current connection: after a start or a loss the guider's
+    /// history is not known. It lapses with the connection, and with any
+    /// `guide` or `dither` whose end is not known.
+    fn confirm_guiding(&self) -> Result<(), String>;
+    /// Records the operator's confirmation that the profile's Dither Scale is
+    /// 1, on the current connection. No method reads it from the guider.
+    fn confirm_dither_scale(&self) -> Result<(), String>;
 }
 
 // Solver

@@ -42,6 +42,9 @@ fn deadlines() -> Deadlines {
     Deadlines {
         read: Duration::from_secs(2),
         connect: Duration::from_secs(5),
+        stop: Duration::from_secs(5),
+        poll: Duration::from_millis(10),
+        settle_margin: Duration::from_secs(2),
     }
 }
 
@@ -512,19 +515,363 @@ fn without_a_connection_nothing_is_sent_and_the_message_says_why() {
     });
 }
 
-// Not in this piece
+// Guide, dither and stop
+
+/// Connected, with the operator's confirmation that guiding may be sent.
+async fn confirmed(server: &FakePhd2Server) -> (Client, Control) {
+    server.change(|s| s.connected = true);
+    let (client, control) = open(server, expected()).await;
+    caught_up(&client).await;
+    control.confirm_guiding().unwrap();
+    (client, control)
+}
+
+/// Waits, without blocking the runtime, until the fake has read a request.
+async fn request_arrived(server: &FakePhd2Server, method: &str) {
+    timeout(LONG, async {
+        while sent(server, method) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the request did not arrive");
+}
+
+#[track_caller]
+fn nothing_sent(server: &FakePhd2Server) {
+    for method in ["guide", "dither", "stop_capture"] {
+        assert_eq!(sent(server, method), 0, "{method} was sent");
+    }
+}
 
 #[test]
-fn guide_dither_and_stop_are_refused_with_nothing_sent() {
+fn guide_settles_and_reports_done() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, control) = confirmed(&server).await;
+        assert_eq!(control.guide(SETTLE, false).await, Outcome::Done);
+        assert_eq!(sent(&server, "guide"), 1);
+        assert_eq!(server.state().app_state, "Guiding");
+        // The event is still there for the one who reads events.
+        loop {
+            if let GuiderEvent::SettleDone { error } = event(&client).await {
+                assert_eq!(error, None);
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn guide_accepts_the_settle_before_the_reply() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        server.events_before_reply();
+        let (_client, control) = confirmed(&server).await;
+        assert_eq!(control.guide(SETTLE, false).await, Outcome::Done);
+    });
+}
+
+#[test]
+fn a_failed_settle_is_failed_and_says_why() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        server.fail_next_settle("timed-out waiting for guider to settle");
+        failed(control.guide(SETTLE, false).await, "timed-out");
+    });
+}
+
+#[test]
+fn guide_without_the_operators_confirmation_sends_nothing() {
     runtime(async {
         let server = FakePhd2Server::start().unwrap();
         server.change(|s| s.connected = true);
         let (_client, control) = open(&server, expected()).await;
-        control.confirm_connect().unwrap();
+        refused(&control.guide(SETTLE, false).await);
+        assert!(server.received().is_empty());
+    });
+}
+
+#[test]
+fn guide_and_dither_without_a_connection_send_nothing() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = Client::new(server.address(), expected(), deadlines());
         refused(&control.guide(SETTLE, false).await);
         refused(&control.dither(1.0, SETTLE).await);
         refused(&control.stop().await);
+        assert!(control.confirm_guiding().is_err());
         assert!(server.received().is_empty());
+    });
+}
+
+#[test]
+fn guide_does_not_start_a_calibration() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        // Asking for one is refused until it has its own deadline.
+        refused(&control.guide(SETTLE, true).await);
+        server.change(|s| s.calibrated = false);
+        refused(&control.guide(SETTLE, false).await);
+        assert_eq!(sent(&server, "guide"), 0);
+    });
+}
+
+#[test]
+fn guide_is_refused_in_a_state_that_is_not_safe_to_start_from() {
+    for state in ["Calibrating", "Paused", "LostLock"] {
+        runtime(async {
+            let server = FakePhd2Server::start().unwrap();
+            let (_client, control) = confirmed(&server).await;
+            server.change(|s| s.app_state = state.to_string());
+            refused(&control.guide(SETTLE, false).await);
+            assert_eq!(sent(&server, "guide"), 0, "{state}");
+        });
+    }
+}
+
+#[test]
+fn a_settle_that_has_not_ended_refuses_the_next_command() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        server.change(|s| s.settling = true);
+        refused(&control.guide(SETTLE, false).await);
+        assert_eq!(sent(&server, "guide"), 0);
+    });
+}
+
+#[test]
+fn invalid_settle_values_and_amounts_send_nothing() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        for bad in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+            let settle = Settle {
+                timeout_seconds: bad,
+                ..SETTLE
+            };
+            refused(&control.guide(settle, false).await);
+        }
+        control.confirm_dither_scale().unwrap();
+        for bad in [f64::NAN, 0.0, -1.0] {
+            refused(&control.dither(bad, SETTLE).await);
+        }
+        nothing_sent(&server);
+    });
+}
+
+#[test]
+fn the_client_keeps_its_own_settle_deadline() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        server.withhold_settle_done();
+        let settle = Settle {
+            timeout_seconds: 0.3,
+            ..SETTLE
+        };
+        let started = std::time::Instant::now();
+        let outcome = control.guide(settle, false).await;
+        match outcome {
+            Outcome::Unknown(why) => assert!(why.contains("may still be"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // Its timeout and the margin, and not much later.
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5));
+        // Nothing was sent again, and the confirmation is used up.
+        assert_eq!(sent(&server, "guide"), 1);
+        refused(&control.guide(SETTLE, false).await);
+        assert_eq!(sent(&server, "guide"), 1);
+    });
+}
+
+#[test]
+fn a_lost_connection_during_a_settle_is_unknown_and_nothing_is_resent() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, control) = confirmed(&server).await;
+        server.withhold_settle_done();
+        let settle = Settle {
+            timeout_seconds: 30.0,
+            ..SETTLE
+        };
+        let guiding = control.guide(settle, false);
+        let cut = async {
+            request_arrived(&server, "guide").await;
+            server.drop_connections();
+        };
+        let (outcome, ()) = tokio::join!(guiding, cut);
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        // Reconnecting resends nothing, and guiding needs the operator again.
+        client.connect(LONG).await.unwrap();
+        caught_up(&client).await;
+        refused(&control.guide(SETTLE, false).await);
+        assert_eq!(sent(&server, "guide"), 1);
+    });
+}
+
+#[test]
+fn a_lost_answer_to_guide_is_unknown_and_not_sent_again() {
+    for carried_out in [false, true] {
+        runtime(async {
+            let server = FakePhd2Server::start().unwrap();
+            let (client, control) = confirmed(&server).await;
+            server.drop_before_reply("guide", carried_out);
+            let outcome = control.guide(SETTLE, false).await;
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+            client.connect(LONG).await.unwrap();
+            caught_up(&client).await;
+            refused(&control.guide(SETTLE, false).await);
+            control.confirm_guiding().unwrap();
+            assert_eq!(sent(&server, "guide"), 1);
+        });
+    }
+}
+
+#[test]
+fn a_refused_guide_is_failed_and_keeps_the_confirmation() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        server.fail_next("guide", "all equipment must be connected first");
+        failed(control.guide(SETTLE, false).await, "all equipment");
+        assert_eq!(control.guide(SETTLE, false).await, Outcome::Done);
+    });
+}
+
+#[test]
+fn a_dropped_command_ends_the_confirmation() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        server.withhold_settle_done();
+        let settle = Settle {
+            timeout_seconds: 30.0,
+            ..SETTLE
+        };
+        let waiting = control.guide(settle, false);
+        // Given up on while PHD2 may be moving the mount.
+        let _ = timeout(Duration::from_millis(300), waiting).await;
+        server.change(|s| s.settling = false);
+        refused(&control.guide(SETTLE, false).await);
+        assert_eq!(sent(&server, "guide"), 1);
+    });
+}
+
+#[test]
+fn dither_needs_the_scale_confirmation_and_sends_nothing_without_it() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        assert_eq!(control.guide(SETTLE, false).await, Outcome::Done);
+        refused(&control.dither(3.0, SETTLE).await);
+        assert_eq!(sent(&server, "dither"), 0);
+        control.confirm_dither_scale().unwrap();
+        assert_eq!(control.dither(3.0, SETTLE).await, Outcome::Done);
+        assert_eq!(sent(&server, "dither"), 1);
+        let dithers = server.dithers();
+        assert_eq!(dithers.len(), 1);
+        assert!((dithers[0].amount - 3.0).abs() < f64::EPSILON);
+    });
+}
+
+#[test]
+fn the_scale_confirmation_lapses_with_the_connection() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, control) = confirmed(&server).await;
+        control.confirm_dither_scale().unwrap();
+        assert_eq!(control.guide(SETTLE, false).await, Outcome::Done);
+        server.drop_connections();
+        timeout(LONG, async {
+            while client.report().state.settled().is_some() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        client.connect(LONG).await.unwrap();
+        caught_up(&client).await;
+        control.confirm_guiding().unwrap();
+        refused(&control.dither(1.0, SETTLE).await);
+        assert_eq!(sent(&server, "dither"), 0);
+    });
+}
+
+#[test]
+fn dither_when_not_guiding_sends_nothing() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        control.confirm_dither_scale().unwrap();
+        refused(&control.dither(1.0, SETTLE).await);
+        assert_eq!(sent(&server, "dither"), 0);
+    });
+}
+
+#[test]
+fn stop_waits_for_stopped_and_needs_no_confirmation() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, control) = confirmed(&server).await;
+        assert_eq!(control.guide(SETTLE, false).await, Outcome::Done);
+        // No confirmation: a fresh connection's stop is sent.
+        client.connect(LONG).await.ok();
+        assert_eq!(control.stop().await, Outcome::Done);
+        assert_eq!(server.state().app_state, "Stopped");
+        assert_eq!(sent(&server, "stop_capture"), 1);
+        assert_eq!(client.report().state.settled(), Some(&GuiderState::Stopped));
+    });
+}
+
+#[test]
+fn stop_that_never_reaches_stopped_is_not_done() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        assert_eq!(control.guide(SETTLE, false).await, Outcome::Done);
+        server.ignore_stop_capture();
+        let outcome = control.stop().await;
+        match outcome {
+            Outcome::Unknown(why) => assert!(why.contains("Stopped"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+#[test]
+fn stop_ends_a_guide_that_is_waiting() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        server.withhold_settle_done();
+        let settle = Settle {
+            timeout_seconds: 30.0,
+            ..SETTLE
+        };
+        let guiding = control.guide(settle, false);
+        let stopping = async {
+            request_arrived(&server, "guide").await;
+            control.stop().await
+        };
+        let (guided, stopped) = tokio::join!(guiding, stopping);
+        assert_eq!(stopped, Outcome::Done);
+        assert!(!matches!(guided, Outcome::Done), "{guided:?}");
+    });
+}
+
+#[test]
+fn a_stop_with_a_lost_answer_is_unknown() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed(&server).await;
+        server.drop_before_reply("stop_capture", false);
+        let outcome = control.stop().await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
     });
 }
 
