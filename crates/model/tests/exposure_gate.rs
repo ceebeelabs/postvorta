@@ -14,6 +14,7 @@ fn camera(exposure_seconds: Reading<f64>) -> CameraReport {
         temperature_celsius: Reading::Unknown(Why::NeverReported),
         cooler: Reading::Unknown(Why::NeverReported),
         exposure_seconds,
+        unattributed: Vec::new(),
     }
 }
 
