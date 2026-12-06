@@ -30,7 +30,9 @@
 //!   a stop, and holding up the status reports until then; a requested
 //!   disconnect stopping both axes; a link error leaving the motors running
 //!   and the driver reconnecting after [`RECONNECT`]; home written after the
-//!   mount lost power; coordinates out of range ignored.
+//!   mount lost power; coordinates out of range ignored; the park switch
+//!   defined with neither member on and then set from what was saved; a go-to
+//!   and tracking on refused while parked; the sync point count and delta.
 //!
 //! These are the fake's own and are not confirmed against a driver or a mount:
 //!
@@ -41,15 +43,17 @@
 //! - the mount polls every [`MOUNT_POLL`] and every go-to takes
 //!   [`GOTO_TIME`], during which the position and pier side stay as they were
 //!   and then change at once, with no second correcting slew;
-//! - sync, park, a track change during a go-to and a guide time out of range
-//!   are answered with Alert and move nothing;
+//! - parked and the sync data are what a test scripted, from the next connect
+//!   on; a restarted driver keeps the first and has none of the second;
+//! - a sync, a park command, a track change during a go-to and a guide time
+//!   out of range are answered with Alert and move nothing;
 //! - every connect of the mount defines its settings at their defaults;
 //! - while the mount is not connected, a property a test defines on it is
 //!   treated like any other and moves nothing.
 //!
 //! Not modeled: the southern hemisphere, the driver's RA and horizon limits,
-//! manual motion, sync data, track modes and rates, guide rates as
-//! properties, and saved driver settings. A value a test writes to a property
+//! manual motion, what sync data does to positions, track modes and rates,
+//! guide rates as properties, and saved driver settings. A value a test writes to a property
 //! the mount reports is replaced by its next report.
 
 mod blob;
