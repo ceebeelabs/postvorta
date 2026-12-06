@@ -62,6 +62,22 @@ jobs:
       - name: Lint the scripts
         if: ${{ !cancelled() }}
         run: git ls-files -z '*.sh' | xargs -0 shellcheck
+      - name: Check that the scripts are executable and have a shebang
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          # Each line: mode, object, stage, a tab and the path.
+          while read -r mode _ _ file; do
+            if [ "$mode" != 100755 ]; then
+              echo "not executable in git: $file (git update-index --chmod=+x)"
+              status=1
+            fi
+            if [ "$(head -c 2 "$file")" != '#!' ]; then
+              echo "no shebang: $file"
+              status=1
+            fi
+          done < <(git ls-files -s '*.sh')
+          exit "$status"
       # Offline: stand-ins replace git, CMake and the other tools. Covers
       # --dry-run and the checks that stop a build.
       - name: Test the INDI build script
