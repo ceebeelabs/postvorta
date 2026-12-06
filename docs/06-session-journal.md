@@ -135,7 +135,9 @@ An image that arrives with no open exposure intent in the current run (for examp
 
 The core should not count on receiving the old image at all. In the [INDI protocol](https://docs.indilib.org/protocol/INDI.pdf), `enableBLOB` is `Never` on every new connection, a BLOB definition carries no value, and servers may drop BLOBs. What the real server and driver do is bench check 3.
 
-If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it.
+If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it. An exposure reading in alert, or unknown, blocks it too: only a settled one does not ([ADR 0028](adr/0028-device-interfaces-and-readings.md)).
+
+With any finding of the second table, reconcile changes no frame file at all: a commit it would otherwise finish waits, verified, until the finding is gone.
 
 ## Repeating steps and unknown outcomes
 

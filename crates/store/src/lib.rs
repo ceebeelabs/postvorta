@@ -7,5 +7,6 @@ pub mod fs;
 pub mod journal;
 mod lock;
 pub mod probe;
+pub mod reconcile;
 
 pub use lock::{DataLock, LockError};
