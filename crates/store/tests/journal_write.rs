@@ -197,6 +197,13 @@ fn records_with_their_own_way_in_are_not_appended() {
             command_id: None,
             reason: None,
         },
+        Entry::FindingAccepted {
+            frame: frame(1),
+            attempt: 1,
+            finding: Finding::LostAfterValidation,
+            decision: FindingDecision::FrameGone,
+            command_id: "command-1".into(),
+        },
     ];
     for entry in refused {
         assert!(wait(journal.append(entry)).is_err());

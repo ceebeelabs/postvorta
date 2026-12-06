@@ -1,6 +1,6 @@
 //! The named places where a test stops the process
 //! (docs/06-session-journal.md, "How tests stop the core on each side of the
-//! commit").
+//! commit"). Two stand next to the record of an accepted finding.
 //!
 //! Only the `crash-points` feature can make one do anything: without it there
 //! is no way to arm a point and no call that aborts.
@@ -28,6 +28,9 @@ pub enum CrashPoint {
     /// The journal holds part of `frame_saved`.
     MidSavedAppend,
     AfterSaved,
+    /// The operator's decision on a finding, before and after its record.
+    BeforeAcceptance,
+    AfterAcceptance,
 }
 
 #[cfg(feature = "crash-points")]

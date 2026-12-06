@@ -13,6 +13,8 @@ use super::record::{Entry, Record, RecordedStep, TYPES};
 const FIRST_VERSION: u64 = 1;
 /// Adds the `disconnect` step.
 const DISCONNECT_VERSION: u64 = 2;
+/// Adds the `finding_accepted` record.
+const ACCEPTANCE_VERSION: u64 = 3;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -20,6 +22,7 @@ fn version(entry: &Entry) -> u64 {
             command: RecordedStep::Disconnect { .. },
             ..
         } => DISCONNECT_VERSION,
+        Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         _ => FIRST_VERSION,
     }
 }
@@ -102,7 +105,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ (FIRST_VERSION | DISCONNECT_VERSION)) => v,
+        Some(v @ FIRST_VERSION..=ACCEPTANCE_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };
