@@ -225,6 +225,8 @@ struct Written {
     stall_intents: bool,
     /// The write of an intent ends, successfully, once this is set.
     hold_intents: Option<Arc<AtomicBool>>,
+    /// The write of an outcome ends once this is set.
+    hold_outcomes: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Default)]
@@ -286,8 +288,23 @@ impl IntentJournal for Log {
         result: StepResult,
         reported: &str,
     ) -> impl Future<Output = Result<(), JournalError>> + Send {
-        self.with(|w| w.outcomes.push((step, result, reported.to_string())));
-        async { Ok(()) }
+        let hold = self.with(|w| {
+            w.outcomes.push((step, result, reported.to_string()));
+            w.hold_outcomes.clone()
+        });
+        async move {
+            if let Some(hold) = hold {
+                poll_fn(|_| {
+                    if hold.load(Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -927,4 +944,52 @@ fn a_connect_prompt_from_before_a_reported_loss_is_refused_after_reconnection() 
     assert_eq!(refused, Refusal::Withdrawn);
     assert!(rig.mount.received().is_empty());
     assert!(rig.log.steps().is_empty());
+}
+
+// Review round 3
+
+#[test]
+fn a_step_refresh_has_taken_gets_one_outcome_even_if_the_adapter_then_fails() {
+    let rig = Rig::known(false);
+    // An earlier step whose end is latched, so a batch holds two.
+    let first = tracking(&rig, Tracking::On).unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(AtomicBool::new(false));
+    rig.mount.with(|sim| {
+        sim.hold = Some(release.clone());
+        sim.obeys = false;
+        sim.tracking_answer = Outcome::Failed("alert".to_string());
+    });
+    let mut second = Box::pin(rig.gate.set_tracking(Tracking::Off, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    rig.gate.connection_lost();
+    rig.log.with(|w| w.hold_outcomes = Some(writes.clone()));
+    // Refresh takes both ends, and its first write stalls.
+    let mut refresh = Box::pin(rig.gate.refresh());
+    assert!(refresh.as_mut().poll(&mut cx).is_pending());
+    // The adapter now answers Failed.
+    release.store(true, Ordering::SeqCst);
+    let executed = match second.as_mut().poll(&mut cx) {
+        Poll::Ready(done) => done.unwrap(),
+        Poll::Pending => panic!("the command did not end"),
+    };
+    writes.store(true, Ordering::SeqCst);
+    assert!(refresh.as_mut().poll(&mut cx).is_ready());
+    let step = executed.step.unwrap();
+    let ends: Vec<_> = rig.log.with(|w| {
+        w.outcomes
+            .iter()
+            .filter(|o| o.0 == step)
+            .map(|o| o.1)
+            .collect()
+    });
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    let earlier = rig.log.with(|w| {
+        w.outcomes
+            .iter()
+            .filter(|o| o.0 == first.step.unwrap())
+            .count()
+    });
+    assert_eq!(earlier, 1);
 }

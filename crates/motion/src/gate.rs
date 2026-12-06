@@ -154,6 +154,9 @@ struct Inner<C> {
     waiting: Vec<Waiting>,
     /// Tracking commands whose end the reports have shown, not yet recorded.
     ended: Vec<(StepId, StepResult, String)>,
+    /// Steps whose terminal outcome `refresh` has taken to write, so that the
+    /// adapter's answer adds none.
+    queued: Vec<StepId>,
     /// The last report showed the device connected.
     linked: bool,
 }
@@ -204,6 +207,7 @@ where
                 epoch: 0,
                 waiting: Vec::new(),
                 ended: Vec::new(),
+                queued: Vec::new(),
                 linked: false,
             }),
         }
@@ -259,11 +263,23 @@ where
     /// a deadline that passes is noticed.
     pub async fn refresh(&self) -> Result<(), JournalError> {
         self.observe();
-        let settled = std::mem::take(&mut self.lock().ended);
+        // Taken and marked together, so that the adapter's answer to a step
+        // that is taken here adds no second terminal outcome.
+        let settled = {
+            let mut inner = self.lock();
+            let settled = std::mem::take(&mut inner.ended);
+            inner.queued.extend(settled.iter().map(|e| e.0));
+            settled
+        };
+        // Every outcome is queued before the first write is awaited, so a
+        // slow write cannot let anything else be queued between them.
+        let writes: Vec<_> = settled
+            .iter()
+            .map(|(step, result, reported)| self.journal.step_outcome(*step, *result, reported))
+            .collect();
         let mut first = Ok(());
-        for (step, result, reported) in settled {
-            let written = self.journal.step_outcome(step, result, &reported).await;
-            first = first.and(written);
+        for write in writes {
+            first = first.and(write.await);
         }
         first
     }
@@ -425,16 +441,18 @@ where
         self.lock().waiting.push(Waiting { step: id, motion });
         let outcome = self.control.set_tracking(tracking).await;
         let ended = matches!(outcome, Outcome::Failed(_) | Outcome::Refused(_));
+        let mut record = false;
         {
             let mut inner = self.lock();
             inner.state.ended(sent, &outcome);
-            if ended {
+            if ended && !inner.queued.contains(&id) {
                 // Recorded below from the answer.
                 inner.waiting.retain(|w| w.step != id);
                 inner.ended.retain(|e| e.0 != id);
+                record = true;
             }
         }
-        if ended {
+        if record {
             self.record(id, &outcome).await;
         }
         Ok(Executed {
