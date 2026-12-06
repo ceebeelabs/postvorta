@@ -10,19 +10,25 @@
 //!
 //! A storage error or a journal failure stops the session's frames: nothing
 //! more is accepted or saved.
+//!
+//! A delivery whose header fails its checks but whose pixels can be read is
+//! kept under `quarantine/` and never saved; an image no exposure waits for is
+//! kept under `unclaimed/` by [`Unclaimed`] (docs/06-session-journal.md,
+//! "Quarantined frames" and "Reconciling on restart").
 
 mod file;
+mod unclaimed;
 
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use postvorta_fits::{Data, Expected, Header, HeaderReader, LengthError, Progress, ReadError};
-use postvorta_fits::{Rejected, Text, WriteError, Writer};
+use postvorta_fits::{Fault, Rejected, Salvage, Source, Text, WriteError, Writer};
 use postvorta_model::{FrameId, FrameSink, JournalError, SinkError};
 
 use crate::crash::{self, CrashPoint};
@@ -31,6 +37,7 @@ use crate::fs::{FileSystem, FrameFile};
 use crate::journal::reply::{self, Reply};
 use crate::journal::{Durations, Entry, Journal, Pending};
 use file::Tally;
+pub use unclaimed::{Notice, Unclaimed};
 
 /// Kept free beyond [`FRAMES_ROOM`] frames. A policy margin, not a measurement.
 const MARGIN: u64 = 1 << 30;
@@ -41,6 +48,7 @@ const FRAMES_ROOM: u64 = 3;
 // known to be.
 const WRITING: &str = "writing the temporary file";
 const SYNCING: &str = "syncing the temporary file";
+const QUARANTINE: &str = "quarantine";
 
 /// What one frame of this size takes: two header blocks, the most that is
 /// held for rewriting, and the 16-bit data padded to whole blocks.
@@ -125,6 +133,9 @@ pub enum Cause {
     Unreadable(ReadError),
     /// The delivered header fails its checks.
     Rejected(Rejected),
+    /// The delivered header fails its checks and its pixels are kept under
+    /// `quarantine/`, with every value that failed left out.
+    Quarantined(Rejected),
     Length(LengthError),
     /// The new header or file could not be built.
     Build(String),
@@ -157,6 +168,11 @@ impl fmt::Display for Cause {
             Self::Abandoned => f.write_str("the delivery was abandoned"),
             Self::Unreadable(error) => error.fmt(f),
             Self::Rejected(rejected) => rejected.fmt(f),
+            Self::Quarantined(rejected) => write!(
+                f,
+                "the delivered header fails its checks, and its pixels are quarantined \
+                 without the values that failed: {rejected}"
+            ),
             Self::Length(error) => error.fmt(f),
             Self::Build(error) => write!(f, "the file could not be built: {error}"),
             Self::Io { doing, message, .. } => write!(f, "{doing} failed: {message}"),
@@ -337,6 +353,70 @@ impl Frames {
     fn record(&self, entry: Entry) -> Result<(), JournalError> {
         self.journal.append(entry).wait()
     }
+
+    /// Removes the temporary file if writing or syncing it is what failed:
+    /// the caller created it and never committed it. `kept` is only set once
+    /// the caller has created the file, so no other file can be named here.
+    fn remove_partial(&self, kept: &mut Option<String>, cause: &Cause) -> Option<Removal> {
+        let partial = matches!(
+            cause,
+            Cause::Io {
+                doing: WRITING | SYNCING,
+                ..
+            }
+        );
+        let path = kept.take_if(|_| partial)?;
+        Some(
+            match self
+                .files
+                .remove_file(&self.journal.directory().join(&path))
+            {
+                Ok(()) => Removal::Removed(path),
+                Err(error) => {
+                    *kept = Some(path);
+                    Removal::Failed(error.to_string())
+                }
+            },
+        )
+    }
+
+    /// A failure after which nothing more is saved. A name that is taken is a
+    /// refusal to replace, not a failing volume.
+    fn stopped_by(&self, cause: &Cause) {
+        if matches!(cause, Cause::Io { kind, .. } if *kind != ErrorKind::AlreadyExists)
+            || matches!(cause, Cause::Journal(_))
+        {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Finishes a file that is kept but is not a frame, whole or not at all:
+    /// the data must be complete, the file is synced, renamed to `named`
+    /// without replacing anything, and its folder synced. `renamed` is called
+    /// once the name is given; a stop at `point` comes right after it.
+    fn set_aside(
+        &self,
+        writer: Writer<Tally<Box<dyn FrameFile>>>,
+        data: Data,
+        folder: &Path,
+        (temporary, named): (&Path, &Path),
+        point: Option<CrashPoint>,
+        renamed: impl FnOnce(),
+    ) -> Result<(), Cause> {
+        self.running()?;
+        data.finish().map_err(Cause::Length)?;
+        let mut file = writer.finish().map_err(write_cause)?;
+        self.synced(SYNCING, file.get_mut().sync())?;
+        drop(file);
+        self.files
+            .rename_new(temporary, named)
+            .map_err(io_cause("renaming the kept file"))?;
+        renamed();
+        if let Some(point) = point {
+            crash::reached(point);
+        }
+        self.synced("syncing the folder", self.files.sync_dir(folder))
+    }
 }
 
 /// What one attempt is, and what it has left behind.
@@ -355,11 +435,23 @@ struct Attempt {
 /// The temporary file while the data arrives.
 struct Part {
     writer: Writer<Tally<Box<dyn FrameFile>>>,
-    header: Header,
+    contents: Contents,
     data: Data,
     folder: PathBuf,
     started: Instant,
     durations: Durations,
+}
+
+/// What the file is for.
+enum Contents {
+    /// A frame, to be validated and committed. Its header is the one the file
+    /// was written with.
+    Frame(Box<Header>),
+    /// Pixels kept under `quarantine/`: the checks that failed.
+    Quarantine(Rejected),
+    /// An image no exposure waited for: the checks that failed, whose values
+    /// are left out.
+    Unclaimed(Vec<Fault>),
 }
 
 enum State {
@@ -391,12 +483,7 @@ impl Incoming {
             return SinkError("the delivery is already over".to_owned());
         };
         let frames = self.attempt.frames.clone();
-        // A name that is taken is a refusal to replace, not a failing volume.
-        if matches!(&cause, Cause::Io { kind, .. } if *kind != ErrorKind::AlreadyExists)
-            || matches!(cause, Cause::Journal(_))
-        {
-            frames.stopped.store(true, Ordering::SeqCst);
-        }
+        frames.stopped_by(&cause);
         let removal = self.attempt.remove_partial(&cause);
         let attempt = &self.attempt;
         let mut reason = cause.to_string();
@@ -438,10 +525,16 @@ impl Incoming {
             State::Header(reader) => match reader.read(bytes).map_err(Cause::Unreadable)? {
                 Progress::More(reader) => self.state = State::Header(reader),
                 Progress::Header(delivered, rest) => {
-                    let (header, data) = delivered
-                        .check(&self.attempt.expected)
-                        .map_err(Cause::Rejected)?;
-                    let mut part = self.attempt.create(header, data)?;
+                    let expected = &self.attempt.expected;
+                    let mut part = match delivered.check(expected) {
+                        Ok((header, data)) => self.attempt.create(header, data)?,
+                        // The pixels may be kept; if they cannot be read,
+                        // nothing is written.
+                        Err(rejected) => match delivered.salvage(Source::Request(expected)) {
+                            Ok(salvage) => self.attempt.create_quarantined(salvage)?,
+                            Err(_) => return Err(Cause::Rejected(rejected)),
+                        },
+                    };
                     part.write(rest)?;
                     self.state = State::Data(part);
                 }
@@ -467,31 +560,49 @@ impl Attempt {
         self.name(&format!("{}.a{}.part", self.frame, self.number))
     }
 
-    /// Removes the temporary file if writing or syncing it is what failed:
-    /// this attempt created it and never committed it. `kept` is only set
-    /// once this attempt has created the file, so no other file can be named
-    /// here.
     fn remove_partial(&mut self, cause: &Cause) -> Option<Removal> {
-        let partial = matches!(
-            cause,
-            Cause::Io {
-                doing: WRITING | SYNCING,
-                ..
-            }
-        );
-        let kept = self.kept.take_if(|_| partial)?;
-        let path = self.frames.journal.directory().join(&kept);
-        Some(match self.frames.files.remove_file(&path) {
-            Ok(()) => Removal::Removed(kept),
-            Err(error) => {
-                self.kept = Some(kept);
-                Removal::Failed(error.to_string())
-            }
-        })
+        self.frames.remove_partial(&mut self.kept, cause)
     }
 
     /// Step 2: the folder, then the temporary file with the new header.
     fn create(&mut self, header: Header, data: Data) -> Result<Box<Part>, Cause> {
+        let (file, folder, durations, started) = self.open_temporary()?;
+        let writer = Writer::new(Tally::new(file), &header).map_err(write_cause)?;
+        Ok(Box::new(Part {
+            writer,
+            contents: Contents::Frame(Box::new(header)),
+            data,
+            folder,
+            started,
+            durations,
+        }))
+    }
+
+    /// As [`Attempt::create`], for a file under `quarantine/` whose header
+    /// has only the values that passed.
+    fn create_quarantined(&mut self, salvage: Salvage) -> Result<Box<Part>, Cause> {
+        let Salvage {
+            header,
+            data,
+            faults,
+        } = salvage;
+        self.folders = vec![QUARANTINE.to_owned()];
+        let (file, folder, durations, started) = self.open_temporary()?;
+        let writer = Writer::partial(Tally::new(file), &header).map_err(write_cause)?;
+        Ok(Box::new(Part {
+            writer,
+            contents: Contents::Quarantine(Rejected::from(faults)),
+            data,
+            folder,
+            started,
+            durations,
+        }))
+    }
+
+    /// The folder, made durable, and the temporary file in it.
+    fn open_temporary(
+        &mut self,
+    ) -> Result<(Box<dyn FrameFile>, PathBuf, Durations, Instant), Cause> {
         self.frames.running()?;
         let start = Instant::now();
         let folder = self.frames.prepare(&self.folders)?;
@@ -506,27 +617,52 @@ impl Attempt {
             .create_frame(&path)
             .map_err(io_cause("creating the temporary file"))?;
         self.kept = Some(relative);
-        let writer = Writer::new(Tally::new(file), &header).map_err(write_cause)?;
-        Ok(Box::new(Part {
+        Ok((file, folder, durations, started))
+    }
+
+    /// The quarantined file: synced, given its final name without replacing
+    /// anything, and its folder synced. It never gets a `commit_intent`, and
+    /// the frame is never saved: this ends in the cause that says so.
+    fn quarantine(
+        &mut self,
+        writer: Writer<Tally<Box<dyn FrameFile>>>,
+        data: Data,
+        folder: &Path,
+        rejected: Rejected,
+    ) -> Result<Saved, Cause> {
+        let frames = self.frames.clone();
+        let temporary_path = self.temporary_path();
+        let final_path = self.name(&format!("{}.a{}.fits", self.frame, self.number));
+        let session = frames.journal.directory();
+        let (temporary, named) = (session.join(&temporary_path), session.join(&final_path));
+        frames.set_aside(
             writer,
-            header,
             data,
             folder,
-            started,
-            durations,
-        }))
+            (&temporary, &named),
+            Some(CrashPoint::AfterQuarantineRename),
+            || self.kept = Some(final_path.clone()),
+        )?;
+        Err(Cause::Quarantined(rejected))
     }
 
     /// Steps 3 to 8, once the delivery has ended.
     fn commit(&mut self, part: Part) -> Result<Saved, Cause> {
         let Part {
             writer,
-            header,
+            contents,
             data,
             folder,
             started,
             mut durations,
         } = part;
+        let header = match contents {
+            Contents::Frame(header) => *header,
+            Contents::Quarantine(rejected) => {
+                return self.quarantine(writer, data, &folder, rejected);
+            }
+            Contents::Unclaimed(_) => unreachable!("an attempt has no unclaimed image"),
+        };
         let frames = self.frames.clone();
         frames.running()?;
         data.finish().map_err(Cause::Length)?;

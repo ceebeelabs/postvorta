@@ -13,10 +13,10 @@ mod reader;
 mod writer;
 
 pub use header::{
-    Bayer, BayerPattern, DateObs, Header, HeaderError, Kind, RowOrder, Text, TextError,
+    Bayer, BayerPattern, DateObs, Header, HeaderError, Kind, Partial, RowOrder, Text, TextError,
 };
 pub use reader::{
     Data, Delivered, Expected, Fault, HeaderReader, LengthError, Problem, Progress, ReadError,
-    Rejected,
+    Rejected, Salvage, Source,
 };
 pub use writer::{WriteError, Writer};

@@ -193,7 +193,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":4");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":5");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -282,6 +282,53 @@ fn an_accepted_finding_is_a_version_3_record() {
     ] {
         let mut changed = FIXTURE.to_vec();
         changed.extend(line(&ACCEPTANCE.replacen(from, to, 1)));
+        refused(&changed, 6, Damage::NotARecord);
+    }
+}
+
+/// An `image_not_kept` as it is written after the fixture's five records.
+/// Written by hand from the format in `docs/06-session-journal.md`.
+const NOT_KEPT: &str = "{\"v\":4,\"seq\":6,\"at\":\"2026-01-02T03:04:10.000Z\",\
+    \"run\":\"run-2\",\"type\":\"image_not_kept\",\
+    \"reason\":\"the delivery failed: invented\",\
+    \"kept_path\":\"unclaimed/image-0001.part\"}";
+
+#[test]
+fn an_image_not_kept_is_a_version_4_record() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(NOT_KEPT));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(
+        opened.records[5].entry,
+        Entry::ImageNotKept {
+            reason: "the delivery failed: invented".into(),
+            kept_path: Some("unclaimed/image-0001.part".into()),
+        }
+    );
+    drop(opened);
+    // Without a path, and not under an older version, or with a field added.
+    let without = NOT_KEPT.replacen(",\"kept_path\":\"unclaimed/image-0001.part\"", "", 1);
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&without));
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(
+        opened.records[5].entry,
+        Entry::ImageNotKept {
+            reason: "the delivery failed: invented".into(),
+            kept_path: None,
+        }
+    );
+    drop(opened);
+    for (from, to) in [
+        ("\"v\":4", "\"v\":3"),
+        ("\"v\":4", "\"v\":1"),
+        ("\"reason\"", "\"extra\":1,\"reason\""),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&NOT_KEPT.replacen(from, to, 1)));
         refused(&changed, 6, Damage::NotARecord);
     }
 }

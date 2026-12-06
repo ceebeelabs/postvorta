@@ -20,7 +20,6 @@ use postvorta_model::{
     Link, Outcome, Reading, Step, StepResult, Why,
 };
 use postvorta_store::commit::{Frames, Saved};
-use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::Journal;
 use postvorta_store::reconcile::{FrameReport, Status};
 
@@ -147,17 +146,18 @@ pub struct Capture<C, W, A> {
 }
 
 impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
-    /// `files` is what the frames are committed through.
+    /// `frames` is what the frames are committed through; the session's
+    /// unclaimed images are kept through the same one.
     pub fn new(
         journal: Arc<Journal>,
-        files: Box<dyn FileSystem>,
+        frames: Arc<Frames>,
         history: History,
         camera: C,
         wheel: W,
         aside: A,
     ) -> Self {
         Self {
-            frames: Frames::new(journal.clone(), files),
+            frames,
             journal,
             camera,
             wheel,

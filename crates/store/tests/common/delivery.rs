@@ -26,6 +26,17 @@ pub const HEADER: usize = BLOCK;
 /// The site keywords and values that must never reach the disk.
 pub const PRIVATE: [&str; 4] = ["SITELAT", "SITELONG", "zz-invented-lat", "zz-invented-lon"];
 
+/// A delivery whose pixels cannot be read: 8 bits to a pixel.
+pub fn unreadable_delivery() -> Vec<u8> {
+    let mut bytes = delivery();
+    let at = bytes
+        .windows(8)
+        .position(|window| window == b"BITPIX  ")
+        .unwrap();
+    bytes[at..at + 30].copy_from_slice(b"BITPIX  =                    8");
+    bytes
+}
+
 /// The pixels as delivered: two blocks, the second not full.
 pub fn data() -> Vec<u8> {
     (0..WIDTH * HEIGHT * 2).map(|i| (i % 251) as u8).collect()
@@ -34,6 +45,13 @@ pub fn data() -> Vec<u8> {
 /// A whole delivered file. The site cards come first, so that a stop inside
 /// the header comes after them.
 pub fn delivery() -> Vec<u8> {
+    delivery_with_gain(139)
+}
+
+/// As [`delivery`], with a gain that differs from what [`expected`] asks for
+/// unless it is 139: the pixels can be read, and the header fails a check.
+pub fn delivery_with_gain(gain: i32) -> Vec<u8> {
+    let gain = format!("GAIN    = {gain:>20}");
     let cards = [
         "SIMPLE  =                    T",
         "SITELAT = 'zz-invented-lat'",
@@ -51,7 +69,7 @@ pub fn delivery() -> Vec<u8> {
         "YBINNING=                    1",
         "IMAGETYP= 'Light Frame'",
         "DATE-OBS= '2000-01-02T03:04:05.678'",
-        "GAIN    =                  139",
+        gain.as_str(),
         "OFFSET  =                   21",
         "END",
     ];

@@ -8,7 +8,8 @@
 use std::fmt;
 
 use crate::header::{
-    BLOCK, Bayer, BayerPattern, CARD, DateObs, Header, HeaderError, Kind, RowOrder, Text,
+    BLOCK, Bayer, BayerPattern, CARD, DateObs, Header, HeaderError, ImageType, Kind, Partial,
+    RowOrder, Text,
 };
 
 /// The most blocks a delivered header may take. This is a bound on memory,
@@ -141,61 +142,49 @@ impl fmt::Debug for Delivered {
     }
 }
 
+/// What a kept file's header is built from, when there is no frame for it.
+#[derive(Clone, Copy, Debug)]
+pub enum Source<'a> {
+    /// An exposure was asked for: its values are what the delivery is checked
+    /// against, and the core's own values come from it.
+    Request(&'a Expected),
+    /// No exposure was waiting for the image. Nothing is checked against a
+    /// request, and the header has no frame ID and no value from one.
+    Unclaimed {
+        software_version: &'a Text,
+        session_id: &'a Text,
+    },
+}
+
+/// A header made of what passed, with the data to go with it. See
+/// [`Delivered::salvage`].
+#[derive(Debug)]
+pub struct Salvage {
+    pub header: Partial,
+    pub data: Data,
+    /// What was left out and why: every check that failed. For a request this
+    /// is at least one fault; for an unclaimed image it may be none.
+    pub faults: Vec<Fault>,
+}
+
+/// The values of a delivery that passed, before they are made a header.
+struct Gathered {
+    partial: Option<Partial>,
+    faults: Vec<Fault>,
+}
+
 impl Delivered {
     /// Checks the header and builds the one to write, which takes only the
     /// allow-listed values (docs/05-fits.md, section 1). Every other card is
     /// left behind unread. Every check that fails is reported.
     pub fn check(&self, expected: &Expected) -> Result<(Header, Data), Rejected> {
-        let mut checks = Checks {
-            cards: &self.cards,
-            faults: Vec::new(),
-        };
-
-        // The data: a single unsigned 16-bit array of the full frame.
-        checks.require("BITPIX", integer, |&v| v == 16, Problem::Unsupported);
-        checks.require("NAXIS", integer, |&v| v == 2, Problem::Unsupported);
-        let width = i64::from(expected.width);
-        checks.require("NAXIS1", integer, |&v| v == width, Problem::Mismatch);
-        let height = i64::from(expected.height);
-        checks.require("NAXIS2", integer, |&v| v == height, Problem::Mismatch);
-        checks.require("BZERO", real, |&v| v == 32768.0, Problem::Unsupported);
-        checks.require("BSCALE", real, |&v| v == 1.0, Problem::Unsupported);
-        if !matches!(checks.find("BLANK"), Ok(None)) {
-            checks.fault("BLANK", Problem::Unsupported);
-        }
-
-        checks.require(
-            "ROWORDER",
-            string,
-            |v| v == "TOP-DOWN",
-            Problem::Unsupported,
-        );
-        checks.require("XBINNING", integer, |&v| v == 1, Problem::Unsupported);
-        checks.require("YBINNING", integer, |&v| v == 1, Problem::Unsupported);
-
-        let image_type = match expected.kind {
-            Kind::Light { .. } => "Light Frame",
-            Kind::Dark => "Dark Frame",
-            Kind::Bias => "Bias Frame",
-        };
-        checks.require("IMAGETYP", string, |v| v == image_type, Problem::Mismatch);
-        let seconds = expected.exposure_seconds;
-        checks.require("EXPTIME", real, |&v| v == seconds, Problem::Mismatch);
-        let gain = checks.setting("GAIN", expected.gain);
-        let offset = checks.setting("OFFSET", expected.offset);
-        let date_obs = checks.required("DATE-OBS", |value| DateObs::new(&string(value)?));
-        let instrument = checks.required("INSTRUME", |value| Text::new(&string(value)?).ok());
-        let ccd_temperature_celsius = checks.optional("CCD-TEMP", real);
-        let x_pixel_size_um = checks.optional("XPIXSZ", real);
-        let y_pixel_size_um = checks.optional("YPIXSZ", real);
-        let focal_length_mm = checks.optional("FOCALLEN", real);
-        checks.bayer(expected.bayer);
-
+        let Gathered { partial, faults } = self.gather(Source::Request(expected));
         // Both are `Some` unless there is a fault for them.
-        let (Some(date_obs), Some(instrument), true) =
-            (date_obs, instrument, checks.faults.is_empty())
-        else {
-            return Err(Rejected(checks.faults));
+        let (Some(partial), true) = (partial, faults.is_empty()) else {
+            return Err(Rejected(faults));
+        };
+        let (Some(date_obs), Some(instrument)) = (partial.date_obs, partial.instrument) else {
+            return Err(Rejected(faults));
         };
         let header = Header {
             width: expected.width,
@@ -203,15 +192,15 @@ impl Delivered {
             kind: expected.kind.clone(),
             exposure_seconds: expected.exposure_seconds,
             date_obs,
-            gain,
-            offset,
-            ccd_temperature_celsius,
+            gain: partial.gain,
+            offset: partial.offset,
+            ccd_temperature_celsius: partial.ccd_temperature_celsius,
             set_temperature_celsius: expected.set_temperature_celsius,
             x_binning: 1,
             y_binning: 1,
-            x_pixel_size_um,
-            y_pixel_size_um,
-            focal_length_mm,
+            x_pixel_size_um: partial.x_pixel_size_um,
+            y_pixel_size_um: partial.y_pixel_size_um,
+            focal_length_mm: partial.focal_length_mm,
             row_order: RowOrder::TopDown,
             bayer: expected.bayer,
             instrument,
@@ -230,16 +219,209 @@ impl Delivered {
             };
             Rejected(vec![Fault { keyword, problem }])
         })?;
-        let array_end = self.header_length.saturating_add(encoded.data_length);
-        let data = Data {
+        Ok((header, self.data(encoded.data_length)))
+    }
+
+    /// Builds a header of the values that pass their checks, leaving out each
+    /// one that fails, so that the pixels can be kept (docs/05-fits.md,
+    /// section 4). The pixels must be readable: a single unsigned 16-bit
+    /// two-dimensional array with a positive size. Where they are not,
+    /// this refuses and nothing can be kept.
+    ///
+    /// The array's size is the delivered one, since the file cannot be
+    /// described without it; a size that differs from a request is a fault
+    /// all the same. With [`Source::Request`] a value is kept only if it
+    /// agrees with the request; with [`Source::Unclaimed`] it is kept if it
+    /// can be read.
+    pub fn salvage(&self, source: Source<'_>) -> Result<Salvage, Rejected> {
+        let Gathered {
+            partial,
+            mut faults,
+        } = self.gather(source);
+        let Some(mut header) = partial else {
+            return Err(Rejected(faults));
+        };
+        let encoded = loop {
+            match header.encode() {
+                Ok(encoded) => break encoded,
+                Err(HeaderError::Number(keyword)) if header.omit_number(keyword) => {
+                    faults.push(Fault {
+                        keyword,
+                        problem: Problem::Unwritable,
+                    });
+                }
+                Err(HeaderError::Number(keyword) | HeaderError::Text(keyword, _)) => {
+                    faults.push(Fault {
+                        keyword,
+                        problem: Problem::Unwritable,
+                    });
+                    return Err(Rejected(faults));
+                }
+                Err(HeaderError::Dimensions) => {
+                    faults.push(Fault {
+                        keyword: "NAXIS1",
+                        problem: Problem::Unsupported,
+                    });
+                    return Err(Rejected(faults));
+                }
+                Err(HeaderError::Binning) => {
+                    faults.push(Fault {
+                        keyword: "XBINNING",
+                        problem: Problem::Unsupported,
+                    });
+                    return Err(Rejected(faults));
+                }
+            }
+        };
+        let data = self.data(encoded.data_length);
+        Ok(Salvage {
+            header,
+            data,
+            faults,
+        })
+    }
+
+    fn data(&self, data_length: u64) -> Data {
+        let array_end = self.header_length.saturating_add(data_length);
+        Data {
             size: self.size,
             array_end,
             file_end: array_end
                 .checked_next_multiple_of(BLOCK as u64)
                 .unwrap_or(u64::MAX),
             seen: self.header_length,
+        }
+    }
+
+    /// Runs every check. The header is `None` where the pixels cannot be
+    /// read, which is a fault of the data's own keywords: the type, the
+    /// dimensions, the scaling and the blank value.
+    fn gather(&self, source: Source<'_>) -> Gathered {
+        let mut checks = Checks {
+            cards: &self.cards,
+            faults: Vec::new(),
         };
-        Ok((header, data))
+        let expected = match source {
+            Source::Request(expected) => Some(expected),
+            Source::Unclaimed { .. } => None,
+        };
+
+        // The data: a single unsigned 16-bit array.
+        checks.require("BITPIX", integer, |&v| v == 16, Problem::Unsupported);
+        checks.require("NAXIS", integer, |&v| v == 2, Problem::Unsupported);
+        let width = checks.dimension("NAXIS1", expected.map(|e| e.width));
+        let height = checks.dimension("NAXIS2", expected.map(|e| e.height));
+        checks.require("BZERO", real, |&v| v == 32768.0, Problem::Unsupported);
+        checks.require("BSCALE", real, |&v| v == 1.0, Problem::Unsupported);
+        if !matches!(checks.find("BLANK"), Ok(None)) {
+            checks.fault("BLANK", Problem::Unsupported);
+        }
+        // A fault in the dimensions leaves `None` above; any other is in the
+        // type or the scaling, which leave the pixels unreadable.
+        let unreadable = checks
+            .faults
+            .iter()
+            .any(|fault| !matches!(fault.keyword, "NAXIS1" | "NAXIS2"));
+
+        let row_order = checks.passes(
+            "ROWORDER",
+            string,
+            |v| v == "TOP-DOWN",
+            Problem::Unsupported,
+            RowOrder::TopDown,
+        );
+        let x_binning = checks.passes("XBINNING", integer, |&v| v == 1, Problem::Unsupported, 1);
+        let y_binning = checks.passes("YBINNING", integer, |&v| v == 1, Problem::Unsupported, 1);
+
+        let image_type = checks.image_type(expected.map(|e| &e.kind));
+        let exposure_seconds = match expected {
+            Some(expected) => {
+                let seconds = expected.exposure_seconds;
+                checks.passes(
+                    "EXPTIME",
+                    real,
+                    |&v| v == seconds,
+                    Problem::Mismatch,
+                    seconds,
+                )
+            }
+            None => checks.optional("EXPTIME", real),
+        };
+        let gain = checks.setting("GAIN", expected.map(|e| e.gain));
+        let offset = checks.setting("OFFSET", expected.map(|e| e.offset));
+        let date_obs = checks.required("DATE-OBS", |value| DateObs::new(&string(value)?));
+        let instrument = checks.required("INSTRUME", |value| Text::new(&string(value)?).ok());
+        let ccd_temperature_celsius = checks.optional("CCD-TEMP", real);
+        let x_pixel_size_um = checks.optional("XPIXSZ", real);
+        let y_pixel_size_um = checks.optional("YPIXSZ", real);
+        let focal_length_mm = checks.optional("FOCALLEN", real);
+        let bayer = checks.bayer(expected.map(|e| e.bayer));
+
+        let (Some(width), Some(height), false) = (width, height, unreadable) else {
+            return Gathered {
+                partial: None,
+                faults: checks.faults,
+            };
+        };
+        let (kind, filter, object, software_version, frame_id, session_id) = match source {
+            Source::Request(expected) => {
+                let (filter, object) = match &expected.kind {
+                    Kind::Light { filter, object } => (filter.clone(), Some(object.clone())),
+                    Kind::Dark | Kind::Bias => (None, None),
+                };
+                // The request's filter and target only go with an image that
+                // is the kind of frame it asked for.
+                let named = image_type.is_some();
+                (
+                    image_type,
+                    filter.filter(|_| named),
+                    object.filter(|_| named),
+                    expected.software_version.clone(),
+                    Some(expected.frame_id.clone()),
+                    Some(expected.session_id.clone()),
+                )
+            }
+            Source::Unclaimed {
+                software_version,
+                session_id,
+            } => (
+                image_type,
+                None,
+                None,
+                software_version.clone(),
+                None,
+                Some(session_id.clone()),
+            ),
+        };
+        let partial = Partial {
+            width,
+            height,
+            image_type: kind,
+            filter,
+            object,
+            exposure_seconds,
+            date_obs,
+            gain,
+            offset,
+            ccd_temperature_celsius,
+            // Only when a cooling target is set, and then the core's value.
+            set_temperature_celsius: expected.and_then(|e| e.set_temperature_celsius),
+            x_binning,
+            y_binning,
+            x_pixel_size_um,
+            y_pixel_size_um,
+            focal_length_mm,
+            row_order,
+            bayer,
+            instrument,
+            software_version,
+            frame_id,
+            session_id,
+        };
+        Gathered {
+            partial: Some(partial),
+            faults: checks.faults,
+        }
     }
 }
 
@@ -289,6 +471,12 @@ pub struct Rejected(Vec<Fault>);
 impl Rejected {
     pub fn faults(&self) -> &[Fault] {
         &self.0
+    }
+}
+
+impl From<Vec<Fault>> for Rejected {
+    fn from(faults: Vec<Fault>) -> Self {
+        Self(faults)
     }
 }
 
@@ -518,50 +706,151 @@ impl Checks<'_> {
         holds: impl FnOnce(&T) -> bool,
         otherwise: Problem,
     ) {
-        if let Some(value) = self.required(keyword, read)
-            && !holds(&value)
-        {
-            self.fault(keyword, otherwise);
+        self.passes(keyword, read, holds, otherwise, ());
+    }
+
+    /// As [`Checks::require`], and `keep` if the value is there and holds.
+    fn passes<T, K>(
+        &mut self,
+        keyword: &'static str,
+        read: impl Fn(&Value) -> Option<T>,
+        holds: impl FnOnce(&T) -> bool,
+        otherwise: Problem,
+        keep: K,
+    ) -> Option<K> {
+        let value = self.required(keyword, read)?;
+        if holds(&value) {
+            return Some(keep);
+        }
+        self.fault(keyword, otherwise);
+        None
+    }
+
+    /// `NAXIS1` or `NAXIS2`: the delivered size if it is a size at all, even
+    /// where it is not the one asked for, which is a fault of its own.
+    fn dimension(&mut self, keyword: &'static str, asked: Option<u32>) -> Option<u32> {
+        let value = self.required(keyword, integer)?;
+        let pixels = u32::try_from(value).ok().filter(|&pixels| pixels > 0);
+        match asked {
+            Some(asked) if value != i64::from(asked) => self.fault(keyword, Problem::Mismatch),
+            Some(_) => {}
+            None if pixels.is_none() => self.fault(keyword, Problem::Unsupported),
+            None => {}
+        }
+        pixels
+    }
+
+    /// `IMAGETYP`: the kind asked for, or any kind Postvorta stores.
+    fn image_type(&mut self, asked: Option<&Kind>) -> Option<ImageType> {
+        let value = self.required("IMAGETYP", string)?;
+        let found = [ImageType::Light, ImageType::Dark, ImageType::Bias]
+            .into_iter()
+            .find(|candidate| candidate.name() == value);
+        match (asked, found) {
+            (Some(Kind::Light { .. }), Some(ImageType::Light))
+            | (Some(Kind::Dark), Some(ImageType::Dark))
+            | (Some(Kind::Bias), Some(ImageType::Bias))
+            | (None, Some(_)) => found,
+            (Some(_), _) => {
+                self.fault("IMAGETYP", Problem::Mismatch);
+                None
+            }
+            (None, None) => {
+                self.fault("IMAGETYP", Problem::Unsupported);
+                None
+            }
         }
     }
 
     /// `GAIN` or `OFFSET`: left out if not reported, and otherwise the whole
-    /// number that was asked for.
-    fn setting(&mut self, keyword: &'static str, asked: i32) -> Option<i32> {
+    /// number that was asked for, or, with nothing asked, the one delivered.
+    fn setting(&mut self, keyword: &'static str, asked: Option<i32>) -> Option<i32> {
         let value = self.optional(keyword, real)?;
         if value.fract() != 0.0 {
             self.fault(keyword, Problem::NotIntegral);
-        } else if value != f64::from(asked) {
+        } else if let Some(asked) = asked {
+            if value == f64::from(asked) {
+                return Some(asked);
+            }
             self.fault(keyword, Problem::Mismatch);
+        } else if let Ok(whole) = i32::try_from(value as i64)
+            && value.abs() < 1e15
+        {
+            return Some(whole);
         } else {
-            return Some(asked);
+            self.fault(keyword, Problem::Unsupported);
         }
         None
     }
 
     /// A color camera's file has its pattern and both offsets; a mono
-    /// camera's has none of the three.
-    fn bayer(&mut self, camera: Option<Bayer>) {
-        let Some(camera) = camera else {
-            for keyword in ["BAYERPAT", "XBAYROFF", "YBAYROFF"] {
-                if !matches!(self.find(keyword), Ok(None)) {
-                    self.fault(keyword, Problem::Mismatch);
+    /// camera's has none of the three. `camera` is `None` where nothing is
+    /// known of the camera, and then a complete set is taken as delivered.
+    /// Gives the pattern only if every check of it passed.
+    fn bayer(&mut self, camera: Option<Option<Bayer>>) -> Option<Bayer> {
+        let before = self.faults.len();
+        let found = match camera {
+            Some(None) => {
+                for keyword in ["BAYERPAT", "XBAYROFF", "YBAYROFF"] {
+                    if !matches!(self.find(keyword), Ok(None)) {
+                        self.fault(keyword, Problem::Mismatch);
+                    }
                 }
+                return None;
             }
-            return;
-        };
-        if let Some(name) = self.required("BAYERPAT", string) {
-            match BayerPattern::from_name(&name) {
-                None => self.fault("BAYERPAT", Problem::Unsupported),
-                Some(pattern) if pattern != camera.pattern => {
-                    self.fault("BAYERPAT", Problem::Mismatch);
+            Some(Some(camera)) => {
+                if let Some(name) = self.required("BAYERPAT", string) {
+                    match BayerPattern::from_name(&name) {
+                        None => self.fault("BAYERPAT", Problem::Unsupported),
+                        Some(pattern) if pattern != camera.pattern => {
+                            self.fault("BAYERPAT", Problem::Mismatch);
+                        }
+                        Some(_) => {}
+                    }
                 }
-                Some(_) => {}
+                let x = i64::from(camera.x_offset);
+                self.require("XBAYROFF", integer, |&v| v == x, Problem::Mismatch);
+                let y = i64::from(camera.y_offset);
+                self.require("YBAYROFF", integer, |&v| v == y, Problem::Mismatch);
+                Some(camera)
+            }
+            None => self.delivered_bayer(),
+        };
+        found.filter(|_| self.faults.len() == before)
+    }
+
+    fn delivered_bayer(&mut self) -> Option<Bayer> {
+        let name = self.optional("BAYERPAT", string);
+        let x = self.optional("XBAYROFF", integer);
+        let y = self.optional("YBAYROFF", integer);
+        if name.is_none() && x.is_none() && y.is_none() {
+            return None;
+        }
+        for (keyword, found) in [
+            ("BAYERPAT", name.is_some()),
+            ("XBAYROFF", x.is_some()),
+            ("YBAYROFF", y.is_some()),
+        ] {
+            // A card that cannot be read has its fault already.
+            if !found && matches!(self.find(keyword), Ok(None)) {
+                self.fault(keyword, Problem::Missing);
             }
         }
-        let x = i64::from(camera.x_offset);
-        self.require("XBAYROFF", integer, |&v| v == x, Problem::Mismatch);
-        let y = i64::from(camera.y_offset);
-        self.require("YBAYROFF", integer, |&v| v == y, Problem::Mismatch);
+        let pattern = name.as_deref().and_then(BayerPattern::from_name);
+        if name.is_some() && pattern.is_none() {
+            self.fault("BAYERPAT", Problem::Unsupported);
+        }
+        let offset = |value: Option<i64>| value.and_then(|v| u32::try_from(v).ok());
+        let (x_offset, y_offset) = (offset(x), offset(y));
+        for (keyword, given, kept) in [("XBAYROFF", x, x_offset), ("YBAYROFF", y, y_offset)] {
+            if given.is_some() && kept.is_none() {
+                self.fault(keyword, Problem::Unsupported);
+            }
+        }
+        Some(Bayer {
+            pattern: pattern?,
+            x_offset: x_offset?,
+            y_offset: y_offset?,
+        })
     }
 }

@@ -515,7 +515,7 @@ pub async fn devices(
     session: &Session,
 ) -> Result<Devices, DeviceError> {
     let config = config(root, server.address());
-    let devices = connect_devices(&config, DEADLINES, &session.journal).await?;
+    let devices = connect_devices(&config, DEADLINES, session).await?;
     homed(&devices.client).await;
     Ok(devices)
 }
