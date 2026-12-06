@@ -112,6 +112,12 @@ struct Inner {
     /// The connection the operator confirmed `set_connected` for. Unset by
     /// use, so that one confirmation is one attempt.
     confirmed: Option<u64>,
+    /// Counts each loss of information: a lost connection, or a line that
+    /// could not be read. What was read before one is not published after it.
+    epoch: u64,
+    /// Counts each change of the app state that an event or a loss made, so
+    /// that an older reply does not overwrite it.
+    state_rev: u64,
     events: mpsc::UnboundedSender<GuiderEvent>,
 }
 
@@ -123,8 +129,21 @@ impl Inner {
 
     /// Something could not be read, so what was reported may be out of date.
     fn lost_information(&mut self, reason: String) {
+        self.epoch += 1;
+        self.state_rev += 1;
+        // Unreadable input is guider loss: the operator confirms again.
+        self.confirmed = None;
         self.observed = Observed::all(Why::Stale);
         self.tell(GuiderEvent::Lost { reason });
+    }
+
+    /// The connection and information this is read on, if there is one.
+    fn token(&self) -> Option<Token> {
+        let generation = self.connection.as_ref()?.generation;
+        Some(Token {
+            generation,
+            epoch: self.epoch,
+        })
     }
 
     fn take(&mut self, line: Message) {
@@ -149,6 +168,7 @@ impl Inner {
         let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
         let event = match name {
             "AppState" => {
+                self.state_rev += 1;
                 self.observed.state = match text("State").as_deref().and_then(app_state) {
                     Some(state) => Reading::reported(state, IdleOrOk::Ok),
                     None => Reading::Unknown(Why::Unreadable),
@@ -197,6 +217,13 @@ fn app_state(name: &str) -> Option<GuiderState> {
     })
 }
 
+/// Which connection, and which stretch of it without a loss of information.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Token {
+    generation: u64,
+    epoch: u64,
+}
+
 struct Shared {
     server: SocketAddr,
     expected: Expected,
@@ -222,6 +249,8 @@ impl Shared {
         }
         inner.connection = None;
         inner.confirmed = None;
+        inner.epoch += 1;
+        inner.state_rev += 1;
         inner.observed = Observed::all(Why::ConnectionLost);
         for (_, waiter) in inner.pending.drain() {
             let _ = waiter.send(Reply::Lost(format!("the connection was lost: {why}")));
@@ -264,6 +293,8 @@ impl Client {
                     next_id: 0,
                     observed: Observed::all(Why::NeverReported),
                     confirmed: None,
+                    epoch: 0,
+                    state_rev: 0,
                     events,
                 }),
                 events: tokio::sync::Mutex::new(receiver),
@@ -308,6 +339,8 @@ impl Client {
         let generation = inner.generations;
         inner.observed = Observed::all(Why::NeverReported);
         inner.confirmed = None;
+        inner.epoch += 1;
+        inner.state_rev += 1;
         // The tasks cannot act before the lock is released.
         let weak = Arc::downgrade(&self.shared);
         let reader = tokio::spawn(read(reading, weak.clone(), generation));
@@ -325,6 +358,13 @@ impl Client {
     /// and the calibration. These requests read only. What cannot be read
     /// stays unknown.
     pub async fn refresh(&self) {
+        let (token, state_rev) = {
+            let inner = self.shared.lock();
+            (inner.token(), inner.state_rev)
+        };
+        let Some(token) = token else {
+            return;
+        };
         let read = self.shared.deadlines.read;
         let state = self.call("get_app_state", None, read).await;
         let profile = self.call("get_profile", None, read).await;
@@ -338,9 +378,11 @@ impl Client {
             (None, None)
         };
         let mut inner = self.shared.lock();
-        if inner.connection.is_none() {
+        // Replies from before a loss are not published after it.
+        if inner.token() != Some(token) {
             return;
         }
+        let state_unchanged = inner.state_rev == state_rev;
         // Why a request gave no value: PHD2 refused it, or no answer came.
         fn why<T>(reply: &Result<T, CallError>) -> Why {
             match reply {
@@ -350,13 +392,16 @@ impl Client {
                 Ok(_) => Why::Unreadable,
             }
         }
-        inner.observed.state = match state.as_ref().ok().and_then(Value::as_str) {
-            Some(name) => match app_state(name) {
-                Some(state) => Reading::reported(state, IdleOrOk::Ok),
-                None => Reading::Unknown(Why::Unreadable),
-            },
-            None => Reading::Unknown(why(&state)),
-        };
+        // An event since the request is newer than its reply.
+        if state_unchanged {
+            inner.observed.state = match state.as_ref().ok().and_then(Value::as_str) {
+                Some(name) => match app_state(name) {
+                    Some(state) => Reading::reported(state, IdleOrOk::Ok),
+                    None => Reading::Unknown(Why::Unreadable),
+                },
+                None => Reading::Unknown(why(&state)),
+            };
+        }
         inner.observed.profile = match profile.as_ref().ok().and_then(|p| p.get("name")?.as_str()) {
             Some(name) => Reading::reported(name.to_string(), IdleOrOk::Ok),
             None => Reading::Unknown(why(&profile)),
@@ -397,7 +442,7 @@ impl Client {
         params: Option<Value>,
         within: Duration,
     ) -> Result<Value, CallError> {
-        let (answer, deadline) = {
+        let (id, answer, deadline) = {
             let mut inner = self.shared.lock();
             let Some(connection) = &inner.connection else {
                 return Err(CallError::NotConnected);
@@ -423,9 +468,13 @@ impl Client {
             inner.next_id = id;
             let (sender, answer) = oneshot::channel();
             inner.pending.insert(id, sender);
-            (answer, deadline)
+            (id, answer, deadline)
         };
         let reply = timeout_at(deadline, answer).await;
+        if reply.is_err() {
+            // No one waits any more; a late reply is dropped.
+            self.shared.lock().pending.remove(&id);
+        }
         match reply {
             Ok(Ok(Reply::Result(value))) => Ok(value),
             Ok(Ok(Reply::Error(message))) => Err(CallError::Refused(message)),
@@ -573,6 +622,9 @@ impl Control {
         let expected = &client.shared.expected;
         let read = client.shared.deadlines.read;
         let stop = |why: String| Outcome::Failed(why);
+        let Some(token) = client.shared.lock().token() else {
+            return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
+        };
         let unanswered = |what: &str, why: CallError| match why {
             CallError::NotConnected => Outcome::Failed(format!("{what}: not connected to PHD2")),
             CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
@@ -629,6 +681,16 @@ impl Control {
                      and the confirmation is used up"
                 )),
             };
+            let lost = || {
+                Outcome::Unknown(
+                    "information from PHD2 was lost during the attempt; nothing more was sent, \
+                     and the operator must confirm again"
+                        .to_string(),
+                )
+            };
+            if client.shared.lock().token() != Some(token) {
+                return lost();
+            }
             if !right_profile
                 && let Err(why) = client
                     .call("set_profile", Some(json!([wanted])), read)
@@ -637,6 +699,9 @@ impl Control {
                 return uncertain("selecting the profile", why);
             }
             let connect = client.shared.deadlines.connect;
+            if client.shared.lock().token() != Some(token) {
+                return lost();
+            }
             if let Err(why) = client
                 .call("set_connected", Some(json!([true])), connect)
                 .await
@@ -647,10 +712,10 @@ impl Control {
 
         // The profile, the equipment and the frame size are checked, whether
         // or not this call connected them.
-        self.verify(name, expected).await
+        self.verify(name, expected, token).await
     }
 
-    async fn verify(&self, name: &str, expected: &Expected) -> Outcome {
+    async fn verify(&self, name: &str, expected: &Expected, token: Token) -> Outcome {
         let client = &self.client;
         let read = client.shared.deadlines.read;
         let stop = |why: String| Outcome::Failed(why);
@@ -710,6 +775,11 @@ impl Control {
         }
         {
             let mut inner = client.shared.lock();
+            if inner.token() != Some(token) {
+                return Outcome::Unknown(
+                    "the connection or information from PHD2 was lost during the check".to_string(),
+                );
+            }
             inner.observed.profile = Reading::reported(name.to_string(), IdleOrOk::Ok);
             inner.observed.equipment = Reading::reported(Link::Connected, IdleOrOk::Ok);
             inner.observed.frame_size = Reading::reported(size, IdleOrOk::Ok);

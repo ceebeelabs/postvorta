@@ -540,3 +540,158 @@ fn the_crate_starts_no_program() {
         }
     }
 }
+
+// Ordering and loss, against a scripted server that writes an event or a
+// damaged line in the same write as a reply, so that the client has read both
+// before the request that got the reply continues.
+
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// Answers each request by method with `script(method)`: the bytes to write
+/// after it. Returns the address and the methods received.
+async fn scripted(
+    script: impl Fn(&str) -> String + Send + 'static,
+) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut pending = String::new();
+        let mut chunk = [0; 1024];
+        loop {
+            let Ok(count) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if count == 0 {
+                return;
+            }
+            pending.push_str(std::str::from_utf8(&chunk[..count]).unwrap());
+            while let Some(end) = pending.find("\r\n") {
+                let line: String = pending.drain(..end + 2).collect();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = request["method"].as_str().unwrap().to_string();
+                log.lock().unwrap().push(method.clone());
+                let out = script(&method).replace("#", &request["id"].to_string());
+                stream.write_all(out.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    (address, seen)
+}
+
+fn reply(result: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"result\":{result},\"id\":#}}\r\n")
+}
+
+const GUIDING: &str = "{\"Event\":\"AppState\",\"State\":\"Guiding\"}\r\n";
+const DAMAGED: &str = "{\"Event\":\"AppSta{\"Event\":\"Paused\"}\r\n";
+
+/// The replies of a profile that is already selected and connected.
+fn ready(method: &str) -> Option<String> {
+    Some(match method {
+        "get_profiles" => reply(r#"[{"id":1,"name":"Guide","selected":true}]"#),
+        "get_profile" => reply(r#"{"id":1,"name":"Guide"}"#),
+        "get_connected" => reply("true"),
+        "get_current_equipment" => reply(
+            r#"{"camera":{"name":"ZWO ASI Camera","connected":true},"mount":{"name":"INDI Mount [EQMod Mount]","connected":true}}"#,
+        ),
+        "get_camera_frame_size" => reply("[1280,960]"),
+        "get_calibration_data" => reply(r#"{"calibrated":false}"#),
+        _ => return None,
+    })
+}
+
+#[test]
+fn a_refresh_does_not_overwrite_a_newer_app_state_event() {
+    runtime(async {
+        let (address, _) = scripted(|method| match method {
+            // The event is newer than the reply it follows.
+            "get_app_state" => format!("{}{GUIDING}", reply("\"Stopped\"")),
+            other => ready(other).unwrap(),
+        })
+        .await;
+        let (client, _control) = Client::new(address, expected(), deadlines());
+        client.connect(LONG).await.unwrap();
+        client.refresh().await;
+        let report = client.report();
+        assert_eq!(report.state.settled(), Some(&GuiderState::Guiding));
+        // The rest of the refresh is kept.
+        assert_eq!(report.equipment.settled(), Some(&Link::Connected));
+    });
+}
+
+#[test]
+fn a_refresh_does_not_publish_after_a_loss() {
+    runtime(async {
+        let (address, _) = scripted(|method| match method {
+            "get_camera_frame_size" => format!("{}{DAMAGED}", reply("[1280,960]")),
+            other => ready(other).unwrap_or_else(|| reply("\"Stopped\"")),
+        })
+        .await;
+        let (client, _control) = Client::new(address, expected(), deadlines());
+        client.connect(LONG).await.unwrap();
+        client.refresh().await;
+        assert!(client.report().equipment.settled().is_none());
+        assert!(client.report().frame_size.settled().is_none());
+    });
+}
+
+#[test]
+fn a_loss_before_the_check_ends_leaves_the_readings_unknown() {
+    {
+        runtime(async {
+            let (address, _) = scripted(move |method| match method {
+                "get_camera_frame_size" => format!("{}{DAMAGED}", reply("[1280,960]")),
+                other => ready(other).unwrap(),
+            })
+            .await;
+            let (client, control) = Client::new(address, expected(), deadlines());
+            client.connect(LONG).await.unwrap();
+            let outcome = control.connect_profile("Guide").await;
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+            assert!(client.report().equipment.settled().is_none());
+            assert!(client.report().frame_size.settled().is_none());
+        });
+    }
+}
+
+#[test]
+fn a_damaged_line_during_the_preflight_voids_the_confirmation() {
+    runtime(async {
+        let (address, seen) = scripted(|method| match method {
+            "get_connected" => format!("{}{DAMAGED}", reply("false")),
+            other => ready(other).unwrap(),
+        })
+        .await;
+        let (client, control) = Client::new(address, expected(), deadlines());
+        client.connect(LONG).await.unwrap();
+        control.confirm_connect().unwrap();
+        refused(&control.connect_profile("Guide").await);
+        assert!(!seen.lock().unwrap().iter().any(|m| m.starts_with("set_")));
+    });
+}
+
+#[test]
+fn a_damaged_line_between_the_two_commands_stops_the_attempt() {
+    runtime(async {
+        let (address, seen) = scripted(|method| match method {
+            "get_profile" => reply(r#"{"id":2,"name":"Other"}"#),
+            "get_connected" => reply("false"),
+            "set_profile" => format!("{}{DAMAGED}", reply("0")),
+            other => ready(other).unwrap_or_else(|| reply("0")),
+        })
+        .await;
+        let (client, control) = Client::new(address, expected(), deadlines());
+        client.connect(LONG).await.unwrap();
+        control.confirm_connect().unwrap();
+        let outcome = control.connect_profile("Guide").await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"set_profile".to_string()));
+        assert!(!seen.contains(&"set_connected".to_string()));
+    });
+}
