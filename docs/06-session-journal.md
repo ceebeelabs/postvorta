@@ -83,10 +83,11 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | `frame_not_saved` | frame ID, attempt, reason, relative path of any file kept |
 | `operator_resolved` | step ID, the operator's decision, command ID |
 | `session_ended` | reason |
+| `finding_accepted` | frame ID, attempt, the finding, the operator's decision, command ID ([Accepting a finding](#accepting-a-finding)) |
 
 The `step_intent` kinds are `connect`, `disconnect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop` and `stop`. A cutoff adds `reason: "cutoff"`. A meridian flip is one `flip` step; its centering go-tos are separate `goto` steps. `connect` names the device's role. `disconnect` names `camera` or `filter_wheel`, never the mount, whose disconnect would stop both axes ([ADR 0004](adr/0004-device-identity-and-roles.md) disconnects a device whose serial does not match).
 
-The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 2 for a `disconnect` step, 1 for everything else, so one journal can hold both and a reader of version 1 refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and a `disconnect` under version 1.
+The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
 
 ### Torn and damaged records
 
@@ -137,7 +138,28 @@ The core should not count on receiving the old image at all. In the [INDI protoc
 
 If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it. An exposure reading in alert, or unknown, blocks it too: only a settled one does not ([ADR 0028](adr/0028-device-interfaces-and-readings.md)).
 
-With any finding of the second table, reconcile changes no frame file at all: a commit it would otherwise finish waits, verified, until the finding is gone.
+With any finding of the second table that the operator has not accepted, reconcile changes no frame file at all: a commit it would otherwise finish waits, verified, until the finding is gone or accepted.
+
+### Accepting a finding
+
+The operator can accept a finding about an attempt that has a `commit_intent` or a `frame_saved`. The core appends `finding_accepted` and syncs it. The record names the frame ID and attempt, the finding (`saved_missing_or_changed`, `lost_after_validation` or `unexplained_file`) and what the operator says:
+
+| Finding | State of the files | Decision |
+| --- | --- | --- |
+| `saved_missing_or_changed` | no file | `frame_gone`: "this frame is gone" |
+| `saved_missing_or_changed` | a file of another length | `not_the_frame`: "this file is not the frame" |
+| `lost_after_validation` | neither file | `frame_gone` |
+| `unexplained_file` | the final file does not match the `commit_intent` | `not_the_frame` |
+
+- A decision that does not match a finding reconcile has open is refused and nothing is recorded. This includes a finding already accepted.
+- The decision deletes, replaces and renames nothing. The record is all it writes; the next reconcile finishes the commits that were waiting, and until then the session stays stopped for them.
+- Reconcile still lists an accepted finding, as accepted, and it no longer stops the session. The attempt is not counted as saved.
+- A decision holds only while the files are as it said. Any other state is judged afresh: a file of another length that appears where a saved frame was accepted as gone is an open finding, to be answered on its own. If the attempt's own file is back and matches, reconcile finishes the commit as in the first table, and the earlier decision no longer counts.
+- An `unexplained_file` may leave the attempt's verified `.part` beside the other file. Accepting it keeps both. If the operator moves the other file away, before or after accepting, reconcile finishes the commit from the `.part`.
+- Once a later attempt at the same frame has a `commit_intent`, the final name is that attempt's. The accepted finding stays listed as recorded, and the file at the name is not judged against the earlier attempt.
+- A file that no `commit_intent` names belongs to no attempt and cannot be accepted. The operator moves it away.
+
+A stop before the record is synced leaves the finding open (a partial record is a torn append). A stop after it leaves the finding accepted.
 
 ## Repeating steps and unknown outcomes
 
@@ -208,7 +230,7 @@ The browser must make IDs with `crypto.getRandomValues`. [`crypto.randomUUID`](h
 
 ## How tests stop the core on each side of the commit
 
-**Named crash points:** `before_exposure_intent`, `after_exposure_intent`, `during_download`, `mid_temp_write`, `after_temp_sync`, `after_folder_create`, `after_quarantine_rename`, `after_commit_intent`, `after_rename`, `after_dir_sync`, `mid_saved_append`, `after_saved`.
+**Named crash points:** `before_exposure_intent`, `after_exposure_intent`, `during_download`, `mid_temp_write`, `after_temp_sync`, `after_folder_create`, `after_quarantine_rename`, `after_commit_intent`, `after_rename`, `after_dir_sync`, `mid_saved_append`, `after_saved`, `before_acceptance`, `after_acceptance` (the last two are on each side of `finding_accepted`).
 
 1. **Process death.** A test starts the core as a child, with a test-only build feature that calls [`std::process::abort`](https://doc.rust-lang.org/std/process/fn.abort.html) at a named point (no destructors or Rust buffers run). Then it restarts the core and checks the reconcile table. [`Child::kill`](https://doc.rust-lang.org/std/process/struct.Child.html) (SIGKILL on Unix) covers an external kill. The release build does not contain the hook.
 2. **Injected errors.** File operations go through a small trait, so a test can return `StorageFull` or a sync error at each step.

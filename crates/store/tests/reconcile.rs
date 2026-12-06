@@ -310,6 +310,7 @@ fn a_saved_frame_that_is_missing_or_changed_stops() {
                 frame: frame(1),
                 attempt: 1,
                 path: Some(saved(1)),
+                changed: !remove,
             }
         );
         assert!(
@@ -358,7 +359,10 @@ fn a_final_file_without_a_commit_intent_is_unexplained() {
         fs::write(&full, b"invented").unwrap();
         assert_eq!(
             only_problem(&root),
-            Problem::UnexplainedFile { path: path.into() }
+            Problem::UnexplainedFile {
+                path: path.into(),
+                attempt: None
+            }
         );
     }
 }
@@ -370,7 +374,10 @@ fn a_final_file_that_differs_from_its_commit_intent_is_unexplained() {
     fs::write(root.directory().join(saved(1)), b"other").unwrap();
     assert_eq!(
         only_problem(&root),
-        Problem::UnexplainedFile { path: saved(1) }
+        Problem::UnexplainedFile {
+            path: saved(1),
+            attempt: Some((frame(1), 1))
+        }
     );
     assert!(saved_records(&root).is_empty());
 }

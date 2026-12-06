@@ -1,5 +1,6 @@
-//! The records of format versions 1 and 2 (docs/06-session-journal.md,
-//! "Form"). Version 2 adds the `disconnect` step.
+//! The records of format versions 1 to 3 (docs/06-session-journal.md,
+//! "Form"). Version 2 adds the `disconnect` step, version 3 the
+//! `finding_accepted` record.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -90,10 +91,20 @@ pub enum Entry {
     SessionEnded {
         reason: String,
     },
+    /// The operator's acceptance of a reconcile finding. Since format
+    /// version 3. Written only by `reconcile::accept`.
+    FindingAccepted {
+        #[serde(with = "frame_id")]
+        frame: FrameId,
+        attempt: u32,
+        finding: Finding,
+        decision: FindingDecision,
+        command_id: String,
+    },
 }
 
-/// Every `type` of versions 1 and 2.
-pub(super) const TYPES: [&str; 9] = [
+/// Every `type` of versions 1 to 3.
+pub(super) const TYPES: [&str; 10] = [
     "session_started",
     "run_started",
     "step_intent",
@@ -103,6 +114,7 @@ pub(super) const TYPES: [&str; 9] = [
     "frame_not_saved",
     "operator_resolved",
     "session_ended",
+    "finding_accepted",
 ];
 
 /// The kind and parameters of a `step_intent`.
@@ -219,6 +231,25 @@ pub enum Decision {
     /// Issue it again, as a new step.
     Reissue,
     Stop,
+}
+
+/// A reconcile finding about one attempt at a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finding {
+    SavedMissingOrChanged,
+    LostAfterValidation,
+    UnexplainedFile,
+}
+
+/// What the operator says in accepting a finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingDecision {
+    /// "This frame is gone": there is no file of it.
+    FrameGone,
+    /// "This file is not the frame."
+    NotTheFrame,
 }
 
 impl From<Step> for RecordedStep {
