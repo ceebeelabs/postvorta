@@ -335,6 +335,27 @@ fn a_probe_replaces_and_removes_no_file_it_did_not_make() {
             b"not the probe's"
         );
         assert_eq!(files(root.path()).len(), 2, "{name}");
+        // The refusal names the file and says it is safe to remove.
+        let message = match root.create(disk()) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("{name}"),
+        };
+        assert!(message.contains(&name), "{message}");
+        assert!(message.contains("remove it and open again"), "{message}");
+    }
+}
+
+/// Removing the file the message names is all it takes.
+#[test]
+fn removing_the_named_leftover_lets_the_session_start() {
+    let part_name = format!(".probe-{}.part", session());
+    let done_name = format!(".probe-{}", session());
+    for name in [part_name, done_name] {
+        let root = TempRoot::new();
+        fs::write(root.path().join(&name), b"left").unwrap();
+        assert!(root.create(disk()).is_err());
+        fs::remove_file(root.path().join(&name)).unwrap();
+        drop(root.create(disk()).unwrap());
     }
 }
 
