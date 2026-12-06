@@ -1,0 +1,141 @@
+//! Waiting for an image, which the image connection gives no deadline.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use postvorta_model::{FrameSink, Outcome, SinkError};
+use tokio::time::{Instant, sleep_until};
+
+use super::{IndiCamera, lock};
+
+/// How far a delivery has got.
+#[derive(Clone, Copy)]
+struct State {
+    started: bool,
+    /// A call of the sink has not returned.
+    in_sink: bool,
+    moved: Instant,
+}
+
+#[derive(Clone)]
+pub(super) struct Progress(Arc<Mutex<State>>);
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(State {
+            started: false,
+            in_sink: false,
+            moved: Instant::now(),
+        })))
+    }
+}
+
+/// A sink that notes how far its delivery has got.
+pub(super) struct Tracked {
+    sink: Box<dyn FrameSink>,
+    progress: Progress,
+}
+
+impl Tracked {
+    pub fn new(sink: Box<dyn FrameSink>, progress: Progress) -> Self {
+        Self { sink, progress }
+    }
+
+    fn call<T>(&mut self, call: impl FnOnce(&mut dyn FrameSink) -> T) -> T {
+        {
+            let mut state = lock(&self.progress.0);
+            state.started = true;
+            state.in_sink = true;
+        }
+        let result = call(self.sink.as_mut());
+        let mut state = lock(&self.progress.0);
+        state.in_sink = false;
+        state.moved = Instant::now();
+        result
+    }
+}
+
+impl FrameSink for Tracked {
+    fn begin(&mut self, length: u64) -> Result<(), SinkError> {
+        self.call(|sink| sink.begin(length))
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SinkError> {
+        self.call(|sink| sink.write(bytes))
+    }
+
+    fn finish(&mut self) -> Result<(), SinkError> {
+        self.call(|sink| sink.finish())
+    }
+
+    fn fail(&mut self, reason: &str) {
+        self.sink.fail(reason);
+    }
+}
+
+/// Fails a sink on a thread that may block.
+pub(super) fn fail_aside(mut sink: Box<dyn FrameSink>, why: String) {
+    thread::spawn(move || sink.fail(&why));
+}
+
+impl IndiCamera {
+    /// What a delivery that ended makes of its exposure.
+    pub(super) fn delivered(&self, result: Result<(), SinkError>) -> Outcome {
+        self.owed.store(false, Ordering::SeqCst);
+        match result {
+            Ok(()) => Outcome::Done,
+            Err(error) => {
+                // A sink that panicked leaves the socket open until the
+                // stream is dropped.
+                self.close_images();
+                Outcome::Failed(format!("the image was not delivered: {}", error.0))
+            }
+        }
+    }
+
+    /// Waits for the image for as long as it keeps coming: the deadline for
+    /// each step runs from `from` or from the sink's last call.
+    pub(super) async fn await_image(
+        &self,
+        mut finished: Pin<&mut impl Future<Output = Result<(), SinkError>>>,
+        mut from: Instant,
+        progress: &Progress,
+    ) -> Outcome {
+        loop {
+            let moved = lock(&progress.0).moved;
+            let limit = from.max(moved) + self.deadlines.image;
+            tokio::select! {
+                biased;
+                delivered = &mut finished => return self.delivered(delivered),
+                () = sleep_until(limit) => {}
+            }
+            let state = *lock(&progress.0);
+            if from.max(state.moved) + self.deadlines.image > Instant::now() {
+                continue;
+            }
+            if !state.started {
+                let why = "no image arrived in time";
+                if self.withdraw(why) {
+                    return Outcome::Unknown(why.to_string());
+                }
+                // It is starting now.
+                from = Instant::now();
+            } else if state.in_sink {
+                // Closing the connection would not stop the sink's call.
+                self.owed.store(false, Ordering::SeqCst);
+                return Outcome::Unknown(
+                    "the image is still being taken in by its sink".to_string(),
+                );
+            } else {
+                self.owed.store(false, Ordering::SeqCst);
+                self.close_images();
+                return Outcome::Unknown(
+                    "the image stopped arriving: the image connection was closed".to_string(),
+                );
+            }
+        }
+    }
+}
