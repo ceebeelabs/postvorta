@@ -52,6 +52,9 @@ pub struct Report {
     pub unknown_steps: Vec<(u64, RecordedStep)>,
     /// The files under `quarantine/` and `unclaimed/`.
     pub set_aside: Vec<String>,
+    /// Each file under `unclaimed/`, with whether the journal knows it.
+    /// Listed only: it stops nothing, and no file is touched because of it.
+    pub unclaimed: Vec<UnclaimedFile>,
     /// The frame files whose `PVFRAME` header does not name the frame ID in
     /// their name (docs/05-fits.md, section 6). Listed only: nothing is
     /// renamed or removed because of it, and it stops nothing.
@@ -219,6 +222,44 @@ impl fmt::Display for Problem {
     }
 }
 
+/// A file under `unclaimed/` and what the journal says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnclaimedFile {
+    /// Relative to the session directory.
+    pub path: String,
+    pub journal: InJournal,
+}
+
+/// Whether the journal knows a file under `unclaimed/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InJournal {
+    /// An `image_not_kept` record names the file as the one kept of an image
+    /// that could not be kept whole. This is what its first such record said.
+    NotKept { reason: String },
+    /// No record names it. The core writes none for an image it kept whole,
+    /// so this is a whole image or a file that came some other way: the
+    /// journal cannot tell which.
+    NoRecord,
+}
+
+impl fmt::Display for UnclaimedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.journal {
+            InJournal::NotKept { reason } => write!(
+                f,
+                "Unclaimed image: {} was kept, not whole, and the journal records it: {reason}.",
+                self.path
+            ),
+            InJournal::NoRecord => write!(
+                f,
+                "Unclaimed file: {} has no journal record. The core writes none for an image \
+                 it kept whole, so this is a whole image or a file that came some other way.",
+                self.path
+            ),
+        }
+    }
+}
+
 /// A frame file whose header does not name the frame ID of its file name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameDisagreement {
@@ -253,6 +294,9 @@ impl fmt::Display for NameDisagreement {
 pub struct Accepted {
     pub problem: Problem,
     pub decision: FindingDecision,
+    /// A later attempt at the frame has a `commit_intent`, so reconcile no
+    /// longer finishes this attempt from its `.part`.
+    pub superseded: bool,
 }
 
 impl fmt::Display for Accepted {
@@ -261,7 +305,19 @@ impl fmt::Display for Accepted {
             FindingDecision::FrameGone => "this frame is gone",
             FindingDecision::NotTheFrame => "this file is not the frame",
         };
-        write!(f, "{} Accepted: {said}.", self.problem)
+        match &self.problem {
+            Problem::UnexplainedFile {
+                path,
+                verified_part: Some(part),
+                ..
+            } if self.superseded => write!(
+                f,
+                "Unexplained file. ({path}) The verified file {part} of an earlier attempt is \
+                 still here; a later attempt has taken over the frame, so moving {path} away \
+                 does not save it from {part}. Accepted: {said}."
+            ),
+            problem => write!(f, "{problem} Accepted: {said}."),
+        }
     }
 }
 
@@ -328,7 +384,11 @@ pub fn accept(
         .wait()
         .map_err(AcceptError::Journal)?;
     let problem = report.problems.remove(index);
-    report.accepted.push(Accepted { problem, decision });
+    report.accepted.push(Accepted {
+        problem,
+        decision,
+        superseded: false,
+    });
     report.accepted.sort_by_key(|one| one.problem.order());
     Ok(())
 }
@@ -487,6 +547,9 @@ struct History {
     steps: BTreeMap<u64, RecordedStep>,
     outcomes: BTreeMap<u64, RecordedResult>,
     resolved: BTreeSet<u64>,
+    /// The first reason journaled for each file kept of an image no exposure
+    /// waited for.
+    unclaimed: BTreeMap<String, String>,
 }
 
 impl History {
@@ -561,8 +624,19 @@ impl History {
                 Entry::OperatorResolved { .. }
                 | Entry::SessionStarted { .. }
                 | Entry::RunStarted {}
-                | Entry::ImageNotKept { .. }
                 | Entry::SessionEnded { .. } => {}
+                Entry::ImageNotKept {
+                    reason,
+                    kept_path: Some(path),
+                } => {
+                    history
+                        .unclaimed
+                        .entry(path.clone())
+                        .or_insert_with(|| reason.clone());
+                }
+                Entry::ImageNotKept {
+                    kept_path: None, ..
+                } => {}
             }
         }
         history
@@ -587,6 +661,7 @@ fn as_recorded(
     frame: FrameId,
     number: u32,
     path: Option<String>,
+    verified_part: Option<String>,
     (finding, decision): (Finding, FindingDecision),
 ) -> Accepted {
     let problem = match (finding, path) {
@@ -599,7 +674,7 @@ fn as_recorded(
         (Finding::UnexplainedFile, Some(path)) => Problem::UnexplainedFile {
             path,
             attempt: Some((frame, number)),
-            verified_part: None,
+            verified_part,
         },
         // An unexplained file is only ever accepted with a `commit_intent`.
         (Finding::LostAfterValidation | Finding::UnexplainedFile, _) => {
@@ -609,7 +684,11 @@ fn as_recorded(
             }
         }
     };
-    Accepted { problem, decision }
+    Accepted {
+        problem,
+        decision,
+        superseded: true,
+    }
 }
 
 /// The names in the session directory that reconcile looks at, relative to it.
@@ -908,8 +987,21 @@ pub fn reconcile(
             && attempt.not_saved.is_none()
             && history.name_passed_on(frame, number)
         {
-            let path = intended.map(|(intended, _)| intended.final_path.clone());
-            accepted.push(as_recorded(frame, number, path, last));
+            let path = intended
+                .as_ref()
+                .map(|(intended, _)| intended.final_path.clone());
+            // Still the attempt's own verified `.part`, if it is there.
+            let verified_part = match &intended {
+                Some((intended, _))
+                    if last.0 == Finding::UnexplainedFile
+                        && length(files, &session, &intended.temporary)?.is_some()
+                        && matches(files, &session, &intended.temporary, intended)? =>
+                {
+                    Some(intended.temporary.clone())
+                }
+                _ => None,
+            };
+            accepted.push(as_recorded(frame, number, path, verified_part, last));
         } else if let Some(recovered) = attempt.saved {
             let path = intended.map(|(intended, _)| {
                 explained.insert(intended.final_path.clone());
@@ -1084,6 +1176,7 @@ pub fn reconcile(
             accepted.push(Accepted {
                 problem: problem.clone(),
                 decision,
+                superseded: false,
             });
         }
         held.is_none()
@@ -1119,6 +1212,19 @@ pub fn reconcile(
                 && !history.resolved.contains(step)
         })
         .collect();
+    let unclaimed = found
+        .unclaimed
+        .iter()
+        .map(|path| UnclaimedFile {
+            path: path.clone(),
+            journal: match history.unclaimed.get(path) {
+                Some(reason) => InJournal::NotKept {
+                    reason: reason.clone(),
+                },
+                None => InJournal::NoRecord,
+            },
+        })
+        .collect();
     let mut set_aside = found.quarantine;
     set_aside.extend(found.unclaimed);
     let report = Report {
@@ -1127,6 +1233,7 @@ pub fn reconcile(
         accepted,
         unknown_steps,
         set_aside,
+        unclaimed,
         name_disagreements,
         torn_journals: found.torn.into_iter().map(|(_, name)| name).collect(),
     };

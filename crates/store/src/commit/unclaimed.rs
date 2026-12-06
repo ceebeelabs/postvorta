@@ -67,6 +67,10 @@ struct Shared {
     frames: Arc<Frames>,
     software_version: Text,
     notices: Mutex<Vec<Notice>>,
+    /// Held from a journal record to its notice, so that the notices of
+    /// images that were not kept come in the order of their records.
+    /// `take_notices` never takes it, so the interface never waits for a sync.
+    order: Mutex<()>,
 }
 
 /// Where the images go that no exposure waits for. Hand it to the camera with
@@ -82,6 +86,7 @@ impl Frames {
             frames: self.clone(),
             software_version: Text::new(software_version)?,
             notices: Mutex::new(Vec::new()),
+            order: Mutex::new(()),
         })))
     }
 }
@@ -113,6 +118,7 @@ impl Shared {
     /// journal cannot say so, the report says that too and nothing more is
     /// saved.
     fn lost(&self, path: Option<String>, cause: &Cause, removal: Option<Removal>) {
+        let _in_order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         self.frames.stopped_by(cause);
         let mut why = cause.to_string();
         if let Some(removal) = &removal {
