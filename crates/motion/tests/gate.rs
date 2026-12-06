@@ -16,7 +16,7 @@ use postvorta_model::{
 };
 use postvorta_motion::{
     Cause, Clock, Deadlines, Ending, Limits, Motion, MotionGate, NotConfirmable, Phase, Refusal,
-    Refused, State,
+    Refused, State, SyncData,
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -223,6 +223,8 @@ struct Written {
     fail_intents: bool,
     /// The write of an intent never ends.
     stall_intents: bool,
+    /// The write of an intent ends, successfully, once this is set.
+    hold_intents: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Default)]
@@ -250,14 +252,24 @@ impl IntentJournal for Log {
         StepId,
         impl Future<Output = Result<(), JournalError>> + Send,
     ) {
-        let (id, fail, stall) = self.with(|w| {
+        let (id, fail, stall, hold) = self.with(|w| {
             let id = StepId(w.intents.len() as u64);
             w.intents.push(intent);
-            (id, w.fail_intents, w.stall_intents)
+            (id, w.fail_intents, w.stall_intents, w.hold_intents.clone())
         });
         let written = async move {
             if stall {
                 poll_fn(|_| Poll::<()>::Pending).await;
+            }
+            if let Some(hold) = hold {
+                poll_fn(|_| {
+                    if hold.load(Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
             }
             if fail {
                 Err(JournalError("the disk is full".to_string()))
@@ -312,6 +324,16 @@ impl Rig {
         Self { mount, log, gate }
     }
 
+    fn set_sync(&self, points: u32, delta: f64) {
+        self.mount.with(|sim| {
+            sim.report.sync_points = idle(points);
+            sim.report.sync_delta = idle(vec![NamedNumber {
+                name: "STANDARDSYNC_RA".to_string(),
+                value: delta,
+            }]);
+        });
+    }
+
     fn poll(&self) {
         self.mount.with(Sim::poll);
         block_on(self.gate.refresh()).unwrap();
@@ -323,7 +345,7 @@ impl Rig {
             self.poll();
         }
         let prompt = self.gate.ask_state().unwrap();
-        self.gate.confirm_state(prompt).unwrap();
+        self.gate.confirm_state(prompt, None).unwrap();
     }
 
     fn known(tracking: bool) -> Self {
@@ -507,7 +529,7 @@ fn a_connect_confirmation_is_withdrawn_by_anything_that_happens_after_it() {
         rig.poll();
     }
     let state = rig.gate.ask_state().unwrap();
-    rig.gate.confirm_state(state).unwrap();
+    rig.gate.confirm_state(state, None).unwrap();
     let refused = block_on(rig.gate.connect(prompt, None)).unwrap_err();
     assert_eq!(refused, Refusal::Withdrawn);
 
@@ -697,7 +719,7 @@ fn a_state_confirmation_that_is_old_confirms_nothing() {
     let old = rig.gate.ask_state().unwrap();
     rig.mount.with(Sim::track);
     rig.poll();
-    assert!(rig.gate.confirm_state(old).is_err());
+    assert!(rig.gate.confirm_state(old, None).is_err());
     assert!(matches!(rig.gate.state(), State::Unknown(_)));
     assert!(tracking(&rig, Tracking::Off).is_err());
     assert!(rig.mount.received().is_empty());
@@ -714,10 +736,143 @@ fn a_confirmation_put_by_another_gate_confirms_nothing() {
     }
     let old_state = before.gate.ask_state().unwrap();
     let old_connect = before.gate.ask_connect().unwrap();
-    assert!(after.gate.confirm_state(old_state).is_err());
+    assert!(after.gate.confirm_state(old_state, None).is_err());
     let refused = block_on(after.gate.connect(old_connect, None)).unwrap_err();
     assert_eq!(refused, Refusal::Withdrawn);
     assert!(after.mount.received().is_empty());
     assert!(after.log.steps().is_empty());
     assert!(matches!(after.gate.state(), State::Unknown(_)));
+}
+
+// Review round 1
+
+#[test]
+fn a_stop_while_a_tracking_intent_is_written_cancels_the_command() {
+    let rig = Rig::known(false);
+    let release = Arc::new(AtomicBool::new(false));
+    rig.log.with(|w| w.hold_intents = Some(release.clone()));
+    let mut first = Box::pin(rig.gate.set_tracking(Tracking::On, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let stopped = block_on(rig.gate.stop(None));
+    assert_eq!(stopped.outcome, Outcome::Done);
+    // The write of the tracking intent now succeeds.
+    release.store(true, Ordering::SeqCst);
+    let ended = match first.as_mut().poll(&mut cx) {
+        Poll::Ready(done) => done,
+        Poll::Pending => panic!("the command did not end"),
+    };
+    assert_eq!(ended.unwrap_err(), Refusal::Withdrawn);
+    assert_eq!(rig.mount.received(), ["abort"]);
+    // Its step is ended, as not sent, and not left dangling.
+    assert!(rig.log.results().contains(&StepResult::Failed));
+}
+
+#[test]
+fn a_stop_whose_intent_write_ends_after_the_abort_still_gets_its_outcome() {
+    let rig = Rig::known(true);
+    let release = Arc::new(AtomicBool::new(false));
+    rig.log.with(|w| w.hold_intents = Some(release));
+    let executed = block_on(rig.gate.stop(None));
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(rig.mount.received(), ["abort"]);
+    // The intent is queued before the outcome, which does not wait for it.
+    assert_eq!(rig.log.steps(), [Step::Stop]);
+    assert_eq!(rig.log.results(), [StepResult::Done]);
+}
+
+#[test]
+fn consecutive_tracking_commands_between_refreshes_each_get_their_own_outcome() {
+    let rig = Rig::known(false);
+    let on = tracking(&rig, Tracking::On).unwrap();
+    // No poll and no refresh in between: the reports already show it.
+    let off = tracking(&rig, Tracking::Off).unwrap();
+    rig.poll();
+    rig.poll();
+    let ends: Vec<_> = rig
+        .log
+        .with(|w| w.outcomes.iter().map(|o| (o.0, o.1)).collect());
+    assert!(
+        ends.contains(&(on.step.unwrap(), StepResult::Done)),
+        "{ends:?}"
+    );
+    assert!(
+        ends.contains(&(off.step.unwrap(), StepResult::Done)),
+        "{ends:?}"
+    );
+    assert_eq!(ends.len(), 2);
+    assert_eq!(rig.mount.received(), ["tracking on", "tracking off"]);
+}
+
+fn ready_to_ask(rig: &Rig) {
+    rig.mount.with(Sim::halt);
+    for _ in 0..3 {
+        rig.poll();
+    }
+}
+
+#[test]
+fn existing_sync_data_must_be_acknowledged_as_reported_before_the_mount_is_known() {
+    for (points, delta) in [(2, 0.0), (0, 0.25), (3, -1.5)] {
+        let rig = Rig::new();
+        rig.set_sync(points, delta);
+        ready_to_ask(&rig);
+        let shown = SyncData {
+            points,
+            delta: vec![NamedNumber {
+                name: "STANDARDSYNC_RA".to_string(),
+                value: delta,
+            }],
+        };
+        let prompt = rig.gate.ask_state().unwrap();
+        assert_eq!(prompt.sync(), &shown);
+        assert!(!prompt.sync().is_clear());
+
+        // Not acknowledged, or acknowledged as other values: nothing is known
+        // and nothing is sent.
+        assert_eq!(
+            rig.gate.confirm_state(prompt, None),
+            Err(NotConfirmable::SyncDataNotAcknowledged)
+        );
+        let other = SyncData {
+            points: points + 1,
+            ..shown.clone()
+        };
+        let prompt = rig.gate.ask_state().unwrap();
+        assert_eq!(
+            rig.gate.confirm_state(prompt, Some(&other)),
+            Err(NotConfirmable::SyncDataNotAcknowledged)
+        );
+        assert!(matches!(rig.gate.state(), State::Unknown(_)));
+        assert!(tracking(&rig, Tracking::On).is_err());
+        assert!(rig.mount.received().is_empty());
+
+        let prompt = rig.gate.ask_state().unwrap();
+        rig.gate.confirm_state(prompt, Some(&shown)).unwrap();
+        assert_eq!(rig.gate.state(), State::Known(Phase::Stopped));
+    }
+}
+
+#[test]
+fn sync_data_that_changes_after_the_question_withdraws_it() {
+    let rig = Rig::new();
+    rig.set_sync(1, 0.0);
+    ready_to_ask(&rig);
+    let prompt = rig.gate.ask_state().unwrap();
+    let shown = prompt.sync().clone();
+    rig.set_sync(2, 0.0);
+    assert_eq!(
+        rig.gate.confirm_state(prompt, Some(&shown)),
+        Err(NotConfirmable::Changed)
+    );
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+}
+
+#[test]
+fn clear_sync_data_needs_no_acknowledgment() {
+    let rig = Rig::new();
+    ready_to_ask(&rig);
+    let prompt = rig.gate.ask_state().unwrap();
+    assert!(prompt.sync().is_clear());
+    rig.gate.confirm_state(prompt, None).unwrap();
 }

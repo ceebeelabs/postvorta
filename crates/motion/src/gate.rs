@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use postvorta_model::{
     DeviceRole, Intent, IntentJournal, JournalError, MountControl, MountReport, MountStatus,
-    Outcome, Step, StepId, StepResult, Tracking,
+    NamedNumber, Outcome, Step, StepId, StepResult, Tracking,
 };
 
 use crate::{Clock, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, State};
@@ -102,6 +102,37 @@ pub struct ConnectPrompt {
 pub struct StatePrompt {
     gate: u64,
     prompt: Prompt,
+    sync: SyncData,
+}
+
+impl StatePrompt {
+    /// The sync data the driver reports, to show the operator (ADR 0012).
+    pub fn sync(&self) -> &SyncData {
+        &self.sync
+    }
+}
+
+/// The sync points and sync delta the driver holds. Postvorta sends no sync
+/// and never clears them; the operator acknowledges what is there before the
+/// mount is made known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncData {
+    pub points: u32,
+    pub delta: Vec<NamedNumber>,
+}
+
+impl SyncData {
+    /// No point and a zero delta.
+    pub fn is_clear(&self) -> bool {
+        self.points == 0 && self.delta.iter().all(|n| n.value == 0.0)
+    }
+}
+
+fn sync_of(report: &MountReport) -> Option<SyncData> {
+    Some(SyncData {
+        points: *report.sync_points.settled()?,
+        delta: report.sync_delta.settled()?.clone(),
+    })
 }
 
 /// Tells one gate from another, so that a question put to one is not
@@ -121,6 +152,8 @@ struct Inner<C> {
     /// Counts what withdraws a [`ConnectPrompt`].
     epoch: u64,
     waiting: Vec<Waiting>,
+    /// Tracking commands whose end the reports have shown, not yet recorded.
+    ended: Vec<(StepId, StepResult, String)>,
 }
 
 /// Frees the gate for the next command when a command ends or is dropped.
@@ -168,6 +201,7 @@ where
                 busy: false,
                 epoch: 0,
                 waiting: Vec::new(),
+                ended: Vec::new(),
             }),
         }
     }
@@ -176,9 +210,31 @@ where
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn observe(&self) {
+    /// Takes in the report, and latches the end of each waiting tracking
+    /// command that it shows, before another command can change the phase.
+    fn observe(&self) -> MountReport {
         let report: MountReport = self.status.report();
-        self.lock().state.observe(&report);
+        let mut inner = self.lock();
+        inner.state.observe(&report);
+        let state = inner.state.state();
+        for one in std::mem::take(&mut inner.waiting) {
+            let end = match (&state, one.motion) {
+                (State::Known(Phase::Tracking), Motion::TrackingOn)
+                | (State::Known(Phase::Stopped), Motion::TrackingOff) => {
+                    Some((StepResult::Done, "the reports show it".to_string()))
+                }
+                (State::Unknown(cause), _) => Some((
+                    StepResult::Unknown,
+                    format!("the mount is unknown: {cause}"),
+                )),
+                _ => None,
+            };
+            match end {
+                Some((result, reported)) => inner.ended.push((one.step, result, reported)),
+                None => inner.waiting.push(one),
+            }
+        }
+        report
     }
 
     /// The state now.
@@ -193,31 +249,7 @@ where
     /// a deadline that passes is noticed.
     pub async fn refresh(&self) -> Result<(), JournalError> {
         self.observe();
-        let settled = {
-            let mut inner = self.lock();
-            let state = inner.state.state();
-            let mut settled = Vec::new();
-            let mut waiting = Vec::new();
-            for one in std::mem::take(&mut inner.waiting) {
-                let end = match (&state, one.motion) {
-                    (State::Known(Phase::Tracking), Motion::TrackingOn)
-                    | (State::Known(Phase::Stopped), Motion::TrackingOff) => {
-                        Some((StepResult::Done, "the reports show it".to_string()))
-                    }
-                    (State::Unknown(cause), _) => Some((
-                        StepResult::Unknown,
-                        format!("the mount is unknown: {cause}"),
-                    )),
-                    _ => None,
-                };
-                match end {
-                    Some((result, reported)) => settled.push((one.step, result, reported)),
-                    None => waiting.push(one),
-                }
-            }
-            inner.waiting = waiting;
-            settled
-        };
+        let settled = std::mem::take(&mut self.lock().ended);
         let mut first = Ok(());
         for (step, result, reported) in settled {
             let written = self.journal.step_outcome(step, result, &reported).await;
@@ -237,20 +269,37 @@ where
 
     /// The question to the operator whether the mount is as reported.
     pub fn ask_state(&self) -> Result<StatePrompt, NotConfirmable> {
-        self.observe();
+        let report = self.observe();
         let prompt = self.lock().state.ask()?;
+        let sync = sync_of(&report).ok_or(NotConfirmable::NoReport)?;
         Ok(StatePrompt {
             gate: self.id,
             prompt,
+            sync,
         })
     }
 
     /// The operator looked at the mount and says it is as reported.
-    pub fn confirm_state(&self, prompt: StatePrompt) -> Result<(), NotConfirmable> {
+    ///
+    /// If the driver holds sync data ([`SyncData::is_clear`] is false), the
+    /// operator has to acknowledge exactly those values in `acknowledged`; a
+    /// missing or different acknowledgment confirms nothing. The sync data
+    /// changing after the question was asked withdraws it.
+    pub fn confirm_state(
+        &self,
+        prompt: StatePrompt,
+        acknowledged: Option<&SyncData>,
+    ) -> Result<(), NotConfirmable> {
         if prompt.gate != self.id {
             return Err(NotConfirmable::Changed);
         }
-        self.observe();
+        let report = self.observe();
+        if sync_of(&report).as_ref() != Some(&prompt.sync) {
+            return Err(NotConfirmable::Changed);
+        }
+        if !prompt.sync.is_clear() && acknowledged != Some(&prompt.sync) {
+            return Err(NotConfirmable::SyncDataNotAcknowledged);
+        }
         let mut inner = self.lock();
         inner.epoch += 1;
         inner.state.confirm(prompt.prompt)
@@ -328,16 +377,30 @@ where
             Tracking::Off => (Motion::TrackingOff, Step::TrackingOff),
         };
         let within = self.deadlines.tracking;
-        let _busy = self.allowed()?;
+        let (_busy, epoch) = self.allowed()?;
         let id = self.write_intent(step, command_id).await?;
         self.observe();
         let begun = {
             let mut inner = self.lock();
-            let begun = inner.state.begin(motion, within);
-            if begun.is_ok() {
-                inner.epoch += 1;
+            // A Stop, a loss or a confirmation while the intent was written
+            // cancels this command.
+            if inner.epoch == epoch {
+                let begun = inner.state.begin(motion, within);
+                if begun.is_ok() {
+                    inner.epoch += 1;
+                }
+                Some(begun)
+            } else {
+                None
             }
-            begun
+        };
+        let Some(begun) = begun else {
+            self.not_sent(
+                id,
+                "something happened to the mount while the intent was written",
+            )
+            .await;
+            return Err(Refusal::Withdrawn);
         };
         let sent = match begun {
             Ok(sent) => sent,
@@ -401,14 +464,19 @@ where
         })
         .await;
         self.lock().state.ended(sent, &outcome);
+        let intent_failed = matches!(recorded, Some(Err(_)));
         let recorded = recorded.unwrap_or_else(|| {
             Err(JournalError(
                 "the record had not been written when the abort ended".to_string(),
             ))
         });
-        if recorded.is_ok() {
-            // Submitted now and not waited for: a stalled journal does not
-            // hold the operator's Stop.
+        // The intent is queued already, and the journal keeps its order and
+        // refuses every record after one that failed. So the outcome is queued
+        // behind the intent now, and not waited for: a stalled or slow journal
+        // does not hold the operator's Stop, and the step does not stay
+        // unfinished because the sync ended after the abort did. When the
+        // intent failed there is nothing to end.
+        if !intent_failed {
             let (result, reported) = describe(&outcome);
             drop(self.journal.step_outcome(id, result, &reported));
         }
@@ -421,12 +489,15 @@ where
 
     /// Checks that a command that changes what the mount does may be sent, and
     /// takes the gate for it.
-    fn allowed(&self) -> Result<Busy<'_, C>, Refusal> {
+    fn allowed(&self) -> Result<(Busy<'_, C>, u64), Refusal> {
         self.observe();
         let mut inner = self.lock();
         match inner.state.state() {
             State::Unknown(cause) => Err(Refusal::Mount(Refused::Unknown(cause))),
-            State::Known(Phase::Stopped | Phase::Tracking) => self.take(&mut inner),
+            State::Known(Phase::Stopped | Phase::Tracking) => {
+                let epoch = inner.epoch;
+                Ok((self.take(&mut inner)?, epoch))
+            }
             State::Known(phase) => Err(Refusal::Mount(Refused::InProgress(phase))),
         }
     }

@@ -120,7 +120,7 @@ async fn confirm(gate: &MountGate) {
             }
         }
     };
-    gate.confirm_state(prompt).unwrap();
+    gate.confirm_state(prompt, None).unwrap();
 }
 
 async fn state_is(gate: &MountGate, wanted: State) {
@@ -382,7 +382,7 @@ fn with_an_unfinished_step_a_restart_sends_nothing_one_confirmation_sends_one_me
             assert_eq!(sent(&server).len(), sent_before, "{kind:?}");
 
             // An old confirmation, from before the restart, confirms nothing.
-            assert!(gate.confirm_state(old_state).is_err());
+            assert!(gate.confirm_state(old_state, None).is_err());
             let refused = gate.connect(old_connect, None).await.unwrap_err();
             assert_eq!(refused, Refusal::Withdrawn);
             assert_eq!(sent(&server).len(), sent_before, "{kind:?}");

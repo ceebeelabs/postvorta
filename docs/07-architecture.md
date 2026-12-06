@@ -150,7 +150,8 @@ For every command except the operator's Stop, the gate:
 
 - Connect takes a `ConnectPrompt` from `ask_connect`, which only an unknown mount has. Anything that happens to the mount after the question withdraws it, and it works at one gate only. Connecting leaves the mount unknown; only the operator's confirmation of the reports makes it known.
 - A tracking command's answer does not end it. The gate records the end in the journal when the reports show it, or as unknown at the deadline, so `refresh` has to be called at every report change and at least once per deadline (`wiring::keep_current` does so). The client reads the tracking switch busy until its own wait for the command's answer is over, so the gate's deadline is that wait plus a settling time.
-- Stop is queued to the journal and sent without waiting for the write, and its outcome is queued and not waited for.
+- Confirming the state shows the driver's sync points and delta (`StatePrompt::sync`). If either is not zero, the operator has to acknowledge exactly those values, or nothing becomes known ([ADR 0012](adr/0012-center-by-offset.md)). A Stop, a loss or a confirmation while a command's intent is being written cancels that command.
+- Stop is queued to the journal and sent without waiting for the write, and its outcome is queued behind the intent and not waited for.
 
 Each command path gets two tests: the allowed case, and an unknown state in which the fake receives **nothing**.
 
