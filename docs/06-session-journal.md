@@ -186,7 +186,18 @@ A confirmation never replays the old message. The core first reads the current s
 
 The core's capture of a light frame checks the camera's and the wheel's reports, the wheel's position among them, and the free space before it sends anything; a refusal there sends nothing and may be asked again. Once a command may have been sent, a step that does not end `done`, any frame that is not saved, or a journal that cannot be written stops the path: it sends neither the camera nor the wheel anything more, and keeps the reason in memory.
 
-A session is opened with reconcile. It stays closed on any finding of the second table above, and while a step other than an exposure has an unknown outcome: there is no way yet for the operator to resolve one.
+A session is opened with reconcile. It stays closed on any finding of the second table above, and while a step other than an exposure has an unknown outcome that the operator has not resolved. The message says which step, what was asked and what is not known.
+
+### Resolving an unknown step
+
+The operator can decide on a `filter` or an `exposure` step that has `step_outcome: unknown`. The core appends `operator_resolved` with `decision: "reissue"` ("treated as not done") and the command ID, and syncs it. It is a version 1 record: the type and the decision exist in version 1, so no newer reader is needed.
+
+- The decision writes the record and nothing else. It reaches no device, so it moves no mount and sends nothing.
+- An exposure is then repeated as a new attempt, as in the table above, with no prompt of its own.
+- A filter move is not assumed done or undone. The capture path reads the wheel's position again and selects the slot again before the next exposure, and stops if the wheel does not report it.
+- Any other step (a go-to, flip, tracking change, guiding, dither, connect, cooler, stop) is refused and stays unknown: those need a confirmation of their own, which this does not give.
+- A step that is not unknown, or is already resolved, is refused and nothing is recorded.
+- On every later start reconcile replays the record: the step is no longer listed and no longer stops the session. Only `reissue` counts; a `done` or `stop` decision in a journal does not resolve a step.
 
 An image that no exposure waits for is not kept yet.
 
