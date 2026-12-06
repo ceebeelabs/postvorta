@@ -1146,7 +1146,8 @@ impl Control {
                 return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
             }
             Err(CallError::Refused(message)) => {
-                wait.seen = true;
+                // A failed step is not repeated under the same confirmation
+                // (ADR 0038): dropping `wait` ends it.
                 return Outcome::Failed(format!("PHD2 refused {method}: {message}"));
             }
             Err(CallError::NoAnswer(why)) => {
@@ -1164,7 +1165,6 @@ impl Control {
                 Outcome::Done
             }
             Ok(Ok(Ended::Failed(why))) => {
-                wait.seen = true;
                 Outcome::Failed(format!("{method} did not settle: {why}"))
             }
             Ok(Ok(Ended::Lost(why))) => Outcome::Unknown(format!(

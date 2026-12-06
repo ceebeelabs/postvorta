@@ -1207,9 +1207,11 @@ where
         move |queue: &mut dyn FnMut()| {
             self.observe();
             let mut inner = self.lock();
+            // The guider's own readings are not read here: the client holds
+            // its lock while it queues, and checks its connection and
+            // information at that moment (its token), which any loss changes.
             let ok = inner.epoch == epoch
-                && matches!(inner.state.state(), State::Known(Phase::Tracking))
-                && self.guider_readable().is_ok();
+                && matches!(inner.state.state(), State::Known(Phase::Tracking));
             if ok {
                 queue();
             }

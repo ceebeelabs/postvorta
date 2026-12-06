@@ -579,12 +579,20 @@ fn guide_accepts_the_settle_before_the_reply() {
 }
 
 #[test]
-fn a_failed_settle_is_failed_and_says_why() {
+fn a_failed_settle_is_failed_says_why_and_needs_the_operator_again() {
     runtime(async {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         server.fail_next_settle("timed-out waiting for guider to settle");
         failed(control.guide(SETTLE, false, &ALLOW).await, "timed-out");
+        // Guide, and dither with its own confirmation, send nothing more.
+        control.confirm_dither_scale().unwrap();
+        refused(&control.guide(SETTLE, false, &ALLOW).await);
+        refused(&control.dither(1.0, SETTLE, &ALLOW).await);
+        assert_eq!(sent(&server, "guide"), 1);
+        assert_eq!(sent(&server, "dither"), 0);
+        control.confirm_guiding().unwrap();
+        assert_eq!(control.guide(SETTLE, false, &ALLOW).await, Outcome::Done);
     });
 }
 
@@ -752,12 +760,15 @@ fn a_lost_answer_to_guide_is_unknown_and_not_sent_again() {
 }
 
 #[test]
-fn a_refused_guide_is_failed_and_keeps_the_confirmation() {
+fn a_refused_guide_is_failed_and_needs_the_operator_again() {
     runtime(async {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         server.fail_next("guide", "all equipment must be connected first");
         failed(control.guide(SETTLE, false, &ALLOW).await, "all equipment");
+        refused(&control.guide(SETTLE, false, &ALLOW).await);
+        assert_eq!(sent(&server, "guide"), 1);
+        control.confirm_guiding().unwrap();
         assert_eq!(control.guide(SETTLE, false, &ALLOW).await, Outcome::Done);
     });
 }
