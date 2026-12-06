@@ -137,6 +137,7 @@ dependencies = [
  "postvorta-indi",
  "postvorta-model",
  "postvorta-motion",
+ "postvorta-phd2",
  "postvorta-store",
  "postvorta-testkit",
  "tokio",

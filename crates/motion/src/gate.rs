@@ -9,7 +9,10 @@
 //! it holds no lock across either, and an operator's [`MotionGate::stop`]
 //! never waits for the journal or for another command.
 //!
-//! It has go-to, tracking on and off and Stop. It has no flip, sync, park or
+//! It has go-to, tracking on and off, Stop and, with a guider attached
+//! ([`MotionGate::with_guider`]), guide, dither and the guider's connection.
+//! A go-to with a guider attached stops PHD2's capture first and goes only if
+//! the guider reads `Stopped` (ADR 0016). It has no flip, sync, park or
 //! unpark yet (the flip comes with its own issue; the alpha has no sync, park
 //! or unpark).
 
@@ -22,9 +25,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use postvorta_model::{
-    DeviceRole, HourAngle, Hours, Intent, IntentJournal, JournalError, Link, MountControl,
-    MountReport, MountStatus, NamedNumber, OfDate, Outcome, Park, PierSide, Step, StepId,
-    StepResult, TargetPierSide, Tracking,
+    DeviceRole, GuiderControl, GuiderState, GuiderStatus, HourAngle, Hours, Intent, IntentJournal,
+    JournalError, Link, MountControl, MountReport, MountStatus, NamedNumber, OfDate, Outcome, Park,
+    PierSide, Settle, Step, StepId, StepResult, TargetPierSide, Tracking,
 };
 
 use crate::pose::between;
@@ -59,6 +62,9 @@ pub enum Refusal {
     /// The operator's confirmation was answered or withdrawn: something
     /// happened after the question was asked.
     Withdrawn,
+    /// A command that involves the guider, which the guider's readings or
+    /// its own answer do not allow.
+    Guider(GuiderRefusal),
 }
 
 impl fmt::Display for Refusal {
@@ -75,11 +81,99 @@ impl fmt::Display for Refusal {
             Self::Busy => f.write_str("another mount command has not ended"),
             Self::Journal(error) => error.fmt(f),
             Self::Withdrawn => f.write_str("the confirmation is no longer valid"),
+            Self::Guider(why) => why.fmt(f),
         }
     }
 }
 
 impl std::error::Error for Refusal {}
+
+/// Why a command was not sent because of the guider.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GuiderRefusal {
+    /// A reading of the guider is not settled, so what PHD2 is doing is not
+    /// known: after a start, a loss or an unreadable message.
+    NotRead(&'static str),
+    /// The guider's equipment is not connected.
+    NotConnected(Link),
+    /// Guiding follows a mount that tracks, and this one is stopped.
+    NotTracking,
+    /// `stop_capture` did not end in `Stopped`, so no go-to is sent.
+    NotStopped(String),
+    /// The guider is no longer `Stopped` at the moment of the go-to.
+    LeftStopped,
+}
+
+impl fmt::Display for GuiderRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRead(item) => write!(f, "PHD2's {item} is not known; nothing was sent"),
+            Self::NotConnected(link) => {
+                write!(
+                    f,
+                    "PHD2's equipment is {link:?}, not connected; nothing was sent"
+                )
+            }
+            Self::NotTracking => f.write_str("the mount is not tracking; nothing was sent"),
+            Self::NotStopped(why) => write!(
+                f,
+                "PHD2's capture did not reach Stopped, so the go-to was not sent: {why}"
+            ),
+            Self::LeftStopped => f.write_str("PHD2 is no longer Stopped; the go-to was not sent"),
+        }
+    }
+}
+
+/// What the gate holds of a guider: nothing ([`NoGuider`]) or a
+/// [`Guided`]. Without one, nothing slews a guider's way.
+pub trait Attachment: Send + Sync {
+    /// Whether there is a guider.
+    fn present(&self) -> bool;
+    /// `stop_capture` and the wait for `Stopped`: `None` without a guider.
+    fn stop_capture(&self) -> impl Future<Output = Option<Outcome>> + Send;
+    /// `None` without a guider. Otherwise whether the guider's report shows
+    /// `Stopped`: an unknown state is not.
+    fn stopped(&self) -> Option<bool>;
+}
+
+/// No guider is attached: a go-to does not involve one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoGuider;
+
+impl Attachment for NoGuider {
+    fn present(&self) -> bool {
+        false
+    }
+
+    async fn stop_capture(&self) -> Option<Outcome> {
+        None
+    }
+
+    fn stopped(&self) -> Option<bool> {
+        None
+    }
+}
+
+/// The guider's command object, moved into the gate, and its reports.
+#[derive(Debug)]
+pub struct Guided<GC, GS> {
+    control: GC,
+    status: GS,
+}
+
+impl<GC: GuiderControl, GS: GuiderStatus> Attachment for Guided<GC, GS> {
+    fn present(&self) -> bool {
+        true
+    }
+
+    async fn stop_capture(&self) -> Option<Outcome> {
+        Some(self.control.stop().await)
+    }
+
+    fn stopped(&self) -> Option<bool> {
+        Some(self.status.report().state.settled() == Some(&GuiderState::Stopped))
+    }
+}
 
 /// Why a go-to was not sent, from what the mount reports. Nothing was sent.
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +278,9 @@ pub struct Executed {
     /// Whether the intent was recorded. It is always `Ok` except for a stop,
     /// which is sent with a journal that cannot be written.
     pub recorded: Result<(), JournalError>,
+    /// For a Stop with a guider attached: how `stop_capture` ended. Its
+    /// record is queued, not waited for.
+    pub guider: Option<Outcome>,
 }
 
 /// The operator's go-ahead to connect the mount driver, which is allowed
@@ -275,7 +372,8 @@ impl<C> Drop for Busy<'_, C> {
     }
 }
 
-pub struct MotionGate<M, J, S, C> {
+pub struct MotionGate<M, J, S, C, G = NoGuider> {
+    guider: G,
     control: M,
     journal: J,
     status: S,
@@ -302,6 +400,7 @@ where
         deadlines: Deadlines,
     ) -> Self {
         Self {
+            guider: NoGuider,
             control,
             journal,
             status,
@@ -321,6 +420,38 @@ where
         }
     }
 
+    /// Moves the guider's command object into the gate, with its reports.
+    /// Nothing is sent. From then on a go-to stops PHD2's capture first.
+    pub fn with_guider<GC, GS>(
+        self,
+        control: GC,
+        status: GS,
+    ) -> MotionGate<M, J, S, C, Guided<GC, GS>>
+    where
+        GC: GuiderControl,
+        GS: GuiderStatus,
+    {
+        MotionGate {
+            guider: Guided { control, status },
+            control: self.control,
+            journal: self.journal,
+            status: self.status,
+            deadlines: self.deadlines,
+            limits: self.limits,
+            id: self.id,
+            inner: self.inner,
+        }
+    }
+}
+
+impl<M, J, S, C, G> MotionGate<M, J, S, C, G>
+where
+    M: MountControl,
+    J: IntentJournal,
+    S: MountStatus,
+    C: Clock,
+    G: Attachment,
+{
     fn lock(&self) -> MutexGuard<'_, Inner<C>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -502,6 +633,7 @@ where
             outcome,
             step: Some(id),
             recorded: Ok(()),
+            guider: None,
         })
     }
 
@@ -574,6 +706,7 @@ where
             outcome,
             step: Some(id),
             recorded: Ok(()),
+            guider: None,
         })
     }
 
@@ -657,6 +790,7 @@ where
         let within = self.deadlines.goto;
         let (_busy, epoch) = self.allowed()?;
         let expected = self.go_to_side(target, approved_side)?;
+        self.stop_guiding_first(command_id).await?;
         let id = self.write_intent(Step::Goto { target }, command_id).await?;
         // Something may have happened while the intent was written.
         // The readings are looked at again: they may have changed too.
@@ -666,6 +800,10 @@ where
             if inner.epoch == epoch {
                 let again = self.go_to_side_of(&now, target, approved_side);
                 let begun = match again {
+                    // Capture may have been started again meanwhile.
+                    Ok(_) if self.guider.stopped() == Some(false) => {
+                        Err(Refusal::Guider(GuiderRefusal::LeftStopped))
+                    }
                     Ok(side) if side == expected => inner
                         .state
                         .begin_goto(side, target, within)
@@ -711,6 +849,7 @@ where
             let report = self.observe();
             let mut inner = self.lock();
             let ok = matches!(inner.state.state(), State::Known(Phase::Goto))
+                && self.guider.stopped() != Some(false)
                 && self.go_to_side_of(&report, target, approved_side) == Ok(expected);
             if ok {
                 queue();
@@ -737,7 +876,29 @@ where
             outcome,
             step: Some(id),
             recorded: Ok(()),
+            guider: None,
         })
+    }
+
+    /// With a guider attached, sends `stop_capture` and waits for `Stopped`
+    /// (ADR 0016); a go-to is sent only if it was reached. Without one, does
+    /// nothing. The intent is written first, as for any command.
+    async fn stop_guiding_first(&self, command_id: Option<&str>) -> Result<(), Refusal> {
+        if !self.guider.present() {
+            return Ok(());
+        }
+        let id = self.write_intent(Step::GuideStop, command_id).await?;
+        let Some(outcome) = self.guider.stop_capture().await else {
+            return Ok(());
+        };
+        self.record(id, &outcome).await;
+        match outcome {
+            Outcome::Done if self.guider.stopped() == Some(true) => Ok(()),
+            Outcome::Done => Err(Refusal::Guider(GuiderRefusal::LeftStopped)),
+            other => Err(Refusal::Guider(GuiderRefusal::NotStopped(
+                describe(&other).1,
+            ))),
+        }
     }
 
     fn go_to_side(
@@ -807,16 +968,57 @@ where
         let mut written = pin!(written);
         let mut recorded = None;
         let mut abort = pin!(self.control.abort());
-        let outcome = poll_fn(|cx| {
+        // With a guider, PHD2's capture is stopped at the same time, and its
+        // record is queued the same way.
+        let guide_intent = self.guider.present().then(|| {
+            self.journal.step_intent(Intent {
+                step: Step::GuideStop,
+                command_id: command_id.map(str::to_owned),
+                cutoff: false,
+            })
+        });
+        let (guide_id, guide_written) = match guide_intent {
+            Some((gid, fut)) => (Some(gid), Some(fut)),
+            None => (None, None),
+        };
+        let mut guide_written = pin!(guide_written);
+        let mut guide_recorded = false;
+        let mut guide_stop = pin!(self.guider.stop_capture());
+        let mut aborted = None;
+        let mut guided = None;
+        let mut sent = Some(sent);
+        poll_fn(|cx| {
             if recorded.is_none()
                 && let Poll::Ready(result) = written.as_mut().poll(cx)
             {
                 recorded = Some(result);
             }
-            abort.as_mut().poll(cx)
+            if !guide_recorded && let Some(fut) = guide_written.as_mut().as_pin_mut() {
+                guide_recorded = fut.poll(cx).is_ready();
+            }
+            if aborted.is_none()
+                && let Poll::Ready(outcome) = abort.as_mut().poll(cx)
+            {
+                // At once: the mount's end is not held up by the guider's.
+                if let Some(sent) = sent.take() {
+                    self.lock().state.ended(sent, &outcome);
+                }
+                aborted = Some(outcome);
+            }
+            if guided.is_none()
+                && let Poll::Ready(outcome) = guide_stop.as_mut().poll(cx)
+            {
+                guided = Some(outcome);
+            }
+            if aborted.is_some() && guided.is_some() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
         })
         .await;
-        self.lock().state.ended(sent, &outcome);
+        let outcome = aborted.unwrap_or_else(|| unreachable!("the poll ends with both"));
+        let guider = guided.unwrap_or_else(|| unreachable!("the poll ends with both"));
         let intent_failed = matches!(recorded, Some(Err(_)));
         let recorded = recorded.unwrap_or_else(|| {
             Err(JournalError(
@@ -832,6 +1034,10 @@ where
         if !intent_failed {
             let (result, reported) = describe(&outcome);
             drop(self.journal.step_outcome(id, result, &reported));
+            if let (Some(gid), Some(done)) = (guide_id, &guider) {
+                let (result, reported) = describe(done);
+                drop(self.journal.step_outcome(gid, result, &reported));
+            }
             // What the mount did after the Stop is for the reports; the step
             // itself did not reach its end.
             for step in interrupted {
@@ -846,6 +1052,7 @@ where
             outcome,
             step: Some(id),
             recorded,
+            guider,
         }
     }
 
@@ -899,6 +1106,197 @@ where
         let (result, reported) = describe(outcome);
         // A journal that cannot be written refuses the next command's intent.
         let _ = self.journal.step_outcome(step, result, &reported).await;
+    }
+}
+
+impl<M, J, S, C, GC, GS> MotionGate<M, J, S, C, Guided<GC, GS>>
+where
+    M: MountControl,
+    J: IntentJournal,
+    S: MountStatus,
+    C: Clock,
+    GC: GuiderControl,
+    GS: GuiderStatus,
+{
+    /// The operator's answer that PHD2's equipment may be connected, on the
+    /// current connection ([`GuiderControl::confirm_connect`]). Only an
+    /// operator's press may call it: the gate cannot tell who asked.
+    pub fn confirm_guider_connect(&self) -> Result<(), String> {
+        self.guider.control.confirm_connect()
+    }
+
+    /// The operator's answer that guiding commands may be sent on the
+    /// current connection, after a start or a loss, when what PHD2 has been
+    /// doing is not known ([`GuiderControl::confirm_guiding`]). Only an
+    /// operator's press may call it.
+    pub fn confirm_guiding(&self) -> Result<(), String> {
+        self.guider.control.confirm_guiding()
+    }
+
+    /// The operator's answer that the profile's Dither Scale is 1
+    /// ([`GuiderControl::confirm_dither_scale`]). Only an operator's press
+    /// may call it.
+    pub fn confirm_dither_scale(&self) -> Result<(), String> {
+        self.guider.control.confirm_dither_scale()
+    }
+
+    /// Selects the configured profile and connects PHD2's equipment, which
+    /// needs the operator's confirmation ([`Self::confirm_guider_connect`]):
+    /// without it nothing is sent. The mount's state is not changed by it.
+    pub async fn connect_guider(
+        &self,
+        profile: &str,
+        command_id: Option<&str>,
+    ) -> Result<Executed, Refusal> {
+        self.observe();
+        let _busy = self.take(&mut self.lock())?;
+        let id = self
+            .write_intent(Step::Connect(DeviceRole::Guider), command_id)
+            .await?;
+        let outcome = self.guider.control.connect_profile(profile).await;
+        self.record(id, &outcome).await;
+        Ok(Executed {
+            outcome,
+            step: Some(id),
+            recorded: Ok(()),
+            guider: None,
+        })
+    }
+
+    /// What must hold of PHD2's readings before a guiding command: the
+    /// state is read, and the equipment is connected. Anything else, an
+    /// unknown reading included, sends nothing.
+    fn guider_readable(&self) -> Result<(), Refusal> {
+        let report = self.guider.status.report();
+        if report.state.settled().is_none() {
+            return Err(Refusal::Guider(GuiderRefusal::NotRead("state")));
+        }
+        match report.equipment.settled() {
+            Some(Link::Connected) => Ok(()),
+            Some(link) => Err(Refusal::Guider(GuiderRefusal::NotConnected(*link))),
+            None => Err(Refusal::Guider(GuiderRefusal::NotRead("equipment"))),
+        }
+    }
+
+    /// The mount must be known, tracking and between commands: guiding
+    /// moves it. Takes the gate for the command.
+    fn allowed_to_guide(&self) -> Result<(Busy<'_, C>, u64), Refusal> {
+        self.observe();
+        let mut inner = self.lock();
+        match inner.state.state() {
+            State::Unknown(cause) => Err(Refusal::Mount(Refused::Unknown(cause))),
+            State::Known(Phase::Tracking) => {
+                let epoch = inner.epoch;
+                Ok((self.take(&mut inner)?, epoch))
+            }
+            State::Known(Phase::Stopped) => Err(Refusal::Guider(GuiderRefusal::NotTracking)),
+            State::Known(phase) => Err(Refusal::Mount(Refused::InProgress(phase))),
+        }
+    }
+
+    /// Starts guiding and waits for the settle: `Done` once it has settled.
+    /// Sent only with the mount known and tracking, no other command of the
+    /// gate under way, PHD2's state and equipment read, and the operator's
+    /// confirmation for the connection. Otherwise nothing is sent.
+    ///
+    /// A failure, a passed deadline, a lost answer or a lost connection ends
+    /// the step failed or unknown, pauses nothing by itself and does not make
+    /// the mount unknown (ADR 0038); nothing is sent again.
+    pub async fn guide(
+        &self,
+        settle: Settle,
+        recalibrate: bool,
+        command_id: Option<&str>,
+    ) -> Result<Executed, Refusal> {
+        let (_busy, epoch) = self.allowed_to_guide()?;
+        self.guider_readable()?;
+        let step = Step::Guide {
+            settle,
+            recalibrate,
+        };
+        let authorize = self.authorizer(epoch);
+        let send = self.guider.control.guide(settle, recalibrate, &authorize);
+        self.settling(step, epoch, command_id, send).await
+    }
+
+    /// A dither and the wait for the settle. As [`MotionGate::guide`], and
+    /// only with the operator's confirmation that the Dither Scale is 1.
+    pub async fn dither(
+        &self,
+        amount_pixels: f64,
+        settle: Settle,
+        command_id: Option<&str>,
+    ) -> Result<Executed, Refusal> {
+        let (_busy, epoch) = self.allowed_to_guide()?;
+        self.guider_readable()?;
+        let step = Step::Dither {
+            amount_pixels,
+            settle,
+        };
+        let authorize = self.authorizer(epoch);
+        let send = self
+            .guider
+            .control
+            .dither(amount_pixels, settle, &authorize);
+        self.settling(step, epoch, command_id, send).await
+    }
+
+    /// Asked right before the request is queued, after the client's own
+    /// reads, which may have waited: a Stop, a loss of the mount's state, a
+    /// change of the mount's phase or of the guider's readings withdraws the
+    /// command. The gate's lock is held through the queueing, which does not
+    /// wait.
+    fn authorizer(&self, epoch: u64) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + '_ {
+        move |queue: &mut dyn FnMut()| {
+            self.observe();
+            let mut inner = self.lock();
+            // The guider's own readings are not read here: the client holds
+            // its lock while it queues, and checks its connection and
+            // information at that moment (its token), which any loss changes.
+            let ok = inner.epoch == epoch
+                && matches!(inner.state.state(), State::Known(Phase::Tracking));
+            if ok {
+                queue();
+            }
+            ok
+        }
+    }
+
+    async fn settling<Fut>(
+        &self,
+        step: Step,
+        epoch: u64,
+        command_id: Option<&str>,
+        send: Fut,
+    ) -> Result<Executed, Refusal>
+    where
+        Fut: Future<Output = Outcome>,
+    {
+        let id = self.write_intent(step, command_id).await?;
+        // Something may have happened while the intent was written.
+        self.observe();
+        let still = {
+            let mut inner = self.lock();
+            inner.epoch == epoch && matches!(inner.state.state(), State::Known(Phase::Tracking))
+        };
+        let why = if !still {
+            Some(Refusal::Withdrawn)
+        } else {
+            self.guider_readable().err()
+        };
+        if let Some(refusal) = why {
+            self.not_sent(id, "the state changed while the intent was written")
+                .await;
+            return Err(refusal);
+        }
+        let outcome = send.await;
+        self.record(id, &outcome).await;
+        Ok(Executed {
+            outcome,
+            step: Some(id),
+            recorded: Ok(()),
+            guider: None,
+        })
     }
 }
 

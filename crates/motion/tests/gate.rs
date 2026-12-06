@@ -10,13 +10,15 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
-    Axis, Degrees, DeviceRole, Hours, IdleOrOk, Intent, IntentJournal, JournalError, Link, Motor,
+    Axis, Calibration, Degrees, DeviceRole, FrameSize, GuiderControl, GuiderEvent, GuiderReport,
+    GuiderState, GuiderStatus, Hours, IdleOrOk, Intent, IntentJournal, JournalError, Link, Motor,
     MountControl, MountReport, MountStatus, NamedNumber, OfDate, OnCoordSet, Outcome, Park,
-    PierSide, Reading, Shown, SiderealTime, Step, StepId, StepResult, TargetPierSide, Tracking,
+    PierSide, Reading, Settle, Shown, SiderealTime, Step, StepId, StepResult, TargetPierSide,
+    Tracking, Why,
 };
 use postvorta_motion::{
-    Cause, Clock, Deadlines, Ending, GotoRefusal, Limits, Miss, Motion, MotionGate, NotConfirmable,
-    Phase, Refusal, Refused, State, SyncData,
+    Cause, Clock, Deadlines, Ending, GotoRefusal, Guided, GuiderRefusal, Limits, Miss, Motion,
+    MotionGate, NotConfirmable, Phase, Refusal, Refused, State, SyncData,
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -95,6 +97,9 @@ struct Sim {
     lst_between: Option<f64>,
     /// How many times the coordinates were sent.
     coordinates: usize,
+    /// Run between the two messages of a go-to, before the check that
+    /// precedes the coordinates.
+    between_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -142,6 +147,7 @@ impl Mount {
             queue_hook: None,
             lst_between: None,
             coordinates: 0,
+            between_hook: None,
         })))
     }
 
@@ -246,6 +252,9 @@ impl MountControl for Mount {
             }
             sim.goto_answer.clone()
         });
+        if let Some(hook) = self.with(|sim| sim.between_hook.clone()) {
+            hook();
+        }
         let hook = self.with(|sim| sim.queue_hook.clone());
         let queue = &mut || {
             if let Some(hook) = &hook {
@@ -1704,4 +1713,613 @@ fn a_stop_with_a_pending_reply_leaves_one_outcome_when_the_reply_fails() {
         Poll::Pending => panic!("the command did not end"),
     };
     assert_eq!(ends_of(&rig, executed.step.unwrap()).len(), 1);
+}
+
+// Guiding through the gate
+
+/// The guider and what it was sent.
+struct GSim {
+    received: Vec<&'static str>,
+    report: GuiderReport,
+    guide_answer: Outcome,
+    dither_answer: Outcome,
+    stop_answer: Outcome,
+    /// A stop that answers `Done` leaves the report at `Stopped`.
+    stop_makes_stopped: bool,
+    /// What a dither was asked for.
+    amounts: Vec<f64>,
+    /// The operator's confirmations the gate passed on.
+    confirmations: Vec<&'static str>,
+    /// Run after the guider's own reads, right before the request is queued.
+    before_queue: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The stop stays pending for this many polls.
+    stop_polls: usize,
+    /// How many requests were queued.
+    queued: usize,
+}
+
+#[derive(Clone)]
+struct Guider(Arc<Mutex<GSim>>);
+
+impl Guider {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(GSim {
+            received: Vec::new(),
+            report: GuiderReport {
+                state: ok(GuiderState::Guiding),
+                profile: ok("Guide".to_string()),
+                equipment: ok(Link::Connected),
+                frame_size: ok(FrameSize {
+                    width: 1280,
+                    height: 960,
+                }),
+                calibration: ok(Calibration::NotCalibrated),
+            },
+            guide_answer: Outcome::Done,
+            dither_answer: Outcome::Done,
+            stop_answer: Outcome::Done,
+            stop_makes_stopped: true,
+            amounts: Vec::new(),
+            confirmations: Vec::new(),
+            before_queue: None,
+            stop_polls: 0,
+            queued: 0,
+        })))
+    }
+
+    fn with<T>(&self, work: impl FnOnce(&mut GSim) -> T) -> T {
+        work(&mut self.0.lock().unwrap())
+    }
+
+    fn received(&self) -> Vec<&'static str> {
+        self.with(|g| g.received.clone())
+    }
+
+    fn set_state(&self, state: Reading<GuiderState>) {
+        self.with(|g| g.report.state = state);
+    }
+}
+
+impl Guider {
+    /// The client's queueing, after its reads: the hook runs first.
+    fn queue(&self, authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync)) -> bool {
+        if let Some(hook) = self.with(|g| g.before_queue.clone()) {
+            hook();
+        }
+        authorize(&mut || self.with(|g| g.queued += 1))
+    }
+}
+
+impl GuiderStatus for Guider {
+    fn report(&self) -> GuiderReport {
+        self.with(|g| g.report.clone())
+    }
+
+    async fn next_event(&self) -> GuiderEvent {
+        std::future::pending().await
+    }
+}
+
+impl GuiderControl for Guider {
+    async fn connect_profile(&self, _name: &str) -> Outcome {
+        self.with(|g| g.received.push("connect_profile"));
+        Outcome::Done
+    }
+
+    async fn guide(
+        &self,
+        _settle: Settle,
+        _recalibrate: bool,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        if !self.queue(authorize) {
+            return Outcome::Refused("withdrawn".to_string());
+        }
+        self.with(|g| {
+            g.received.push("guide");
+            g.guide_answer.clone()
+        })
+    }
+
+    async fn dither(
+        &self,
+        amount_pixels: f64,
+        _settle: Settle,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        if !self.queue(authorize) {
+            return Outcome::Refused("withdrawn".to_string());
+        }
+        self.with(|g| {
+            g.received.push("dither");
+            g.amounts.push(amount_pixels);
+            g.dither_answer.clone()
+        })
+    }
+
+    async fn stop(&self) -> Outcome {
+        let mut waits = self.with(|g| g.stop_polls);
+        poll_fn(|cx| {
+            if waits == 0 {
+                Poll::Ready(())
+            } else {
+                waits -= 1;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+        self.with(|g| {
+            g.received.push("stop");
+            if g.stop_makes_stopped && g.stop_answer == Outcome::Done {
+                g.report.state = ok(GuiderState::Stopped);
+            }
+            g.stop_answer.clone()
+        })
+    }
+
+    fn confirm_connect(&self) -> Result<(), String> {
+        self.with(|g| g.confirmations.push("connect"));
+        Ok(())
+    }
+
+    fn confirm_guiding(&self) -> Result<(), String> {
+        self.with(|g| g.confirmations.push("guiding"));
+        Ok(())
+    }
+
+    fn confirm_dither_scale(&self) -> Result<(), String> {
+        self.with(|g| g.confirmations.push("scale"));
+        Ok(())
+    }
+}
+
+type GuidedGate = MotionGate<Mount, Log, Mount, TestClock, Guided<Guider, Guider>>;
+
+struct GRig {
+    mount: Mount,
+    log: Log,
+    guider: Guider,
+    gate: GuidedGate,
+}
+
+impl GRig {
+    /// The mount as `rig` has it, with a guider that is guiding.
+    fn of(rig: Rig) -> Self {
+        let Rig { mount, log, gate } = rig;
+        let guider = Guider::new();
+        let gate = gate.with_guider(guider.clone(), guider.clone());
+        Self {
+            mount,
+            log,
+            guider,
+            gate,
+        }
+    }
+
+    fn tracking() -> Self {
+        Self::of(Rig::known(true))
+    }
+
+    fn poll(&self) {
+        self.mount.with(Sim::poll);
+        block_on(self.gate.refresh()).unwrap();
+    }
+
+    /// Nothing reached the guider, and the journal heard of nothing.
+    fn nothing_happened(&self) {
+        assert!(
+            self.guider.received().is_empty(),
+            "{:?}",
+            self.guider.received()
+        );
+        assert!(self.mount.received().is_empty());
+        assert!(self.log.steps().is_empty());
+    }
+}
+
+const GUIDE_SETTLE: Settle = Settle {
+    pixels: 1.5,
+    time_seconds: 10.0,
+    timeout_seconds: 60.0,
+};
+
+fn guide(rig: &GRig) -> Result<Executed, Refusal> {
+    block_on(rig.gate.guide(GUIDE_SETTLE, false, Some("g1")))
+}
+
+fn dither(rig: &GRig) -> Result<Executed, Refusal> {
+    block_on(rig.gate.dither(3.0, GUIDE_SETTLE, Some("g2")))
+}
+
+fn goto_with_guider(rig: &GRig) -> Result<Executed, Refusal> {
+    block_on(rig.gate.goto(of_date(6.0, 20.0), None, Some("g3")))
+}
+
+fn tracking_guided_at(ra: f64, dec: f64, side: PierSide) -> GRig {
+    GRig::of(tracking_at(ra, dec, side))
+}
+
+#[test]
+fn guide_is_sent_after_its_intent_and_recorded() {
+    let rig = GRig::tracking();
+    let executed = guide(&rig).unwrap();
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(rig.guider.received(), ["guide"]);
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(
+        rig.log.steps(),
+        [Step::Guide {
+            settle: GUIDE_SETTLE,
+            recalibrate: false
+        }]
+    );
+    assert_eq!(rig.log.results(), [StepResult::Done]);
+    // Guiding does not change what the gate knows of the mount.
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn dither_is_sent_with_its_amount_after_its_intent_and_recorded() {
+    let rig = GRig::tracking();
+    let executed = dither(&rig).unwrap();
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(rig.guider.received(), ["dither"]);
+    assert_eq!(rig.guider.with(|g| g.amounts.clone()), [3.0]);
+    assert_eq!(
+        rig.log.steps(),
+        [Step::Dither {
+            amount_pixels: 3.0,
+            settle: GUIDE_SETTLE
+        }]
+    );
+    assert_eq!(rig.log.results(), [StepResult::Done]);
+}
+
+#[test]
+fn guide_and_dither_from_an_unknown_mount_send_nothing() {
+    let rig = GRig::of(Rig::new());
+    for _ in 0..4 {
+        rig.poll();
+    }
+    for refused in [guide(&rig).unwrap_err(), dither(&rig).unwrap_err()] {
+        assert!(
+            matches!(refused, Refusal::Mount(Refused::Unknown(Cause::Started))),
+            "{refused:?}"
+        );
+    }
+    rig.nothing_happened();
+    // A mount that became unknown after being known.
+    let rig = GRig::tracking();
+    rig.gate.connection_lost();
+    assert!(guide(&rig).is_err());
+    assert!(dither(&rig).is_err());
+    rig.nothing_happened();
+}
+
+#[test]
+fn guide_and_dither_with_a_stopped_or_busy_mount_send_nothing() {
+    let rig = GRig::of(Rig::known(false));
+    for refused in [guide(&rig).unwrap_err(), dither(&rig).unwrap_err()] {
+        assert_eq!(refused, Refusal::Guider(GuiderRefusal::NotTracking));
+    }
+    rig.nothing_happened();
+    // A go-to under way.
+    let rig = tracking_guided_at(4.0, 40.0, PierSide::West);
+    let _ = goto_with_guider(&rig).unwrap();
+    let sent = rig.guider.received();
+    assert!(matches!(
+        guide(&rig).unwrap_err(),
+        Refusal::Mount(Refused::InProgress(Phase::Goto))
+    ));
+    assert_eq!(rig.guider.received(), sent);
+}
+
+#[test]
+fn guide_and_dither_with_unknown_guider_readings_send_nothing() {
+    let rig = GRig::tracking();
+    rig.guider.set_state(Reading::Unknown(Why::ConnectionLost));
+    for refused in [guide(&rig).unwrap_err(), dither(&rig).unwrap_err()] {
+        assert_eq!(refused, Refusal::Guider(GuiderRefusal::NotRead("state")));
+    }
+    rig.guider.set_state(ok(GuiderState::Guiding));
+    rig.guider
+        .with(|g| g.report.equipment = Reading::Unknown(Why::Stale));
+    assert_eq!(
+        guide(&rig).unwrap_err(),
+        Refusal::Guider(GuiderRefusal::NotRead("equipment"))
+    );
+    rig.guider
+        .with(|g| g.report.equipment = ok(Link::Disconnected));
+    assert_eq!(
+        dither(&rig).unwrap_err(),
+        Refusal::Guider(GuiderRefusal::NotConnected(Link::Disconnected))
+    );
+    rig.nothing_happened();
+}
+
+#[test]
+fn a_guide_that_cannot_be_recorded_is_not_sent() {
+    let rig = GRig::tracking();
+    rig.log.with(|w| w.fail_intents = true);
+    assert!(matches!(guide(&rig).unwrap_err(), Refusal::Journal(_)));
+    assert!(matches!(dither(&rig).unwrap_err(), Refusal::Journal(_)));
+    assert!(rig.guider.received().is_empty());
+}
+
+#[test]
+fn a_guide_is_withdrawn_when_the_mount_changes_while_its_intent_is_written() {
+    let rig = GRig::tracking();
+    let hold = Arc::new(AtomicBool::new(false));
+    rig.log.with(|w| w.hold_intents = Some(hold.clone()));
+    let mut guiding = Box::pin(rig.gate.guide(GUIDE_SETTLE, false, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(guiding.as_mut().poll(&mut cx).is_pending());
+    // The operator's Stop while the intent is written.
+    let _ = block_on(rig.gate.stop(None));
+    hold.store(true, Ordering::SeqCst);
+    assert_eq!(block_on(guiding).unwrap_err(), Refusal::Withdrawn);
+    // Only the Stop's own commands were sent.
+    assert_eq!(rig.guider.received(), ["stop"]);
+}
+
+#[test]
+fn a_guide_that_fails_or_is_unknown_is_recorded_and_leaves_the_mount_known() {
+    for (answer, result) in [
+        (Outcome::Failed("did not settle".into()), StepResult::Failed),
+        (Outcome::Unknown("no answer".into()), StepResult::Unknown),
+        (Outcome::Refused("not confirmed".into()), StepResult::Failed),
+    ] {
+        let rig = GRig::tracking();
+        rig.guider.with(|g| g.guide_answer = answer.clone());
+        let executed = guide(&rig).unwrap();
+        assert_eq!(executed.outcome, answer);
+        assert_eq!(rig.log.results(), [result]);
+        assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+        // Nothing is sent again by the gate.
+        assert_eq!(rig.guider.received(), ["guide"]);
+    }
+}
+
+#[test]
+fn the_operators_confirmations_reach_the_guider_only_through_the_gate() {
+    let rig = GRig::tracking();
+    rig.gate.confirm_guider_connect().unwrap();
+    rig.gate.confirm_guiding().unwrap();
+    rig.gate.confirm_dither_scale().unwrap();
+    assert_eq!(
+        rig.guider.with(|g| g.confirmations.clone()),
+        ["connect", "guiding", "scale"]
+    );
+    // Nothing was sent by confirming.
+    rig.nothing_happened();
+}
+
+#[test]
+fn the_guiders_connection_is_a_recorded_step_that_leaves_the_mount_alone() {
+    let rig = GRig::of(Rig::new());
+    let executed = block_on(rig.gate.connect_guider("Guide", Some("g4"))).unwrap();
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(rig.guider.received(), ["connect_profile"]);
+    assert_eq!(rig.log.steps(), [Step::Connect(DeviceRole::Guider)]);
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(rig.log.results(), [StepResult::Done]);
+}
+
+#[test]
+fn a_go_to_stops_capture_first_and_goes_once_stopped() {
+    let rig = tracking_guided_at(4.0, 40.0, PierSide::West);
+    rig.guider.set_state(ok(GuiderState::Guiding));
+    let executed = goto_with_guider(&rig).unwrap();
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(
+        rig.log.steps(),
+        [
+            Step::GuideStop,
+            Step::Goto {
+                target: of_date(6.0, 20.0)
+            }
+        ]
+    );
+    // The stop's end was recorded before the go-to's intent.
+    assert_eq!(rig.log.results()[0], StepResult::Done);
+}
+
+#[test]
+fn no_go_to_unless_stop_capture_reached_stopped() {
+    let answers = [
+        Outcome::Unknown("no answer".to_string()),
+        Outcome::Failed("PHD2 refused".to_string()),
+        Outcome::Refused("not connected".to_string()),
+    ];
+    for answer in answers {
+        let rig = tracking_guided_at(4.0, 40.0, PierSide::West);
+        rig.guider.with(|g| g.stop_answer = answer.clone());
+        let refused = goto_with_guider(&rig).unwrap_err();
+        assert!(
+            matches!(refused, Refusal::Guider(GuiderRefusal::NotStopped(_))),
+            "{refused:?}"
+        );
+        // The mount heard nothing, and no go-to was recorded.
+        assert!(rig.mount.received().is_empty(), "{answer:?}");
+        assert_eq!(rig.log.steps(), [Step::GuideStop]);
+        assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    }
+    // The answer was Done, but the guider does not read Stopped.
+    let rig = tracking_guided_at(4.0, 40.0, PierSide::West);
+    rig.guider.with(|g| g.stop_makes_stopped = false);
+    let refused = goto_with_guider(&rig).unwrap_err();
+    assert_eq!(refused, Refusal::Guider(GuiderRefusal::LeftStopped));
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
+fn a_go_to_is_not_sent_when_capture_starts_again_before_the_coordinates() {
+    let rig = tracking_guided_at(4.0, 40.0, PierSide::West);
+    let guider = rig.guider.clone();
+    // Between the go-to's two messages PHD2 reads Looping again.
+    rig.mount.with(|sim| {
+        sim.between_hook = Some(Arc::new(move || {
+            guider.set_state(ok(GuiderState::Looping));
+        }));
+    });
+    let executed = goto_with_guider(&rig).unwrap();
+    assert!(
+        matches!(executed.outcome, Outcome::Refused(_)),
+        "{executed:?}"
+    );
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 0);
+}
+
+#[test]
+fn a_go_to_with_an_unknown_guider_state_after_the_stop_is_not_sent() {
+    let rig = tracking_guided_at(4.0, 40.0, PierSide::West);
+    let guider = rig.guider.clone();
+    rig.mount.with(|sim| {
+        sim.between_hook = Some(Arc::new(move || {
+            guider.set_state(Reading::Unknown(Why::ConnectionLost));
+        }));
+    });
+    let executed = goto_with_guider(&rig).unwrap();
+    assert!(matches!(executed.outcome, Outcome::Refused(_)));
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 0);
+}
+
+#[test]
+fn a_go_to_that_is_refused_for_the_mount_sends_no_stop_capture() {
+    let rig = GRig::of(Rig::new());
+    for _ in 0..4 {
+        rig.poll();
+    }
+    assert!(goto_with_guider(&rig).is_err());
+    rig.nothing_happened();
+}
+
+#[test]
+fn a_go_to_without_a_guider_is_as_before() {
+    // The gate with no guider attached sends no stop_capture and writes no
+    // guide step.
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    assert_eq!(
+        rig.log.steps(),
+        [Step::Goto {
+            target: of_date(6.0, 20.0)
+        }]
+    );
+}
+
+#[test]
+fn stop_also_stops_phd2_capture_and_is_sent_in_any_state() {
+    let rig = GRig::tracking();
+    let executed = block_on(rig.gate.stop(Some("g5")));
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(executed.guider, Some(Outcome::Done));
+    assert_eq!(rig.mount.received(), ["abort"]);
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(rig.log.steps(), [Step::Stop, Step::GuideStop]);
+    assert_eq!(rig.log.results(), [StepResult::Done, StepResult::Done]);
+    // Also from an unknown mount and with the guider's readings unknown.
+    let rig = GRig::of(Rig::new());
+    rig.guider.set_state(Reading::Unknown(Why::Stale));
+    let executed = block_on(rig.gate.stop(None));
+    assert_eq!(executed.guider, Some(Outcome::Done));
+    assert_eq!(rig.guider.received(), ["stop"]);
+}
+
+#[test]
+fn a_stop_whose_guider_stop_fails_still_stops_the_mount_and_says_so() {
+    let rig = GRig::tracking();
+    rig.guider
+        .with(|g| g.stop_answer = Outcome::Unknown("no answer".to_string()));
+    let executed = block_on(rig.gate.stop(None));
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert!(matches!(executed.guider, Some(Outcome::Unknown(_))));
+    assert_eq!(rig.mount.received(), ["abort"]);
+    assert_eq!(rig.log.results(), [StepResult::Done, StepResult::Unknown]);
+}
+
+#[test]
+fn a_stop_is_not_held_by_a_journal_that_cannot_be_written() {
+    let rig = GRig::tracking();
+    rig.log.with(|w| w.stall_intents = true);
+    let executed = block_on(rig.gate.stop(None));
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(executed.guider, Some(Outcome::Done));
+    assert_eq!(rig.guider.received(), ["stop"]);
+}
+
+#[test]
+fn a_stop_without_a_guider_has_no_guider_outcome() {
+    let rig = Rig::known(true);
+    let executed = block_on(rig.gate.stop(None));
+    assert_eq!(executed.guider, None);
+    assert_eq!(rig.log.steps(), [Step::Stop]);
+}
+
+#[test]
+fn a_stop_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let hold = rig.clone();
+        // The operator's Stop lands while the client waits for PHD2.
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || {
+                let _ = block_on(hold.gate.stop(None));
+            }));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(!rig.guider.received().contains(&"guide"));
+        assert!(!rig.guider.received().contains(&"dither"));
+    }
+}
+
+#[test]
+fn a_lost_mount_state_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let hold = rig.clone();
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || hold.gate.connection_lost()));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(rig.guider.received().is_empty());
+    }
+}
+
+#[test]
+fn a_guide_whose_checks_still_hold_is_queued_once() {
+    let rig = GRig::tracking();
+    let _ = guide(&rig).unwrap();
+    assert_eq!(rig.guider.with(|g| g.queued), 1);
+}
+
+#[test]
+fn a_stop_polls_the_guider_intent_only_until_it_is_written() {
+    // The intents are written at once, and the guider's stop needs more polls.
+    let rig = GRig::tracking();
+    rig.guider.with(|g| g.stop_polls = 5);
+    let executed = block_on(rig.gate.stop(None));
+    assert_eq!(executed.guider, Some(Outcome::Done));
+    assert_eq!(rig.log.steps(), [Step::Stop, Step::GuideStop]);
 }

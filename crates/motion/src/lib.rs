@@ -11,8 +11,8 @@ mod state;
 
 pub use cause::{Cause, Change, Contradiction, Ending, Item, Miss};
 pub use gate::{
-    ConnectPrompt, Deadlines, Executed, GotoRefusal, MotionGate, Prediction, Refusal, StatePrompt,
-    SyncData,
+    Attachment, ConnectPrompt, Deadlines, Executed, GotoRefusal, Guided, GuiderRefusal, MotionGate,
+    NoGuider, Prediction, Refusal, StatePrompt, SyncData,
 };
 pub use state::{
     Clock, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, Sent, State,
