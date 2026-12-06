@@ -243,9 +243,10 @@ Neither source confirms these, so the client must not depend on them without a c
 - that only the selected profile of `get_profiles` carries `selected`;
 - every error code but JSON-RPC's own, and which error text goes with which refusal;
 - which events follow `stop_capture`, a camera error or a failed calibration, and in what order;
-- what PHD2 does with a request line that is too long or does not end in CR LF.
+- what PHD2 does with a request line that is too long or does not end in CR LF;
+- what a pause does to a calibration or settle under way.
 
-Where PHD2's behavior is not known the fake chooses the stricter side: it runs no request that does not end in CR LF, closes on a line over 1024 bytes, reads `guide` and `dither` parameters only as an object, and refuses `guide` while paused, with the star lost or in an app state it does not know.
+Where PHD2's behavior is not known the fake chooses the stricter side: it runs no request that does not end in CR LF, closes on a line over 1024 bytes, reads `guide` and `dither` parameters only as an object, and refuses `guide` while paused, with the star lost or in an app state it does not know, makes no progress on a calibration or settle while paused, and does not report a settle as successful until the star has been in range for enough frames in a row.
 
 ## Bench checks
 

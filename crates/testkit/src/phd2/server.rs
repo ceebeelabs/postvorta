@@ -80,8 +80,8 @@ enum Step {
     /// The calibration fails.
     CalibrationFailed(String),
     SettleBegin,
+    /// A settle frame, after this many in a row with the star in range.
     Settling(u32),
-    SettleDone,
 }
 
 /// How a line is to be damaged on its way out.
@@ -236,7 +236,7 @@ impl Inner {
         };
         if self.events_first && matches!(method, "guide" | "dither") && outcome.is_ok() {
             // Everything the request brings, before its reply.
-            while !self.steps.is_empty() {
+            while !self.steps.is_empty() && !self.held_up() {
                 self.advance();
             }
         }
@@ -396,7 +396,7 @@ impl Inner {
             app_state::LOOPING,
             app_state::GUIDING,
         ];
-        if !modeled.contains(&from) {
+        if self.state.paused || !modeled.contains(&from) {
             return Err(refuse("the fake does not model guide from this state"));
         }
         let guiding = from == app_state::GUIDING;
@@ -418,6 +418,12 @@ impl Inner {
             self.steps.push_back(Step::SettleBegin);
         }
         Ok(())
+    }
+
+    /// Whether what is queued cannot end however many frames pass.
+    fn held_up(&self) -> bool {
+        let star_gone = self.star_lost && self.star_back_in.is_none();
+        self.state.paused || (self.state.settling && star_gone && self.settle_failure.is_none())
     }
 
     fn start_guiding(&mut self) {
@@ -502,6 +508,10 @@ impl Inner {
         if guiding {
             self.camera_frame();
         }
+        // A pause holds whatever is queued.
+        if self.state.paused {
+            return;
+        }
         let Some(step) = self.steps.pop_front() else {
             return;
         };
@@ -521,30 +531,33 @@ impl Inner {
                 self.total = 0;
                 self.dropped = 0;
                 self.emit("SettleBegin", &[]);
-                self.steps.push_back(Step::Settling(1));
+                self.steps.push_back(Step::Settling(0));
             }
-            Step::Settling(n) => {
-                self.total += 1;
-                self.dropped += u32::from(self.star_lost);
-                self.emit(
-                    "Settling",
-                    &[
-                        ("Distance", 0.5.into()),
-                        ("Time", f64::from(n - 1).into()),
-                        ("SettleTime", f64::from(SETTLE_FRAMES).into()),
-                        ("StarLocked", (!self.star_lost).into()),
-                    ],
-                );
-                if n < SETTLE_FRAMES {
-                    self.steps.push_back(Step::Settling(n + 1));
-                } else if !std::mem::take(&mut self.no_settle_done) {
-                    self.steps.push_back(Step::SettleDone);
-                }
-            }
-            Step::SettleDone => {
-                let failure = self.settle_failure.take();
-                self.settle_done(failure);
-            }
+            Step::Settling(held) => self.settle_frame(held),
+        }
+    }
+
+    fn settle_frame(&mut self, held: u32) {
+        self.total += 1;
+        self.dropped += u32::from(self.star_lost);
+        // A lost star is out of range, so the count starts again.
+        let held = if self.star_lost { 0 } else { held + 1 };
+        self.emit(
+            "Settling",
+            &[
+                ("Distance", 0.5.into()),
+                ("Time", f64::from(held.saturating_sub(1)).into()),
+                ("SettleTime", f64::from(SETTLE_FRAMES).into()),
+                ("StarLocked", (!self.star_lost).into()),
+            ],
+        );
+        // A scripted failure does not wait for the star.
+        let failing = self.settle_failure.is_some() && self.total >= SETTLE_FRAMES;
+        if held < SETTLE_FRAMES && !failing {
+            self.steps.push_back(Step::Settling(held));
+        } else if !std::mem::take(&mut self.no_settle_done) {
+            let failure = self.settle_failure.take();
+            self.settle_done(failure);
         }
     }
 
@@ -754,7 +767,9 @@ impl FakePhd2Server {
         self.send_event("Alert", &[("Msg", message.into()), ("Type", kind.into())]);
     }
 
-    /// Fault: guiding pauses, as when the operator pauses it in PHD2.
+    /// Fault: guiding pauses, as when the operator pauses it in PHD2. A
+    /// calibration or settle under way makes no progress until a stop or
+    /// another fault ends the pause.
     pub fn pause(&self) {
         let mut inner = self.shared.lock();
         inner.state.app_state = app_state::PAUSED.to_string();
@@ -774,6 +789,7 @@ impl FakePhd2Server {
     pub fn lose_lock_position(&self) {
         let mut inner = self.shared.lock();
         inner.abort("Stopped capturing");
+        inner.state.paused = false;
         inner.state.app_state = app_state::LOOPING.to_string();
         inner.state.lock_position = None;
         inner.emit("LockPositionLost", &[]);
@@ -783,6 +799,7 @@ impl FakePhd2Server {
     pub fn stop_guiding(&self) {
         let mut inner = self.shared.lock();
         inner.abort("Stopped capturing");
+        inner.state.paused = false;
         inner.state.app_state = app_state::LOOPING.to_string();
         inner.emit("GuidingStopped", &[]);
     }
@@ -791,6 +808,7 @@ impl FakePhd2Server {
     pub fn fail_camera(&self) {
         let mut inner = self.shared.lock();
         inner.abort("Error reported capturing image");
+        inner.state.paused = false;
         inner.state.app_state = app_state::STOPPED.to_string();
         inner.emit("LoopingExposuresStopped", &[]);
     }

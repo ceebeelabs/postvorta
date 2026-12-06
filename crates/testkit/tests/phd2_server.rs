@@ -766,12 +766,94 @@ fn fault_star_lost_briefly_then_for_longer() {
 }
 
 #[test]
-fn a_lost_star_drops_settle_frames() {
+fn a_settle_does_not_succeed_while_the_star_stays_lost() {
     let (server, mut client) = connected();
     server.lose_star(None);
     client.guide();
+    client.event("SettleBegin");
+    // Well past the three frames a settle takes.
+    let seen = client.frames(10);
+    assert!(!seen.iter().any(|l| l.contains("SettleDone")), "{seen:?}");
     assert!(client.event("Settling").contains(r#""StarLocked":false"#));
-    assert!(client.event("SettleDone").contains(r#""DroppedFrames":3"#));
+    assert_eq!(client.result("get_settling", ""), "true");
+}
+
+#[test]
+fn a_settle_drops_lost_frames_and_succeeds_once_the_star_is_back() {
+    let (server, mut client) = connected();
+    server.lose_star(Some(5));
+    client.guide();
+    let done = client.event("SettleDone");
+    assert!(done.contains(r#""Status":0,"#), "{done}");
+    let count = |name: &str| -> u32 {
+        let rest = done.split_once(&format!("\"{name}\":")).unwrap().1;
+        let end = rest.find([',', '}']).unwrap();
+        rest[..end].parse().unwrap()
+    };
+    assert!(count("DroppedFrames") > 0, "{done}");
+    // Three frames in range, after those that were dropped.
+    assert_eq!(count("TotalFrames"), count("DroppedFrames") + 3, "{done}");
+}
+
+#[test]
+fn a_scripted_settle_failure_ends_a_settle_with_the_star_lost() {
+    let (server, mut client) = connected();
+    server.lose_star(None);
+    server.fail_next_settle("timed-out waiting for guider to settle");
+    client.guide();
+    let done = client.event("SettleDone");
+    assert!(
+        done.contains(r#""Status":1,"Error":"timed-out waiting for guider to settle","TotalFrames":3,"DroppedFrames":3"#),
+        "{done}"
+    );
+}
+
+#[test]
+fn events_before_the_reply_do_not_wait_for_a_lost_star() {
+    let (server, mut client) = connected();
+    server.lose_star(None);
+    server.events_before_reply();
+    client.guide();
+    client.event("SettleBegin");
+    assert_eq!(client.result("get_settling", ""), "true");
+}
+
+#[test]
+fn a_pause_during_calibration_holds_until_capture_stops() {
+    let (server, mut client) = connected();
+    server.change(|s| s.calibrated = false);
+    // The calibration is still queued when the pause comes.
+    server.set_frame_time(Duration::from_secs(3600));
+    client.guide();
+    client.event("StartCalibration");
+    server.pause();
+    client.event("Paused");
+    server.set_frame_time(Duration::from_millis(20));
+    // Many frames' time.
+    let seen = client.listen(QUIET);
+    assert!(seen.is_empty(), "{seen:?}");
+    assert_eq!(client.result("get_app_state", ""), r#""Paused""#);
+    assert_eq!(client.result("get_paused", ""), "true");
+    assert_eq!(client.result("get_calibrated", ""), "false");
+    client.result("stop_capture", "");
+    client.await_state(app_state::STOPPED);
+    assert_eq!(client.result("get_paused", ""), "false");
+}
+
+#[test]
+fn a_fault_that_ends_guiding_also_ends_a_pause() {
+    for end in [
+        FakePhd2Server::stop_guiding,
+        FakePhd2Server::lose_lock_position,
+        FakePhd2Server::fail_camera,
+    ] {
+        let (server, mut client) = guiding();
+        server.pause();
+        end(&server);
+        assert_eq!(client.result("get_paused", ""), "false");
+        client.guide();
+        client.event("SettleDone");
+    }
 }
 
 #[test]
