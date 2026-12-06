@@ -11,7 +11,7 @@ const NAME: &str = "postvorta.lock";
 #[derive(Debug)]
 pub struct DataLock {
     root: PathBuf,
-    _file: File,
+    file: File,
 }
 
 impl DataLock {
@@ -27,7 +27,7 @@ impl DataLock {
         match file.try_lock() {
             Ok(()) => Ok(Self {
                 root: root.to_owned(),
-                _file: file,
+                file,
             }),
             Err(TryLockError::WouldBlock) => Err(LockError::Held(path)),
             Err(TryLockError::Error(error)) => Err(LockError::Io(path, error)),
@@ -36,6 +36,15 @@ impl DataLock {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+}
+
+impl Drop for DataLock {
+    /// Unlocks, and does not leave it to the close: a copy of the descriptor,
+    /// such as a process being started holds for a moment, would keep the lock.
+    fn drop(&mut self) {
+        // If this fails, closing the file is what is left.
+        let _ = self.file.unlock();
     }
 }
 
@@ -60,3 +69,26 @@ impl fmt::Display for LockError {
 }
 
 impl std::error::Error for LockError {}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    // A process being started holds a copy of every descriptor until it runs
+    // its program. Such a copy must not keep a dropped lock held.
+    #[test]
+    fn dropping_the_lock_releases_it_while_a_copy_is_open() {
+        let root = std::env::temp_dir().join(format!("postvorta-lock-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let lock = DataLock::acquire(&root).unwrap();
+        let copy = lock.file.try_clone().unwrap();
+        assert!(matches!(DataLock::acquire(&root), Err(LockError::Held(_))));
+        drop(lock);
+        let again = DataLock::acquire(&root).map(drop);
+        drop(copy);
+        fs::remove_dir_all(&root).unwrap();
+        again.unwrap();
+    }
+}

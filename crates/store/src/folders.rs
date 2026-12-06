@@ -1,8 +1,45 @@
 //! The destination folders of ADR 0021 (docs/05-fits.md, section 6).
 
 use std::fmt;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 
 use postvorta_fits::{Expected, Kind};
+
+use crate::fs::FileSystem;
+
+/// Which operation [`make_durable`] failed at.
+pub(crate) enum Unprepared {
+    Create(io::Error),
+    Sync(io::Error),
+}
+
+/// Makes the missing levels from the session directory down and syncs the
+/// parent of every level, the levels that were there included, up to the data
+/// root (ADR 0021). Returns the destination folder.
+pub(crate) fn make_durable(
+    files: &dyn FileSystem,
+    session: &Path,
+    folders: &[String],
+) -> Result<PathBuf, Unprepared> {
+    let mut destination = session.to_owned();
+    let mut levels = vec![destination.clone()];
+    for folder in folders {
+        destination.push(folder);
+        levels.push(destination.clone());
+    }
+    for level in &levels {
+        match files.create_dir(level) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+                return Err(Unprepared::Create(error));
+            }
+            _ => {}
+        }
+        let parent = level.parent().unwrap_or(Path::new("."));
+        files.sync_dir(parent).map_err(Unprepared::Sync)?;
+    }
+    Ok(destination)
+}
 
 /// Why a name or a setting cannot make a folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
