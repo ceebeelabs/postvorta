@@ -67,6 +67,7 @@ pub enum State {
 #[must_use]
 pub struct Sent {
     motion: Motion,
+    deadline: Instant,
 }
 
 /// Why no command may be sent.
@@ -141,6 +142,9 @@ pub struct MountState<C> {
     heartbeat: Option<Heartbeat>,
     /// Counts what withdraws a prompt.
     revision: u64,
+    /// The deadlines of commands whose end is not settled by an answer. They
+    /// count even once the state no longer waits for the command.
+    unanswered: Vec<Instant>,
 }
 
 impl<C: Clock> MountState<C> {
@@ -152,6 +156,7 @@ impl<C: Clock> MountState<C> {
             last: None,
             heartbeat: None,
             revision: 0,
+            unanswered: Vec::new(),
         }
     }
 
@@ -220,7 +225,8 @@ impl<C: Clock> MountState<C> {
         if motion == Motion::Stop {
             self.await_full_poll();
             self.stop(deadline);
-            return Ok(Sent { motion });
+            self.unanswered.push(deadline);
+            return Ok(Sent { motion, deadline });
         }
         match &self.inner {
             Inner::Unknown(cause) => return Err(Refused::Unknown(cause.clone())),
@@ -244,7 +250,8 @@ impl<C: Clock> MountState<C> {
             Motion::TrackingOff | Motion::Stop => Inner::Stopping { motion, deadline },
         };
         self.await_full_poll();
-        Ok(Sent { motion })
+        self.unanswered.push(deadline);
+        Ok(Sent { motion, deadline })
     }
 
     /// How the command itself ended. `Done` is not the expected end: the
@@ -256,7 +263,7 @@ impl<C: Clock> MountState<C> {
             self.await_full_poll();
         }
         let ending = match outcome {
-            Outcome::Done => return,
+            Outcome::Done => return self.answered(&sent),
             Outcome::Failed(_) | Outcome::Refused(_) => Ending::Failed,
             // The driver never answers a tracking command Ok.
             Outcome::Unknown(_)
@@ -266,8 +273,15 @@ impl<C: Clock> MountState<C> {
             }
             Outcome::Unknown(_) => Ending::NoReply,
         };
+        self.answered(&sent);
         self.await_full_poll();
         self.unknown(Cause::Command(sent.motion, ending));
+    }
+
+    fn answered(&mut self, sent: &Sent) {
+        if let Some(at) = self.unanswered.iter().position(|d| *d == sent.deadline) {
+            self.unanswered.swap_remove(at);
+        }
     }
 
     /// The question to put to the operator, if the reports allow one.
@@ -315,7 +329,7 @@ impl<C: Clock> MountState<C> {
             .map_err(|found| NotConfirmable::Reports(Cause::Contradiction(found)))
     }
 
-    /// Reports from before a command, or a command's end, cannot be
+    /// Reports from before a command, its end or its deadline cannot be
     /// confirmed: a whole poll has to follow, and a question already asked is
     /// withdrawn.
     fn await_full_poll(&mut self) {
@@ -373,6 +387,11 @@ impl<C: Clock> MountState<C> {
             Inner::StartingTracking { deadline } => (now >= deadline).then_some(Motion::TrackingOn),
             Inner::Unknown(_) | Inner::Stopped | Inner::Tracking => None,
         };
+        let waiting = self.unanswered.len();
+        self.unanswered.retain(|deadline| now < *deadline);
+        if missed.is_some() || self.unanswered.len() < waiting {
+            self.await_full_poll();
+        }
         if let Some(motion) = missed {
             self.unknown(Cause::Command(motion, Ending::TimedOut));
         }

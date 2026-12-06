@@ -1021,3 +1021,93 @@ fn a_go_to_aborted_before_the_next_poll_does_not_end_as_expected() {
         assert_eq!(rig.cause(), Cause::Command(motion, Ending::TimedOut));
     }
 }
+
+// A deadline that passes
+
+/// Three polls, which hold a full one, within a deadline of four seconds; then
+/// the deadline passes with no new report.
+fn expire_after_polls(rig: &mut Rig) {
+    for _ in 0..3 {
+        rig.poll();
+    }
+    rig.clock.advance(POLL);
+}
+
+const SHORT: Duration = Duration::from_secs(4);
+
+fn needs_a_fresh_full_poll(mut rig: Rig, case: &str) {
+    assert_eq!(rig.confirm(), Err(NotConfirmable::AwaitingPoll), "{case}");
+    rig.poll();
+    assert_eq!(rig.confirm(), Err(NotConfirmable::AwaitingPoll), "{case}");
+    rig.poll();
+    assert_eq!(rig.confirm(), Ok(()), "{case}");
+}
+
+#[test]
+fn a_command_that_timed_out_needs_a_fresh_full_poll() {
+    for (motion, mut rig) in [
+        (GOTO, Rig::tracking()),
+        (Motion::TrackingOn, Rig::stopped()),
+        (Motion::TrackingOff, Rig::tracking()),
+        (Motion::Stop, Rig::tracking()),
+    ] {
+        let _sent = rig.mount.begin(motion, SHORT).unwrap();
+        expire_after_polls(&mut rig);
+        assert_eq!(rig.cause(), Cause::Command(motion, Ending::TimedOut));
+        needs_a_fresh_full_poll(rig, &format!("{motion:?}"));
+    }
+}
+
+/// A stop sent to an unknown mount, or one that cut a command short, has a
+/// deadline too.
+#[test]
+fn a_stop_that_was_not_answered_in_time_needs_a_fresh_full_poll() {
+    let mut unknown = Rig::new();
+    unknown.track();
+    unknown.poll();
+    let mut cut = Rig::tracking();
+    let _goto = cut.mount.begin(GOTO, WITHIN).unwrap();
+    for (mut rig, case) in [(unknown, "unknown"), (cut, "cut short")] {
+        let _stop = rig.mount.begin(Motion::Stop, SHORT).unwrap();
+        for _ in 0..3 {
+            rig.poll();
+        }
+        let prompt = rig.mount.ask().unwrap();
+        rig.clock.advance(POLL);
+        assert_eq!(rig.mount.confirm(prompt), Err(NotConfirmable::Changed));
+        needs_a_fresh_full_poll(rig, case);
+    }
+}
+
+/// The mount became unknown for another reason before the deadline.
+#[test]
+fn a_deadline_counts_after_the_mount_is_already_unknown() {
+    for motion in EVERY_MOTION {
+        let mut rig = Rig::tracking();
+        let sent = rig.mount.begin(motion, SHORT).unwrap();
+        // The driver's answer to a tracking command settles nothing.
+        if matches!(motion, Motion::TrackingOn | Motion::TrackingOff) {
+            rig.mount.ended(sent, &Outcome::Unknown("no Ok".into()));
+        }
+        rig.report.park = busy();
+        rig.observe();
+        rig.report.park = ok(Park::Unparked);
+        expire_after_polls(&mut rig);
+        needs_a_fresh_full_poll(rig, &format!("{motion:?}"));
+    }
+}
+
+#[test]
+fn the_deadline_of_an_answered_stop_withdraws_nothing() {
+    let mut rig = Rig::new();
+    rig.track();
+    rig.poll();
+    let stop = rig.mount.begin(Motion::Stop, SHORT).unwrap();
+    rig.mount.ended(stop, &Outcome::Done);
+    for _ in 0..3 {
+        rig.poll();
+    }
+    let prompt = rig.mount.ask().unwrap();
+    rig.clock.advance(POLL);
+    rig.mount.confirm(prompt).unwrap();
+}
