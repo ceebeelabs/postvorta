@@ -196,7 +196,6 @@ impl Astap {
         // If the caller stops waiting, the process is killed rather than left
         // to run to its limit.
         let guard = Attempt {
-            inner: self.inner.clone(),
             cancel: cancel.clone(),
         };
         let inner = self.inner.clone();
@@ -204,6 +203,11 @@ impl Astap {
         let database = ready.database.clone();
         let field = ready.field_height_degrees;
         let report = tokio::task::spawn_blocking(move || {
+            // The slot is freed by the worker, after the process has been
+            // killed and waited for, and not by a caller that stopped waiting.
+            let _slot = Slot {
+                inner: inner.clone(),
+            };
             attempt(&inner.config, &database, field, &file, hint, &cancel)
         })
         .await
@@ -217,16 +221,27 @@ impl Astap {
     }
 }
 
-/// Ends the attempt on drop: stops the process if it still runs and lets the
-/// next solve start.
+/// Stops the process on drop if it still runs. It does not free the slot: the
+/// worker does that once the process is gone.
 struct Attempt {
-    inner: Arc<Inner>,
     cancel: Arc<AtomicBool>,
 }
 
 impl Drop for Attempt {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Frees the running slot on drop, held by the blocking worker so that the
+/// next solve starts only after the process was killed and waited for (also
+/// when the worker panics).
+struct Slot {
+    inner: Arc<Inner>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
         *self
             .inner
             .running
