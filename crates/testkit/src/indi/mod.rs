@@ -22,6 +22,11 @@
 //! - a `pingRequest` is answered with a `pingReply` of the same `uid`;
 //! - an exposure time or filter slot outside the declared range is answered
 //!   with Alert, a fractional slot being cut to a whole one first;
+//! - the camera (`indiccd.cpp` and `asi_base.cpp`): an abort is answered Ok
+//!   and then leaves the exposure Idle, with no image; a new target switches
+//!   the cooler on and leaves the temperature Busy until it is reached; the
+//!   cooler switch is Busy for as long as it is on and Idle when off, and
+//!   switching it off does not touch the temperature;
 //! - the mount: light polarity; tracking read off during a go-to; the pier
 //!   side chosen from the target's hour angle at each go-to; tracking read
 //!   Idle after any connect, whatever the motors do; a repeated `TRACK_OFF`
@@ -39,6 +44,9 @@
 //! - a filter move takes [`FILTER_MOVE`], and so does the wheel's first
 //!   report of its slot after a connect;
 //! - a new exposure replaces a running one;
+//! - a temperature is reached after [`COOL_TIME`], at once if the cooler is
+//!   on and already there; a gain or offset out of range is answered with
+//!   Alert and changes nothing; the image can be made to follow Ok;
 //! - any other writable property takes the values sent and answers Ok;
 //! - the mount polls every [`MOUNT_POLL`] and every go-to takes
 //!   [`GOTO_TIME`], during which the position and pier side stay as they were
@@ -63,6 +71,7 @@ mod xml;
 
 pub use property::{CAMERA, FILTER_WHEEL, Kind, MOUNT, Member, Property, State};
 pub use server::{
-    FILTER_MOVE, FakeIndiServer, GOTO_TIME, MOUNT_POLL, PULSE_TIMER_LIMIT_MS, RECONNECT, Received,
+    COOL_TIME, FILTER_MOVE, FakeIndiServer, GOTO_TIME, MOUNT_POLL, PULSE_TIMER_LIMIT_MS, RECONNECT,
+    Received,
 };
 pub use xml::Element;

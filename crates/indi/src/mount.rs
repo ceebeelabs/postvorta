@@ -82,7 +82,7 @@ impl MountStatus for IndiMountStatus {
 
 /// What the one switch that is on stands for. `None` with none or several on,
 /// with any member that cannot be read, or if the one on has no meaning here.
-fn chosen<T: Copy>(property: &Property, meanings: &[(&str, T)]) -> Option<T> {
+pub(crate) fn chosen<T: Copy>(property: &Property, meanings: &[(&str, T)]) -> Option<T> {
     let mut on = None;
     for (name, value) in &property.members {
         match value {

@@ -243,8 +243,8 @@ pub(super) fn devices_at_start() -> Vec<Device> {
 pub(super) fn when_connected(device: &Device) -> Vec<Property> {
     let name = &device.name;
     let mut properties = match device.class {
-        Class::Camera => vec![
-            Property::new(
+        Class::Camera => {
+            let mut properties = vec![Property::new(
                 name,
                 "CCD_EXPOSURE",
                 Kind::Number,
@@ -254,15 +254,18 @@ pub(super) fn when_connected(device: &Device) -> Vec<Property> {
                     "0",
                     (0.01, 3600.0, 1.0),
                 )],
-            ),
-            Property::new(
+            )];
+            properties.extend(camera(name));
+            // Last, so that a client that has it has the others.
+            properties.push(Property::new(
                 name,
                 "CCD1",
                 Kind::Blob,
                 "ro",
                 vec![Member::new("CCD1", "")],
-            ),
-        ],
+            ));
+            properties
+        }
         Class::FilterWheel => vec![
             Property::new(
                 name,
@@ -296,6 +299,130 @@ pub(super) fn when_connected(device: &Device) -> Vec<Property> {
         ));
     }
     properties
+}
+
+/// What the camera adapter reads and commands besides the exposure and the
+/// image, under the names of `indiccd.cpp` at v2.2.6 and of the ZWO driver
+/// (`asi_base.cpp`) for `CCD_COOLER`, `CCD_VIDEO_FORMAT`, `CCD_CONTROLS` and
+/// `FLIP`. The sensor is as large as the default image.
+fn camera(device: &str) -> Vec<Property> {
+    let switch = |name: &str, perm, rule, members: &[(&str, &str)]| Property {
+        rule,
+        ..Property::new(
+            device,
+            name,
+            Kind::Switch,
+            perm,
+            members.iter().map(|(m, v)| Member::new(m, v)).collect(),
+        )
+    };
+    let one_of = |name: &str, members: &[(&str, &str)]| switch(name, "rw", "OneOfMany", members);
+    type Number<'a> = (&'a str, &'a str, (f64, f64, f64));
+    let numbers = |name: &str, perm, members: &[Number]| {
+        let members = members
+            .iter()
+            .map(|&(m, value, range)| Member::ranged(m, value, range))
+            .collect();
+        Property::new(device, name, Kind::Number, perm, members)
+    };
+    let pixels = (0.0, 16000.0, 0.0);
+    let size = (1.0, 40.0, 0.0);
+    vec![
+        switch("CCD_ABORT_EXPOSURE", "rw", "AtMostOne", &[("ABORT", "Off")]),
+        one_of(
+            "CCD_FRAME_TYPE",
+            &[
+                ("FRAME_LIGHT", "On"),
+                ("FRAME_BIAS", "Off"),
+                ("FRAME_DARK", "Off"),
+                ("FRAME_FLAT", "Off"),
+            ],
+        ),
+        one_of(
+            "CCD_TRANSFER_FORMAT",
+            &[("FORMAT_FITS", "On"), ("FORMAT_NATIVE", "Off")],
+        ),
+        one_of(
+            "CCD_COMPRESSION",
+            &[("INDI_ENABLED", "Off"), ("INDI_DISABLED", "On")],
+        ),
+        one_of(
+            "UPLOAD_MODE",
+            &[
+                ("UPLOAD_CLIENT", "On"),
+                ("UPLOAD_LOCAL", "Off"),
+                ("UPLOAD_BOTH", "Off"),
+            ],
+        ),
+        one_of(
+            "CCD_VIDEO_FORMAT",
+            &[("ASI_IMG_RAW8", "Off"), ("ASI_IMG_RAW16", "On")],
+        ),
+        numbers(
+            "CCD_INFO",
+            "ro",
+            &[
+                ("CCD_MAX_X", "4", pixels),
+                ("CCD_MAX_Y", "4", pixels),
+                ("CCD_PIXEL_SIZE", "3.8", size),
+                ("CCD_PIXEL_SIZE_X", "3.8", size),
+                ("CCD_PIXEL_SIZE_Y", "3.8", size),
+                ("CCD_BITSPERPIXEL", "16", (8.0, 64.0, 0.0)),
+            ],
+        ),
+        numbers(
+            "CCD_FRAME",
+            "rw",
+            &[
+                ("X", "0", pixels),
+                ("Y", "0", pixels),
+                ("WIDTH", "4", pixels),
+                ("HEIGHT", "4", pixels),
+            ],
+        ),
+        numbers(
+            "CCD_BINNING",
+            "rw",
+            &[
+                ("HOR_BIN", "1", (1.0, 4.0, 1.0)),
+                ("VER_BIN", "1", (1.0, 4.0, 1.0)),
+            ],
+        ),
+        numbers(
+            "CCD_TEMPERATURE",
+            "rw",
+            &[("CCD_TEMPERATURE_VALUE", "20", (-50.0, 50.0, 0.0))],
+        ),
+        numbers(
+            "CCD_TEMP_RAMP",
+            "rw",
+            &[
+                ("RAMP_SLOPE", "0", (0.0, 30.0, 1.0)),
+                ("RAMP_THRESHOLD", "0.2", (0.1, 2.0, 0.1)),
+            ],
+        ),
+        switch(
+            "CCD_COOLER",
+            "wo",
+            "OneOfMany",
+            &[("COOLER_ON", "Off"), ("COOLER_OFF", "On")],
+        ),
+        numbers(
+            "CCD_CONTROLS",
+            "rw",
+            &[
+                ("Gain", "0", (0.0, 600.0, 1.0)),
+                ("Offset", "8", (0.0, 100.0, 1.0)),
+                ("BandWidth", "40", (40.0, 100.0, 1.0)),
+            ],
+        ),
+        switch(
+            "FLIP",
+            "rw",
+            "AnyOfMany",
+            &[("FLIP_HORIZONTAL", "Off"), ("FLIP_VERTICAL", "Off")],
+        ),
+    ]
 }
 
 fn switch(name: &str, perm: &'static str, members: &[(&str, &str)]) -> Property {
