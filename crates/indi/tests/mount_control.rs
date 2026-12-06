@@ -21,6 +21,17 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(MountDeadlines {
+        connect: LONG,
+        goto: LONG,
+        slew: Duration::ZERO,
+        tracking: Duration::from_millis(600),
+        abort: LONG,
+    })
+    .await
+}
+
+async fn rig_with(deadlines: MountDeadlines) -> Rig {
     let server = FakeIndiServer::start().unwrap();
     let (client, mut claims) = Client::new(server.address());
     client.connect(LONG).await.unwrap();
@@ -28,12 +39,6 @@ async fn rig() -> Rig {
         s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
     })
     .await;
-    let deadlines = MountDeadlines {
-        connect: LONG,
-        goto: LONG,
-        tracking: Duration::from_millis(600),
-        abort: LONG,
-    };
     Rig {
         control: IndiMountControl::new(claims.take(MOUNT).unwrap(), deadlines),
         status: IndiMountStatus::new(client.clone(), MOUNT),
@@ -204,4 +209,63 @@ fn a_mount_that_is_not_connected_is_sent_nothing() {
         assert!(sent(&rig.server).is_empty());
         assert!(matches!(rig.status.report().tracking, Reading::Unknown(_)));
     });
+}
+
+#[test]
+fn an_abort_while_the_first_answer_is_awaited_stops_the_coordinates_being_sent() {
+    runtime(async {
+        let rig = connected().await;
+        rig.server.ignore_next(MOUNT, "ON_COORD_SET");
+        let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
+        let goto = rig.control.goto(target);
+        let abort = async {
+            // Not `wait_for`, which blocks the thread the go-to runs on.
+            while !sent(&rig.server).iter().any(|m| m.0 == "ON_COORD_SET") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(rig.control.abort().await, Outcome::Done);
+            // The late answer to the first message is Ok.
+            rig.server.update(
+                MOUNT,
+                "ON_COORD_SET",
+                postvorta_testkit::indi::State::Ok,
+                &[("TRACK", "On")],
+            );
+        };
+        let (outcome, ()) = tokio::join!(goto, abort);
+        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+        let names: Vec<_> = sent(&rig.server).into_iter().map(|m| m.0).collect();
+        assert!(
+            !names.contains(&"EQUATORIAL_EOD_COORD".to_string()),
+            "{names:?}"
+        );
+    });
+}
+
+#[test]
+fn a_slew_longer_than_the_reply_timeout_is_waited_for_by_the_slew_allowance() {
+    // The fake slews for 600 ms; the reply timeout is shorter.
+    for (slew, done) in [(Duration::from_secs(5), true), (Duration::ZERO, false)] {
+        runtime(async move {
+            let rig = rig_with(MountDeadlines {
+                connect: LONG,
+                goto: Duration::from_millis(300),
+                slew,
+                tracking: Duration::from_millis(600),
+                abort: LONG,
+            })
+            .await;
+            assert_eq!(rig.control.connect().await, Outcome::Done);
+            until(&rig.client, |s| {
+                s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+                    .settled()
+                    .is_some()
+            })
+            .await;
+            let target =
+                OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
+            let outcome = rig.control.goto(target).await;
+            assert_eq!(outcome == Outcome::Done, done, "{outcome:?}");
+        });
+    }
 }

@@ -33,6 +33,7 @@ use tokio::time::{Instant, sleep};
 const DEADLINES: MountDeadlines = MountDeadlines {
     connect: LONG,
     goto: LONG,
+    slew: SLEW,
     tracking: Duration::from_secs(1),
     abort: LONG,
 };
@@ -89,15 +90,7 @@ async fn wired(server: &FakeIndiServer, journal: Arc<Journal>) -> Wired {
     })
     .await;
     let handle = claims.take(MOUNT).unwrap();
-    let gate = mount_gate(
-        client.clone(),
-        handle,
-        journal,
-        DEADLINES,
-        SETTLE,
-        SLEW,
-        limits(),
-    );
+    let gate = mount_gate(client.clone(), handle, journal, DEADLINES, SETTLE, limits());
     Wired {
         client,
         gate: Arc::new(gate),
@@ -632,6 +625,11 @@ async fn other_sets(server: &FakeIndiServer, property: &str, member: &str) {
         s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
     })
     .await;
+    // The property is defined for this client only once the server has said so.
+    until(&client, |s| {
+        s.switch(MOUNT, property, member).settled().is_some()
+    })
+    .await;
     let handle = claims.take(MOUNT).unwrap();
     let command = Command::Switch(vec![(member.to_string(), true)]);
     assert_eq!(handle.send(property, command, LONG).await, Outcome::Done);
@@ -862,7 +860,6 @@ fn a_started_mount_keeps_the_gate_current_so_that_the_end_of_a_go_to_is_recorded
             started(&session),
             DEADLINES,
             SETTLE,
-            SLEW,
             limits(),
             Duration::from_millis(20),
         );

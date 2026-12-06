@@ -387,7 +387,7 @@ pub type MountGate = MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus,
 /// it, so the reports cannot show that a tracking command worked before then.
 /// The gate therefore gives each command `settle` more than the adapter
 /// waits for its answer, to be read from the reports. A go-to is two
-/// messages, and its slew takes up to `slew` more. There is no default for
+/// messages, and the second waits `deadlines.slew` more for the slew. There is no default for
 /// any of them: no figure is measured on hardware.
 pub fn mount_gate(
     client: Client,
@@ -395,14 +395,13 @@ pub fn mount_gate(
     journal: Arc<Journal>,
     deadlines: MountDeadlines,
     settle: Duration,
-    slew: Duration,
     limits: Limits,
 ) -> MountGate {
     let device = handle.device().to_owned();
     let gate_deadlines = GateDeadlines {
         tracking: deadlines.tracking + settle,
         stop: deadlines.abort + settle,
-        goto: deadlines.goto * 2 + slew + settle,
+        goto: deadlines.goto * 2 + deadlines.slew + settle,
     };
     MotionGate::new(
         IndiMountControl::new(handle, deadlines),
@@ -464,7 +463,6 @@ pub fn start_mount(
     journal: Arc<Journal>,
     deadlines: MountDeadlines,
     settle: Duration,
-    slew: Duration,
     limits: Limits,
     every: Duration,
 ) -> RunningMount {
@@ -474,7 +472,6 @@ pub fn start_mount(
         journal,
         deadlines,
         settle,
-        slew,
         limits,
     ));
     let keeper = keep_current(gate.clone(), &client, every);
