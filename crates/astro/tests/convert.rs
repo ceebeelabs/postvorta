@@ -223,3 +223,28 @@ fn seconds_past_the_end_of_the_day_are_refused_but_a_leap_second_is_not() {
     assert!(Utc::new(2016, 12, 31, 23, 59, 60.0).is_ok());
     assert!(Utc::new(2016, 12, 31, 23, 59, 59.5).is_ok());
 }
+
+#[test]
+fn a_unix_time_is_the_utc_calendar_time_it_names() {
+    // The caller reads the clock; the crate only maps the count of seconds.
+    assert_eq!(Utc::from_unix(0, 0), Utc::new(1970, 1, 1, 0, 0, 0.0));
+    assert_eq!(
+        Utc::from_unix(951_782_400, 0),
+        Utc::new(2000, 2, 29, 0, 0, 0.0)
+    );
+    assert_eq!(
+        Utc::from_unix(1_700_000_000, 500_000_000),
+        Utc::new(2023, 11, 14, 22, 13, 20.5)
+    );
+    assert_eq!(
+        Utc::from_unix(1_700_000_000, 0),
+        Utc::new(2023, 11, 14, 22, 13, 20.0)
+    );
+    // Before 1970 still has a calendar date.
+    assert_eq!(Utc::from_unix(-1, 0), Utc::new(1969, 12, 31, 23, 59, 59.0));
+}
+
+#[test]
+fn a_unix_time_with_a_nanosecond_count_of_a_second_or_more_is_refused() {
+    assert!(Utc::from_unix(0, 1_000_000_000).is_err());
+}

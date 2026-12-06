@@ -10,13 +10,16 @@ mod rig;
 use std::sync::Arc;
 use std::time::Duration;
 
-use postvorta::wiring::{MountGate, Session, SessionError, keep_current, mount_gate};
+use postvorta::wiring::{
+    GoToError, MountGate, Session, SessionError, go_to, keep_current, mount_gate, start_mount,
+};
+use postvorta_astro::{Utc, to_of_date};
 use postvorta_indi::{Client, Command, MountDeadlines};
 use postvorta_model::{
-    Degrees, DeviceRole, Hours, Intent, IntentJournal, MountStatus, OfDate, Outcome, Reading, Step,
-    StepKind, Tracking,
+    Degrees, DeviceRole, Hours, Intent, IntentJournal, J2000, MountStatus, OfDate, Outcome,
+    PierSide, Reading, Step, StepKind, TargetPierSide, Tracking,
 };
-use postvorta_motion::{Cause, Limits, NotConfirmable, Phase, Refusal, State};
+use postvorta_motion::{Cause, GotoRefusal, Limits, NotConfirmable, Phase, Refusal, State};
 use postvorta_store::DataLock;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedResult};
@@ -28,6 +31,7 @@ use tokio::time::{Instant, sleep};
 const DEADLINES: MountDeadlines = MountDeadlines {
     connect: LONG,
     goto: LONG,
+    slew: SLEW,
     tracking: Duration::from_secs(1),
     abort: LONG,
 };
@@ -35,10 +39,15 @@ const DEADLINES: MountDeadlines = MountDeadlines {
 /// What the reports get after the adapter's wait for an answer.
 const SETTLE: Duration = Duration::from_secs(5);
 
+/// How long a go-to may slew, beyond the driver's answers.
+const SLEW: Duration = Duration::from_secs(20);
+
 fn limits() -> Limits {
     Limits {
         status_timeout: Duration::from_secs(3),
         position_jump: Degrees::new(0.5).unwrap(),
+        arrival: Degrees::new(0.05).unwrap(),
+        meridian_margin: Hours::new(0.1).unwrap(),
     }
 }
 
@@ -554,5 +563,318 @@ fn a_resolved_go_to_lets_the_session_open_and_the_gate_still_holds() {
         let refused = gate.set_tracking(Tracking::Off, None).await.unwrap_err();
         assert!(matches!(refused, Refusal::Mount(_)), "{refused:?}");
         assert_eq!(sent(&server).len(), before);
+    });
+}
+
+// Go-to
+
+/// The fake's sidereal time, which runs on from here.
+const LST: f64 = 5.0;
+
+fn j2000(ra: f64, dec: f64) -> J2000 {
+    J2000::new(Hours::new(ra).unwrap(), Degrees::new(dec).unwrap()).unwrap()
+}
+
+fn at() -> Utc {
+    Utc::new(2026, 12, 6, 0, 0, 0.0).unwrap()
+}
+
+/// The numbers a message to the mount set, by member name.
+fn coordinates(server: &FakeIndiServer) -> Vec<(f64, f64)> {
+    server
+        .received()
+        .into_iter()
+        .filter(|r| r.element.attribute("device") == Some(MOUNT))
+        .filter(|r| r.element.attribute("name") == Some("EQUATORIAL_EOD_COORD"))
+        .map(|r| {
+            let number = |name| {
+                let member = r.element.children.iter();
+                let member = member
+                    .into_iter()
+                    .find(|c| c.attribute("name") == Some(name));
+                member.unwrap().text.trim().parse().unwrap()
+            };
+            (number("RA"), number("DEC"))
+        })
+        .collect()
+}
+
+/// A connected mount, known and stopped, with the sidereal time scripted.
+async fn known(
+    server: &FakeIndiServer,
+    journal: Arc<Journal>,
+) -> (Wired, Arc<MountGate>, tokio::task::JoinHandle<()>) {
+    server.set_sidereal_time(LST);
+    driver_connected(server).await;
+    let wired = wired(server, journal).await;
+    let gate = wired.gate.clone();
+    let keeping = keep_current(gate.clone(), &wired.client, Duration::from_millis(20));
+    confirm(&gate).await;
+    assert_eq!(gate.state(), State::Known(Phase::Stopped));
+    (wired, gate, keeping)
+}
+
+/// Another client sets a switch of the mount, as the operator's other
+/// software would.
+async fn other_sets(server: &FakeIndiServer, property: &str, member: &str) {
+    let (client, mut claims) = Client::new(server.address());
+    client.connect(LONG).await.unwrap();
+    until(&client, |s| {
+        s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
+    })
+    .await;
+    // The property is defined for this client only once the server has said so.
+    until(&client, |s| {
+        s.switch(MOUNT, property, member).settled().is_some()
+    })
+    .await;
+    let handle = claims.take(MOUNT).unwrap();
+    let command = Command::Switch(vec![(member.to_string(), true)]);
+    assert_eq!(handle.send(property, command, LONG).await, Outcome::Done);
+}
+
+#[test]
+fn a_go_to_is_converted_to_the_epoch_of_date_preceded_by_track_and_ends_tracking_at_the_target() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let (wired, gate, keeping) = known(&server, started(&session)).await;
+        let before = sent(&server).len();
+        // East of the meridian (5 h of sidereal time): the west side, as now.
+        let target = j2000(6.0, 20.0);
+        let expected = to_of_date(target, at());
+
+        let executed = postvorta_core::goto::goto(&gate, target, at(), None, Some("c4"))
+            .await
+            .unwrap();
+        assert_eq!(executed.outcome, Outcome::Done);
+        let sent = sent(&server);
+        assert_eq!(sent.len(), before + 2, "{sent:?}");
+        // The meaning of the coordinates first, then the coordinates.
+        assert_eq!(sent[before], "ON_COORD_SET TRACK=On");
+        assert!(sent[before + 1].starts_with("EQUATORIAL_EOD_COORD RA="));
+        let (ra, dec) = *coordinates(&server).last().unwrap();
+        assert!((ra - expected.ra().get()).abs() < 1e-9, "{ra}");
+        assert!((dec - expected.dec().get()).abs() < 1e-9, "{dec}");
+        // Not the J2000 values: they differ by the precession of 26 years.
+        assert!((ra - 6.0).abs() > 0.005, "{ra}");
+
+        // The reports show it at the target, tracking, on the west side.
+        state_is(&gate, State::Known(Phase::Goto)).await;
+        state_is(&gate, State::Known(Phase::Tracking)).await;
+        let report = postvorta_indi::IndiMountStatus::new(wired.client.clone(), MOUNT).report();
+        assert_eq!(report.pier_side.settled(), Some(&PierSide::West));
+        sleep(Duration::from_millis(300)).await;
+        keeping.abort();
+        let _ = keeping.await;
+        drop((gate, wired));
+        drop(session);
+        let words = kinds_of(&root);
+        assert_eq!(words.len(), 2, "{words:?}");
+        assert!(words[0].starts_with("Goto"), "{words:?}");
+        assert_eq!(words[1], "done");
+    });
+}
+
+#[test]
+fn the_wired_go_to_reads_the_clock_and_converts_for_that_moment() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let (_wired, gate, _keeping) = known(&server, started(&session)).await;
+        let target = j2000(6.0, 20.0);
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = Utc::from_unix(i64::try_from(seconds).unwrap(), 0).unwrap();
+        let executed = go_to(&gate, target, None, None).await.unwrap();
+        assert_eq!(executed.outcome, Outcome::Done);
+        let expected = to_of_date(target, now);
+        let (ra, dec) = *coordinates(&server).last().unwrap();
+        // The seconds between the two readings change nothing at this size.
+        assert!((ra - expected.ra().get()).abs() < 1e-6, "{ra}");
+        assert!((dec - expected.dec().get()).abs() < 1e-5, "{dec}");
+    });
+}
+
+#[test]
+fn an_unknown_parked_or_forced_side_mount_is_refused_a_go_to_and_the_mount_is_sent_nothing() {
+    // Unknown: nobody confirmed it.
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        driver_connected(&server).await;
+        let wired = wired(&server, started(&session)).await;
+        let before = sent(&server).len();
+        let refused = go_to(&wired.gate, j2000(6.0, 20.0), None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, GoToError::Refused(Refusal::Mount(_))),
+            "{refused:?}"
+        );
+        assert_eq!(sent(&server).len(), before);
+    });
+    // Parked.
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        server.set_mount_parked(true);
+        let (_wired, gate, _keeping) = known(&server, started(&session)).await;
+        let before = sent(&server).len();
+        let refused = go_to(&gate, j2000(6.0, 20.0), None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                GoToError::Refused(Refusal::Goto(GotoRefusal::Parked))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(sent(&server).len(), before);
+    });
+    // The target pier side is not AUTO: the mount stays known.
+    for (member, side) in [
+        ("PIER_EAST", TargetPierSide::East),
+        ("PIER_WEST", TargetPierSide::West),
+    ] {
+        runtime(async move {
+            let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+            let session = create(&root, &spy).await;
+            let (wired, gate, _keeping) = known(&server, started(&session)).await;
+            other_sets(&server, "TARGETPIERSIDE", member).await;
+            until(&wired.client, |s| {
+                s.switch(MOUNT, "TARGETPIERSIDE", member)
+                    .settled()
+                    .is_some_and(|on| *on)
+            })
+            .await;
+            let before = sent(&server).len();
+            let refused = go_to(&gate, j2000(6.0, 20.0), None, None)
+                .await
+                .unwrap_err();
+            let GoToError::Refused(Refusal::Goto(why)) = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(why, GotoRefusal::TargetPierSide(side));
+            assert_eq!(sent(&server).len(), before);
+            assert_eq!(gate.state(), State::Known(Phase::Stopped));
+        });
+    }
+}
+
+#[test]
+fn a_target_on_the_other_side_of_the_meridian_needs_the_operators_approval() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let (wired, gate, _keeping) = known(&server, started(&session)).await;
+        let before = sent(&server).len();
+        // West of the meridian: the east side of the pier, not the one now.
+        let target = j2000(3.0, 20.0);
+        let prediction = postvorta::wiring::predict_go_to(&gate, target).unwrap();
+        assert_eq!(prediction.now, PierSide::West);
+        assert_eq!(prediction.expected, PierSide::East);
+        let refused = go_to(&gate, target, None, None).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                GoToError::Refused(Refusal::Goto(GotoRefusal::SideChange { .. }))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(sent(&server).len(), before);
+
+        let executed = go_to(&gate, target, Some(PierSide::East), None)
+            .await
+            .unwrap();
+        assert_eq!(executed.outcome, Outcome::Done);
+        state_is(&gate, State::Known(Phase::Tracking)).await;
+        let report = postvorta_indi::IndiMountStatus::new(wired.client.clone(), MOUNT).report();
+        assert_eq!(report.pier_side.settled(), Some(&PierSide::East));
+    });
+}
+
+#[test]
+fn a_go_to_the_driver_rejects_and_stops_tracking_for_makes_the_mount_unknown_and_is_not_repeated() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let (wired, gate, _keeping) = known(&server, started(&session)).await;
+        // Tracking first, so that the rejection changes it.
+        let _ = gate.set_tracking(Tracking::On, None).await.unwrap();
+        state_is(&gate, State::Known(Phase::Tracking)).await;
+        // Beyond 1 h from the meridian the driver rejects a go-to.
+        server.set_mount_goto_limit(Some(1.0));
+        let before = sent(&server).len();
+        // 3 h before the meridian, still the west side.
+        let executed = go_to(&gate, j2000(8.0, 20.0), None, None).await.unwrap();
+        assert!(
+            matches!(executed.outcome, Outcome::Failed(_)),
+            "{executed:?}"
+        );
+        // The first cause stays: the answer's, or the position's Alert, which
+        // may come first.
+        let deadline = Instant::now() + LONG;
+        while !matches!(gate.state(), State::Unknown(_)) {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(20)).await;
+        }
+        // Two messages, once: no retry.
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(sent(&server).len(), before + 2);
+        // Tracking is off now, as the driver's abort left it.
+        let tracking = server.property(MOUNT, "TELESCOPE_TRACK_STATE").unwrap();
+        assert_eq!(tracking.members[0].value, "Off");
+        // And the gate sends nothing more.
+        let refused = go_to(&gate, j2000(6.0, 20.0), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, GoToError::Refused(Refusal::Mount(_))));
+        assert_eq!(sent(&server).len(), before + 2);
+        drop(wired);
+    });
+}
+
+#[test]
+fn a_started_mount_keeps_the_gate_current_so_that_the_end_of_a_go_to_is_recorded() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        server.set_sidereal_time(LST);
+        driver_connected(&server).await;
+        let (client, mut claims) = Client::new(server.address());
+        client.connect(LONG).await.unwrap();
+        until(&client, |s| {
+            s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
+        })
+        .await;
+        let handle = claims.take(MOUNT).unwrap();
+        let running = start_mount(
+            client,
+            handle,
+            started(&session),
+            DEADLINES,
+            SETTLE,
+            limits(),
+            Duration::from_millis(20),
+        );
+        confirm(&running.gate).await;
+        let _ = go_to(&running.gate, j2000(6.0, 20.0), None, None)
+            .await
+            .unwrap();
+        // Nobody calls `refresh`: the started mount does.
+        state_is(&running.gate, State::Known(Phase::Tracking)).await;
+        sleep(Duration::from_millis(300)).await;
+        drop(running);
+        // The task ends when the runtime next runs it.
+        sleep(Duration::from_millis(200)).await;
+        drop(session);
+        let words = kinds_of(&root);
+        assert_eq!(words.len(), 2, "{words:?}");
+        assert!(words[0].starts_with("Goto"), "{words:?}");
+        assert_eq!(words[1], "done");
     });
 }

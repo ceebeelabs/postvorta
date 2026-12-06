@@ -520,3 +520,27 @@ fn a_parked_mount_refuses_a_go_to_and_tracking() {
     let park = server.property(MOUNT, "TELESCOPE_PARK").unwrap();
     assert_eq!(park.members[0].value, "On");
 }
+
+#[test]
+fn a_go_to_past_a_scripted_limit_is_rejected_and_stops_tracking_and_otherwise_goes() {
+    let server = FakeIndiServer::start().unwrap();
+    server.set_sidereal_time(5.0);
+    let mut client = connect(&server);
+    client.next("RASTATUS");
+    client.track();
+    // No limit by default: a target 9 h from the meridian is slewed to.
+    client.arrive(14.0, 20.0);
+    client.track();
+
+    server.set_mount_goto_limit(Some(7.0));
+    // Within the limit it goes.
+    client.arrive(6.0, 20.0);
+    client.track();
+    // Past it: Alert, nothing slews, and tracking is off.
+    client.go_to(14.0, 20.0);
+    client.until("EQUATORIAL_EOD_COORD", |e| state(e) == "Alert");
+    let lights = client.fresh("RASTATUS");
+    assert_eq!(value(&lights, "RARunning"), "Busy", "{lights}");
+    let tracking = server.property(MOUNT, "TELESCOPE_TRACK_STATE").unwrap();
+    assert_eq!(tracking.members[0].value, "Off");
+}

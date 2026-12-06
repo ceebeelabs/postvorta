@@ -131,6 +131,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 name = "postvorta"
 version = "0.0.0"
 dependencies = [
+ "postvorta-astro",
  "postvorta-core",
  "postvorta-fits",
  "postvorta-indi",
@@ -163,8 +164,10 @@ dependencies = [
 name = "postvorta-core"
 version = "0.0.0"
 dependencies = [
+ "postvorta-astro",
  "postvorta-fits",
  "postvorta-model",
+ "postvorta-motion",
  "postvorta-store",
 ]
 

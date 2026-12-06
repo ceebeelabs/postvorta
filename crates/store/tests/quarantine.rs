@@ -184,6 +184,70 @@ fn a_quarantine_cut_short_keeps_its_file_unverified() {
     assert_eq!(kinds(&entries(&root)), ["frame_not_saved"]);
 }
 
+/// The cause of the quarantine and the cause that cut it short are both said,
+/// in the answer to the caller and in the journal.
+fn assert_both_causes(error: &postvorta_store::commit::NotSaved, root: &TempRoot, cut: &str) {
+    for text in [error.to_string(), journal_reason(root)] {
+        assert!(text.contains(cut), "{text}");
+        assert!(text.contains("GAIN differs"), "{text}");
+    }
+}
+
+fn journal_reason(root: &TempRoot) -> String {
+    match entries(root).as_slice() {
+        [Entry::FrameNotSaved { reason, .. }] => reason.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_quarantine_cut_short_by_the_delivery_records_the_header_faults_too() {
+    let root = TempRoot::new();
+    let frames = frames(&root, Disk);
+    let whole = delivery_with_gain(140);
+    let (mut sink, result) = receive(&frames, 1, 1);
+    sink.begin(whole.len() as u64).unwrap();
+    sink.write(&whole[..HEADER + 100]).unwrap();
+    sink.fail("the connection was lost");
+    let error = result.wait().unwrap_err();
+    assert!(matches!(error.cause, Cause::Delivery(_)), "{error}");
+    drop((sink, frames));
+    assert_both_causes(&error, &root, "the connection was lost");
+}
+
+#[test]
+fn a_quarantine_cut_short_by_a_failed_sync_records_the_header_faults_too() {
+    let root = TempRoot::new();
+    let faults = Faulty::default();
+    let journal = root.create(disk()).unwrap();
+    let frames = postvorta_store::commit::Frames::new(
+        std::sync::Arc::new(journal),
+        Box::new(faults.clone()),
+    );
+    faults.fail(Op::SyncDir, 2);
+    let (mut sink, result) = receive(&frames, 1, 1);
+    assert!(deliver(&mut sink, &delivery_with_gain(140), 1000).is_err());
+    let error = result.wait().unwrap_err();
+    assert!(matches!(error.cause, Cause::Io { .. }), "{error}");
+    drop((sink, frames));
+    assert_both_causes(&error, &root, "syncing the folder failed");
+}
+
+#[test]
+fn a_delivery_that_fails_with_a_good_header_names_no_header_fault() {
+    let root = TempRoot::new();
+    let frames = frames(&root, Disk);
+    let whole = delivery();
+    let (mut sink, result) = receive(&frames, 1, 1);
+    sink.begin(whole.len() as u64).unwrap();
+    sink.write(&whole[..HEADER + 100]).unwrap();
+    sink.fail("the connection was lost");
+    let error = result.wait().unwrap_err();
+    assert!(!error.to_string().contains("fails its checks"), "{error}");
+    drop((sink, frames));
+    assert!(!journal_reason(&root).contains("fails its checks"));
+}
+
 #[test]
 fn a_failed_folder_sync_leaves_the_file_and_saves_nothing() {
     let root = TempRoot::new();

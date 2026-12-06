@@ -670,3 +670,74 @@ fn a_header_that_names_its_own_frame_is_not_listed() {
     let root = stopped_at(CrashPoint::AfterSaved);
     assert_eq!(reconciled_twice(&root).name_disagreements, []);
 }
+
+/// Changes the saved file's bytes without changing its length, and
+/// reconciles.
+fn reconciled_after(change: impl FnOnce(&mut [u8])) -> (Report, TempRoot) {
+    let root = stopped_at(CrashPoint::AfterSaved);
+    let path = root.directory().join(saved(1));
+    let mut bytes = fs::read(&path).unwrap();
+    change(&mut bytes);
+    fs::write(&path, &bytes).unwrap();
+    (reconciled_twice(&root), root)
+}
+
+fn at_card(bytes: &[u8], keyword: &str) -> usize {
+    bytes
+        .windows(keyword.len())
+        .position(|window| window == keyword.as_bytes())
+        .unwrap()
+}
+
+/// A header that gives no readable `PVFRAME` is listed with no header value,
+/// and the file is still left.
+fn assert_listed_without_a_header_value(report: &Report, root: &TempRoot) {
+    assert_eq!(
+        report.name_disagreements,
+        [NameDisagreement {
+            path: saved(1),
+            named: frame(1).to_string(),
+            header: None,
+        }]
+    );
+    assert!(
+        report.name_disagreements[0]
+            .to_string()
+            .contains("no readable PVFRAME")
+    );
+    assert_eq!(report.problems, []);
+    assert_eq!(frame_files(root).len(), 1);
+}
+
+#[test]
+fn a_header_with_no_pvframe_card_is_listed() {
+    let (report, root) = reconciled_after(|bytes| {
+        let at = at_card(bytes, "PVFRAME ");
+        bytes[at..at + 8].copy_from_slice(b"PVFRAMX ");
+    });
+    assert_listed_without_a_header_value(&report, &root);
+}
+
+#[test]
+fn a_pvframe_value_with_no_closing_quote_is_listed() {
+    let (report, root) = reconciled_after(|bytes| {
+        let at = at_card(bytes, "PVFRAME = '");
+        let close = at + 11 + bytes[at + 11..].iter().position(|&b| b == b'\'').unwrap();
+        bytes[close] = b' ';
+    });
+    assert_listed_without_a_header_value(&report, &root);
+}
+
+#[test]
+fn a_header_that_ends_before_a_pvframe_is_listed() {
+    let (report, root) = reconciled_after(|bytes| {
+        bytes[..80].copy_from_slice(format!("{:<80}", "END").as_bytes());
+    });
+    assert_listed_without_a_header_value(&report, &root);
+}
+
+#[test]
+fn a_file_that_is_not_fits_is_listed() {
+    let (report, root) = reconciled_after(|bytes| bytes.fill(0));
+    assert_listed_without_a_header_value(&report, &root);
+}

@@ -74,6 +74,8 @@ impl Rig {
         let limits = Limits {
             status_timeout: STATUS_TIMEOUT,
             position_jump: Degrees::new(degrees).unwrap(),
+            arrival: Degrees::new(0.05).unwrap(),
+            meridian_margin: Hours::new(0.1).unwrap(),
         };
         let axis = || Axis {
             initialized: ok(true),
@@ -562,6 +564,58 @@ fn a_go_to_that_ends_on_the_other_side_of_the_pier_does_not_end_as_expected() {
         }
         rig.poll();
         assert_eq!(rig.cause(), Cause::Command(motion, Ending::TimedOut));
+    }
+}
+
+/// Slews as in the test above, and ends tracking at right ascension `ra`.
+fn go_to_ends_at(rig: &mut Rig, side: PierSide, ra: f64) {
+    rig.slew();
+    rig.poll();
+    rig.report.pier_side = ok(side);
+    rig.report.on_coord_set = ok(OnCoordSet::Track);
+    rig.follows_sky = false;
+    rig.held = rig.lst - ra;
+    rig.track();
+}
+
+#[test]
+fn a_go_to_with_a_target_ends_where_the_position_reaches_it() {
+    let mut rig = Rig::tracking();
+    let target = of_date(2.0, rig.dec);
+    let sent = rig
+        .mount
+        .begin_goto(PierSide::West, target, WITHIN)
+        .unwrap();
+    go_to_ends_at(&mut rig, PierSide::West, 2.0);
+    assert_eq!(rig.poll(), State::Known(Phase::Tracking));
+    rig.mount.ended(sent, &Outcome::Done);
+    assert_eq!(rig.poll(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn a_go_to_that_ends_tracking_on_the_right_side_elsewhere_does_not_end_as_expected() {
+    // Another client's go-to that replaced this one: right side, tracking,
+    // but not at the target.
+    for (ra, dec) in [(2.0 + 0.2 / 15.0, 40.0), (2.0, 40.2)] {
+        let mut rig = Rig::tracking();
+        rig.dec = dec;
+        let target = of_date(2.0, 40.0);
+        let _sent = rig
+            .mount
+            .begin_goto(PierSide::West, target, STATUS_TIMEOUT)
+            .unwrap();
+        go_to_ends_at(&mut rig, PierSide::West, ra);
+        for _ in 0..3 {
+            assert_eq!(rig.poll(), State::Known(Phase::Goto), "{ra} {dec}");
+        }
+        rig.poll();
+        let cause = Cause::Command(
+            Motion::Goto {
+                side: PierSide::West,
+            },
+            Ending::TimedOut,
+        );
+        assert_eq!(rig.cause(), cause);
     }
 }
 

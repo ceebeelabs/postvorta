@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+postvorta-astro = { path = "../astro" }
 postvorta-fits = { path = "../fits" }
 postvorta-model = { path = "../model" }
+postvorta-motion = { path = "../motion" }
 postvorta-store = { path = "../store" }
