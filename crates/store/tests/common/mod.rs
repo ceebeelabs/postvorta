@@ -169,6 +169,8 @@ pub enum Op {
     Rename,
     List,
     Length,
+    Remove,
+    FreeSpace,
 }
 
 #[derive(Default)]
@@ -181,6 +183,10 @@ struct Script {
     failed: Option<Op>,
     /// Every call, in order.
     calls: Vec<Op>,
+    /// The kind of every injected error; `StorageFull` when not set.
+    kind: Option<ErrorKind>,
+    /// What the volume reports as free, instead of what it does.
+    free: Option<u64>,
     /// The next file sync says it started, then waits to be let go.
     stall: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
@@ -216,6 +222,16 @@ impl Faulty {
         self.0.lock().unwrap().failed
     }
 
+    /// Makes every injected error one of this kind.
+    pub fn with_kind(&self, kind: ErrorKind) {
+        self.0.lock().unwrap().kind = Some(kind);
+    }
+
+    /// Makes the volume report this much as free.
+    pub fn report_free(&self, bytes: u64) {
+        self.0.lock().unwrap().free = Some(bytes);
+    }
+
     /// How many calls of this kind were made.
     pub fn count(&self, op: Op) -> usize {
         let script = self.0.lock().unwrap();
@@ -225,11 +241,12 @@ impl Faulty {
     fn check(&self, op: Op) -> io::Result<()> {
         let mut script = self.0.lock().unwrap();
         script.calls.push(op);
+        let kind = script.kind.unwrap_or(ErrorKind::StorageFull);
         match script.nth {
             Some(0) => {
                 script.nth = None;
                 script.failed = Some(op);
-                return Err(io::Error::new(ErrorKind::StorageFull, "injected"));
+                return Err(io::Error::new(kind, "injected"));
             }
             Some(left) => script.nth = Some(left - 1),
             None => {}
@@ -242,7 +259,7 @@ impl Faulty {
             return Ok(());
         }
         script.faults.remove(index);
-        Err(io::Error::new(ErrorKind::StorageFull, "injected"))
+        Err(io::Error::new(kind, "injected"))
     }
 
     fn wrap(&self, file: Box<dyn StoreFile>) -> Box<dyn StoreFile> {
@@ -303,6 +320,19 @@ impl FileSystem for Faulty {
     fn length(&self, path: &Path) -> io::Result<Option<u64>> {
         self.check(Op::Length)?;
         Disk.length(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.check(Op::Remove)?;
+        Disk.remove_file(path)
+    }
+
+    fn free_bytes(&self, path: &Path) -> io::Result<u64> {
+        self.check(Op::FreeSpace)?;
+        match self.0.lock().unwrap().free {
+            Some(bytes) => Ok(bytes),
+            None => Disk.free_bytes(path),
+        }
     }
 }
 

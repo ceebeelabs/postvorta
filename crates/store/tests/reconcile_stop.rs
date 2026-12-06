@@ -114,6 +114,16 @@ impl FileSystem for Aborting {
         self.call();
         Disk.length(path)
     }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.call();
+        Disk.remove_file(path)
+    }
+
+    fn free_bytes(&self, path: &Path) -> io::Result<u64> {
+        self.call();
+        Disk.free_bytes(path)
+    }
 }
 
 #[test]

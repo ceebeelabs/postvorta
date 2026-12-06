@@ -42,7 +42,7 @@ The read-back in step 4 may be served from the operating system's cache. It chec
 
 Any sync error stops the session. The core never retries a failed sync and then assumes the data is safe.
 
-At session start the core runs the same operations on a probe file (create, sync, no-replace rename, directory sync). If any fails, the session does not start. APFS is the only supported file system. The probe cannot detect every unsuitable volume, so do not put a session directory on a network volume or in a cloud-synced folder.
+At session start the core runs the same operations on a probe file (create, sync, no-replace rename, directory sync). If any fails, the session does not start. The probe is in the data root and runs before the session folder is made. It creates `.probe-<session-id>.part`, renames it to `.probe-<session-id>` and removes it, never replacing or removing a file it did not create. A failure to remove it refuses the session too. A refused probe tries to remove its own file, and the message names the file if it stays. A stop during the probe can leave that file; nothing removes it later. Opening an existing session's journal does not probe. APFS is the only supported file system. The probe cannot detect every unsuitable volume, so do not put a session directory on a network volume or in a cloud-synced folder.
 
 ### Folders
 
@@ -168,7 +168,18 @@ A confirmation never replays the old message. The core first reads the current s
 
 **Before an exposure:** the core does not start it unless the volume reports room for three frames plus 1 GiB. This is a policy margin, not a measured limit, and it is advisory because other programs share the disk.
 
-**When a write fails:** stop the sequence. The frame is not saved. The process removes the partial `.part` file **it has just created**, which was never committed. If removal fails, the file stays and is listed. A `.part` file found at restart is never removed. If a `commit_intent` was already written, the verified `.part` file is kept for reconcile.
+- A frame is counted as its 16-bit data rounded up to whole 2880-byte blocks, plus two header blocks, the most the writer holds.
+- The figure is `f_bavail × f_bsize` from `statfs` on the session directory, through `rustix` 1.1.6 (`fs::statfs`, checked in the crate's source). macOS's `statvfs` counts blocks in 32 bits (`fsblkcnt_t` in the SDK's `sys/_types.h`), so it is not used there. Other systems, where only tests run, use `statvfs`.
+- If the call fails, the block size is zero, a value is -1 (macOS's mark for a field it has no value for, `statfs(2)`) or the product overflows, the free space is not established and the exposure is refused.
+- A refusal does not stop the session: the operator can free space and try again.
+
+**When a file operation or the journal fails:** the frame is not saved, and the session's frames stop: no further exposure is accepted and nothing under way is saved. Nothing is retried. This covers every I/O error of the commit except a name that is already taken, which refuses that attempt without replacing the file.
+
+**What is removed:** only a temporary file that this attempt has just created and then failed to write or sync, which was never committed. The removal is not itself synced, so after a power loss the file could be back, and reconcile keeps it as unverified. A `.part` file found at restart is never removed.
+
+**What is kept:** every other file. That includes the `.part` of a failed or short transfer; of a read-back that failed or differed; of an attempt cut off by another attempt's failure; and a verified `.part` whose `commit_intent` was written, or may have been (its append or sync failed), which is left for reconcile.
+
+**What the operator is told:** the failed operation and the system's error, and one of: the partial file's name and that it was removed; the name of the file kept; or, if removal failed, that the file stays and why. `frame_not_saved` records the same, with the path of a kept file. After `commit_intent` was submitted no `frame_not_saved` is added. The probe file above is the only other file the core removes.
 
 **When the journal append fails:** truncate back to the last good length. If that also fails, the next start applies the rules in "Torn and damaged records". Either way the session stops, and the interface reports the error from memory. If the disk is too full to record the failure, the dangling intent leads to "unknown" at restart.
 
@@ -224,19 +235,28 @@ A process kill leaves the operating system's cache intact. **These tests cannot 
 
 Each check is to be filed as an issue labeled `bench`, with these steps.
 
+Checks 1, 2 and 5 can use the commit harness. It talks to no device: it commits synthetic frames in a loop, as one new session in a directory that must exist, through the same probe, journal and frame commit as the core. It records an exposure intent for each frame, and the journal holds the step durations (`durations_ms`) of `commit_intent` and `frame_saved`; the journal's own appends are not timed. It stops at the first failure, prints it and exits with a nonzero status.
+
+```sh
+cargo run --release -p postvorta-store --bin commit-harness -- \
+  <directory> --count 100 --width 4656 --height 3520 [--no-preflight]
+```
+
+`--no-preflight` disables the free-space preflight, and the session's plan records that it did.
+
 ### 1. Time per frame of the frame commit
 
 Needs the frame commit code.
 
 - **Equipment:** the reference Mac laptop on mains power; the volume intended for sessions.
-- **Steps:** commit 100 frames of the ASI1600MM Pro's size (from the camera or the fake) to the internal disk. Repeat on any external APFS drive you would use.
+- **Steps:** commit 100 frames of the ASI1600MM Pro's size (from the harness; confirm the width and height against the camera) to the internal disk. Repeat on any external APFS drive you would use.
 - **Record:** Mac model, macOS version, drive type; median and maximum time for each step from the journal; whether the start-up probe passed.
 
 ### 2. Full APFS volume during a commit
 
 Needs the frame commit code. No astronomy equipment.
 
-- **Steps:** create and mount a small APFS disk image (about 200 MB; check the options in `man hdiutil`). Run a session on it with the fake camera. Fill it (a) before an exposure and (b) while a frame is being written, with the free-space preflight disabled by its test setting.
+- **Steps:** create and mount a small APFS disk image (about 200 MB; check the options in `man hdiutil`). Run the harness on it with `--no-preflight`. Fill it (a) before an exposure: fill the volume with another file, then start the harness; and (b) while a frame is being written: ask for more frames than fit.
 - **Record:** which call returned the error, the error code, the files left, the last journal record, the message shown, and the reconcile result after freeing space and restarting.
 
 ### 3. Client dies during an exposure or download
@@ -256,7 +276,7 @@ Needs the frame commit code. No astronomy equipment.
 
 Needs the frame commit code.
 
-- **Steps:** with nothing else open, run a fake-camera capture loop, then force the Mac off by holding the power button. Restart and reconcile. Repeat 10 times. If an external APFS drive is used for sessions, repeat by unplugging it.
+- **Steps:** with nothing else open, run the harness with a count that will not finish (or a fake-camera capture loop), then force the Mac off by holding the power button. Restart and reconcile. Repeat 10 times. If an external APFS drive is used for sessions, repeat by unplugging it.
 - **Record:** the last frame reported as saved before each stop; whether every saved frame exists with a matching CRC; every reconcile finding; any torn or damaged journal tail.
 - **Note:** passing does not prove power-loss safety. A battery-powered Mac's forced shutdown may not cut power to the drive the way a failure would.
 
@@ -276,7 +296,7 @@ Needs the API and the interface.
 - That any drive honors `F_FULLFSYNC`.
 - A second forum thread on directory-entry durability ([857061](https://developer.apple.com/forums/thread/857061)) could not be read (HTTP 429). Nothing rests on it.
 - When APFS reports a full volume, and how its free-space figure treats shared containers and purgeable space.
-- That `rustix` offers a free-space query on Apple targets that suits the preflight check.
+- Whether `statfs`'s free-space figure reflects a quota.
 - The `serde` crate's current version and license; check them in the PR that adds it.
 - Behavior of any specific INDI server or driver on disconnect, including `UPLOAD_MODE` ([listed property](https://docs.indilib.org/drivers/standard-properties/)).
 - Whether connecting a mount driver itself changes tracking or park state (part C).

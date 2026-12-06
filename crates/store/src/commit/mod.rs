@@ -4,7 +4,12 @@
 //! sent.
 //!
 //! A frame is saved only when [`Saved`] is returned, which is after
-//! `frame_saved` is synced. Nothing here removes or replaces a file.
+//! `frame_saved` is synced. Nothing here replaces a file. The one file removed
+//! is a temporary file this attempt created and then failed to write or sync
+//! (docs/06-session-journal.md, "Full disk").
+//!
+//! A storage error or a journal failure stops the session's frames: nothing
+//! more is accepted or saved.
 
 mod file;
 
@@ -27,6 +32,23 @@ use crate::journal::reply::{self, Reply};
 use crate::journal::{Durations, Entry, Journal, Pending};
 use file::Tally;
 
+/// Kept free beyond [`FRAMES_ROOM`] frames. A policy margin, not a measurement.
+const MARGIN: u64 = 1 << 30;
+/// The frames the volume must have room for before an exposure.
+const FRAMES_ROOM: u64 = 3;
+
+// The failures after which the temporary file is only partly written, or not
+// known to be.
+const WRITING: &str = "writing the temporary file";
+const SYNCING: &str = "syncing the temporary file";
+
+/// What one frame of this size takes: two header blocks, the most that is
+/// held for rewriting, and the 16-bit data padded to whole blocks.
+fn frame_length(width: u32, height: u32) -> u64 {
+    let data = (u64::from(width) * u64::from(height)).saturating_mul(2);
+    data.div_ceil(2880).saturating_add(2).saturating_mul(2880)
+}
+
 /// Commits the frames of one session. Every call blocks: use the frame thread,
 /// never an async executor's (ADR 0030).
 pub struct Frames {
@@ -34,8 +56,11 @@ pub struct Frames {
     files: Box<dyn FileSystem>,
     /// The destination folders this run has made durable.
     prepared: Mutex<HashSet<PathBuf>>,
-    /// A sync failed. Nothing more is saved, and the sync is not retried.
+    /// A sync, another file operation or the journal failed. Nothing more is
+    /// saved, and nothing is retried.
     stopped: AtomicBool,
+    /// Whether free space is checked before an exposure.
+    preflight: bool,
 }
 
 /// A frame that is saved.
@@ -54,8 +79,29 @@ pub struct NotSaved {
     /// The file left behind for this attempt, relative to the session
     /// directory.
     pub kept: Option<String>,
+    /// Set when this attempt had a partial file to remove. Boxed to keep the
+    /// error small.
+    pub removal: Option<Box<Removal>>,
     /// Set when `frame_not_saved` was due and could not be written.
     pub unrecorded: Option<JournalError>,
+}
+
+/// What became of a partial file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// The path it had, relative to the session directory.
+    Removed(String),
+    /// It is still there, named in [`NotSaved::kept`]: why.
+    Failed(String),
+}
+
+impl fmt::Display for Removal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Removed(path) => write!(f, "; the partial file {path} was removed"),
+            Self::Failed(error) => write!(f, "; removing it failed: {error}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +109,15 @@ pub enum Cause {
     /// The frame, the expected values and the session do not agree.
     Request,
     Name(NameError),
-    /// An earlier sync failed.
+    /// An earlier storage failure stopped the session.
     Stopped,
+    /// The volume has no room for three frames and the margin.
+    NoRoom {
+        needed: u64,
+        available: u64,
+    },
+    /// The free space could not be established.
+    FreeSpaceUnknown(String),
     /// The camera's side reported that the delivery failed.
     Delivery(String),
     /// The sink was dropped before the delivery ended.
@@ -91,7 +144,15 @@ impl fmt::Display for Cause {
         match self {
             Self::Request => f.write_str("the frame does not match the session or the request"),
             Self::Name(error) => error.fmt(f),
-            Self::Stopped => f.write_str("an earlier sync failed"),
+            Self::Stopped => f.write_str("an earlier storage failure stopped the session"),
+            Self::NoRoom { needed, available } => write!(
+                f,
+                "not enough free space: {available} bytes available, {needed} needed \
+                 for three frames and 1 GiB"
+            ),
+            Self::FreeSpaceUnknown(error) => {
+                write!(f, "the free space could not be established: {error}")
+            }
             Self::Delivery(reason) => write!(f, "the delivery failed: {reason}"),
             Self::Abandoned => f.write_str("the delivery was abandoned"),
             Self::Unreadable(error) => error.fmt(f),
@@ -110,6 +171,9 @@ impl fmt::Display for NotSaved {
         write!(f, "frame not saved: {}", self.cause)?;
         if let Some(kept) = &self.kept {
             write!(f, "; {kept} was kept")?;
+        }
+        if let Some(removal) = &self.removal {
+            removal.fmt(f)?;
         }
         if let Some(error) = &self.unrecorded {
             write!(f, "; this was not recorded: {error}")?;
@@ -133,7 +197,7 @@ fn io_cause(doing: &'static str) -> impl FnOnce(io::Error) -> Cause {
 
 fn write_cause(error: WriteError) -> Cause {
     match error {
-        WriteError::Io(error) => io_cause("writing the temporary file")(error),
+        WriteError::Io(error) => io_cause(WRITING)(error),
         other => Cause::Build(other.to_string()),
     }
 }
@@ -142,6 +206,7 @@ fn refused(cause: Cause) -> NotSaved {
     NotSaved {
         cause,
         kept: None,
+        removal: None,
         unrecorded: None,
     }
 }
@@ -152,16 +217,29 @@ fn milliseconds(since: Instant) -> u64 {
 
 impl Frames {
     pub fn new(journal: Arc<Journal>, files: Box<dyn FileSystem>) -> Arc<Self> {
+        Self::build(journal, files, true)
+    }
+
+    /// As [`Frames::new`], without the free-space preflight. Only for the
+    /// bench harness, which has to fill a volume.
+    pub fn without_preflight(journal: Arc<Journal>, files: Box<dyn FileSystem>) -> Arc<Self> {
+        Self::build(journal, files, false)
+    }
+
+    fn build(journal: Arc<Journal>, files: Box<dyn FileSystem>, preflight: bool) -> Arc<Self> {
         Arc::new(Self {
             journal,
             files,
             prepared: Mutex::new(HashSet::new()),
             stopped: AtomicBool::new(false),
+            preflight,
         })
     }
 
     /// The sink for one attempt at a frame, and the result of its commit. Make
     /// it before the exposure is sent: a refusal here means do not send it.
+    /// It refuses unless the volume reports room for three frames of this size
+    /// and 1 GiB.
     ///
     /// `attempt` must be one that has not been used for this frame; a file an
     /// earlier attempt left is never written over.
@@ -181,6 +259,10 @@ impl Frames {
         }
         let folders =
             folders::destination(&expected).map_err(|error| refused(Cause::Name(error)))?;
+        if self.preflight {
+            self.room_for(expected.width, expected.height)
+                .map_err(refused)?;
+        }
         let (reply, commit) = reply::pair(|| Err(refused(Cause::Abandoned)));
         let incoming = Incoming {
             attempt: Attempt {
@@ -198,7 +280,22 @@ impl Frames {
         Ok((incoming, commit))
     }
 
-    /// Refuses once a sync has failed.
+    /// The preflight. The figure is advisory: other programs share the volume.
+    fn room_for(&self, width: u32, height: u32) -> Result<(), Cause> {
+        let available = self
+            .files
+            .free_bytes(self.journal.directory())
+            .map_err(|error| Cause::FreeSpaceUnknown(error.to_string()))?;
+        let needed = frame_length(width, height)
+            .saturating_mul(FRAMES_ROOM)
+            .saturating_add(MARGIN);
+        if available < needed {
+            return Err(Cause::NoRoom { needed, available });
+        }
+        Ok(())
+    }
+
+    /// Refuses once the session's frames have stopped.
     fn running(&self) -> Result<(), Cause> {
         if self.stopped.load(Ordering::SeqCst) {
             Err(Cause::Stopped)
@@ -293,7 +390,19 @@ impl Incoming {
         let Some(reply) = self.reply.take() else {
             return SinkError("the delivery is already over".to_owned());
         };
+        let frames = self.attempt.frames.clone();
+        // A name that is taken is a refusal to replace, not a failing volume.
+        if matches!(&cause, Cause::Io { kind, .. } if *kind != ErrorKind::AlreadyExists)
+            || matches!(cause, Cause::Journal(_))
+        {
+            frames.stopped.store(true, Ordering::SeqCst);
+        }
+        let removal = self.attempt.remove_partial(&cause);
         let attempt = &self.attempt;
+        let mut reason = cause.to_string();
+        if let Some(removal) = &removal {
+            reason.push_str(&removal.to_string());
+        }
         // After `commit_intent` nothing is added: a record that the frame was
         // not saved would contradict what restart may still finish.
         let unrecorded = if attempt.intended {
@@ -304,14 +413,18 @@ impl Incoming {
                 .record(Entry::FrameNotSaved {
                     frame: attempt.frame,
                     attempt: attempt.number,
-                    reason: cause.to_string(),
+                    reason,
                     kept_path: attempt.kept.clone(),
                 })
                 .err()
         };
+        if unrecorded.is_some() {
+            frames.stopped.store(true, Ordering::SeqCst);
+        }
         let not_saved = NotSaved {
             cause,
             kept: attempt.kept.clone(),
+            removal: removal.map(Box::new),
             unrecorded,
         };
         let error = SinkError(not_saved.to_string());
@@ -352,6 +465,29 @@ impl Attempt {
 
     fn temporary_path(&self) -> String {
         self.name(&format!("{}.a{}.part", self.frame, self.number))
+    }
+
+    /// Removes the temporary file if writing or syncing it is what failed:
+    /// this attempt created it and never committed it. `kept` is only set
+    /// once this attempt has created the file, so no other file can be named
+    /// here.
+    fn remove_partial(&mut self, cause: &Cause) -> Option<Removal> {
+        let partial = matches!(
+            cause,
+            Cause::Io {
+                doing: WRITING | SYNCING,
+                ..
+            }
+        );
+        let kept = self.kept.take_if(|_| partial)?;
+        let path = self.frames.journal.directory().join(&kept);
+        Some(match self.frames.files.remove_file(&path) {
+            Ok(()) => Removal::Removed(kept),
+            Err(error) => {
+                self.kept = Some(kept);
+                Removal::Failed(error.to_string())
+            }
+        })
     }
 
     /// Step 2: the folder, then the temporary file with the new header.
@@ -398,7 +534,7 @@ impl Attempt {
         durations.insert("write".to_owned(), milliseconds(started));
 
         let start = Instant::now();
-        frames.synced("syncing the temporary file", file.get_mut().sync())?;
+        frames.synced(SYNCING, file.get_mut().sync())?;
         durations.insert("sync".to_owned(), milliseconds(start));
         crash::reached(CrashPoint::AfterTempSync);
         let (length, crc32) = file.written();

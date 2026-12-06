@@ -30,6 +30,12 @@ pub trait FileSystem: Send + Sync {
     /// The length of the regular file at `path`, or `None` if nothing is
     /// there. Anything else there is an error.
     fn length(&self, path: &Path) -> io::Result<Option<u64>>;
+    /// Removes a file. Only for one this process has just created and that
+    /// was never committed (docs/06-session-journal.md, "Full disk").
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+    /// The bytes the volume holding `path` reports as available to this user.
+    /// An error means it could not be established.
+    fn free_bytes(&self, path: &Path) -> io::Result<u64>;
 }
 
 /// One name in a directory.
@@ -122,6 +128,36 @@ impl FileSystem for Disk {
             Err(error) => Err(error),
         }
     }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    /// `statfs` on macOS, whose `statvfs` counts blocks in 32 bits.
+    #[cfg(target_vendor = "apple")]
+    fn free_bytes(&self, path: &Path) -> io::Result<u64> {
+        let volume = rustix::fs::statfs(path)?;
+        available(volume.f_bavail, u64::from(volume.f_bsize))
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn free_bytes(&self, path: &Path) -> io::Result<u64> {
+        let volume = rustix::fs::statvfs(path)?;
+        available(volume.f_bavail, volume.f_frsize)
+    }
+}
+
+/// Blocks times their size, refusing values that say nothing: macOS sets a
+/// field it has no value for to -1 (statfs(2)).
+fn available(blocks: u64, block_size: u64) -> io::Result<u64> {
+    let undefined = block_size == 0
+        || block_size == u64::from(u32::MAX)
+        || block_size == u64::MAX
+        || blocks == u64::MAX;
+    blocks
+        .checked_mul(block_size)
+        .filter(|_| !undefined)
+        .ok_or_else(|| io::Error::other("the volume reports no usable free-space figure"))
 }
 
 impl FrameFile for File {
@@ -148,5 +184,40 @@ impl StoreFile for File {
 
     fn sync(&mut self) -> io::Result<()> {
         self.sync_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_space_is_blocks_times_their_size() {
+        assert_eq!(available(3, 4096).unwrap(), 12_288);
+        assert_eq!(available(0, 4096).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_figure_that_says_nothing_is_refused() {
+        let minus_one = u64::from(u32::MAX);
+        for (blocks, size) in [
+            (3, 0),
+            (u64::MAX, 4096),
+            (3, minus_one),
+            (3, u64::MAX),
+            (u64::MAX / 2, 4096),
+        ] {
+            assert!(available(blocks, size).is_err(), "{blocks} {size}");
+        }
+    }
+
+    #[test]
+    fn the_real_volume_answers_and_a_missing_path_does_not() {
+        let here = std::env::temp_dir();
+        assert!(Disk.free_bytes(&here).unwrap() > 0);
+        assert!(
+            Disk.free_bytes(&here.join("postvorta-no-such-folder"))
+                .is_err()
+        );
     }
 }
