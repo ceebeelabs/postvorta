@@ -1,7 +1,4 @@
 //! A second writer on the same data is refused.
-//!
-//! On its own: starting a process while other tests hold locks could make one
-//! of them look held for a moment longer.
 
 mod common;
 
