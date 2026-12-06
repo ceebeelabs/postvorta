@@ -4,9 +4,10 @@ A deep-sky imaging session controller for the Mac: a headless Rust core that
 runs the session, with a browser interface you can open from the Mac or a
 tablet.
 
-> **Status: pre-alpha. Nothing works yet.** The plan is in
-> [docs/charter.md](docs/charter.md). The project is in its research phase,
-> and its documents and decisions will appear in [docs/](docs/).
+> **Status: pre-alpha. Nothing works end to end yet.** The plan is in
+> [docs/charter.md](docs/charter.md), and the build follows its
+> [milestones](docs/charter.md#milestones). The research documents are in
+> [docs/](docs/), and the decision records in [docs/adr/](docs/adr/README.md).
 
 ## What it is for
 
