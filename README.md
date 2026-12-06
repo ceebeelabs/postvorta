@@ -4,9 +4,10 @@ A deep-sky imaging session controller for the Mac: a headless Rust core that
 runs the session, with a browser interface you can open from the Mac or a
 tablet.
 
-> **Status: pre-alpha. Nothing works yet.** The plan is in
-> [docs/charter.md](docs/charter.md). The project is in its research phase,
-> and its documents and decisions will appear in [docs/](docs/).
+> **Status: pre-alpha. Nothing works end to end yet.** The plan is in
+> [docs/charter.md](docs/charter.md), and the build follows its
+> [milestones](docs/charter.md#milestones). The research documents are in
+> [docs/](docs/), and the decision records in [docs/adr/](docs/adr/README.md).
 
 ## What it is for
 
@@ -32,9 +33,10 @@ Postvorta will move real equipment. When it exists, the alpha will be a
   confirm it, and after a crash nothing moves until you say so.
 - If the Mac sleeps, loses power or crashes, Postvorta cannot protect the
   mount. A laptop must stay open and on mains power.
-- There is no automatic tracking limit after a meridian flip, until a decision
-  that is still to be written adds one. The mount can keep tracking toward the
-  horizon, for example while the sequence waits for you.
+- There is no automatic tracking limit after a meridian flip.
+  [ADR 0037](docs/adr/0037-second-side-tracking-limit.md) decides on one, but
+  it is not built yet. The mount can keep tracking toward the horizon, for
+  example while the sequence waits for you.
 - The interface uses plain HTTP. Anyone who can capture the network's traffic
   can read the access token and use it. Open Postvorta to a trusted network
   only, and never forward it to the internet.
