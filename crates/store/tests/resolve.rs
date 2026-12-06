@@ -31,6 +31,14 @@ fn resolution(step: u64) -> Resolution {
     Resolution {
         step,
         command_id: "command-1".into(),
+        shown_state: None,
+    }
+}
+
+fn shown(step: u64) -> Resolution {
+    Resolution {
+        shown_state: Some("mount reads: tracking off, parked: no".into()),
+        ..resolution(step)
     }
 }
 
@@ -127,26 +135,105 @@ fn the_decision_is_a_version_1_line() {
     assert!(line.contains("\"decision\":\"reissue\""), "{line}");
 }
 
-#[test]
-fn only_a_filter_move_or_an_exposure_is_resolved_and_nothing_else_is_recorded() {
-    for step in [
+fn others() -> Vec<Step> {
+    vec![
         Step::Goto { target: target() },
         Step::Flip { target: target() },
         Step::TrackingOn,
         Step::TrackingOff,
         Step::Stop,
+        Step::Connect(postvorta_model::DeviceRole::Mount),
+        Step::Guide {
+            settle: match dither() {
+                Step::Dither { settle, .. } => settle,
+                _ => unreachable!(),
+            },
+            recalibrate: false,
+        },
+        Step::GuideStop,
         dither(),
-    ] {
+    ]
+}
+
+#[test]
+fn a_step_that_moves_something_is_refused_without_the_state_shown_and_nothing_is_recorded() {
+    for step in others() {
         let root = intent_only(step);
         let (journal, mut report) = start(&root);
-        let error = resolve(&journal, &mut report, resolution(1)).unwrap_err();
-        assert!(matches!(error, ResolveError::NotResolvable(_)), "{error}");
+        for state in [None, Some(String::new()), Some("  ".to_string())] {
+            let one = Resolution {
+                shown_state: state,
+                ..resolution(1)
+            };
+            let error = resolve(&journal, &mut report, one).unwrap_err();
+            assert!(matches!(error, ResolveError::StateNotShown(_)), "{error}");
+        }
         assert_eq!(report.unknown_steps.len(), 1);
         drop(journal);
         assert_eq!(resolved(&root), []);
         // Still unknown on the next start.
         assert_eq!(start(&root).1.unknown_steps.len(), 1);
     }
+}
+
+#[test]
+fn every_other_step_is_resolved_with_the_state_shown_and_stays_so_over_two_restarts() {
+    for step in others() {
+        let root = intent_only(step);
+        let command = start(&root).1.unknown_steps[0].1.clone();
+        let (journal, mut report) = start(&root);
+        resolve(&journal, &mut report, shown(1)).unwrap();
+        assert_eq!(report.unknown_steps, []);
+        drop(journal);
+        for _ in 0..2 {
+            let (_, report) = start(&root);
+            assert_eq!(report.unknown_steps, [], "{command:?}");
+            assert_eq!(report.problems, []);
+        }
+        // One record, a version 1 line; the state shown is not in it.
+        assert_eq!(resolved(&root).len(), 1);
+        let text = String::from_utf8(root.bytes()).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.contains("operator_resolved"))
+            .unwrap();
+        assert!(
+            line.contains("\"v\":1,") && !line.contains("tracking off"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_go_to_stopped_after_its_intent_is_resolved_and_replayed_over_two_restarts() {
+    let root = intent_only(Step::Goto { target: target() });
+    let (journal, mut report) = start(&root);
+    assert!(matches!(
+        report.unknown_steps[0].1,
+        RecordedStep::Goto { .. }
+    ));
+    resolve(&journal, &mut report, shown(1)).unwrap();
+    drop(journal);
+    for _ in 0..2 {
+        assert_eq!(start(&root).1.unknown_steps, []);
+    }
+    assert_eq!(resolved(&root).len(), 1);
+}
+
+#[test]
+fn a_dither_stopped_after_its_intent_is_resolved_and_replayed_over_two_restarts() {
+    let root = intent_only(dither());
+    let (journal, mut report) = start(&root);
+    assert!(matches!(
+        report.unknown_steps[0].1,
+        RecordedStep::Dither { .. }
+    ));
+    resolve(&journal, &mut report, shown(1)).unwrap();
+    drop(journal);
+    for _ in 0..2 {
+        assert_eq!(start(&root).1.unknown_steps, []);
+    }
+    assert_eq!(resolved(&root).len(), 1);
 }
 
 #[test]
@@ -195,7 +282,7 @@ fn a_resolved_step_cannot_be_resolved_again() {
 #[test]
 fn a_decision_that_is_not_not_done_leaves_a_filter_move_unknown() {
     // Nothing writes these; a journal that has one does not count it, because
-    // a filter move is not assumed done.
+    // a step is not assumed done.
     for decision in [Decision::Done, Decision::Stop] {
         let root = intent_only(Step::Filter { slot: 2 });
         let (journal, _) = start(&root);
