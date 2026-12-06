@@ -268,6 +268,11 @@ impl Client {
         Ok(())
     }
 
+    /// The server this client connects to.
+    pub(crate) fn server(&self) -> SocketAddr {
+        self.shared.server
+    }
+
     /// What the server has reported, as it is now. It does not wait.
     pub fn snapshot(&self) -> Snapshot {
         self.shared.lock().state.clone()

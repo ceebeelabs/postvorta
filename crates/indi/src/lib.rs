@@ -11,9 +11,10 @@
 //!
 //! [`verify`], when called, connects the camera or the filter wheel, checks
 //! that it is the one assigned and disconnects it if it is not (ADR 0004);
-//! [`IndiFilterWheel`] is the filter wheel and [`IndiMountStatus`] reads the
-//! mount.
+//! [`IndiCamera`] is the camera, [`IndiFilterWheel`] the filter wheel and
+//! [`IndiMountStatus`] reads the mount.
 
+mod camera;
 mod client;
 mod command;
 mod connection;
@@ -25,6 +26,7 @@ mod roles;
 mod state;
 mod wheel;
 
+pub use camera::{CameraDeadlines, IndiCamera};
 pub use client::{Claims, Client, ConnectError, DeviceHandle};
 pub use command::Command;
 pub use events::DeviceWatch;
