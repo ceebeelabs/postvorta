@@ -72,13 +72,14 @@ State on 2026-12-05. Licenses and releases from crates.io, commit dates from the
 | Crate (`postvorta-…`, under `crates/`) | Does | I/O | May depend on |
 | --- | --- | --- | --- |
 | `model` | readings, device traits, IDs, coordinates, hour angle, journal-intent trait | none (pure) | nothing of ours |
+| `astro` | J2000 and epoch-of-date conversion, offsets on the sphere (ADR 0013) | none (pure; builds ERFA's C source) | `model` |
 | `fits` | FITS header rules, writer and reader on buffers and streams, preview reduce and stretch | none (pure) | `model` |
 | `motion` | mount state machine, motion gate, flip, cutoff | none of its own: only `model` traits and an injected clock | `model` |
 | `store` | journal, frame commit, reconcile | files | `model`, `fits` |
 | `indi` | INDI client; camera, wheel and mount adapters | socket | `model`, `fits` |
 | `phd2` | PHD2 client and guider adapter | socket | `model` |
 | `astap` | solver adapter | process, files | `model` |
-| `core` | session, sequence, centering | none of its own | `model`, `fits`, `motion`, `store` |
+| `core` | session, sequence, centering | none of its own | `model`, `astro`, `fits`, `motion`, `store` |
 | `postvorta` (binary) | configuration, wiring, API, interface files, keep awake, logs | all | all above |
 | `testkit` | fakes; dev-dependency only | loopback, files | `model` |
 
