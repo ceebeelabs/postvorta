@@ -1,0 +1,271 @@
+//! An image that no exposure waits for is kept under `unclaimed/` with no
+//! frame ID and no value from a request, never replaces a file, and is never
+//! dropped without a journal record and a notice to the operator
+//! (docs/06-session-journal.md, "Reconciling on restart").
+//!
+//! The crash test runs this test program again as a child. A process kill
+//! leaves the operating system's cache intact: nothing here shows safety
+//! against a loss of power.
+
+mod common;
+
+use std::fs;
+use std::sync::Arc;
+
+use common::delivery::*;
+use common::stop::*;
+use common::*;
+use postvorta_model::UnclaimedImages;
+use postvorta_store::commit::{Frames, Notice, Unclaimed};
+use postvorta_store::crash::CrashPoint;
+use postvorta_store::fs::{Disk, FileSystem};
+use postvorta_store::journal::Entry;
+use postvorta_store::reconcile::reconcile;
+
+#[test]
+#[ignore = "run by the other tests of this file, in a process of its own"]
+fn child() {
+    commit_until_stopped();
+}
+
+fn keeper(root: &TempRoot, files: impl FileSystem + 'static) -> (Arc<Frames>, Unclaimed) {
+    let frames = frames(root, files);
+    let keeper = frames.unclaimed("0.0.0").unwrap();
+    (frames, keeper)
+}
+
+/// Delivers `bytes` to a new sink, `chunk` bytes at a time.
+fn arrive(keeper: &Unclaimed, bytes: &[u8]) -> Result<(), postvorta_model::SinkError> {
+    let mut sink = keeper.sink()?;
+    sink.begin(bytes.len() as u64)?;
+    for part in bytes.chunks(1000) {
+        sink.write(part)?;
+    }
+    sink.finish()
+}
+
+fn on_disk(root: &TempRoot) -> Vec<String> {
+    let mut found = files(&root.directory());
+    found.retain(|name| !name.starts_with("journal."));
+    found
+}
+
+fn cards(file: &[u8]) -> Vec<String> {
+    file[..2880]
+        .chunks(80)
+        .map(|card| String::from_utf8_lossy(card).trim_end().to_owned())
+        .take_while(|card| card != "END")
+        .collect()
+}
+
+fn has(cards: &[String], keyword: &str) -> bool {
+    cards
+        .iter()
+        .any(|card| card.starts_with(&format!("{keyword:<8}=")))
+}
+
+#[test]
+fn an_image_with_no_open_intent_is_kept_without_a_frame_or_request_values() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    arrive(&keeper, &delivery()).unwrap();
+    assert_eq!(
+        keeper.take_notices(),
+        [Notice::Kept {
+            path: "unclaimed/image-0001.fits".to_owned(),
+            left_out: vec![]
+        }]
+    );
+    assert_eq!(keeper.take_notices(), []);
+    drop((frames, keeper));
+
+    assert_eq!(on_disk(&root), ["unclaimed/image-0001.fits"]);
+    let file = fs::read(root.directory().join("unclaimed/image-0001.fits")).unwrap();
+    let header = cards(&file);
+    for left_out in ["PVFRAME", "OBJECT", "FILTER", "SET-TEMP", "SITELAT"] {
+        assert!(!has(&header, left_out), "{left_out}");
+    }
+    for kept in [
+        "IMAGETYP", "EXPTIME", "GAIN", "OFFSET", "DATE-OBS", "INSTRUME", "PVSESSN",
+    ] {
+        assert!(has(&header, kept), "{kept}");
+    }
+    assert_eq!(&file[2880..2880 + data().len()], data());
+    // It is not a frame: no record of any kind.
+    assert_eq!(kinds(&entries(&root)), [""; 0]);
+    assert_private(root.path());
+}
+
+#[test]
+fn a_name_that_is_taken_is_never_replaced() {
+    let root = TempRoot::new();
+    let taken = root.directory().join("unclaimed");
+    fs::create_dir_all(&taken).unwrap();
+    // An image of an earlier run, and a part another run left.
+    fs::write(taken.join("image-0001.fits"), b"invented").unwrap();
+    fs::write(taken.join("image-0002.part"), b"invented").unwrap();
+    let (frames, keeper) = keeper(&root, Disk);
+    arrive(&keeper, &delivery()).unwrap();
+    arrive(&keeper, &delivery()).unwrap();
+    drop((frames, keeper));
+
+    assert_eq!(
+        on_disk(&root),
+        [
+            "unclaimed/image-0001.fits",
+            "unclaimed/image-0002.part",
+            "unclaimed/image-0003.fits",
+            "unclaimed/image-0004.fits",
+        ]
+    );
+    assert_eq!(
+        fs::read(taken.join("image-0001.fits")).unwrap(),
+        b"invented"
+    );
+    assert_eq!(
+        fs::read(taken.join("image-0002.part")).unwrap(),
+        b"invented"
+    );
+}
+
+#[test]
+fn a_value_that_fails_is_left_out_and_named() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    let mut bytes = delivery();
+    let at = bytes.windows(8).position(|w| w == b"GAIN    ").unwrap();
+    bytes[at..at + 30].copy_from_slice(b"GAIN    =                  1.5");
+    arrive(&keeper, &bytes).unwrap();
+    let notices = keeper.take_notices();
+    assert_eq!(
+        notices,
+        [Notice::Kept {
+            path: "unclaimed/image-0001.fits".to_owned(),
+            left_out: vec!["GAIN is not a whole number".to_owned()],
+        }]
+    );
+    drop((frames, keeper));
+    let file = fs::read(root.directory().join("unclaimed/image-0001.fits")).unwrap();
+    assert!(!has(&cards(&file), "GAIN"));
+}
+
+#[test]
+fn an_image_whose_pixels_cannot_be_read_is_reported_and_journaled() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    assert!(arrive(&keeper, &unreadable_delivery()).is_err());
+    let notices = keeper.take_notices();
+    assert!(matches!(&notices[..], [Notice::Dropped { why }] if why.contains("BITPIX")));
+    drop((frames, keeper));
+    assert_eq!(on_disk(&root), [""; 0]);
+    let entries = entries(&root);
+    assert!(
+        matches!(&entries[..], [Entry::ImageNotKept { reason, kept_path: None }] if reason.contains("BITPIX")),
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn an_image_cut_short_keeps_its_unverified_file_and_says_so() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    let whole = delivery();
+    let mut sink = keeper.sink().unwrap();
+    sink.begin(whole.len() as u64).unwrap();
+    sink.write(&whole[..HEADER + 100]).unwrap();
+    sink.fail("the connection was lost");
+    drop(sink);
+    let notices = keeper.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert!(
+        matches!(&notices[0], Notice::NotWhole { path: Some(path), why }
+            if path == "unclaimed/image-0001.part" && why.contains("connection was lost")),
+        "{notices:?}"
+    );
+    drop((frames, keeper));
+    assert_eq!(on_disk(&root), ["unclaimed/image-0001.part"]);
+    let entries = entries(&root);
+    assert!(
+        matches!(&entries[..], [Entry::ImageNotKept { kept_path: Some(path), .. }]
+            if path == "unclaimed/image-0001.part"),
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn a_sink_dropped_mid_delivery_is_recorded() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    let whole = delivery();
+    let mut sink = keeper.sink().unwrap();
+    sink.begin(whole.len() as u64).unwrap();
+    sink.write(&whole[..HEADER + 100]).unwrap();
+    drop(sink);
+    assert_eq!(keeper.take_notices().len(), 1);
+    drop((frames, keeper));
+    let entries = entries(&root);
+    assert!(
+        matches!(&entries[..], [Entry::ImageNotKept { reason, kept_path: Some(_) }] if reason.contains("abandoned")),
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn when_no_sink_can_be_given_the_drop_is_journaled_and_reported() {
+    let root = TempRoot::new();
+    let faults = Faulty::default();
+    let (frames, keeper) = keeper(&root, faults.clone());
+    // A failed sync stops the session's frames.
+    faults.fail(Op::Sync, 0);
+    assert!(arrive(&keeper, &delivery()).is_err());
+    keeper.take_notices();
+
+    let error = keeper.sink().err().unwrap();
+    assert!(error.0.contains("stopped"), "{error:?}");
+    let notices = keeper.take_notices();
+    assert!(
+        matches!(&notices[..], [Notice::Dropped { why }] if why.contains("stopped")),
+        "{notices:?}"
+    );
+    drop((frames, keeper));
+    let entries = entries(&root);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(
+        matches!(&entries[1], Entry::ImageNotKept { kept_path: None, reason } if reason.contains("stopped")),
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn a_failed_folder_sync_is_reported_and_stops_the_frames() {
+    let root = TempRoot::new();
+    let faults = Faulty::default();
+    let (frames, keeper) = keeper(&root, faults.clone());
+    // Two syncs make `unclaimed/` durable; the third is after the rename.
+    faults.fail(Op::SyncDir, 2);
+    assert!(arrive(&keeper, &delivery()).is_err());
+    assert_eq!(faults.unused_faults(), 0);
+    let notices = keeper.take_notices();
+    assert!(
+        matches!(&notices[..], [Notice::NotWhole { path: Some(path), .. }] if path == "unclaimed/image-0001.fits"),
+        "{notices:?}"
+    );
+    // No frame is saved after it.
+    let refused = frames.receive(frame(1), 1, expected(1)).err().unwrap();
+    assert_eq!(refused.cause, postvorta_store::commit::Cause::Stopped);
+    drop((frames, keeper));
+    assert_eq!(on_disk(&root), ["unclaimed/image-0001.fits"]);
+}
+
+#[test]
+fn a_stop_while_an_unclaimed_image_is_written_leaves_a_part_that_restart_lists() {
+    let root = stopped_in(Scenario::Unclaimed, CrashPoint::MidTempWrite);
+    assert_eq!(on_disk(&root), ["unclaimed/image-0001.part"]);
+    assert_eq!(kinds(&entries(&root)), [""; 0]);
+
+    let opened = root.open(disk()).unwrap();
+    let report = reconcile(opened, &Disk).unwrap().1;
+    assert!(!report.must_stop(), "{report:?}");
+    assert_eq!(report.set_aside, ["unclaimed/image-0001.part"]);
+    assert_eq!(on_disk(&root), ["unclaimed/image-0001.part"]);
+}

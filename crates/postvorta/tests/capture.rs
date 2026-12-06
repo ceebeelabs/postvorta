@@ -19,7 +19,7 @@ use postvorta_store::journal::Entry;
 use postvorta_store::reconcile::Resolution;
 use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, Kind, Member, Property, State};
 use rig::*;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 /// The header of the saved frame, written by hand from docs/05-fits.md,
 /// section 1. `DATASUM` is the ones' complement sum of [`pixels`], worked out
@@ -235,9 +235,11 @@ fn a_disconnect_during_the_exposure_saves_nothing_and_stops() {
 }
 
 /// The ZWO driver rounds a width down without saying so in `CCD_FRAME`
-/// (issue #188): here the camera reads 6 wide and delivers 4.
+/// (issue #188): here the camera reads 6 wide and delivers 4. The pixels can
+/// be read, so they are quarantined, with the size as delivered, and the
+/// frame is not saved.
 #[test]
-fn an_image_narrower_than_the_camera_reads_is_refused_by_the_commit() {
+fn an_image_narrower_than_the_camera_reads_is_quarantined_not_saved() {
     runtime(async {
         let mut rig = rig().await;
         for (name, member) in [("CCD_INFO", "CCD_MAX_X"), ("CCD_FRAME", "WIDTH")] {
@@ -249,9 +251,22 @@ fn an_image_narrower_than_the_camera_reads_is_refused_by_the_commit() {
         .await;
         let error = why(rig.path.light(&light(1)).await.unwrap_err());
         assert!(error.contains("NAXIS1 differs"), "{error}");
+        assert!(error.contains("quarantine/"), "{error}");
         sends_nothing_more(&mut rig).await;
         drop(rig.path);
-        nothing_saved(&rig.root);
+        let quarantined = format!("quarantine/{}.a1.fits", frame(1));
+        assert_eq!(rig.root.files(), std::slice::from_ref(&quarantined));
+        let kinds = kinds(&rig.root.entries());
+        assert!(!kinds.iter().any(|k| k == "frame_saved"), "{kinds:?}");
+        assert!(!kinds.iter().any(|k| k == "commit_intent"), "{kinds:?}");
+        assert!(kinds.iter().any(|k| k == "frame_not_saved"), "{kinds:?}");
+        let file = fs::read(rig.root.directory().join(&quarantined)).unwrap();
+        let header = String::from_utf8_lossy(&file[..2880]).into_owned();
+        // The size that was delivered, which is not the one the camera read.
+        assert!(
+            header.contains("NAXIS1  =                    4"),
+            "{header}"
+        );
     });
 }
 
@@ -325,7 +340,7 @@ fn both_roles_must_be_assigned_to_devices_of_their_own() {
             (missing, "no filter wheel is configured"),
             (same, "name one device"),
         ] {
-            let result = connect_devices(&config, DEADLINES, &session.journal).await;
+            let result = connect_devices(&config, DEADLINES, &session).await;
             let error = result.err().unwrap().to_string();
             assert!(error.contains(expected), "{error}");
         }
@@ -720,5 +735,60 @@ fn a_mount_step_with_no_outcome_is_not_resolved_here_and_sends_nothing() {
         let error = reopen(&root, &spy).await.err().unwrap();
         assert!(matches!(error, SessionError::Stopped { .. }), "{error}");
         assert_eq!(server.received().len(), 0);
+    });
+}
+
+/// An exposure that this core did not start (one from before a restart, say)
+/// ends and its image arrives. The core has no frame for it: the image is kept
+/// under `unclaimed/` with no frame ID, and nothing is recorded as saved.
+#[test]
+fn an_image_no_exposure_waits_for_is_kept_unclaimed() {
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let unclaimed = session.unclaimed.clone();
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let _path = capture(session, devices);
+        let mut other = TcpStream::connect(server.address()).unwrap();
+        writeln!(
+            other,
+            "<newNumberVector device=\"{CAMERA}\" name=\"CCD_EXPOSURE\">\
+             <oneNumber name=\"CCD_EXPOSURE_VALUE\">0.05</oneNumber></newNumberVector>"
+        )
+        .unwrap();
+        let kept = "unclaimed/image-0001.fits";
+        // The notice comes once the file is synced and named.
+        let deadline = Instant::now() + LONG;
+        let mut notices = Vec::new();
+        while notices.is_empty() {
+            assert!(Instant::now() < deadline, "{:?}", root.files());
+            sleep(Duration::from_millis(5)).await;
+            notices = unclaimed.take_notices();
+        }
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].to_string().contains(kept), "{notices:?}");
+        assert_eq!(root.files(), [kept]);
+
+        let file = fs::read(root.directory().join(kept)).unwrap();
+        let header = String::from_utf8_lossy(&file[..2880]).into_owned();
+        assert!(!header.contains("PVFRAME"), "{header}");
+        assert!(!header.contains("OBJECT"), "{header}");
+        assert!(header.contains("PVSESSN"), "{header}");
+        assert_eq!(file[2880..2880 + 32], pixels());
+        // Not a frame: the journal has no record of it. (The image stream
+        // still holds the journal, so the file is read.)
+        let journal = fs::read_to_string(root.directory().join("journal.jsonl")).unwrap();
+        for recorded in [
+            "\"exposure\"",
+            "commit_intent",
+            "frame_saved",
+            "not_saved",
+            "not_kept",
+        ] {
+            assert!(!journal.contains(recorded), "{recorded}: {journal}");
+        }
     });
 }

@@ -235,7 +235,7 @@ The allow-list enforces all of this. A test feeds an input containing every keyw
   dark_<exp>s_g<gain>_o<offset>_t<settemp>/darks/<frame-id>.fits
   bias_g<gain>_o<offset>_t<settemp>/biases/<frame-id>.fits
   quarantine/<frame-id>.a<attempt>.fits
-  unclaimed/
+  unclaimed/image-<n>.fits
 ```
 
 - The ID is in the name and in `PVFRAME`, so it can be recovered from disk alone, even after a rename. If they disagree, report it and change nothing.

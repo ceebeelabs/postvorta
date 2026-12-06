@@ -510,6 +510,7 @@ impl History {
                 Entry::OperatorResolved { .. }
                 | Entry::SessionStarted { .. }
                 | Entry::RunStarted {}
+                | Entry::ImageNotKept { .. }
                 | Entry::SessionEnded { .. } => {}
             }
         }

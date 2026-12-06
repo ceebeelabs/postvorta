@@ -22,6 +22,8 @@ pub enum CrashPoint {
     MidTempWrite,
     AfterTempSync,
     AfterFolderCreate,
+    /// A quarantined file has its final name, and its folder is not yet synced.
+    AfterQuarantineRename,
     AfterCommitIntent,
     AfterRename,
     AfterDirSync,

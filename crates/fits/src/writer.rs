@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::{self, Seek, SeekFrom, Write};
 
-use crate::header::{BLOCK, Header, HeaderError, datasum_card};
+use crate::header::{BLOCK, Encoded, Header, HeaderError, Partial, datasum_card};
 
 /// Writes the header, passes the data through unchanged, then pads it and
 /// fills in `DATASUM`.
@@ -25,8 +25,17 @@ pub struct Writer<W> {
 impl<W: Write + Seek> Writer<W> {
     /// Writes the header at the current position of `out`, which must not be
     /// in append mode. A header that is refused writes nothing.
-    pub fn new(mut out: W, header: &Header) -> Result<Self, WriteError> {
-        let encoded = header.encode().map_err(WriteError::Header)?;
+    pub fn new(out: W, header: &Header) -> Result<Self, WriteError> {
+        Self::start(out, header.encode().map_err(WriteError::Header)?)
+    }
+
+    /// As [`Writer::new`], for the header of a file that is kept but is not a
+    /// frame.
+    pub fn partial(out: W, header: &Partial) -> Result<Self, WriteError> {
+        Self::start(out, header.encode().map_err(WriteError::Header)?)
+    }
+
+    fn start(mut out: W, encoded: Encoded) -> Result<Self, WriteError> {
         let datasum_at = out.stream_position()? + encoded.datasum_at as u64;
         out.write_all(&encoded.bytes)?;
         Ok(Self {
