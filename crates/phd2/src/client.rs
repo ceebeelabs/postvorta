@@ -63,6 +63,10 @@ enum Reply {
 }
 
 struct Outgoing {
+    id: u64,
+    /// For an equipment command: the stretch of information it was decided
+    /// in. The writer drops it if that has ended.
+    token: Option<Token>,
     bytes: Vec<u8>,
     deadline: Instant,
 }
@@ -442,8 +446,26 @@ impl Client {
         params: Option<Value>,
         within: Duration,
     ) -> Result<Value, CallError> {
+        self.call_guarded(method, params, within, None).await
+    }
+
+    /// As [`Client::call`]. With a token the request is sent only while that
+    /// connection and stretch of information still hold, checked when it is
+    /// queued and again when it is about to be written.
+    async fn call_guarded(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        within: Duration,
+        token: Option<Token>,
+    ) -> Result<Value, CallError> {
         let (id, answer, deadline) = {
             let mut inner = self.shared.lock();
+            if token.is_some_and(|t| inner.token() != Some(t)) {
+                return Err(CallError::NoAnswer(
+                    "information from PHD2 was lost; nothing was sent".to_string(),
+                ));
+            }
             let Some(connection) = &inner.connection else {
                 return Err(CallError::NotConnected);
             };
@@ -462,7 +484,16 @@ impl Client {
             let Some(deadline) = Instant::now().checked_add(within) else {
                 return Err(CallError::NoAnswer("the deadline is out of range".into()));
             };
-            if connection.queue.send(Outgoing { bytes, deadline }).is_err() {
+            if connection
+                .queue
+                .send(Outgoing {
+                    id,
+                    token,
+                    bytes,
+                    deadline,
+                })
+                .is_err()
+            {
                 return Err(CallError::NotConnected);
             }
             inner.next_id = id;
@@ -567,6 +598,21 @@ async fn write(
         // must not arrive later.
         if Instant::now() >= outgoing.deadline {
             continue;
+        }
+        if let Some(token) = outgoing.token
+            && let Some(shared) = shared.upgrade()
+        {
+            let mut inner = shared.lock();
+            if inner.token() != Some(token) {
+                if let Some(waiter) = inner.pending.remove(&outgoing.id) {
+                    let _ = waiter.send(Reply::Lost(
+                        "information from PHD2 was lost before the command was written; \
+                         it was not sent"
+                            .to_string(),
+                    ));
+                }
+                continue;
+            }
         }
         let why = match timeout_at(outgoing.deadline, stream.write_all(&outgoing.bytes)).await {
             Ok(Ok(())) => continue,
@@ -693,7 +739,7 @@ impl Control {
             }
             if !right_profile
                 && let Err(why) = client
-                    .call("set_profile", Some(json!([wanted])), read)
+                    .call_guarded("set_profile", Some(json!([wanted])), read, Some(token))
                     .await
             {
                 return uncertain("selecting the profile", why);
@@ -703,7 +749,7 @@ impl Control {
                 return lost();
             }
             if let Err(why) = client
-                .call("set_connected", Some(json!([true])), connect)
+                .call_guarded("set_connected", Some(json!([true])), connect, Some(token))
                 .await
             {
                 return uncertain("connecting the equipment", why);
@@ -826,5 +872,75 @@ impl GuiderControl for Control {
 
     async fn stop(&self) -> Outcome {
         Outcome::Refused(LATER.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn deadlines() -> Deadlines {
+        Deadlines {
+            read: Duration::from_secs(2),
+            connect: Duration::from_secs(2),
+        }
+    }
+
+    #[test]
+    fn a_command_queued_before_a_loss_is_not_written_after_it() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let expected = Expected {
+                    profile: "Guide".into(),
+                    frame_size: FrameSize {
+                        width: 1,
+                        height: 1,
+                    },
+                    camera: "c".into(),
+                    mount: "m".into(),
+                };
+                let (client, _control) = Client::new(address, expected, deadlines());
+                client.connect(Duration::from_secs(5)).await.unwrap();
+                let (mut server, _) = listener.accept().await.unwrap();
+                let token = client.shared.lock().token().unwrap();
+                let call = client.call_guarded(
+                    "set_connected",
+                    Some(json!([true])),
+                    Duration::from_secs(2),
+                    Some(token),
+                );
+                let mut call = pin!(call);
+                // Polled once: the command is queued, and the writer has not
+                // run, because nothing has yielded.
+                poll_fn(|cx| {
+                    assert!(call.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                // An unreadable line is then read, before the write.
+                client
+                    .shared
+                    .lock()
+                    .take(Message::Unreadable("test".into()));
+                let result = call.await;
+                assert!(matches!(result, Err(CallError::NoAnswer(_))));
+                // Nothing reached the socket.
+                let mut seen = [0_u8; 64];
+                let read =
+                    tokio::time::timeout(Duration::from_millis(300), server.read(&mut seen)).await;
+                assert!(read.is_err(), "bytes arrived: {read:?}");
+            });
     }
 }
