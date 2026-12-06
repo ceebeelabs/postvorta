@@ -235,6 +235,45 @@ fn a_reconnect_with_the_properties_defined_again_leaves_the_mount_unknown_and_se
 }
 
 #[test]
+fn a_link_lost_and_regained_between_two_reads_makes_the_mount_unknown_and_sends_nothing() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        driver_connected(&server).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        // No keeper: the gate reads only when asked.
+        confirm(&gate).await;
+        assert_eq!(gate.state(), State::Known(Phase::Stopped));
+        let before = sent(&server).len();
+
+        server.drop_mount_link();
+        // Wait for the link to go and come back without reading the gate.
+        let deadline = Instant::now() + LONG;
+        let mut lost = false;
+        loop {
+            assert!(Instant::now() < deadline);
+            let snapshot = wired.client.snapshot();
+            let link = snapshot.switch(MOUNT, "CONNECTION", "CONNECT");
+            lost |= link.settled() == Some(&false);
+            let tracking = snapshot.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON");
+            if lost && link.settled() == Some(&true) && tracking.settled().is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(matches!(
+            gate.state(),
+            State::Unknown(Cause::ConnectionLost)
+        ));
+        for on in [Tracking::On, Tracking::Off] {
+            assert!(gate.set_tracking(on, None).await.is_err());
+        }
+        assert_eq!(sent(&server).len(), before);
+    });
+}
+
+#[test]
 fn a_connect_prompt_from_before_a_lost_connection_is_refused_after_reconnection() {
     runtime(async {
         let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());

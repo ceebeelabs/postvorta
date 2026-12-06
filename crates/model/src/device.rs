@@ -315,6 +315,10 @@ pub struct NamedNumber {
 #[derive(Clone, Debug)]
 pub struct MountReport {
     pub connection: Reading<Link>,
+    /// How many times the mount's connection, or the server's, has been lost
+    /// since the adapter began. It never decreases, so a loss that is over
+    /// before the next report shows as a change.
+    pub connection_losses: u64,
     pub park: Reading<Park>,
     pub tracking: Reading<Tracking>,
     pub ra_axis: Axis,
