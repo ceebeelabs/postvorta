@@ -9,7 +9,7 @@ mod gate;
 mod pose;
 mod state;
 
-pub use cause::{Cause, Change, Contradiction, Ending, Item};
+pub use cause::{Cause, Change, Contradiction, Ending, Item, Miss};
 pub use gate::{
     Attachment, ConnectPrompt, Deadlines, Executed, GotoRefusal, Guided, GuiderRefusal, MotionGate,
     NoGuider, Prediction, Refusal, StatePrompt, SyncData,

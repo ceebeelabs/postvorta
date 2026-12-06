@@ -17,7 +17,7 @@ use postvorta_model::{
     Tracking, Why,
 };
 use postvorta_motion::{
-    Cause, Clock, Deadlines, Ending, GotoRefusal, Guided, GuiderRefusal, Limits, Motion,
+    Cause, Clock, Deadlines, Ending, GotoRefusal, Guided, GuiderRefusal, Limits, Miss, Motion,
     MotionGate, NotConfirmable, Phase, Refusal, Refused, State, SyncData,
 };
 
@@ -1235,11 +1235,11 @@ fn the_pier_side_is_predicted_before_the_go_to() {
     // West of the meridian (target RA 3 h, sidereal time 5 h): east side.
     let prediction = rig.gate.predict(of_date(3.0, 20.0)).unwrap();
     assert_eq!(prediction.now, PierSide::West);
-    assert_eq!(prediction.expected, PierSide::East);
+    assert_eq!(prediction.expected, Some(PierSide::East));
     assert!(prediction.changes_side());
     assert!((prediction.hour_angle.hours().get() - 2.0).abs() < 1e-3);
     let prediction = rig.gate.predict(of_date(6.0, 20.0)).unwrap();
-    assert_eq!(prediction.expected, PierSide::West);
+    assert_eq!(prediction.expected, Some(PierSide::West));
     assert!(!prediction.changes_side());
     nothing_happened(&rig);
     // An unknown mount has no prediction.
@@ -1272,28 +1272,103 @@ fn a_side_change_needs_the_operators_approval_of_that_side() {
 }
 
 #[test]
-fn a_go_to_that_ends_on_the_side_that_was_not_predicted_is_not_an_arrival() {
+fn a_go_to_that_ends_on_the_side_that_was_not_predicted_is_unknown_when_seen() {
     let rig = tracking_at(4.0, 40.0, PierSide::West);
     let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
-    slew_and_arrive(&rig, 6.0, 20.0, PierSide::East);
-    for _ in 0..3 {
-        assert_eq!(rig.gate.state(), State::Known(Phase::Goto));
-        rig.poll();
-    }
-    assert!(rig.log.results().is_empty());
-    // Until its deadline.
-    rig.mount.with(|sim| *sim.clock.0.lock().unwrap() += GOTO);
+    rig.mount.with(Sim::slew);
     rig.poll();
-    assert_eq!(
-        rig.unknown_cause(),
-        Cause::Command(
-            Motion::Goto {
-                side: PierSide::West
-            },
-            Ending::TimedOut
-        )
-    );
+    // Still slewing: nothing is decided yet.
+    assert_eq!(rig.gate.state(), State::Known(Phase::Goto));
+    rig.mount.with(|sim| sim.arrive(6.0, 20.0, PierSide::East));
+    rig.poll();
+    // Not at the deadline: at once.
+    assert_eq!(rig.unknown_cause(), Cause::WrongArrival(Miss::Side));
     assert_eq!(rig.log.results(), [StepResult::Unknown]);
+    // Nothing is sent or retried.
+    rig.poll();
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
+}
+
+#[test]
+fn a_go_to_that_ends_tracking_away_from_its_target_is_unknown_when_seen() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    slew_and_arrive(&rig, 7.0, 20.0, PierSide::West);
+    assert_eq!(rig.unknown_cause(), Cause::WrongArrival(Miss::Position));
+    assert_eq!(rig.log.results(), [StepResult::Unknown]);
+    rig.poll();
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
+}
+
+#[test]
+fn a_target_inside_the_margin_has_no_predicted_side_on_either_side_of_the_meridian() {
+    // Sidereal time 5 h, margin 0.1 h: 5.05 h is 0.05 h before the meridian,
+    // 4.95 h is 0.05 h past it, and 5.0 h is on it.
+    for from in [PierSide::West, PierSide::East] {
+        for ra in [5.05, 5.0, 4.95] {
+            // The mount points elsewhere, so this is a new target.
+            let rig = tracking_at(8.0, 40.0, from);
+            let prediction = rig.gate.predict(of_date(ra, 20.0)).unwrap();
+            assert_eq!(prediction.expected, None, "{from:?} {ra}");
+            assert!(prediction.side_uncertain());
+            assert_eq!(prediction.now, from);
+            let refused = go_to(&rig, ra, 20.0, None).unwrap_err();
+            assert!(
+                matches!(refused, Refusal::Goto(GotoRefusal::SideUncertain { .. })),
+                "{from:?} {ra}: {refused:?}"
+            );
+            nothing_happened(&rig);
+            assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+        }
+    }
+    // Just outside the margin the side is predicted again.
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let p = rig.gate.predict(of_date(5.2, 20.0)).unwrap();
+    assert_eq!(p.expected, Some(PierSide::West));
+    let p = rig.gate.predict(of_date(4.8, 20.0)).unwrap();
+    assert_eq!(p.expected, Some(PierSide::East));
+}
+
+#[test]
+fn an_approved_side_for_a_target_inside_the_margin_is_what_the_reports_are_checked_against() {
+    for from in [PierSide::West, PierSide::East] {
+        for ra in [5.05, 4.95] {
+            for approved in [PierSide::West, PierSide::East] {
+                // The reports show the approved side: an arrival.
+                let rig = tracking_at(8.0, 40.0, from);
+                let _ = go_to(&rig, ra, 20.0, Some(approved)).unwrap();
+                assert_eq!(rig.mount.received(), ["goto"]);
+                slew_and_arrive(&rig, ra, 20.0, approved);
+                assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+                assert_eq!(rig.log.results(), [StepResult::Done]);
+                // The reports show the other side: unknown at once.
+                let other = match approved {
+                    PierSide::West => PierSide::East,
+                    _ => PierSide::West,
+                };
+                let rig = tracking_at(8.0, 40.0, from);
+                let _ = go_to(&rig, ra, 20.0, Some(approved)).unwrap();
+                slew_and_arrive(&rig, ra, 20.0, other);
+                assert_eq!(
+                    rig.unknown_cause(),
+                    Cause::WrongArrival(Miss::Side),
+                    "{from:?} {ra} {approved:?}"
+                );
+                assert_eq!(rig.log.results(), [StepResult::Unknown]);
+                assert_eq!(rig.mount.received(), ["goto"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unknown_mount_is_sent_no_go_to_to_a_target_inside_the_margin() {
+    let rig = Rig::new();
+    let refused = go_to(&rig, 5.05, 20.0, Some(PierSide::West)).unwrap_err();
+    assert!(matches!(refused, Refusal::Mount(Refused::Unknown(_))));
+    nothing_happened(&rig);
 }
 
 #[test]
@@ -1512,13 +1587,13 @@ fn a_go_to_with_nothing_in_between_sends_its_coordinates() {
 
 #[test]
 fn a_target_that_crosses_the_meridian_while_the_first_message_waits_is_not_sent() {
-    // West side, sidereal time 5 h; the target is 0.05 h before the meridian,
-    // so the go-to is expected to end on the west side, as now. While the
-    // first message waits the time runs to 5.2 h: the target is past the
+    // West side, sidereal time 5 h; the target is 0.3 h before the meridian,
+    // outside the margin, so the go-to is expected to end on the west side, as
+    // now. While the first message waits the time runs to 5.5 h: the target is past the
     // meridian and the go-to would pick the east side, which was not approved.
     let rig = tracking_at(4.0, 40.0, PierSide::West);
-    rig.mount.with(|sim| sim.lst_between = Some(5.2));
-    let executed = go_to(&rig, 5.05, 20.0, None).unwrap();
+    rig.mount.with(|sim| sim.lst_between = Some(5.5));
+    let executed = go_to(&rig, 5.3, 20.0, None).unwrap();
     assert!(
         matches!(executed.outcome, Outcome::Refused(_)),
         "{executed:?}"

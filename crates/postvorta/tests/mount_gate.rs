@@ -776,7 +776,7 @@ fn a_target_on_the_other_side_of_the_meridian_needs_the_operators_approval() {
         let target = j2000(3.0, 20.0);
         let prediction = postvorta::wiring::predict_go_to(&gate, target).unwrap();
         assert_eq!(prediction.now, PierSide::West);
-        assert_eq!(prediction.expected, PierSide::East);
+        assert_eq!(prediction.expected, Some(PierSide::East));
         let refused = go_to(&gate, target, None, None).await.unwrap_err();
         assert!(
             matches!(

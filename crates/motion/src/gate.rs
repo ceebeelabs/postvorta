@@ -196,6 +196,14 @@ pub enum GotoRefusal {
     /// The target is on the other side of the pier, and the operator did not
     /// approve this target for that side.
     SideChange { now: PierSide, expected: PierSide },
+    /// The target is within the meridian margin of hour angle zero, on
+    /// either side: the driver's sync corrections and the pointing error can
+    /// put the mount on either side of the pier, so no side is predicted. The
+    /// operator has to approve a side for this target.
+    SideUncertain {
+        hour_angle: HourAngle,
+        margin: Hours,
+    },
 }
 
 impl fmt::Display for GotoRefusal {
@@ -216,6 +224,14 @@ impl fmt::Display for GotoRefusal {
                 "the target puts the mount on the {expected:?} side, now {now:?}: the operator \
                  has to approve this target for that side"
             ),
+            Self::SideUncertain { hour_angle, margin } => write!(
+                f,
+                "the target is at hour angle {:.4} h, within {:.4} h of the meridian: the side \
+                 the go-to ends on is uncertain, and the operator has to approve a side for \
+                 this target",
+                hour_angle.hours().get(),
+                margin.get()
+            ),
         }
     }
 }
@@ -228,13 +244,25 @@ pub struct Prediction {
     pub hour_angle: HourAngle,
     /// The pier side the mount reports.
     pub now: PierSide,
-    /// The side the go-to is expected to end on.
-    pub expected: PierSide,
+    /// The side the go-to is expected to end on. `None` when the target is
+    /// within the meridian margin of hour angle zero, on either side: the
+    /// sign of the hour angle does not decide it there.
+    pub expected: Option<PierSide>,
+    /// The meridian margin that was applied.
+    pub margin: Hours,
 }
 
 impl Prediction {
+    /// Whether the go-to is expected to end on the other side. `false` for
+    /// an uncertain side; check [`Prediction::side_uncertain`] too.
     pub fn changes_side(&self) -> bool {
-        self.now != self.expected
+        self.expected.is_some_and(|expected| expected != self.now)
+    }
+
+    /// The target is within the margin of the meridian: any side is possible,
+    /// and a go-to needs the operator's approval of one.
+    pub fn side_uncertain(&self) -> bool {
+        self.expected.is_none()
     }
 }
 
@@ -724,7 +752,9 @@ where
         Ok(Prediction {
             hour_angle,
             now,
-            expected: hour_angle.driver_side(),
+            expected: (hour_angle.hours().get().abs() > margin.get())
+                .then(|| hour_angle.driver_side()),
+            margin,
         })
     }
 
@@ -739,11 +769,16 @@ where
     /// would flip, which only the flip step does); and when the side the go-to
     /// is expected to end on is not the one the mount is on, unless
     /// `approved_side` is that side: the operator's approval of this new
-    /// target, after [`MotionGate::predict`] showed it.
+    /// target, after [`MotionGate::predict`] showed it. A target within the
+    /// margin of the meridian, on either side, has no predicted side: it is
+    /// refused unless `approved_side` is `Some`, and the approved side, either
+    /// one, is then the side the reports have to show.
     ///
     /// The go-to ends when the reports show the mount tracking at the target
     /// on the expected side. Anything else ends it as unknown: the answer
-    /// failing, no reply, an Alert, a rejection, or the deadline passing.
+    /// failing, no reply, an Alert, a rejection, reports showing the mount
+    /// tracking on another side or beyond the arrival limit of the target
+    /// (at once, when seen), or the deadline passing.
     /// There is no retry. Only an operator's press may pass `approved_side`:
     /// the gate cannot tell who asked.
     pub async fn goto(
@@ -884,13 +919,21 @@ where
         approved_side: Option<PierSide>,
     ) -> Result<PierSide, Refusal> {
         let predicted = self.predict_from(report, target).map_err(Refusal::Goto)?;
-        if predicted.changes_side() && approved_side != Some(predicted.expected) {
+        let Some(expected) = predicted.expected else {
+            // No side is certain: the operator's approval names the side the
+            // go-to is to end on, and the reports are checked against it.
+            return approved_side.ok_or(Refusal::Goto(GotoRefusal::SideUncertain {
+                hour_angle: predicted.hour_angle,
+                margin: predicted.margin,
+            }));
+        };
+        if predicted.changes_side() && approved_side != Some(expected) {
             return Err(Refusal::Goto(GotoRefusal::SideChange {
                 now: predicted.now,
-                expected: predicted.expected,
+                expected,
             }));
         }
-        Ok(predicted.expected)
+        Ok(expected)
     }
 
     /// The operator's Stop. It is sent in any state, whatever another command
