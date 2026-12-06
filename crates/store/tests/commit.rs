@@ -175,15 +175,11 @@ fn a_used_attempt_number_writes_over_nothing() {
 }
 
 #[test]
-fn a_rejected_header_writes_no_file() {
+fn a_rejected_header_with_unreadable_pixels_writes_no_file() {
     let root = TempRoot::new();
     let frames = frames(&root, Disk);
-    let wanted = Expected {
-        gain: 1,
-        ..expected(1)
-    };
-    let (mut sink, result) = frames.receive(frame(1), 1, wanted).unwrap();
-    assert!(deliver(&mut sink, &delivery(), 1000).is_err());
+    let (mut sink, result) = receive(&frames, 1, 1);
+    assert!(deliver(&mut sink, &unreadable_delivery(), 1000).is_err());
     // The camera's side may still report the failure; it is recorded once.
     sink.fail("the sink refused");
     let error = result.wait().unwrap_err();
@@ -199,7 +195,7 @@ fn a_rejected_header_writes_no_file() {
     else {
         unreachable!();
     };
-    assert_eq!(reason, "GAIN differs from the request or the camera");
+    assert_eq!(reason, "BITPIX is not supported");
     assert_eq!(*kept_path, None);
 }
 

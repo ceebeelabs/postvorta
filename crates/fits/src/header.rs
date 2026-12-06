@@ -220,22 +220,124 @@ pub(crate) struct Encoded {
 
 impl Header {
     pub(crate) fn encode(&self) -> Result<Encoded, HeaderError> {
+        Partial::from(self).encode()
+    }
+}
+
+/// The frame type as a file spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageType {
+    Light,
+    Dark,
+    Bias,
+}
+
+impl ImageType {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Light => "Light Frame",
+            Self::Dark => "Dark Frame",
+            Self::Bias => "Bias Frame",
+        }
+    }
+}
+
+/// A header of the values that passed their checks, for a file that is kept
+/// but is not a frame: a quarantined image or an unclaimed one (docs/05-fits.md,
+/// section 4). Every value but the array's dimensions and the core's own
+/// `SWCREATE` may be missing, and a missing one is left out of the file, never
+/// replaced by another. It is built by [`Delivered::salvage`](crate::Delivered::salvage).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Partial {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) image_type: Option<ImageType>,
+    pub(crate) filter: Option<Text>,
+    pub(crate) object: Option<Text>,
+    pub(crate) exposure_seconds: Option<f64>,
+    pub(crate) date_obs: Option<DateObs>,
+    pub(crate) gain: Option<i32>,
+    pub(crate) offset: Option<i32>,
+    pub(crate) ccd_temperature_celsius: Option<f64>,
+    pub(crate) set_temperature_celsius: Option<f64>,
+    pub(crate) x_binning: Option<u32>,
+    pub(crate) y_binning: Option<u32>,
+    pub(crate) x_pixel_size_um: Option<f64>,
+    pub(crate) y_pixel_size_um: Option<f64>,
+    pub(crate) focal_length_mm: Option<f64>,
+    pub(crate) row_order: Option<RowOrder>,
+    pub(crate) bayer: Option<Bayer>,
+    pub(crate) instrument: Option<Text>,
+    pub(crate) software_version: Text,
+    pub(crate) frame_id: Option<Text>,
+    pub(crate) session_id: Option<Text>,
+}
+
+impl From<&Header> for Partial {
+    fn from(header: &Header) -> Self {
+        let (image_type, filter, object) = match &header.kind {
+            Kind::Light { filter, object } => {
+                (ImageType::Light, filter.clone(), Some(object.clone()))
+            }
+            Kind::Dark => (ImageType::Dark, None, None),
+            Kind::Bias => (ImageType::Bias, None, None),
+        };
+        Self {
+            width: header.width,
+            height: header.height,
+            image_type: Some(image_type),
+            filter,
+            object,
+            exposure_seconds: Some(header.exposure_seconds),
+            date_obs: Some(header.date_obs.clone()),
+            gain: header.gain,
+            offset: header.offset,
+            ccd_temperature_celsius: header.ccd_temperature_celsius,
+            set_temperature_celsius: header.set_temperature_celsius,
+            x_binning: Some(header.x_binning),
+            y_binning: Some(header.y_binning),
+            x_pixel_size_um: header.x_pixel_size_um,
+            y_pixel_size_um: header.y_pixel_size_um,
+            focal_length_mm: header.focal_length_mm,
+            row_order: Some(header.row_order),
+            bayer: header.bayer,
+            instrument: Some(header.instrument.clone()),
+            software_version: header.software_version.clone(),
+            frame_id: Some(header.frame_id.clone()),
+            session_id: Some(header.session_id.clone()),
+        }
+    }
+}
+
+impl Partial {
+    /// Leaves out the number of this keyword. `false` if it is not one the
+    /// header can drop.
+    pub(crate) fn omit_number(&mut self, keyword: &str) -> bool {
+        match keyword {
+            "EXPTIME" => self.exposure_seconds = None,
+            "CCD-TEMP" => self.ccd_temperature_celsius = None,
+            "SET-TEMP" => self.set_temperature_celsius = None,
+            "XPIXSZ" => self.x_pixel_size_um = None,
+            "YPIXSZ" => self.y_pixel_size_um = None,
+            "FOCALLEN" => self.focal_length_mm = None,
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn encode(&self) -> Result<Encoded, HeaderError> {
         let data_length = u64::from(self.width)
             .checked_mul(u64::from(self.height))
             .and_then(|pixels| pixels.checked_mul(2))
             .filter(|&length| length > 0)
             .ok_or(HeaderError::Dimensions)?;
-        if (self.x_binning, self.y_binning) != (1, 1) {
+        if self.x_binning.is_some_and(|binning| binning != 1)
+            || self.y_binning.is_some_and(|binning| binning != 1)
+        {
             return Err(HeaderError::Binning);
         }
         let software = Text::new(&format!("Postvorta {}", self.software_version.0))
             .map_err(|error| HeaderError::Text("SWCREATE", error))?;
-        let (image_type, filter, object) = match &self.kind {
-            Kind::Light { filter, object } => ("Light Frame", filter.as_ref(), Some(object)),
-            Kind::Dark => ("Dark Frame", None, None),
-            Kind::Bias => ("Bias Frame", None, None),
-        };
-        let RowOrder::TopDown = self.row_order;
 
         let mut cards = Cards(Vec::with_capacity(BLOCK));
         cards.value("SIMPLE", "T");
@@ -245,11 +347,15 @@ impl Header {
         cards.integer("NAXIS2", self.height);
         cards.integer("BZERO", 32768);
         cards.integer("BSCALE", 1);
-        cards.string("IMAGETYP", image_type);
-        cards.real("EXPTIME", self.exposure_seconds)?;
-        cards.string("DATE-OBS", &self.date_obs.0);
-        cards.string("TIMESYS", "UTC");
-        if let Some(filter) = filter {
+        if let Some(image_type) = self.image_type {
+            cards.string("IMAGETYP", image_type.name());
+        }
+        cards.optional_real("EXPTIME", self.exposure_seconds)?;
+        if let Some(date_obs) = &self.date_obs {
+            cards.string("DATE-OBS", &date_obs.0);
+            cards.string("TIMESYS", "UTC");
+        }
+        if let Some(filter) = &self.filter {
             cards.string("FILTER", &filter.0);
         }
         if let Some(gain) = self.gain {
@@ -260,24 +366,36 @@ impl Header {
         }
         cards.optional_real("CCD-TEMP", self.ccd_temperature_celsius)?;
         cards.optional_real("SET-TEMP", self.set_temperature_celsius)?;
-        cards.integer("XBINNING", self.x_binning);
-        cards.integer("YBINNING", self.y_binning);
+        if let Some(binning) = self.x_binning {
+            cards.integer("XBINNING", binning);
+        }
+        if let Some(binning) = self.y_binning {
+            cards.integer("YBINNING", binning);
+        }
         cards.optional_real("XPIXSZ", self.x_pixel_size_um)?;
         cards.optional_real("YPIXSZ", self.y_pixel_size_um)?;
         cards.optional_real("FOCALLEN", self.focal_length_mm)?;
-        cards.string("ROWORDER", "TOP-DOWN");
+        if let Some(RowOrder::TopDown) = self.row_order {
+            cards.string("ROWORDER", "TOP-DOWN");
+        }
         if let Some(bayer) = self.bayer {
             cards.string("BAYERPAT", bayer.pattern.name());
             cards.integer("XBAYROFF", bayer.x_offset);
             cards.integer("YBAYROFF", bayer.y_offset);
         }
-        cards.string("INSTRUME", &self.instrument.0);
-        if let Some(object) = object {
+        if let Some(instrument) = &self.instrument {
+            cards.string("INSTRUME", &instrument.0);
+        }
+        if let Some(object) = &self.object {
             cards.string("OBJECT", &object.0);
         }
         cards.string("SWCREATE", &software.0);
-        cards.string("PVFRAME", &self.frame_id.0);
-        cards.string("PVSESSN", &self.session_id.0);
+        if let Some(frame_id) = &self.frame_id {
+            cards.string("PVFRAME", &frame_id.0);
+        }
+        if let Some(session_id) = &self.session_id {
+            cards.string("PVSESSN", &session_id.0);
+        }
         let datasum_at = cards.0.len();
         cards.0.extend_from_slice(&datasum_card(None));
         cards.0.extend_from_slice(&card("END"));

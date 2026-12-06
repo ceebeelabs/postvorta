@@ -66,7 +66,7 @@ fn child() {
         .await
         .unwrap();
         let config = config(&root, indi.parse().unwrap());
-        let devices = postvorta::wiring::connect_devices(&config, DEADLINES, &session.journal)
+        let devices = postvorta::wiring::connect_devices(&config, DEADLINES, &session)
             .await
             .unwrap();
         homed(&devices.client).await;
