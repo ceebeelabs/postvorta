@@ -739,8 +739,31 @@ fn reuse_after_another_profile_was_selected_sends_no_guide() {
             });
             s.selected = id;
         });
-        offers_recalibration(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 0);
+    });
+}
+
+#[test]
+fn another_connected_profile_gets_no_guide_and_leaves_no_record() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, control) = confirmed_without_record(&server).await;
+        server.change(|s| {
+            let id = s.profiles.iter().map(|p| p.id).max().unwrap() + 1;
+            s.profiles.push(postvorta_testkit::phd2::Profile {
+                id,
+                name: "Other".to_string(),
+                frame_size: (1280, 960),
+            });
+            s.selected = id;
+        });
+        control.confirm_recalibration().unwrap();
+        refused(&control.guide(SETTLE, true, SIDE, &ALLOW).await);
+        assert_eq!(sent(&server, "guide"), 0);
+        control.calibration_pier_side_after(Some(SIDE));
+        assert!(control.confirm_calibration_side(SIDE).is_err());
+        assert_eq!(client.recorded_pier_side(), None);
     });
 }
 

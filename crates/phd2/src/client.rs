@@ -130,6 +130,8 @@ enum Ended {
 /// A calibration that Postvorta started and saw complete, which the operator
 /// has not yet checked in PHD2.
 struct Pending {
+    /// The profile PHD2 reported when the calibration ended.
+    profile: String,
     generation: u64,
     side: PierSide,
     data: String,
@@ -1094,6 +1096,21 @@ impl Control {
             Ok(_) => return Err(refuse("whether PHD2 is settling could not be read".into())),
             Err(why) => return Err(unread("reading whether PHD2 is settling", why)),
         }
+        if matches!(what, Settling::Guide { .. }) {
+            // PHD2 must be on the configured profile: a guide, and a
+            // calibration, move the mount with that profile's equipment
+            // (ADR 0014).
+            match self.current_profile(read).await {
+                Ok(name) if name == client.shared.expected.profile => {}
+                Ok(name) => {
+                    return Err(refuse(format!(
+                        "PHD2's profile is {name:?}, not the configured {:?}",
+                        client.shared.expected.profile
+                    )));
+                }
+                Err(why) => return Err(unread("reading the profile", why)),
+            }
+        }
         if let Settling::Guide {
             recalibrate: false, ..
         } = what
@@ -1307,6 +1324,16 @@ impl Control {
         }
     }
 
+    /// The name of PHD2's selected profile.
+    async fn current_profile(&self, read: Duration) -> Result<String, CallError> {
+        let profile = self.client.call("get_profile", None, read).await?;
+        profile
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| CallError::NoAnswer("the profile name could not be read".into()))
+    }
+
     /// After a calibration of this client's ended and settled: keeps what the
     /// operator is to check in PHD2, if the calibration was seen to complete
     /// and its data can be read. Read-only.
@@ -1322,9 +1349,17 @@ impl Control {
         if data.get("calibrated").and_then(Value::as_bool) != Some(true) {
             return;
         }
+        // The profile that produced it is read again, and kept with it.
+        let Ok(profile) = self.current_profile(read).await else {
+            return;
+        };
+        if profile != client.shared.expected.profile {
+            return;
+        }
         let mut inner = client.shared.lock();
         if inner.token() == Some(token) {
             inner.unchecked = Some(Pending {
+                profile,
                 generation: token.generation,
                 side,
                 data: data.to_string(),
@@ -1450,9 +1485,8 @@ impl GuiderControl for Control {
                 pending.side
             ));
         }
-        let profile = self.client.shared.expected.profile.clone();
         inner.record = Some(Record {
-            profile,
+            profile: pending.profile,
             side: pending.side,
             data: pending.data,
         });
