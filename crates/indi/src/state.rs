@@ -175,6 +175,13 @@ pub struct Snapshot {
     pub(crate) unattributable: BTreeSet<(String, String)>,
     /// How many definitions have been taken in.
     pub(crate) definitions: u64,
+    /// How many times the connection to the server was lost before this
+    /// snapshot's. Every device was lost with it.
+    pub(crate) server_losses: u64,
+    /// How many times each device's own connection was lost on this server
+    /// connection and the ones before it: `CONNECT` off or unreadable after it was on, or the device
+    /// or its `CONNECTION` property deleted.
+    device_losses: BTreeMap<String, u64>,
 }
 
 impl Snapshot {
@@ -185,6 +192,35 @@ impl Snapshot {
             deleted: BTreeSet::new(),
             unattributable: BTreeSet::new(),
             definitions: 0,
+            server_losses: 0,
+            device_losses: BTreeMap::new(),
+        }
+    }
+
+    /// A snapshot of a new state of the link that keeps count of the losses
+    /// so far; `lost` is whether the one before it ended in a loss.
+    pub(crate) fn after(&self, link: Link, lost: bool) -> Self {
+        let mut next = Self::new(link);
+        next.server_losses = self.server_losses + u64::from(lost);
+        next.device_losses = self.device_losses.clone();
+        next
+    }
+
+    /// How many times this device's connection was lost, the loss of the
+    /// connection to the server included. It only grows, so a loss that is
+    /// over before a reader looks still shows as a change.
+    pub fn connection_losses(&self, device: &str) -> u64 {
+        self.server_losses + self.device_losses.get(device).copied().unwrap_or(0)
+    }
+
+    /// The `CONNECT` switch as reported, whatever the state of the property.
+    fn connect_on(&self, device: &str) -> Option<bool> {
+        let property = self
+            .properties
+            .get(&(device.to_string(), "CONNECTION".to_string()))?;
+        match property.value("CONNECT")? {
+            Value::Switch(on) => Some(*on),
+            _ => None,
         }
     }
 
@@ -325,6 +361,16 @@ impl Snapshot {
     /// definition, an update or a deletion changes nothing: unknown elements,
     /// messages and other clients' `new*` echoed by the server among them.
     pub(crate) fn apply(&mut self, element: &Element) -> Option<Change> {
+        let device = element.attribute("device")?;
+        let was_on = self.connect_on(device) == Some(true);
+        let change = self.take(element);
+        if was_on && self.connect_on(device) != Some(true) {
+            *self.device_losses.entry(device.to_string()).or_insert(0) += 1;
+        }
+        change
+    }
+
+    fn take(&mut self, element: &Element) -> Option<Change> {
         let device = element.attribute("device")?.to_string();
         let name = element.attribute("name").map(str::to_string);
         if element.name == "delProperty" {
