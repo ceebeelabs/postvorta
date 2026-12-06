@@ -15,6 +15,34 @@ pub(super) const INFO: &str = "CCD_INFO";
 const RAMP: (&str, &str) = ("CCD_TEMP_RAMP", "RAMP_THRESHOLD");
 const BAYER: &str = "CCD_CFA";
 
+/// The camera's properties the adapter reads, commands, checks or ignores on
+/// purpose. Any other property of the device is listed in the report.
+const KNOWN: &[&str] = &[
+    "CONNECTION",
+    "DRIVER_INFO",
+    "DRIVER_INTERFACE",
+    "Serial Number",
+    "CCD1",
+    "CCD_EXPOSURE",
+    "CCD_ABORT_EXPOSURE",
+    "CCD_FRAME_TYPE",
+    "CCD_TRANSFER_FORMAT",
+    "CCD_COMPRESSION",
+    "UPLOAD_MODE",
+    "CCD_VIDEO_FORMAT",
+    "CCD_INFO",
+    "CCD_FRAME",
+    "CCD_BINNING",
+    "CCD_TEMPERATURE",
+    "CCD_TEMP_RAMP",
+    "CCD_COOLER",
+    "CCD_CONTROLS",
+    "CCD_CFA",
+    "FLIP",
+    super::setup::FAST_TOGGLE,
+    super::setup::FAST_COUNT,
+];
+
 fn number(property: &Property, member: &str) -> Option<f64> {
     match property.value(member)? {
         Value::Number(number) => Some(*number),
@@ -97,6 +125,17 @@ impl IndiCamera {
         snapshot.number(self.handle.device(), RAMP.0, RAMP.1)
     }
 
+    /// The device's properties that are in none of [`KNOWN`].
+    fn unattributed(&self, snapshot: &Snapshot) -> Vec<String> {
+        let device = self.handle.device();
+        // The map is ordered by device and then name.
+        let found = snapshot.properties.keys();
+        let ours = found.filter(|(d, _)| d == device).map(|(_, name)| name);
+        ours.filter(|name| !KNOWN.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    }
+
     /// Every reading is taken from one snapshot.
     pub(super) fn read(&self, snapshot: &Snapshot) -> CameraReport {
         let device = self.handle.device();
@@ -111,6 +150,7 @@ impl IndiCamera {
             temperature_celsius: self.temperature(snapshot),
             cooler: self.cooler(snapshot),
             exposure_seconds: self.exposure_reading(snapshot),
+            unattributed: self.unattributed(snapshot),
         }
     }
 }
