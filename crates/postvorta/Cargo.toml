@@ -13,4 +13,5 @@ workspace = true
 [dependencies]
 postvorta-model = { path = "../model" }
 postvorta-store = { path = "../store" }
+tokio.workspace = true
 toml.workspace = true

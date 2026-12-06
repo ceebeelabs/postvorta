@@ -108,6 +108,7 @@ version = "0.0.0"
 dependencies = [
  "postvorta-model",
  "postvorta-store",
+ "tokio",
  "toml",
 ]
 
