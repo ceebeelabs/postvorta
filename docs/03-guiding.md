@@ -234,7 +234,18 @@ It listens on loopback on a free port and is scripted by each test. It shows tha
 - error replies to `set_profile`, `set_connected`, `guide`, `dither`;
 - wrong profile or frame size; not calibrated; `stop_capture` that never reaches `Stopped`.
 
-**Fixtures** are small hand-written lines, labeled as derived from the source above. Real PHD2 events carry `Host`, the machine's name ([`event_server.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/event_server.cpp)), so captured logs must be scrubbed. `GuideStep` and `GuidingDithered` field names were not checked; the client must not depend on them without checking.
+**Fixtures** are small hand-written lines, labeled as derived from the source above. Real PHD2 events carry `Host`, the machine's name ([`event_server.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/event_server.cpp)), so captured logs must be scrubbed; the fake sends a fixed placeholder. Member names that this document does not give follow the captured events and reply types of the third-party [`phd2` crate 0.2.2](https://crates.io/crates/phd2/0.2.2) (MIT OR Apache-2.0), which is not a dependency; the events it captured are from PHD2 2.6.11dev1. That includes the `GuideStep` and `GuidingDithered` fields, which were not checked against the version above; the client must not depend on them without checking.
+
+Neither source confirms these, so the client must not depend on them without a check against PHD2 (bench G3 to G5):
+
+- the member names `camera` and `mount` of `get_current_equipment`;
+- that `get_settling` answers a bare boolean;
+- that only the selected profile of `get_profiles` carries `selected`;
+- every error code but JSON-RPC's own, and which error text goes with which refusal;
+- which events follow `stop_capture`, a camera error or a failed calibration, and in what order;
+- what PHD2 does with a request line that is too long or does not end in CR LF.
+
+Where PHD2's behavior is not known the fake chooses the stricter side: it runs no request that does not end in CR LF, closes on a line over 1024 bytes, reads `guide` and `dither` parameters only as an object, and refuses `guide` while paused, with the star lost or in an app state it does not know.
 
 ## Bench checks
 
