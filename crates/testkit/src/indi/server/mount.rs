@@ -179,6 +179,9 @@ pub(super) struct Mount {
     parked: bool,
     /// What the driver holds and has not saved.
     sync: SyncData,
+    /// The hour angle in hours, either side of the meridian, beyond which the
+    /// driver rejects a go-to. `None`: it has no limit here.
+    goto_limit: Option<f64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -197,6 +200,7 @@ impl Mount {
             reconnect: None,
             parked: false,
             sync: SyncData::default(),
+            goto_limit: None,
         }
     }
 
@@ -298,6 +302,15 @@ impl Inner {
         }
         let now = Instant::now();
         let lst = self.mount.advance(now);
+        // Rejected past the RA limit: the driver aborts, which ends tracking
+        // (docs/02-mount.md, "Horizon and meridian limits").
+        let hour_angle = (lst - ra + 12.0).rem_euclid(24.0) - 12.0;
+        if self.mount.goto_limit.is_some_and(|l| hour_angle.abs() > l) {
+            self.mount.controller.stop(lst);
+            self.mount.driver.tracking = Tracking::Off;
+            self.answer_position(State::Alert);
+            return;
+        }
         let tracking = self.mount.driver.tracking;
         self.mount.driver.remember_tracking = tracking == Tracking::On;
         if tracking == Tracking::Slewing {
@@ -623,6 +636,16 @@ impl FakeIndiServer {
     /// The mount's local sidereal time now, in hours.
     pub fn sidereal_time(&self) -> f64 {
         self.shared.lock().mount.lst(Instant::now())
+    }
+
+    /// Fault: from now on the driver rejects a go-to to a target whose hour
+    /// angle is more than `hours` from the meridian, and the rejection aborts
+    /// the mount, which stops tracking; the position property is Alert. The
+    /// driver's own limit is about 105 degrees of RA axis either side of its
+    /// zero position (docs/02-mount.md); how that maps to the hour angle is
+    /// not known here, so a test sets the figure. `None` removes the limit.
+    pub fn set_mount_goto_limit(&self, hours: Option<f64>) {
+        self.shared.lock().mount.goto_limit = hours;
     }
 
     /// Whether the driver has the mount saved as parked, from its next

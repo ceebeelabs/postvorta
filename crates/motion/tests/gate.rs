@@ -12,17 +12,20 @@ use std::time::{Duration, Instant};
 use postvorta_model::{
     Axis, Degrees, DeviceRole, Hours, IdleOrOk, Intent, IntentJournal, JournalError, Link, Motor,
     MountControl, MountReport, MountStatus, NamedNumber, OfDate, OnCoordSet, Outcome, Park,
-    PierSide, Reading, SiderealTime, Step, StepId, StepResult, TargetPierSide, Tracking,
+    PierSide, Reading, Shown, SiderealTime, Step, StepId, StepResult, TargetPierSide, Tracking,
 };
 use postvorta_motion::{
-    Cause, Clock, Deadlines, Ending, Limits, Motion, MotionGate, NotConfirmable, Phase, Refusal,
-    Refused, State, SyncData,
+    Cause, Clock, Deadlines, Ending, GotoRefusal, Limits, Motion, MotionGate, NotConfirmable,
+    Phase, Refusal, Refused, State, SyncData,
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const TRACKING: Duration = Duration::from_secs(30);
 const STOP: Duration = Duration::from_secs(10);
+const GOTO: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
+/// The margin before the meridian, in hours.
+const MARGIN_HOURS: f64 = 0.1;
 
 /// Runs a future that needs no waking: every one here is ready or stays
 /// pending for good.
@@ -76,6 +79,22 @@ struct Sim {
     /// The mount follows a tracking command as the real driver does.
     obeys: bool,
     hold: Option<Arc<AtomicBool>>,
+    /// The declination the position holds.
+    dec: f64,
+    /// What the driver answers a go-to.
+    goto_answer: Outcome,
+    /// The targets of the go-tos the mount received.
+    targets: Vec<OfDate>,
+    /// The driver rejects a go-to and aborts: tracking is off at once.
+    rejects: bool,
+    /// The position reads Alert between the two messages of a go-to.
+    alert_between: bool,
+    /// Run while the coordinates are being queued, before they count.
+    queue_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The sidereal time is this between the two messages of a go-to.
+    lst_between: Option<f64>,
+    /// How many times the coordinates were sent.
+    coordinates: usize,
 }
 
 #[derive(Clone)]
@@ -115,6 +134,14 @@ impl Mount {
             tracking_answer: Outcome::Unknown("no answer".to_string()),
             obeys: true,
             hold: None,
+            dec: 40.0,
+            goto_answer: Outcome::Done,
+            targets: Vec::new(),
+            rejects: false,
+            alert_between: false,
+            queue_hook: None,
+            lst_between: None,
+            coordinates: 0,
         })))
     }
 
@@ -130,9 +157,9 @@ impl Mount {
 impl Sim {
     fn set_position(&mut self) {
         self.report.position = if self.follows_sky {
-            ok(of_date(self.held, 40.0))
+            ok(of_date(self.held, self.dec))
         } else {
-            idle(of_date(self.lst - self.held, 40.0))
+            idle(of_date(self.lst - self.held, self.dec))
         };
     }
 
@@ -156,13 +183,34 @@ impl Sim {
         self.set_position();
     }
 
+    /// As during a slew: the position busy, the axes running, tracking off.
+    fn slew(&mut self) {
+        self.halt();
+        self.report.position = Reading::Busy(postvorta_model::Shown::nothing());
+        self.report.ra_axis.motor = ok(Motor::Running);
+        self.report.dec_axis.motor = ok(Motor::Running);
+    }
+
+    /// The mount tracks at the position, on the side.
+    fn arrive(&mut self, ra: f64, dec: f64, side: PierSide) {
+        self.follows_sky = false;
+        self.held = self.lst - ra;
+        self.dec = dec;
+        self.report.dec_axis.motor = ok(Motor::Stopped);
+        self.report.pier_side = ok(side);
+        self.track();
+    }
+
     /// One driver poll a second later.
     fn poll(&mut self) {
         *self.clock.0.lock().unwrap() += POLL;
         self.lst += 1.0 / 3600.0;
         self.report.sidereal_time =
             ok(SiderealTime::new(Hours::new(self.lst.rem_euclid(24.0)).unwrap()).unwrap());
-        self.set_position();
+        // A busy or alerting position stays as it is.
+        if let Reading::Settled(_) = self.report.position {
+            self.set_position();
+        }
     }
 }
 
@@ -178,9 +226,42 @@ impl MountControl for Mount {
         Outcome::Done
     }
 
-    async fn goto(&self, _target: OfDate) -> Outcome {
-        self.with(|sim| sim.received.push("goto"));
-        Outcome::Done
+    async fn goto(
+        &self,
+        target: OfDate,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        let _ = self.with(|sim| {
+            sim.received.push("goto");
+            sim.targets.push(target);
+            if sim.alert_between {
+                // The position goes to Alert while the first message is
+                // answered.
+                sim.report.position = Reading::Alert(Shown::nothing());
+            }
+            if let Some(lst) = sim.lst_between {
+                // The sidereal time runs on while the first message waits.
+                sim.lst = lst;
+                sim.report.sidereal_time = ok(SiderealTime::new(Hours::new(lst).unwrap()).unwrap());
+            }
+            sim.goto_answer.clone()
+        });
+        let hook = self.with(|sim| sim.queue_hook.clone());
+        let queue = &mut || {
+            if let Some(hook) = &hook {
+                hook();
+            }
+            self.with(|sim| sim.coordinates += 1);
+        };
+        if !authorize(queue) {
+            return Outcome::Refused("cancelled".to_string());
+        }
+        self.with(|sim| {
+            if sim.rejects {
+                sim.halt();
+            }
+            sim.goto_answer.clone()
+        })
     }
 
     async fn set_tracking(&self, tracking: Tracking) -> Outcome {
@@ -326,10 +407,13 @@ impl Rig {
         let limits = Limits {
             status_timeout: STATUS_TIMEOUT,
             position_jump: Degrees::new(0.1).unwrap(),
+            arrival: Degrees::new(0.05).unwrap(),
+            meridian_margin: Hours::new(MARGIN_HOURS).unwrap(),
         };
         let deadlines = Deadlines {
             tracking: TRACKING,
             stop: STOP,
+            goto: GOTO,
         };
         let gate = MotionGate::new(
             mount.clone(),
@@ -993,6 +1077,484 @@ fn a_step_refresh_has_taken_gets_one_outcome_even_if_the_adapter_then_fails() {
             .count()
     });
     assert_eq!(earlier, 1);
+}
+
+// Go-to
+
+/// The mount tracking at `(ra, dec)` on `side`, confirmed by the operator.
+/// The sidereal time is 5 h.
+fn tracking_at(ra: f64, dec: f64, side: PierSide) -> Rig {
+    let rig = Rig::new();
+    rig.mount.with(|sim| sim.arrive(ra, dec, side));
+    rig.confirm();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    rig
+}
+
+fn go_to(rig: &Rig, ra: f64, dec: f64, approved: Option<PierSide>) -> Result<Executed, Refusal> {
+    block_on(rig.gate.goto(of_date(ra, dec), approved, Some("c2")))
+}
+
+use postvorta_motion::Executed;
+
+/// Nothing was sent and nothing was written.
+fn nothing_happened(rig: &Rig) {
+    assert!(
+        rig.mount.received().is_empty(),
+        "{:?}",
+        rig.mount.received()
+    );
+    assert!(rig.log.steps().is_empty());
+    assert!(rig.log.results().is_empty());
+}
+
+/// A go-to as the driver does it: slewing, then tracking at the target.
+fn slew_and_arrive(rig: &Rig, ra: f64, dec: f64, side: PierSide) {
+    rig.mount.with(Sim::slew);
+    rig.poll();
+    rig.mount.with(|sim| sim.arrive(ra, dec, side));
+    rig.poll();
+}
+
+#[test]
+fn a_go_to_is_sent_after_its_intent_and_the_reports_end_it_at_the_target() {
+    // The target is east of the meridian (5 h of sidereal time): west side.
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let executed = go_to(&rig, 6.0, 20.0, None).unwrap();
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(
+        rig.mount.with(|sim| sim.targets.clone()),
+        [of_date(6.0, 20.0)]
+    );
+    assert_eq!(
+        rig.log.steps(),
+        [Step::Goto {
+            target: of_date(6.0, 20.0)
+        }]
+    );
+    assert_eq!(
+        rig.log.with(|w| w.intents[0].command_id.clone()).as_deref(),
+        Some("c2")
+    );
+    // The driver's answer is not the end.
+    assert!(rig.log.results().is_empty());
+    assert_eq!(rig.gate.state(), State::Known(Phase::Goto));
+    slew_and_arrive(&rig, 6.0, 20.0, PierSide::West);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    assert_eq!(rig.log.results(), [StepResult::Done]);
+}
+
+#[test]
+fn a_go_to_from_a_stopped_mount_is_sent_too() {
+    let rig = Rig::known(false);
+    let executed = go_to(&rig, 6.0, 20.0, None).unwrap();
+    assert_eq!(executed.outcome, Outcome::Done);
+    assert_eq!(rig.mount.received(), ["goto"]);
+    slew_and_arrive(&rig, 6.0, 20.0, PierSide::West);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn an_unknown_mount_is_sent_no_go_to_and_nothing_is_written() {
+    let rig = Rig::new();
+    let refused = go_to(&rig, 6.0, 20.0, None).unwrap_err();
+    assert!(
+        matches!(refused, Refusal::Mount(Refused::Unknown(Cause::Started))),
+        "{refused:?}"
+    );
+    nothing_happened(&rig);
+    // Also when the operator approves any side.
+    let refused = go_to(&rig, 3.0, 20.0, Some(PierSide::East)).unwrap_err();
+    assert!(matches!(refused, Refusal::Mount(_)), "{refused:?}");
+    nothing_happened(&rig);
+}
+
+#[test]
+fn a_go_to_while_another_command_is_in_progress_is_refused() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    let refused = go_to(&rig, 7.0, 20.0, None).unwrap_err();
+    assert_eq!(refused, Refusal::Mount(Refused::InProgress(Phase::Goto)));
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn a_parked_mount_is_sent_no_go_to() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    rig.mount.with(|sim| sim.report.park = ok(Park::Parked));
+    // A parked mount that tracks is a contradiction: the state is unknown, or
+    // the go-to is refused as parked; either way nothing is sent.
+    let refused = go_to(&rig, 6.0, 20.0, None).unwrap_err();
+    assert!(matches!(refused, Refusal::Mount(_)), "{refused:?}");
+    nothing_happened(&rig);
+    // A stopped, parked mount, which the operator confirmed after parking it.
+    let rig = Rig::new();
+    rig.mount.with(|sim| {
+        sim.halt();
+        sim.report.park = ok(Park::Parked);
+    });
+    rig.confirm();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Stopped));
+    let refused = go_to(&rig, 6.0, 20.0, None).unwrap_err();
+    assert_eq!(refused, Refusal::Goto(GotoRefusal::Parked));
+    nothing_happened(&rig);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Stopped));
+}
+
+#[test]
+fn a_target_pier_side_other_than_auto_is_sent_no_go_to() {
+    for forced in [TargetPierSide::West, TargetPierSide::East] {
+        let rig = tracking_at(4.0, 40.0, PierSide::West);
+        rig.mount
+            .with(|sim| sim.report.target_pier_side = idle(forced));
+        let refused = go_to(&rig, 6.0, 20.0, None).unwrap_err();
+        assert_eq!(refused, Refusal::Goto(GotoRefusal::TargetPierSide(forced)));
+        nothing_happened(&rig);
+        // The mount stays known: the setting alone does not make it unknown.
+        assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+        // Nor does the operator's approval of a side change it.
+        let refused = go_to(&rig, 3.0, 20.0, Some(PierSide::East)).unwrap_err();
+        assert_eq!(refused, Refusal::Goto(GotoRefusal::TargetPierSide(forced)));
+        nothing_happened(&rig);
+    }
+}
+
+#[test]
+fn the_pier_side_is_predicted_before_the_go_to() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    // West of the meridian (target RA 3 h, sidereal time 5 h): east side.
+    let prediction = rig.gate.predict(of_date(3.0, 20.0)).unwrap();
+    assert_eq!(prediction.now, PierSide::West);
+    assert_eq!(prediction.expected, PierSide::East);
+    assert!(prediction.changes_side());
+    assert!((prediction.hour_angle.hours().get() - 2.0).abs() < 1e-3);
+    let prediction = rig.gate.predict(of_date(6.0, 20.0)).unwrap();
+    assert_eq!(prediction.expected, PierSide::West);
+    assert!(!prediction.changes_side());
+    nothing_happened(&rig);
+    // An unknown mount has no prediction.
+    let rig = Rig::new();
+    assert!(matches!(
+        rig.gate.predict(of_date(6.0, 20.0)),
+        Err(Refusal::Mount(_))
+    ));
+}
+
+#[test]
+fn a_side_change_needs_the_operators_approval_of_that_side() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let wanted = Refusal::Goto(GotoRefusal::SideChange {
+        now: PierSide::West,
+        expected: PierSide::East,
+    });
+    assert_eq!(go_to(&rig, 3.0, 20.0, None).unwrap_err(), wanted);
+    // An approval for the side the mount is on is not one for the other.
+    assert_eq!(
+        go_to(&rig, 3.0, 20.0, Some(PierSide::West)).unwrap_err(),
+        wanted
+    );
+    nothing_happened(&rig);
+    let _ = go_to(&rig, 3.0, 20.0, Some(PierSide::East)).unwrap();
+    assert_eq!(rig.mount.received(), ["goto"]);
+    slew_and_arrive(&rig, 3.0, 20.0, PierSide::East);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    assert_eq!(rig.log.results(), [StepResult::Done]);
+}
+
+#[test]
+fn a_go_to_that_ends_on_the_side_that_was_not_predicted_is_not_an_arrival() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    slew_and_arrive(&rig, 6.0, 20.0, PierSide::East);
+    for _ in 0..3 {
+        assert_eq!(rig.gate.state(), State::Known(Phase::Goto));
+        rig.poll();
+    }
+    assert!(rig.log.results().is_empty());
+    // Until its deadline.
+    rig.mount.with(|sim| *sim.clock.0.lock().unwrap() += GOTO);
+    rig.poll();
+    assert_eq!(
+        rig.unknown_cause(),
+        Cause::Command(
+            Motion::Goto {
+                side: PierSide::West
+            },
+            Ending::TimedOut
+        )
+    );
+    assert_eq!(rig.log.results(), [StepResult::Unknown]);
+}
+
+#[test]
+fn from_the_west_side_a_go_to_to_where_the_mount_points_is_refused_near_the_meridian() {
+    // Sidereal time 5 h, margin 0.1 h. At 5.05 h the target is 0.05 h before
+    // the meridian, inside the margin; at 4.0 h it is past it.
+    for ra in [5.05, 5.0, 4.0] {
+        let rig = tracking_at(ra, 40.0, PierSide::West);
+        let refused = go_to(&rig, ra, 40.0, None).unwrap_err();
+        assert!(
+            matches!(refused, Refusal::Goto(GotoRefusal::WouldFlip { .. })),
+            "{ra}: {refused:?}"
+        );
+        // The operator's approval of the east side does not allow a flip.
+        let refused = go_to(&rig, ra, 40.0, Some(PierSide::East)).unwrap_err();
+        assert!(
+            matches!(refused, Refusal::Goto(GotoRefusal::WouldFlip { .. })),
+            "{ra}: {refused:?}"
+        );
+        nothing_happened(&rig);
+        assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    }
+}
+
+#[test]
+fn outside_the_margin_the_same_target_is_sent_and_so_is_a_new_one_near_the_meridian() {
+    // 0.2 h before the meridian: outside the 0.1 h margin.
+    let rig = tracking_at(5.2, 40.0, PierSide::West);
+    let _ = go_to(&rig, 5.2, 40.0, None).unwrap();
+    assert_eq!(rig.mount.received(), ["goto"]);
+    // A new target, where the mount does not point, is not the flip.
+    let rig = tracking_at(6.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 5.5, 40.0, None).unwrap();
+    assert_eq!(rig.mount.received(), ["goto"]);
+    // From the east side the guard of the west side does not apply.
+    let rig = tracking_at(4.0, 40.0, PierSide::East);
+    let _ = go_to(&rig, 4.0, 40.0, None).unwrap();
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn a_failed_refused_or_unanswered_go_to_makes_the_mount_unknown_and_is_not_repeated() {
+    let answers = [
+        (
+            Outcome::Failed("alert".into()),
+            Ending::Failed,
+            StepResult::Failed,
+        ),
+        (
+            Outcome::Refused("no".into()),
+            Ending::Failed,
+            StepResult::Failed,
+        ),
+        (
+            Outcome::Unknown("silent".into()),
+            Ending::NoReply,
+            StepResult::Unknown,
+        ),
+    ];
+    for (answer, ending, result) in answers {
+        let rig = tracking_at(4.0, 40.0, PierSide::West);
+        rig.mount.with(|sim| sim.goto_answer = answer.clone());
+        let executed = go_to(&rig, 6.0, 20.0, None).unwrap();
+        assert_eq!(executed.outcome, answer);
+        assert_eq!(
+            rig.unknown_cause(),
+            Cause::Command(
+                Motion::Goto {
+                    side: PierSide::West
+                },
+                ending
+            )
+        );
+        assert_eq!(rig.log.results(), [result]);
+        // No retry, and no command while it is unknown.
+        rig.poll();
+        let refused = go_to(&rig, 6.0, 20.0, None).unwrap_err();
+        assert!(matches!(refused, Refusal::Mount(Refused::Unknown(_))));
+        assert_eq!(rig.mount.received(), ["goto"]);
+        assert_eq!(rig.log.results(), [result]);
+    }
+}
+
+#[test]
+fn a_go_to_that_does_not_end_by_its_deadline_makes_the_mount_unknown() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    rig.mount.with(Sim::slew);
+    rig.poll();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Goto));
+    rig.mount.with(|sim| *sim.clock.0.lock().unwrap() += GOTO);
+    rig.poll();
+    assert_eq!(
+        rig.unknown_cause(),
+        Cause::Command(
+            Motion::Goto {
+                side: PierSide::West
+            },
+            Ending::TimedOut
+        )
+    );
+    assert_eq!(rig.log.results(), [StepResult::Unknown]);
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn an_alert_during_a_go_to_makes_the_mount_unknown() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    rig.mount.with(Sim::slew);
+    rig.poll();
+    rig.mount
+        .with(|sim| sim.report.position = Reading::Alert(Shown::nothing()));
+    rig.poll();
+    assert_eq!(
+        rig.unknown_cause(),
+        Cause::Alert(postvorta_motion::Item::Position)
+    );
+    assert_eq!(rig.log.results(), [StepResult::Unknown]);
+}
+
+#[test]
+fn a_go_to_that_the_driver_rejects_and_stops_tracking_for_is_unknown_not_tracking() {
+    // As the driver does for a target beyond its RA limit: it answers with an
+    // Alert, and has aborted, so tracking is off and nothing moves.
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    rig.mount.with(|sim| {
+        sim.goto_answer = Outcome::Failed("alert".into());
+        sim.rejects = true;
+    });
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    // Unknown at once, from the answer, and not waiting for a deadline.
+    assert_eq!(
+        rig.unknown_cause(),
+        Cause::Command(
+            Motion::Goto {
+                side: PierSide::West
+            },
+            Ending::Failed
+        )
+    );
+    rig.poll();
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    assert!(!rig.mount.with(|sim| sim.follows_sky));
+    assert_eq!(rig.log.results(), [StepResult::Failed]);
+}
+
+#[test]
+fn a_stop_during_a_go_to_leaves_it_unknown_and_recorded() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    let _stopped = block_on(rig.gate.stop(Some("c3")));
+    rig.poll();
+    assert_eq!(
+        rig.unknown_cause(),
+        Cause::Command(
+            Motion::Goto {
+                side: PierSide::West
+            },
+            Ending::Aborted
+        )
+    );
+    assert!(rig.log.results().contains(&StepResult::Unknown));
+    assert_eq!(rig.mount.received(), ["goto", "abort"]);
+}
+
+#[test]
+fn a_go_to_whose_intent_cannot_be_written_is_not_sent() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    rig.log.with(|w| w.fail_intents = true);
+    let refused = go_to(&rig, 6.0, 20.0, None).unwrap_err();
+    assert!(matches!(refused, Refusal::Journal(_)), "{refused:?}");
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn a_go_to_is_withdrawn_when_something_happens_while_its_intent_is_written() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let hold = Arc::new(AtomicBool::new(false));
+    rig.log.with(|w| w.hold_intents = Some(hold.clone()));
+    let mut goto = Box::pin(rig.gate.goto(of_date(6.0, 20.0), None, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(goto.as_mut().poll(&mut cx).is_pending());
+    // The operator presses Stop while the intent is being written.
+    let _ = block_on(rig.gate.stop(None));
+    hold.store(true, Ordering::SeqCst);
+    let refused = block_on(goto).unwrap_err();
+    assert_eq!(refused, Refusal::Withdrawn);
+    assert_eq!(rig.mount.received(), ["abort"]);
+}
+
+#[test]
+fn an_alert_between_the_two_messages_of_a_go_to_stops_the_coordinates() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    rig.mount.with(|sim| sim.alert_between = true);
+    let executed = go_to(&rig, 6.0, 20.0, None).unwrap();
+    assert!(
+        matches!(executed.outcome, Outcome::Refused(_)),
+        "{executed:?}"
+    );
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 0);
+    assert_eq!(
+        rig.unknown_cause(),
+        Cause::Alert(postvorta_motion::Item::Position)
+    );
+    assert_eq!(rig.log.results(), [StepResult::Failed]);
+}
+
+#[test]
+fn a_go_to_with_nothing_in_between_sends_its_coordinates() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
+}
+
+#[test]
+fn a_target_that_crosses_the_meridian_while_the_first_message_waits_is_not_sent() {
+    // West side, sidereal time 5 h; the target is 0.05 h before the meridian,
+    // so the go-to is expected to end on the west side, as now. While the
+    // first message waits the time runs to 5.2 h: the target is past the
+    // meridian and the go-to would pick the east side, which was not approved.
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    rig.mount.with(|sim| sim.lst_between = Some(5.2));
+    let executed = go_to(&rig, 5.05, 20.0, None).unwrap();
+    assert!(
+        matches!(executed.outcome, Outcome::Refused(_)),
+        "{executed:?}"
+    );
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 0);
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    // The approved side is the one the go-to is checked against: approving
+    // east for the target that is past the meridian now does not help, as
+    // the approval was for what was predicted at the start.
+    assert_eq!(rig.log.results(), [StepResult::Failed]);
+}
+
+#[test]
+fn a_change_that_makes_the_mount_unknown_waits_for_the_coordinates_to_be_queued() {
+    use std::sync::mpsc;
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let (started, begun) = mpsc::channel::<()>();
+    let started = Mutex::new(started);
+    rig.mount.with(|sim| {
+        sim.queue_hook = Some(Arc::new(move || {
+            // Inside the gate's check-and-queue step: another thread's report
+            // of an Alert starts now and has to wait for it to end.
+            started.lock().unwrap().send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }));
+    });
+    let seen_by_the_other = std::thread::scope(|scope| {
+        let rig = &rig;
+        let other = scope.spawn(move || {
+            begun.recv().unwrap();
+            rig.mount
+                .with(|sim| sim.report.position = Reading::Alert(Shown::nothing()));
+            // Takes the gate's lock for the report: it returns only once the
+            // step has ended.
+            let state = rig.gate.state();
+            (state, rig.mount.with(|sim| sim.coordinates))
+        });
+        let executed = go_to(rig, 6.0, 20.0, None).unwrap();
+        assert_eq!(executed.outcome, Outcome::Done);
+        other.join().unwrap()
+    });
+    // The coordinates were queued first, and the mount is unknown after.
+    assert_eq!(seen_by_the_other.1, 1);
+    assert!(matches!(seen_by_the_other.0, State::Unknown(_)));
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
 }
 
 // Issue 210

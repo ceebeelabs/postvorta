@@ -4,10 +4,11 @@
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
-    Degrees, IdleOrOk, Link, Motor, MountReport, Outcome, PierSide, Reading, Tracking,
+    Degrees, Hours, IdleOrOk, Link, Motor, MountReport, OfDate, Outcome, PierSide, Reading,
+    Tracking,
 };
 
-use crate::pose::Pose;
+use crate::pose::{Pose, between};
 use crate::{Cause, Change, Ending, Item};
 
 /// Monotonic time.
@@ -24,6 +25,15 @@ pub struct Limits {
     pub status_timeout: Duration,
     /// The largest change of position between two reports that is not a jump.
     pub position_jump: Degrees,
+    /// How far from the target of a go-to the reported position may be where
+    /// the go-to is taken to have arrived. It covers the driver's pointing
+    /// and sync corrections.
+    pub arrival: Degrees,
+    /// How long before a target reaches the meridian a go-to to it, from the
+    /// west side of the pier, is refused. The go-to would flip once the
+    /// driver's hour angle is past zero, and its sync corrections and the
+    /// pointing error can bring that forward (docs/02-mount.md, "The step").
+    pub meridian_margin: Hours,
 }
 
 /// A command that changes what the mount does. The alpha has no sync, park or
@@ -108,6 +118,9 @@ enum Inner {
     Goto {
         motion: Motion,
         side: PierSide,
+        /// Where the go-to is to arrive; `None` for a flip, which centers
+        /// afterward.
+        target: Option<OfDate>,
         slewed: bool,
         deadline: Instant,
     },
@@ -257,6 +270,7 @@ impl<C: Clock> MountState<C> {
         let goto = |side| Inner::Goto {
             motion,
             side,
+            target: None,
             slewed: false,
             deadline,
         };
@@ -269,6 +283,24 @@ impl<C: Clock> MountState<C> {
         self.await_full_poll();
         self.unanswered.push(deadline);
         Ok(Sent { motion, deadline })
+    }
+
+    /// Asks to send a go-to to `target` that is to end tracking on `side`.
+    /// As [`MountState::begin`], and the go-to is not taken to have ended
+    /// until the reported position is within [`Limits::arrival`] of the
+    /// target: a go-to of another client that replaced this one, or that was
+    /// aborted elsewhere, does not look like its arrival.
+    pub fn begin_goto(
+        &mut self,
+        side: PierSide,
+        target: OfDate,
+        within: Duration,
+    ) -> Result<Sent, Refused> {
+        let sent = self.begin(Motion::Goto { side }, within)?;
+        if let Inner::Goto { target: aimed, .. } = &mut self.inner {
+            *aimed = Some(target);
+        }
+        Ok(sent)
     }
 
     /// How the command itself ended. `Done` is not the expected end: the
@@ -462,6 +494,7 @@ impl<C: Clock> MountState<C> {
             }
         }
         let limit = self.limits.position_jump;
+        let arrival = self.limits.arrival;
         match &mut self.inner {
             Inner::Unknown(_) => {}
             Inner::Stopped | Inner::Tracking => {
@@ -486,7 +519,12 @@ impl<C: Clock> MountState<C> {
                     self.unknown(cause);
                 }
             }
-            Inner::Goto { side, slewed, .. } => {
+            Inner::Goto {
+                side,
+                target,
+                slewed,
+                ..
+            } => {
                 // A report from before the driver took the command looks like
                 // an end; the position going busy comes first. Ok has to
                 // follow it: the driver's Idle is a mount that stopped.
@@ -498,6 +536,7 @@ impl<C: Clock> MountState<C> {
                     && !pose.on_coord_set_busy
                     && pose.pier_side == *side
                     && pose.agrees() == Ok(Tracking::On)
+                    && target.is_none_or(|target| arrived(pose, target, arrival))
                 {
                     self.inner = Inner::Tracking;
                 }
@@ -539,4 +578,10 @@ fn unexplained_while_tracking_changes(
             .is_some_and(|before| pose.jumped_while_tracking_changes(before, limit))
             .then_some(Cause::Unexplained(Change::Position))
     }
+}
+
+/// Whether the reported position is within `within` of `target`.
+fn arrived(pose: &Pose, target: OfDate, within: Degrees) -> bool {
+    pose.position
+        .is_some_and(|position| between(position, target) <= within.get())
 }

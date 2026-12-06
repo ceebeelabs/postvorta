@@ -1,6 +1,6 @@
 //! Hour angle (docs/02-mount.md, "Trigger and sides").
 
-use crate::{Hours, OfDate, SiderealTime};
+use crate::{Hours, OfDate, PierSide, SiderealTime};
 
 /// `H = LST − RA of date`, from −12 h up to, not including, +12 h. Negative is
 /// before the meridian, positive is past it.
@@ -30,5 +30,20 @@ impl HourAngle {
 
     pub fn hours(self) -> Hours {
         self.0
+    }
+}
+
+impl HourAngle {
+    /// The side the EQMod driver picks for a go-to to this target with
+    /// `TARGETPIERSIDE=AUTO`: east once the target is past the meridian,
+    /// otherwise west (docs/02-mount.md, "Trigger and sides"). It is read
+    /// from the driver's source, not checked on a mount; the pier side the
+    /// mount reports after the go-to is what decides.
+    pub fn driver_side(self) -> PierSide {
+        if self.0.get() > 0.0 {
+            PierSide::East
+        } else {
+            PierSide::West
+        }
     }
 }
