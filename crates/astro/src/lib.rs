@@ -67,8 +67,14 @@ impl Utc {
         // Dtf2d accepts a seconds field up to 61 only on leap-second days and
         // reports a status below zero otherwise; it also does not check that
         // the date exists in every case, so confirm it by a round trip.
-        let ((u1, u2), _) =
+        let ((u1, u2), status) =
             Dtf2d(true, year, month, day, hour, minute, second).map_err(Error::BadTime)?;
+        // Status 2 and 3 mean the time is after the end of the day (for
+        // example 60 s on a day without a leap second): refuse it rather than
+        // carry it into the next minute. Status 1 (dubious year) is accepted.
+        if status >= 2 {
+            return Err(Error::BadTime(status));
+        }
         let ((y, m, d, _), _) = Jd2cal(u1, u2).map_err(Error::BadTime)?;
         if (y, m, d) != (year, month, day) {
             return Err(Error::BadTime(-3));

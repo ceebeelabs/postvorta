@@ -203,3 +203,23 @@ fn an_impossible_time_is_refused() {
         Err(Error::BadTime(_))
     ));
 }
+
+#[test]
+fn seconds_past_the_end_of_the_day_are_refused_but_a_leap_second_is_not() {
+    // No leap second at the end of 2026-01-01: 60 s would be 00:01:00.
+    assert!(matches!(
+        Utc::new(2026, 1, 1, 0, 0, 60.0),
+        Err(Error::BadTime(_))
+    ));
+    assert!(matches!(
+        Utc::new(2026, 1, 1, 23, 59, 60.0),
+        Err(Error::BadTime(_))
+    ));
+    assert!(matches!(
+        Utc::new(2026, 1, 1, 0, 0, -1.0),
+        Err(Error::BadTime(_))
+    ));
+    // 2016-12-31 ended with a leap second, so 23:59:60 is a real instant.
+    assert!(Utc::new(2016, 12, 31, 23, 59, 60.0).is_ok());
+    assert!(Utc::new(2016, 12, 31, 23, 59, 59.5).is_ok());
+}
