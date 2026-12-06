@@ -1,0 +1,175 @@
+//! A fake solver program (ADR 0034), standing in for `astap_cli`.
+//!
+//! The program is `fake-solver.sh`, run under the name `astap_cli` from a
+//! directory of its own, where it finds its script and records its calls. A
+//! test of any crate gets its path from [`FakeSolver::program`] and passes it
+//! wherever a solver's path goes. Unix only.
+//!
+//! It encodes our assumptions and shows nothing about ASTAP. The options `-h`
+//! and `-o`, the version line, the `.ini` keys and the exit codes follow
+//! docs/04-plate-solving.md, section 1, which was read from ASTAP's
+//! documentation and an unofficial source mirror, not from a run.
+//!
+//! - `-h`, or no arguments, prints the help line and exits 0.
+//! - Any other call takes the next scripted [`Run`]; `<base>.ini` is written
+//!   for `-o <base>`.
+//! - The script's own errors (nothing scripted, no `-o`, a file it cannot
+//!   write) exit 64, which is not one of ASTAP's documented codes.
+//! - Every call's arguments are recorded.
+//!
+//! The `.ini` fixtures were written by hand from the same section; no solver
+//! produced them. Their positions and scale are made up. The number format,
+//! the line endings and the order of the lines are not confirmed, so no
+//! client may depend on them without a check against ASTAP.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/solver/fake-solver.sh");
+
+/// What `-h` prints unless a test sets another line.
+pub const VERSION_LINE: &str = "ASTAP astrometric solver version CLI-2026.11.01";
+/// A solved field.
+pub const SOLVED_INI: &[u8] = include_bytes!("../../tests/fixtures/solver/solved.ini");
+/// No solution, with no cause given.
+pub const NO_SOLUTION_INI: &[u8] = include_bytes!("../../tests/fixtures/solver/no-solution.ini");
+/// No solution, with a cause in `ERROR=`.
+pub const NOT_ENOUGH_STARS_INI: &[u8] =
+    include_bytes!("../../tests/fixtures/solver/not-enough-stars.ini");
+
+/// What one solving call does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    /// The exact bytes of the `.ini`, which may be empty or cut short; `None`
+    /// writes no file.
+    pub ini: Option<Vec<u8>>,
+    /// Not used when the run hangs.
+    pub exit_code: u8,
+    /// Whether the program stays, after writing the file, until it is killed.
+    /// It gives up after ten minutes, so that a failed test leaves nothing
+    /// behind for good.
+    pub hang: bool,
+}
+
+impl Run {
+    /// Writes `ini` and exits with `exit_code`.
+    pub fn new(ini: &[u8], exit_code: u8) -> Self {
+        Self {
+            ini: Some(ini.to_vec()),
+            exit_code,
+            hang: false,
+        }
+    }
+}
+
+/// One fake solver, in a directory removed on drop.
+///
+/// Script it before the program is started, not while it runs. A setup step
+/// that fails panics.
+#[derive(Debug)]
+pub struct FakeSolver {
+    directory: PathBuf,
+}
+
+impl FakeSolver {
+    /// A solver that answers `-h` with [`VERSION_LINE`] and has no run
+    /// scripted.
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let directory = loop {
+            let path = std::env::temp_dir().join(format!(
+                "postvorta-fake-solver-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                // Left behind by an earlier process with the same id.
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("{}: {error}", path.display()),
+            }
+        };
+        let solver = Self { directory };
+        // A link, not a copy: running a file that was just written can fail
+        // while another thread's child still holds it open for writing.
+        symlink(SCRIPT, solver.program()).expect("link the fake solver");
+        for name in ["calls", "runs", "solves"] {
+            fs::create_dir(solver.directory.join(name)).expect("the fake's directories");
+        }
+        solver.set_help_line(VERSION_LINE);
+        solver
+    }
+
+    /// The path to run.
+    pub fn program(&self) -> PathBuf {
+        self.directory.join("astap_cli")
+    }
+
+    /// The solving calls from now on take these in turn; the last repeats.
+    pub fn script(&self, runs: &[Run]) {
+        for name in ["runs", "solves"] {
+            let path = self.directory.join(name);
+            fs::remove_dir_all(&path).expect("clear the old script");
+            fs::create_dir(&path).expect("the fake's directories");
+        }
+        for (index, run) in runs.iter().enumerate() {
+            let path = self.directory.join("runs").join((index + 1).to_string());
+            fs::create_dir(&path).expect("a run's directory");
+            write(&path.join("code"), format!("{}\n", run.exit_code));
+            if let Some(ini) = &run.ini {
+                write(&path.join("ini"), ini);
+            }
+            if run.hang {
+                write(&path.join("hang"), "");
+            }
+        }
+    }
+
+    /// What `-h` prints from now on, such as the line of another program.
+    pub fn set_help_line(&self, line: &str) {
+        write(&self.directory.join("help"), format!("{line}\n"));
+    }
+
+    /// From now on `-h` prints nothing and stays until it is killed.
+    pub fn hang_on_help(&self) {
+        write(&self.directory.join("help-hangs"), "");
+    }
+
+    /// The arguments of every call so far, in the order the calls started,
+    /// without the program's path. A call appears once it has recorded them.
+    pub fn calls(&self) -> Vec<Vec<OsString>> {
+        (1..)
+            .map(|n: u32| self.directory.join("calls").join(n.to_string()))
+            .take_while(|call| call.is_dir())
+            .filter_map(|call| fs::read(call.join("arguments")).ok())
+            .map(|bytes| {
+                // Each argument ends in a NUL, which no argument can hold.
+                bytes
+                    .split_inclusive(|&byte| byte == 0)
+                    .map(|word| OsString::from_vec(word[..word.len() - 1].to_vec()))
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+impl Default for FakeSolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FakeSolver {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn write(path: &Path, contents: impl AsRef<[u8]>) {
+    fs::write(path, contents).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+}
