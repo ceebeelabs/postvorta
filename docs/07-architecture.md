@@ -146,6 +146,12 @@ For every command except the operator's Stop, the gate:
 
 **Limits.** The gate governs Postvorta's own code. PHD2, a hand controller or another INDI client can still move the mount; ADR 0010's unexplained-change rule detects that after the fact. Rust visibility cannot stop a crate from opening its own socket; the dependency test and review do.
 
+**In the code (P24).** `MotionGate` in `postvorta-motion` has connect, tracking on and off, and Stop; go-to, flip and the guider come with P25 and P27. `IndiMountControl` in `postvorta-indi` is the only holder of the mount's send handle, and `wiring::mount_gate` moves it into the gate.
+
+- Connect takes a `ConnectPrompt` from `ask_connect`, which only an unknown mount has. Anything that happens to the mount after the question withdraws it, and it works at one gate only. Connecting leaves the mount unknown; only the operator's confirmation of the reports makes it known.
+- A tracking command's answer does not end it. The gate records the end in the journal when the reports show it, or as unknown at the deadline, so `refresh` has to be called at every report change and at least once per deadline (`wiring::keep_current` does so). The client reads the tracking switch busy until its own wait for the command's answer is over, so the gate's deadline is that wait plus a settling time.
+- Stop is queued to the journal and sent without waiting for the write, and its outcome is queued and not waited for.
+
 Each command path gets two tests: the allowed case, and an unknown state in which the fake receives **nothing**.
 
 ## 4. Runtime and the capture path
