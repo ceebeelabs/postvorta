@@ -145,6 +145,23 @@ fn reconcile_child() {
     reconcile(opened, &files).unwrap();
 }
 
+/// A stop inside the start-up probe leaves its file, and nothing removes it
+/// later (docs/06-session-journal.md): the operator does.
+fn remove_probe_files(root: &TempRoot) {
+    for entry in fs::read_dir(root.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(".probe-")
+        {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
 /// Whether the child was stopped; `false` once it runs to its end.
 fn stopped_reconciling(root: &TempRoot, after: u32) -> bool {
     let output = Command::new(env::current_exe().unwrap())
@@ -220,6 +237,7 @@ fn stopping_during_reconcile_and_running_again_gives_the_same_result() {
             if !stopped_reconciling(&root, after) {
                 break;
             }
+            remove_probe_files(&root);
             assert_eq!(result(&root), uninterrupted, "{point:?}, call {after}");
             after += 1;
         }
@@ -261,6 +279,7 @@ fn stopping_while_finishing_after_a_decision_gives_the_same_result() {
         if !stopped_reconciling(&root, after) {
             break;
         }
+        remove_probe_files(&root);
         assert_eq!(result(&root), uninterrupted, "call {after}");
         after += 1;
     }

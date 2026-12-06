@@ -205,7 +205,8 @@ impl Journal {
         Self::start(writer, 1, session, directory).map_err(at(&path))
     }
 
-    /// Reads a session's journal, repairing a torn append and refusing any
+    /// Probes the data root as `create` does, then reads a session's journal,
+    /// repairing a torn append and refusing any
     /// other invalid content. It sends and appends nothing: the caller
     /// records `run_started`.
     pub fn open(
@@ -217,6 +218,8 @@ impl Journal {
         let Environment { files, clock } = environment;
         let directory = lock.root().join(session.to_string());
         let path = directory.join(FILE_NAME);
+        // First, so that a volume that stopped being usable changes nothing.
+        probe(files.as_ref(), lock.root(), session).map_err(OpenError::Probe)?;
         let mut file = files.open(&path).map_err(at(&path))?;
         let bytes = file.read_all().map_err(at(&path))?;
         let parsed = format::parse(&bytes).map_err(|(line, damage)| OpenError::Damaged {
