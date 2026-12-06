@@ -110,7 +110,7 @@ self_test() {
     rc=$?
     if [ "$rc" -ne "$2" ]; then
       echo "FAIL: $1 (exit $rc, wanted $2)"
-      echo "$out" | sed 's/^/    /'
+      printf '%s\n' "$out" | sed 's/^/    /'
       fails=$((fails + 1))
     else
       echo "ok:   $1"
