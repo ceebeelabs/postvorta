@@ -52,13 +52,17 @@ if [ -n "$help" ]; then
     exec /bin/cat "$here/help"
 fi
 
-[ -d "$here/runs/1" ] || fail "no run is scripted"
-claim "$here/solves"
+# The script in force when the call starts; a later script leaves this one's
+# directories as they are.
+[ -f "$here/current" ] || fail "no run is scripted"
+read -r script <"$here/current" || fail "cannot read the current script"
+script=$here/scripts/$script
+claim "$script/solves"
 # Past the end of the script, the last run repeats.
-while [ ! -d "$here/runs/$n" ]; do
+while [ ! -d "$script/runs/$n" ]; do
     n=$((n - 1))
 done
-run=$here/runs/$n
+run=$script/runs/$n
 
 # Four MiB to stdout and then four MiB to stderr, far past a pipe's buffer:
 # a client that does not drain both stalls here.
