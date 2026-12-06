@@ -993,3 +993,77 @@ fn a_step_refresh_has_taken_gets_one_outcome_even_if_the_adapter_then_fails() {
     });
     assert_eq!(earlier, 1);
 }
+
+// Issue 210
+
+fn ends_of(rig: &Rig, step: StepId) -> Vec<(StepResult, String)> {
+    rig.log.with(|w| {
+        w.outcomes
+            .iter()
+            .filter(|o| o.0 == step)
+            .map(|o| (o.1, o.2.clone()))
+            .collect()
+    })
+}
+
+#[test]
+fn a_stop_ends_a_tracking_on_the_reports_had_not_shown() {
+    let rig = Rig::known(false);
+    rig.mount.with(|sim| sim.obeys = false);
+    let on = tracking(&rig, Tracking::On).unwrap().step.unwrap();
+    assert!(rig.log.results().is_empty());
+    let stop = block_on(rig.gate.stop(None)).step.unwrap();
+    rig.poll();
+    rig.poll();
+    let ends = ends_of(&rig, on);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].0, StepResult::Unknown);
+    assert!(ends[0].1.contains("interrupted by Stop"));
+    assert_eq!(ends_of(&rig, stop).len(), 1);
+    // Queued behind the Stop's own outcome.
+    let order: Vec<StepId> = rig.log.with(|w| w.outcomes.iter().map(|o| o.0).collect());
+    assert_eq!(order, [stop, on]);
+    // A later tracking on ends only itself.
+    rig.mount.with(|sim| sim.obeys = true);
+    rig.confirm();
+    let again = tracking(&rig, Tracking::On).unwrap().step.unwrap();
+    rig.poll();
+    assert_eq!(ends_of(&rig, on).len(), 1);
+    assert_eq!(ends_of(&rig, again).len(), 1);
+}
+
+#[test]
+fn a_stop_ends_a_tracking_off_and_the_reports_then_showing_stopped_add_nothing() {
+    let rig = Rig::known(true);
+    rig.mount.with(|sim| sim.obeys = false);
+    let off = tracking(&rig, Tracking::Off).unwrap().step.unwrap();
+    let _ = block_on(rig.gate.stop(None));
+    rig.mount.with(Sim::halt);
+    rig.poll();
+    rig.poll();
+    let ends = ends_of(&rig, off);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].0, StepResult::Unknown);
+    assert!(ends[0].1.contains("interrupted by Stop"));
+}
+
+#[test]
+fn a_stop_with_a_pending_reply_leaves_one_outcome_when_the_reply_fails() {
+    let rig = Rig::known(false);
+    let release = Arc::new(AtomicBool::new(false));
+    rig.mount.with(|sim| {
+        sim.hold = Some(release.clone());
+        sim.obeys = false;
+        sim.tracking_answer = Outcome::Failed("alert".to_string());
+    });
+    let mut first = pin!(rig.gate.set_tracking(Tracking::On, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let _ = block_on(rig.gate.stop(None));
+    release.store(true, Ordering::SeqCst);
+    let executed = match first.as_mut().poll(&mut cx) {
+        Poll::Ready(done) => done.unwrap(),
+        Poll::Pending => panic!("the command did not end"),
+    };
+    assert_eq!(ends_of(&rig, executed.step.unwrap()).len(), 1);
+}
