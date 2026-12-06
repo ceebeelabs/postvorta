@@ -90,7 +90,12 @@ pub(crate) fn run(mut command: Command, limit: Duration, cancel: &AtomicBool) ->
     }
 }
 
-/// The readers are left to end by themselves when the pipes close.
+/// The readers are not joined here. They end when every holder of the pipes
+/// has closed them; if ASTAP started a child that keeps them open, a reader
+/// outlives the kill, and std offers no way to interrupt a blocking read
+/// without waiting for it. Such a reader keeps at most `KEPT` bytes per pipe
+/// and the process that was started is already gone, so the promise of one
+/// solve at a time holds for that process.
 fn kill(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();

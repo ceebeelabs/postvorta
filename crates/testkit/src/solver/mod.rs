@@ -18,7 +18,7 @@
 //! - After [`FakeSolver::flood_output`], a solving call writes
 //!   [`FLOOD_BYTES`] to stdout and then as many to stderr before anything
 //!   else.
-//! - Every call's arguments are recorded.
+//! - Every call's arguments and process id are recorded.
 //!
 //! The `.ini` fixtures were written by hand from the same section; no solver
 //! produced them. Their positions and scale are made up. The number format,
@@ -165,6 +165,19 @@ impl FakeSolver {
                     .map(|word| OsString::from_vec(word[..word.len() - 1].to_vec()))
                     .collect()
             })
+            .collect()
+    }
+}
+
+impl FakeSolver {
+    /// The process id of every call that has recorded one, in the order the
+    /// calls started; a call that has not recorded its id yet is left out.
+    pub fn pids(&self) -> Vec<u32> {
+        (1..)
+            .map(|n: u32| self.directory.join("calls").join(n.to_string()))
+            .take_while(|call| call.is_dir())
+            .filter_map(|call| fs::read_to_string(call.join("pid")).ok())
+            .filter_map(|text| text.trim().parse().ok())
             .collect()
     }
 }
