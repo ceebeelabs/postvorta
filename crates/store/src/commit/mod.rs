@@ -90,6 +90,12 @@ pub struct NotSaved {
     /// Set when this attempt had a partial file to remove. Boxed to keep the
     /// error small.
     pub removal: Option<Box<Removal>>,
+    /// Set when this attempt was being quarantined for a header that failed
+    /// its checks and something else cut it short: the checks that failed,
+    /// which `cause` does not say. Not set when `cause` is
+    /// [`Cause::Quarantined`], which carries them.
+    /// Boxed to keep the error small.
+    pub header_faults: Option<Box<Rejected>>,
     /// Set when `frame_not_saved` was due and could not be written.
     pub unrecorded: Option<JournalError>,
 }
@@ -191,10 +197,27 @@ impl fmt::Display for NotSaved {
         if let Some(removal) = &self.removal {
             removal.fmt(f)?;
         }
+        if let Some(faults) = &self.header_faults {
+            write!(f, "{}", Also(faults))?;
+        }
         if let Some(error) = &self.unrecorded {
             write!(f, "; this was not recorded: {error}")?;
         }
         Ok(())
+    }
+}
+
+/// The header checks that failed, named after another cause.
+struct Also<'a>(&'a Rejected);
+
+impl fmt::Display for Also<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "; the delivered header also fails its checks, and its pixels were being \
+             quarantined without the values that failed: {}",
+            self.0
+        )
     }
 }
 
@@ -223,6 +246,7 @@ fn refused(cause: Cause) -> NotSaved {
         cause,
         kept: None,
         removal: None,
+        header_faults: None,
         unrecorded: None,
     }
 }
@@ -289,6 +313,7 @@ impl Frames {
                 folders,
                 kept: None,
                 intended: false,
+                quarantining: None,
             },
             state: State::Waiting,
             reply: Some(reply),
@@ -430,6 +455,9 @@ struct Attempt {
     kept: Option<String>,
     /// `commit_intent` was submitted: restart decides what the files mean.
     intended: bool,
+    /// The checks the delivered header failed, once the pixels are being
+    /// quarantined. Kept here so that a failure after that does not lose them.
+    quarantining: Option<Rejected>,
 }
 
 /// The temporary file while the data arrives.
@@ -490,6 +518,16 @@ impl Incoming {
         if let Some(removal) = &removal {
             reason.push_str(&removal.to_string());
         }
+        // A quarantine that ends in the quarantine's own cause already says
+        // which checks failed; any other end must not lose them.
+        let header_faults = attempt
+            .quarantining
+            .clone()
+            .filter(|_| !matches!(cause, Cause::Quarantined(_)))
+            .map(Box::new);
+        if let Some(faults) = &header_faults {
+            reason.push_str(&Also(faults).to_string());
+        }
         // After `commit_intent` nothing is added: a record that the frame was
         // not saved would contradict what restart may still finish.
         let unrecorded = if attempt.intended {
@@ -512,6 +550,7 @@ impl Incoming {
             cause,
             kept: attempt.kept.clone(),
             removal: removal.map(Box::new),
+            header_faults,
             unrecorded,
         };
         let error = SinkError(not_saved.to_string());
@@ -587,11 +626,13 @@ impl Attempt {
             faults,
         } = salvage;
         self.folders = vec![QUARANTINE.to_owned()];
+        let rejected = Rejected::from(faults);
+        self.quarantining = Some(rejected.clone());
         let (file, folder, durations, started) = self.open_temporary()?;
         let writer = Writer::partial(Tally::new(file), &header).map_err(write_cause)?;
         Ok(Box::new(Part {
             writer,
-            contents: Contents::Quarantine(Rejected::from(faults)),
+            contents: Contents::Quarantine(rejected),
             data,
             folder,
             started,

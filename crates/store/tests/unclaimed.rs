@@ -20,7 +20,7 @@ use postvorta_store::commit::{Frames, Notice, Unclaimed};
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::{Disk, FileSystem};
 use postvorta_store::journal::Entry;
-use postvorta_store::reconcile::reconcile;
+use postvorta_store::reconcile::{InJournal, reconcile};
 
 #[test]
 #[ignore = "run by the other tests of this file, in a process of its own"]
@@ -268,4 +268,94 @@ fn a_stop_while_an_unclaimed_image_is_written_leaves_a_part_that_restart_lists()
     assert!(!report.must_stop(), "{report:?}");
     assert_eq!(report.set_aside, ["unclaimed/image-0001.part"]);
     assert_eq!(on_disk(&root), ["unclaimed/image-0001.part"]);
+}
+
+#[test]
+fn reconcile_says_for_each_unclaimed_file_whether_the_journal_knows_it() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    // One kept whole: the core writes no record for it. One cut short: kept
+    // unverified and journaled.
+    arrive(&keeper, &delivery()).unwrap();
+    let whole = delivery();
+    let mut sink = keeper.sink().unwrap();
+    sink.begin(whole.len() as u64).unwrap();
+    sink.write(&whole[..HEADER + 100]).unwrap();
+    sink.fail("the connection was lost");
+    drop((sink, frames, keeper));
+    // One that came some other way.
+    let folder = root.directory().join("unclaimed");
+    fs::write(folder.join("image-0003.fits"), b"invented").unwrap();
+
+    let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+    assert!(!report.must_stop(), "{report:?}");
+    let [whole, cut, alien] = &report.unclaimed[..] else {
+        panic!("{:?}", report.unclaimed);
+    };
+    assert_eq!(whole.path, "unclaimed/image-0001.fits");
+    assert_eq!(whole.journal, InJournal::NoRecord);
+    assert_eq!(cut.path, "unclaimed/image-0002.part");
+    assert!(
+        matches!(&cut.journal, InJournal::NotKept { reason } if reason.contains("connection was lost")),
+        "{cut:?}"
+    );
+    assert_eq!(alien.path, "unclaimed/image-0003.fits");
+    assert_eq!(alien.journal, InJournal::NoRecord);
+    assert!(cut.to_string().contains("not whole"), "{cut}");
+    assert!(alien.to_string().contains("no journal record"), "{alien}");
+    // The existing list is unchanged, and nothing was touched.
+    assert_eq!(report.set_aside.len(), 3);
+    assert_eq!(on_disk(&root).len(), 3);
+}
+
+#[test]
+fn a_record_that_names_a_file_that_is_gone_lists_no_file() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    // A pixel-less image: journaled with no file.
+    assert!(arrive(&keeper, &unreadable_delivery()).is_err());
+    drop((frames, keeper));
+    let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+    assert_eq!(report.unclaimed, []);
+}
+
+/// The notices of lost images come in the order of their journal records,
+/// however the deliveries interleave.
+#[test]
+fn notices_and_journal_records_of_concurrent_deliveries_are_in_one_order() {
+    const THREADS: usize = 8;
+    for round in 0..10 {
+        let root = TempRoot::new();
+        let (frames, keeper) = keeper(&root, Disk);
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for number in 0..THREADS {
+                let (keeper, start) = (&keeper, &start);
+                scope.spawn(move || {
+                    let mut sink = keeper.sink().unwrap();
+                    sink.begin(1).unwrap();
+                    start.wait();
+                    sink.fail(&format!("delivery {number}"));
+                });
+            }
+        });
+        let noticed: Vec<String> = keeper
+            .take_notices()
+            .into_iter()
+            .map(|notice| match notice {
+                Notice::Dropped { why } => why,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        drop((frames, keeper));
+        let journaled: Vec<String> = entries(&root)
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::ImageNotKept { reason, .. } => reason,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(journaled.len(), THREADS, "round {round}");
+        assert_eq!(noticed, journaled, "round {round}");
+    }
 }

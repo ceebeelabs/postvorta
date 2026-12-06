@@ -593,3 +593,20 @@ fn a_retake_blocked_by_the_other_file_is_its_own_finding() {
         }
     );
 }
+
+// The accepted listing names the `.part` it named when the operator decided,
+// also once a later attempt has taken the final name's place in the journal.
+#[test]
+fn an_accepted_listing_keeps_its_verified_part_after_a_retake_is_intended() {
+    let root = stopped_at(CrashPoint::AfterCommitIntent);
+    fs::write(root.directory().join(saved(1)), b"other").unwrap();
+    decide(&root, Finding::UnexplainedFile, NotTheFrame);
+    reconciled(&root);
+    leave_waiting(&root, 1, 2);
+    let report = reconciled_twice(&root);
+    let mut expected = Damaged::Unexplained.accepted();
+    if let Problem::UnexplainedFile { verified_part, .. } = &mut expected.problem {
+        *verified_part = Some(part(1, 1));
+    }
+    assert_eq!(report.accepted, [expected]);
+}
