@@ -12,6 +12,7 @@ use common::delivery::*;
 use common::*;
 use postvorta_model::FrameSink;
 use postvorta_store::commit::{Cause, Frames, Removal};
+use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Entry, OpenError};
 
 const GIB: u64 = 1 << 30;
@@ -259,6 +260,66 @@ fn a_failed_probe_refuses_the_session() {
             }
         }
     }
+}
+
+/// Every file under the root with its bytes, but for the lock and the
+/// probe's own file.
+fn snapshot(root: &TempRoot) -> Vec<(String, Vec<u8>)> {
+    files(root.path())
+        .into_iter()
+        .filter(|name| name != "postvorta.lock" && !name.contains(".probe-"))
+        .map(|name| {
+            let bytes = fs::read(root.path().join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// Opening an existing session runs the probe first: each of its calls
+/// failing in turn refuses the open and changes no file.
+#[test]
+fn a_failed_probe_refuses_an_existing_session() {
+    for kind in KINDS {
+        for op in [
+            Op::CreateFrame,
+            Op::Sync,
+            Op::Rename,
+            Op::SyncDir,
+            Op::Remove,
+        ] {
+            let root = TempRoot::new();
+            let frames = Frames::new(Arc::new(root.create(disk()).unwrap()), Box::new(Disk));
+            commit(&frames, 1, 1).unwrap();
+            drop(frames);
+            // A torn tail the open would otherwise repair.
+            let mut torn = root.bytes();
+            torn.extend_from_slice(b"{\"seq\":");
+            root.put(&torn);
+            let before = snapshot(&root);
+            assert!(before.len() >= 2, "{before:?}");
+
+            let faults = Faulty::default();
+            faults.with_kind(kind);
+            faults.fail(op, 0);
+            let error = root.open(environment(faults.clone())).err().unwrap();
+            assert!(matches!(error, OpenError::Probe(_)), "{op:?}: {error}");
+            assert_eq!(faults.unused_faults(), 0, "{op:?}");
+            assert_eq!(snapshot(&root), before, "{op:?}");
+            if op == Op::Remove {
+                assert!(error.to_string().contains(".probe-"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_probe_that_passes_lets_an_existing_session_open() {
+    let root = TempRoot::new();
+    drop(root.create(disk()).unwrap());
+    let opened = root.open(disk()).unwrap();
+    drop(opened);
+    let journal = format!("{}/journal.jsonl", session());
+    assert_eq!(files(root.path()), ["postvorta.lock".to_owned(), journal]);
 }
 
 #[test]
