@@ -397,11 +397,13 @@ self_test() {
   token+=aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6
 
   fresh() { # a repository with one base commit, tagged "base"
+    # shellcheck disable=SC2015 # C is broken, which exits: it runs only when a step fails
     cd "$root" && mkdir "$1" && cd "$1" && git init -q -b main . &&
       printf 'one\ntwo\n' >file.txt &&
       commit base && git tag base || broken "$1"
   }
   broken() { echo "FAIL: could not set up $1" >&2 && exit 2; }
+  # shellcheck disable=SC2015 # C is broken, which exits: it runs only when a step fails
   commit() { git add -A && git commit -q --allow-empty -m "$1" || broken "$1"; }
   add() { printf '%s\n' "$1" >>file.txt && commit add; }
   expect() { # expect STATUS NAME [OUTPUT-SUBSTRING] [BASE]
@@ -513,6 +515,7 @@ self_test() {
 
   # Merges: only what the merge itself adds.
   merge_setup() { # main gains a line the branch does not have
+    # shellcheck disable=SC2015 # C is broken, which exits: it runs only when a step fails
     fresh "$1" && git checkout -q -b topic && echo topic >topic.txt && commit topic &&
       git checkout -q main && echo "$2" >main.txt && commit main &&
       git tag -f base >/dev/null && git checkout -q topic &&
@@ -596,6 +599,7 @@ self_test() {
     unprinted "Windows home path in a message" \
       "commit $(id): message: machine-specific home directory path" alice
   # git commit refuses a NUL byte; a commit object written by hand can hold one.
+  # shellcheck disable=SC2015 # C is broken, which exits: it runs only when a step fails
   fresh msgnul && {
     nul=$({
       git cat-file commit HEAD | sed '/^$/,$d'
@@ -624,6 +628,7 @@ self_test() {
   encoded() { # encoded STATUS NAME ENCODING: one commit with this header
     local object
     n=$((n + 1))
+    # shellcheck disable=SC2015 # C is broken, which exits: it runs only when a step fails
     fresh "case$n" && add fine && object=$({
       git cat-file commit HEAD | sed '/^$/,$d'
       printf 'encoding %s\n\nadd\n' "$3"
@@ -784,6 +789,7 @@ self_test() {
     fi
   }
   committed() { # a repository whose base holds the check itself
+    # shellcheck disable=SC2015 # C is broken, which exits: it runs only when a step fails
     fresh "$1" && mkdir -p .github/scripts &&
       cp "$SELF_DIR/check-repo.sh" .github/scripts/ &&
       cp "$SELF_DIR/../../.gitleaks.toml" . && commit check &&
