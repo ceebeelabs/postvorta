@@ -152,6 +152,7 @@ impl Damaged {
             Self::Unexplained => Problem::UnexplainedFile {
                 path: saved(1),
                 attempt: Some((frame, attempt)),
+                verified_part: None,
             },
         }
     }
@@ -499,7 +500,11 @@ fn a_verified_part_beside_another_file_is_saved_once_that_file_is_moved() {
     decide(&root, Finding::UnexplainedFile, NotTheFrame);
     let report = reconciled_twice(&root);
     assert!(!report.must_stop());
-    assert_eq!(report.accepted, [Damaged::Unexplained.accepted()]);
+    let mut expected = Damaged::Unexplained.accepted();
+    if let Problem::UnexplainedFile { verified_part, .. } = &mut expected.problem {
+        *verified_part = Some(part(1, 1));
+    }
+    assert_eq!(report.accepted, [expected]);
     assert_eq!(report.frames, []);
     assert_eq!(
         frame_files(&root),
@@ -569,7 +574,8 @@ fn a_retake_blocked_by_the_other_file_is_its_own_finding() {
         report.problems,
         [Problem::UnexplainedFile {
             path: saved(1),
-            attempt: Some((frame(1), 2))
+            attempt: Some((frame(1), 2)),
+            verified_part: Some(part(1, 2))
         }]
     );
     assert_eq!(fs::read(root.directory().join(saved(1))).unwrap(), b"other");

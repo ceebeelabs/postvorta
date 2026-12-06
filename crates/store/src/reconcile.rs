@@ -149,6 +149,10 @@ pub enum Problem {
         /// The attempt whose `commit_intent` the file does not match. `None`
         /// for a file that no `commit_intent` names.
         attempt: Option<(FrameId, u32)>,
+        /// The attempt's `.part`, still on disk and matching its
+        /// `commit_intent`, when the file at `path` differs. Moving the file
+        /// at `path` away lets reconcile save the frame from it.
+        verified_part: Option<String>,
     },
 }
 
@@ -196,7 +200,21 @@ impl fmt::Display for Problem {
             Self::LostAfterValidation { frame, .. } => {
                 write!(f, "Frame lost after validation. ({frame})")
             }
-            Self::UnexplainedFile { path, .. } => write!(f, "Unexplained file. ({path})"),
+            Self::UnexplainedFile {
+                path,
+                verified_part,
+                ..
+            } => {
+                write!(f, "Unexplained file. ({path})")?;
+                match verified_part {
+                    Some(part) => write!(
+                        f,
+                        " The verified file {part} is still here: if you move {path} away, \
+                         reconcile saves the frame from {part}."
+                    ),
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -581,6 +599,7 @@ fn as_recorded(
         (Finding::UnexplainedFile, Some(path)) => Problem::UnexplainedFile {
             path,
             attempt: Some((frame, number)),
+            verified_part: None,
         },
         // An unexplained file is only ever accepted with a `commit_intent`.
         (Finding::LostAfterValidation | Finding::UnexplainedFile, _) => {
@@ -953,9 +972,18 @@ pub fn reconcile(
                     renamed,
                 });
             } else if renamed {
+                let part = &intended.temporary;
+                let verified_part = if length(files, &session, part)?.is_some()
+                    && matches(files, &session, part, intended)?
+                {
+                    Some(part.clone())
+                } else {
+                    None
+                };
                 problems.push(Problem::UnexplainedFile {
                     path: intended.final_path.clone(),
                     attempt: Some((frame, number)),
+                    verified_part,
                 });
             } else {
                 let path = intended.temporary.clone();
@@ -1022,6 +1050,7 @@ pub fn reconcile(
             problems.push(Problem::UnexplainedFile {
                 path: path.clone(),
                 attempt: None,
+                verified_part: None,
             });
         }
     }
