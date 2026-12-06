@@ -294,6 +294,9 @@ impl fmt::Display for NameDisagreement {
 pub struct Accepted {
     pub problem: Problem,
     pub decision: FindingDecision,
+    /// A later attempt at the frame has a `commit_intent`, so reconcile no
+    /// longer finishes this attempt from its `.part`.
+    pub superseded: bool,
 }
 
 impl fmt::Display for Accepted {
@@ -302,7 +305,19 @@ impl fmt::Display for Accepted {
             FindingDecision::FrameGone => "this frame is gone",
             FindingDecision::NotTheFrame => "this file is not the frame",
         };
-        write!(f, "{} Accepted: {said}.", self.problem)
+        match &self.problem {
+            Problem::UnexplainedFile {
+                path,
+                verified_part: Some(part),
+                ..
+            } if self.superseded => write!(
+                f,
+                "Unexplained file. ({path}) The verified file {part} of an earlier attempt is \
+                 still here; a later attempt has taken over the frame, so moving {path} away \
+                 does not save it from {part}. Accepted: {said}."
+            ),
+            problem => write!(f, "{problem} Accepted: {said}."),
+        }
     }
 }
 
@@ -369,7 +384,11 @@ pub fn accept(
         .wait()
         .map_err(AcceptError::Journal)?;
     let problem = report.problems.remove(index);
-    report.accepted.push(Accepted { problem, decision });
+    report.accepted.push(Accepted {
+        problem,
+        decision,
+        superseded: false,
+    });
     report.accepted.sort_by_key(|one| one.problem.order());
     Ok(())
 }
@@ -665,7 +684,11 @@ fn as_recorded(
             }
         }
     };
-    Accepted { problem, decision }
+    Accepted {
+        problem,
+        decision,
+        superseded: true,
+    }
 }
 
 /// The names in the session directory that reconcile looks at, relative to it.
@@ -1153,6 +1176,7 @@ pub fn reconcile(
             accepted.push(Accepted {
                 problem: problem.clone(),
                 decision,
+                superseded: false,
             });
         }
         held.is_none()

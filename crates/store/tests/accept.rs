@@ -161,6 +161,15 @@ impl Damaged {
         Accepted {
             problem: self.problem(),
             decision: self.answer().1,
+            superseded: false,
+        }
+    }
+
+    /// As listed once a later attempt has a `commit_intent`.
+    fn superseded(self) -> Accepted {
+        Accepted {
+            superseded: true,
+            ..self.accepted()
         }
     }
 }
@@ -528,7 +537,7 @@ fn a_frame_taken_again_after_a_decision() {
         commit_again(&root, 2);
         let report = reconciled_twice(&root);
         assert_eq!(report.problems, [], "{case:?}");
-        assert_eq!(report.accepted, [case.accepted()], "{case:?}");
+        assert_eq!(report.accepted, [case.superseded()], "{case:?}");
         assert_eq!(
             report.frames[0].status,
             Status::Saved {
@@ -548,7 +557,7 @@ fn a_retake_that_waits_is_finished() {
         leave_waiting(&root, 1, 2);
         let report = reconciled_twice(&root);
         assert_eq!(report.problems, [], "{case:?}");
-        assert_eq!(report.accepted, [case.accepted()], "{case:?}");
+        assert_eq!(report.accepted, [case.superseded()], "{case:?}");
         assert_eq!(
             report.frames[0].status,
             Status::Saved {
@@ -569,7 +578,7 @@ fn a_retake_blocked_by_the_other_file_is_its_own_finding() {
     reconciled(&root);
     leave_waiting(&root, 1, 2);
     let report = reconciled_twice(&root);
-    assert_eq!(report.accepted, [case.accepted()]);
+    assert_eq!(report.accepted, [case.superseded()]);
     assert_eq!(
         report.problems,
         [Problem::UnexplainedFile {
@@ -583,7 +592,7 @@ fn a_retake_blocked_by_the_other_file_is_its_own_finding() {
     fs::remove_file(root.directory().join(saved(1))).unwrap();
     let report = reconciled_twice(&root);
     assert_eq!(report.problems, []);
-    assert_eq!(report.accepted, [case.accepted()]);
+    assert_eq!(report.accepted, [case.superseded()]);
     assert_eq!(report.frames[0].attempt, 2);
     assert_eq!(
         report.frames[0].status,
@@ -595,7 +604,8 @@ fn a_retake_blocked_by_the_other_file_is_its_own_finding() {
 }
 
 // The accepted listing names the `.part` it named when the operator decided,
-// also once a later attempt has taken the final name's place in the journal.
+// also once a later attempt has taken the final name's place in the journal,
+// and it promises no recovery from that part.
 #[test]
 fn an_accepted_listing_keeps_its_verified_part_after_a_retake_is_intended() {
     let root = stopped_at(CrashPoint::AfterCommitIntent);
@@ -604,9 +614,26 @@ fn an_accepted_listing_keeps_its_verified_part_after_a_retake_is_intended() {
     reconciled(&root);
     leave_waiting(&root, 1, 2);
     let report = reconciled_twice(&root);
-    let mut expected = Damaged::Unexplained.accepted();
+    let mut expected = Damaged::Unexplained.superseded();
     if let Problem::UnexplainedFile { verified_part, .. } = &mut expected.problem {
         *verified_part = Some(part(1, 1));
     }
     assert_eq!(report.accepted, [expected]);
+    let told = report.accepted[0].to_string();
+    assert!(told.contains(&part(1, 1)), "{told}");
+    assert!(told.contains("later attempt"), "{told}");
+    assert!(!told.contains("reconcile saves"), "{told}");
+    // Moving the file away saves attempt 2, not attempt 1.
+    fs::remove_file(root.directory().join(saved(1))).unwrap();
+    let report = reconciled_twice(&root);
+    assert_eq!(report.problems, []);
+    assert_eq!(report.frames.len(), 1);
+    assert_eq!(report.frames[0].attempt, 2);
+    assert_eq!(
+        report.frames[0].status,
+        Status::Saved {
+            path: saved(1),
+            recovered: true
+        }
+    );
 }
