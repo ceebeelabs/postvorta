@@ -9,3 +9,11 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+postvorta-model.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+postvorta-testkit.workspace = true

@@ -157,6 +157,12 @@ dependencies = [
 [[package]]
 name = "postvorta-phd2"
 version = "0.0.0"
+dependencies = [
+ "postvorta-model",
+ "postvorta-testkit",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "postvorta-store"
