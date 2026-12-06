@@ -140,6 +140,9 @@ version = "0.0.0"
 [[package]]
 name = "postvorta-motion"
 version = "0.0.0"
+dependencies = [
+ "postvorta-model",
+]
 
 [[package]]
 name = "postvorta-phd2"

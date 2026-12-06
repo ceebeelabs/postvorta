@@ -253,6 +253,18 @@ The interface shows the raw reports (including "unknown" and "busy"). The operat
 
 An operator-pressed **Stop** may send an abort in any state, including unknown: the press is the operator's confirmation. The core never aborts on its own in the unknown state, and the state stays unknown afterward.
 
+### How the state machine reads these
+
+`postvorta-motion` implements the above. Where the text leaves room, it does this (design; nothing here is checked on hardware):
+
+- **Stopped updates:** the sidereal time has not changed for longer than a timeout. The driver reads nothing while it times a guide pulse (a source reading, copied by the fake), so the timeout has to be longer than the longest pulse.
+- **Position jumps:** the position moved by more than a limit between two reports, comparing right ascension while tracking and hour angle while stopped. The driver sends the sidereal time of a poll before the position, so each position is compared with the time it was reported at. Where its Idle or Ok state changed, it is judged as during a tracking change. While tracking is being turned on or off, the declination holds and the right ascension may gain anything from nothing to the sidereal time that passed. Slow motion in steps below the limit is not noticed.
+- Neither limit has a default; the caller gives both.
+- **Tracking on** that the core sent is a phase of its own until the switch reads on and `RARunning` shows running.
+- **A go-to** ends when the position has been Busy and then is Ok, not Idle, tracking is on, `RARunning` shows running and the pier side is the expected one.
+- **Confirmation** waits for two changes of the sidereal time, so that one whole poll has passed. The count starts again when a command is sent, when it fails, when a Stop is answered and when a command's deadline passes unmet or unanswered, so that older reports are not confirmed. The wait also covers the sync point count, which reads 0 until the driver has loaded its file. A question the operator has not answered is withdrawn when the connection, park state, tracking state, motors, pier side or position change. The Dec motor of a tracking mount does not count, because guide pulses run it.
+- A connection loss that is over before the next report has to be passed to the state machine by whoever reads the mount.
+
 ### Why a reconnect is not enough
 
 After a communication error the driver disconnects, then reconnects by itself 2 seconds later and runs initialization again ([base.cpp], `abnormalDisconnect`). If the mount lost power meanwhile, initialization writes the home or park counts regardless of where the axes physically are (section 1).
