@@ -1,16 +1,8 @@
 # Contributing to Postvorta
 
-Thanks for your interest. Postvorta is pre-alpha: the model crate holds shared
-types and interfaces, the FITS crate has the header model, writer and reader,
-the INDI crate has the client's control and image connections, the camera and
-filter wheel role checks, the filter wheel adapter and the read-only mount
-status, store holds the session journal, the frame commit with its start-up
-probe and free-space preflight, and a harness for the bench checks, testkit
-holds test fakes, the binary loads its configuration, takes the instance lock
-and logs, the other crates are empty and nothing works end to end yet. The plan
-is in
-[docs/charter.md](docs/charter.md). Issues, discussion and pull requests are
-welcome.
+Thanks for your interest. Postvorta is pre-alpha and nothing works end to end
+yet. The plan is in [docs/charter.md](docs/charter.md), and progress is in the
+milestones. Issues, discussion and pull requests are welcome.
 
 ## The rules every change keeps
 
@@ -99,6 +91,7 @@ table, changes the test too.
   runs the pull request's copy of the script with `--self-test`. The workflow
   file itself is the pull request's copy, because GitHub blocks
   `pull_request_target` on public repositories by default.
+- A pull request does not edit a project-wide status summary.
 - Fill in the pull request template: what changed and why, the commands you
   ran and their results, what was not checked on hardware, and anything left
   for later.
