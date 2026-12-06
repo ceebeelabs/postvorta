@@ -480,11 +480,18 @@ where
     /// who asked.
     pub async fn stop(&self, command_id: Option<&str>) -> Executed {
         self.observe();
-        let sent = {
+        let (sent, interrupted) = {
             let mut inner = self.lock();
             inner.epoch += 1;
+            // Whatever the reports have shown is latched already. A tracking
+            // command still waiting is interrupted: the Stop replaces its
+            // deadline, so nothing else would end it. Marked queued, so that
+            // the adapter's later answer adds no second outcome.
+            let interrupted: Vec<StepId> = inner.waiting.drain(..).map(|w| w.step).collect();
+            inner.queued.extend(interrupted.iter().copied());
             let sent = inner.state.begin(Motion::Stop, self.deadlines.stop);
-            sent.unwrap_or_else(|_| unreachable!("a stop is never refused"))
+            let sent = sent.unwrap_or_else(|_| unreachable!("a stop is never refused"));
+            (sent, interrupted)
         };
         let intent = Intent {
             step: Step::Stop,
@@ -522,6 +529,15 @@ where
         if !intent_failed {
             let (result, reported) = describe(&outcome);
             drop(self.journal.step_outcome(id, result, &reported));
+            // What the mount did after the Stop is for the reports; the step
+            // itself did not reach its end.
+            for step in interrupted {
+                drop(self.journal.step_outcome(
+                    step,
+                    StepResult::Unknown,
+                    "interrupted by Stop before the reports showed its end",
+                ));
+            }
         }
         Executed {
             outcome,
