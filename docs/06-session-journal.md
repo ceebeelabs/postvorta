@@ -52,7 +52,7 @@ The first time a run uses a destination folder, and before any file is created i
 
 ### Quarantined frames
 
-When a check on the delivered header fails but the pixels can be read, the core writes the rebuilt file to `quarantine/<frame-id>.a<attempt>.part`, preparing the folder as above. If the transfer passes the checks in step 3, it syncs the file, renames it without replacing to `<frame-id>.a<attempt>.fits`, and syncs `quarantine/`. It then appends `frame_not_saved` with the path and the failed checks, and stops the sequence. A quarantined file never gets `commit_intent` or `frame_saved`.
+When a check on the delivered header fails but the pixels can be read, the core writes the rebuilt file to `quarantine/<frame-id>.a<attempt>.part`, preparing the folder as above. If the transfer passes the checks in step 3, it syncs the file, renames it without replacing to `<frame-id>.a<attempt>.fits`, and syncs `quarantine/`. It then appends `frame_not_saved` with the path and the failed checks, and stops the sequence. A quarantined file never gets `commit_intent` or `frame_saved`. The array's size is written as delivered, since the file cannot be described without it, even where it differs from the request; that is a failed check all the same. `after_quarantine_rename` is the stop after the rename and before the folder sync.
 
 ### Cost per frame
 
@@ -84,10 +84,11 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | `operator_resolved` | step ID, the operator's decision, command ID |
 | `session_ended` | reason |
 | `finding_accepted` | frame ID, attempt, the finding, the operator's decision, command ID ([Accepting a finding](#accepting-a-finding)) |
+| `image_not_kept` | reason, relative path of any file kept; for an image no exposure waited for that could not be kept whole, or at all ([Reconciling on restart](#reconciling-on-restart)). It names no frame. |
 
 The `step_intent` kinds are `connect`, `disconnect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop` and `stop`. A cutoff adds `reason: "cutoff"`. A meridian flip is one `flip` step; its centering go-tos are separate `goto` steps. `connect` names the device's role. `disconnect` names `camera` or `filter_wheel`, never the mount, whose disconnect would stop both axes ([ADR 0004](adr/0004-device-identity-and-roles.md) disconnects a device whose serial does not match).
 
-The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
+The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 4 for `image_not_kept`, 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
 
 ### Torn and damaged records
 
@@ -132,11 +133,13 @@ States that no single crash should produce. In each the core changes no frame fi
 | `commit_intent`, but neither file | "Frame lost after validation." This points to a file system or hardware fault, or manual deletion. |
 | A final file in a frame folder or the session directory with no `commit_intent`, or a file that does not match it | "Unexplained file." It is listed and left alone. |
 
-An image that arrives with no open exposure intent in the current run (for example, from an exposure started before the restart) is never assigned a frame ID. It is written under `unclaimed/`, with its header rebuilt in the same way from the delivered values that pass their checks and no frame ID, target or other value from a request, and shown as such. It replaces no existing file.
+An image that arrives with no open exposure intent in the current run (for example, from an exposure started before the restart) is never assigned a frame ID. It is written under `unclaimed/`, with its header rebuilt in the same way from the delivered values that pass their checks and no frame ID, target or other value from a request, and shown as such. It replaces no existing file. The file is written like a quarantined one (temporary file, sync, rename that replaces nothing, folder sync) as `unclaimed/image-<n>.fits`, with the first `n` for which neither that name nor `image-<n>.part` exists, and it never gets a `commit_intent` or a `frame_saved`. Without readable pixels nothing is written. The header has the delivered values that can be read, the core's own `SWCREATE` and `PVSESSN`, and no `PVFRAME`, filter, target or set temperature. An image that cannot be kept whole or at all (a failed delivery, a failed sync, or a keeper that cannot give a sink because the session's frames have stopped) is journaled as `image_not_kept`, with the path of any file kept, and reported to the operator: it is never dropped silently. A file under `unclaimed/` has no frame to name, so the operator's acceptance of a finding does not cover it; it is listed at restart and left alone.
 
 The core should not count on receiving the old image at all. In the [INDI protocol](https://docs.indilib.org/protocol/INDI.pdf), `enableBLOB` is `Never` on every new connection, a BLOB definition carries no value, and servers may drop BLOBs. What the real server and driver do is bench check 3.
 
 If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it. An exposure reading in alert, or unknown, blocks it too: only a settled one does not ([ADR 0028](adr/0028-device-interfaces-and-readings.md)).
+
+Reconcile also reads the `PVFRAME` card of each final file it lists. If it is missing or names another frame than the file name does, the file is listed as a name disagreement ([docs/05-fits.md](05-fits.md), section 6). This is only a note: it stops nothing, and no file is renamed or removed because of it.
 
 With any finding of the second table that the operator has not accepted, reconcile changes no frame file at all: a commit it would otherwise finish waits, verified, until the finding is gone or accepted.
 

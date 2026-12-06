@@ -1,0 +1,15 @@
+[package]
+name = "postvorta-astro"
+description = "Conversion between J2000 and the epoch of date, and offsets on the sphere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+postvorta-model.workspace = true
+erfars.workspace = true

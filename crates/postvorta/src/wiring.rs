@@ -16,9 +16,10 @@ use postvorta_indi::{
     CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
     IndiMountControl, IndiMountStatus, MountDeadlines, RoleStop, WheelDeadlines,
 };
-use postvorta_model::{Camera, FrameSink, SessionId, SinkError, UnclaimedImages};
+use postvorta_model::{Camera, SessionId};
 use postvorta_motion::{Clock, Deadlines as GateDeadlines, Limits, MotionGate};
 use postvorta_store::DataLock;
+use postvorta_store::commit::{Frames, Unclaimed};
 use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
 use postvorta_store::reconcile::{Report, Resolution, ResolveError, reconcile, resolve};
@@ -41,8 +42,12 @@ impl Aside for BlockingThreads {
 /// A session that is open for capture.
 pub struct Session {
     pub journal: Arc<Journal>,
-    /// What its frames are reconciled and committed through.
-    files: Box<dyn FileSystem>,
+    /// What its frames and its unclaimed images are committed through.
+    frames: Arc<Frames>,
+    /// Keeps the images that no exposure waits for. Keep a clone before the
+    /// session is handed to [`capture`], and ask it for
+    /// [`Unclaimed::take_notices`] to tell the operator what became of each.
+    pub unclaimed: Unclaimed,
     history: History,
     /// A torn journal append that was repaired on opening; the operator is to
     /// be told.
@@ -114,6 +119,12 @@ fn what_is_not_known(command: &RecordedStep) -> &'static str {
     }
 }
 
+fn keeper(frames: &Arc<Frames>) -> Result<Unclaimed, SessionError> {
+    frames
+        .unclaimed(env!("CARGO_PKG_VERSION"))
+        .map_err(|error| SessionError::Failed(format!("the version cannot be written: {error}")))
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, SessionError> + Send + 'static,
 ) -> Result<T, SessionError> {
@@ -138,9 +149,12 @@ pub async fn new_session(
         let history = History::new(start.frames.iter().copied());
         let lock = DataLock::acquire(&data_root).map_err(failed)?;
         let journal = Journal::create(lock, environment, id, run, start).map_err(failed)?;
+        let journal = Arc::new(journal);
+        let frames = Frames::new(journal.clone(), files);
         Ok(Session {
-            journal: Arc::new(journal),
-            files,
+            unclaimed: keeper(&frames)?,
+            frames,
+            journal,
             history,
             repaired: None,
             report: None,
@@ -179,9 +193,12 @@ pub async fn open_session(
                 repaired,
             });
         }
+        let journal = Arc::new(journal);
+        let frames = Frames::new(journal.clone(), files);
         Ok(Session {
-            journal: Arc::new(journal),
-            files,
+            unclaimed: keeper(&frames)?,
+            frames,
+            journal,
             history: History::resumed(planned, &report.frames),
             repaired,
             report: Some(report),
@@ -281,22 +298,14 @@ impl fmt::Display for DeviceError {
 
 impl std::error::Error for DeviceError {}
 
-/// An image no exposure waits for is not kept yet; it is never given a frame.
-struct NotKept;
-
-impl UnclaimedImages for NotKept {
-    fn sink(&self) -> Result<Box<dyn FrameSink>, SinkError> {
-        Err(SinkError("unclaimed images are not kept yet".to_owned()))
-    }
-}
-
 /// Connects to the INDI server and checks the camera's role, then the filter
 /// wheel's (ADR 0004). It claims no other device.
 pub async fn connect_devices(
     config: &Config,
     deadlines: Deadlines,
-    journal: &Journal,
+    session: &Session,
 ) -> Result<Devices, DeviceError> {
+    let journal = &*session.journal;
     let assigned = |role: &'static str, device: &Option<Device>| {
         device.clone().ok_or(DeviceError::NotAssigned(role))
     };
@@ -316,7 +325,7 @@ pub async fn connect_devices(
         .ok_or(DeviceError::SameDevice)?;
     let camera = IndiCamera::new(camera, deadlines.camera);
     let wheel = IndiFilterWheel::new(wheel, deadlines.wheel);
-    camera.keep_unclaimed(Arc::new(NotKept));
+    camera.keep_unclaimed(Arc::new(session.unclaimed.clone()));
 
     let checked = camera
         .verify(camera_role.serial.as_ref(), None, journal)
@@ -343,7 +352,7 @@ pub fn capture(
 ) -> Capture<IndiCamera, IndiFilterWheel, BlockingThreads> {
     Capture::new(
         session.journal,
-        session.files,
+        session.frames,
         session.history,
         devices.camera,
         devices.wheel,
