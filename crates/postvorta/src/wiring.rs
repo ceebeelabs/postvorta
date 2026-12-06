@@ -18,7 +18,7 @@ use postvorta_model::{Camera, FrameSink, SessionId, SinkError, UnclaimedImages};
 use postvorta_store::DataLock;
 use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
-use postvorta_store::reconcile::{Report, reconcile};
+use postvorta_store::reconcile::{Report, Resolution, ResolveError, reconcile, resolve};
 
 use crate::config::{Config, Device};
 
@@ -70,7 +70,12 @@ impl fmt::Display for SessionError {
                     write!(f, "; {problem}")?;
                 }
                 for (step, command) in unresolved(report) {
-                    write!(f, "; the outcome of step {step} ({command:?}) is unknown")?;
+                    write!(
+                        f,
+                        "; the outcome of step {step} ({command:?}) is unknown: it was asked \
+                         and no outcome was recorded, so {}",
+                        what_is_not_known(command)
+                    )?;
                 }
                 if let Some(repair) = repaired {
                     write!(
@@ -94,6 +99,16 @@ fn unresolved(report: &Report) -> impl Iterator<Item = &(u64, RecordedStep)> {
         .unknown_steps
         .iter()
         .filter(|(_, command)| !matches!(command, RecordedStep::Exposure { .. }))
+}
+
+/// What the journal cannot say about a step that has no outcome.
+fn what_is_not_known(command: &RecordedStep) -> &'static str {
+    match command {
+        RecordedStep::Filter { .. } => {
+            "whether the wheel moved, and which slot it is at, is not known"
+        }
+        _ => "what the device did is not known",
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -171,6 +186,54 @@ pub async fn open_session(
     })
     .await
 }
+
+/// The operator's decision on one unknown step of an existing session: it is
+/// treated as not done (a filter move is not assumed; the wheel is read again
+/// before the next capture). Opens and reconciles the session, records the
+/// decision and closes it again; open the session afterwards. It reaches no
+/// device, so it moves nothing. Returns what reconcile found, without the
+/// resolved step.
+pub async fn resolve_step(
+    data_root: PathBuf,
+    id: SessionId,
+    run: String,
+    environment: Environment,
+    files: Box<dyn FileSystem>,
+    resolution: Resolution,
+) -> Result<Report, ResolutionError> {
+    let done = BlockingThreads
+        .run(move || {
+            let lock = DataLock::acquire(&data_root)
+                .map_err(|e| ResolutionError::Failed(e.to_string()))?;
+            let opened = Journal::open(lock, environment, id, run)
+                .map_err(|e| ResolutionError::Failed(e.to_string()))?;
+            let (journal, mut report) = reconcile(opened, files.as_ref())
+                .map_err(|e| ResolutionError::Failed(e.to_string()))?;
+            resolve(&journal, &mut report, resolution).map_err(ResolutionError::Refused)?;
+            Ok(report)
+        })
+        .await;
+    done.unwrap_or_else(|| Err(ResolutionError::Failed("resolving the step failed".into())))
+}
+
+/// Why a step was not resolved. Nothing was recorded for `Refused` unless it
+/// is a journal error.
+#[derive(Debug)]
+pub enum ResolutionError {
+    Failed(String),
+    Refused(ResolveError),
+}
+
+impl fmt::Display for ResolutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(why) => f.write_str(why),
+            Self::Refused(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ResolutionError {}
 
 /// How long the devices may take. Nothing here has a default: no figure is
 /// measured on hardware.

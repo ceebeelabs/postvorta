@@ -10,9 +10,13 @@ use std::fs;
 use std::thread;
 use std::time::Duration;
 
-use postvorta::wiring::{DeviceError, SessionError, capture, connect_devices};
+use postvorta::wiring::{
+    DeviceError, ResolutionError, SessionError, capture, connect_devices, resolve_step,
+};
 use postvorta_core::CaptureError;
 use postvorta_model::{IdleOrOk, Intent, IntentJournal, Reading, Step};
+use postvorta_store::journal::Entry;
+use postvorta_store::reconcile::Resolution;
 use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, Kind, Member, Property, State};
 use rig::*;
 use tokio::time::sleep;
@@ -612,5 +616,107 @@ fn a_session_is_not_resumed_over_a_finding_or_an_unresolved_step() {
             let shown = error.to_string();
             assert!(shown.contains("Filter { slot: 2 }"), "{shown}");
         }
+    });
+}
+
+/// The wheel's step with no outcome, after the operator has decided: the
+/// session opens on every later start, the wheel is read and selected again,
+/// and the frame is saved (docs/06-session-journal.md, "Resolving an unknown
+/// step").
+#[test]
+fn a_resolved_filter_move_lets_the_session_open_and_capture() {
+    runtime(async {
+        let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
+        let session = create(&root, &spy).await;
+        let (_, written) = session.journal.step_intent(Intent {
+            step: Step::Filter { slot: 2 },
+            command_id: None,
+            cutoff: false,
+        });
+        written.await.unwrap();
+        drop(session);
+
+        let error = reopen(&root, &spy).await.err().unwrap();
+        let shown = error.to_string();
+        assert!(shown.contains("step 1"), "{shown}");
+        assert!(shown.contains("Filter { slot: 2 }"), "{shown}");
+        assert!(
+            shown.contains("which slot it is at, is not known"),
+            "{shown}"
+        );
+
+        drop(root.released());
+        let report = resolve_step(
+            root.path().to_owned(),
+            session_id(),
+            "run-2".into(),
+            spy.environment(),
+            Box::new(spy.clone()),
+            Resolution {
+                step: 1,
+                command_id: "command-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.unknown_steps, []);
+
+        // Replayed over two more starts.
+        drop(reopen(&root, &spy).await.unwrap());
+        let session = reopen(&root, &spy).await.unwrap();
+        // Nothing was sent to any device by deciding or opening.
+        assert_eq!(server.received().len(), 0);
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let wheel_before = commanded(&server, FILTER_WHEEL).len();
+        until(&devices.client, |s| {
+            s.number(CAMERA, "CCD_EXPOSURE", "CCD_EXPOSURE_VALUE")
+                .settled()
+                .is_some()
+        })
+        .await;
+        let mut path = capture(session, devices);
+        path.light(&light(1)).await.unwrap();
+        // The wheel was asked again, not assumed to be where it was.
+        assert!(commanded(&server, FILTER_WHEEL).len() > wheel_before);
+        drop(path);
+        let resolved = root
+            .entries()
+            .into_iter()
+            .filter(|entry| matches!(entry, Entry::OperatorResolved { .. }))
+            .count();
+        assert_eq!(resolved, 1);
+    });
+}
+
+#[test]
+fn a_mount_step_with_no_outcome_is_not_resolved_here_and_sends_nothing() {
+    runtime(async {
+        let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
+        let session = create(&root, &spy).await;
+        let (_, written) = session.journal.step_intent(Intent {
+            step: Step::TrackingOff,
+            command_id: None,
+            cutoff: false,
+        });
+        written.await.unwrap();
+        drop(session);
+        drop(root.released());
+        let error = resolve_step(
+            root.path().to_owned(),
+            session_id(),
+            "run-2".into(),
+            spy.environment(),
+            Box::new(spy.clone()),
+            Resolution {
+                step: 1,
+                command_id: "command-1".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ResolutionError::Refused(_)), "{error}");
+        let error = reopen(&root, &spy).await.err().unwrap();
+        assert!(matches!(error, SessionError::Stopped { .. }), "{error}");
+        assert_eq!(server.received().len(), 0);
     });
 }

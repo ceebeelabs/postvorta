@@ -24,7 +24,8 @@ use crate::crash::{self, CrashPoint};
 use crate::folders::{self, Unprepared};
 use crate::fs::{FileSystem, Listed};
 use crate::journal::{
-    Durations, Entry, Finding, FindingDecision, Journal, Opened, RecordedResult, RecordedStep,
+    Decision, Durations, Entry, Finding, FindingDecision, Journal, Opened, RecordedResult,
+    RecordedStep,
 };
 
 const QUARANTINE: &str = "quarantine";
@@ -281,6 +282,78 @@ pub fn accept(
     Ok(())
 }
 
+/// The operator's decision that an unknown step is treated as not done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    pub step: u64,
+    /// The ID of the operator's command (ADR 0009).
+    pub command_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResolveError {
+    /// The report has no such unknown step open. Nothing was recorded.
+    NoSuchStep,
+    /// Only a filter move and an exposure can be resolved here. Nothing was
+    /// recorded.
+    NotResolvable(RecordedStep),
+    Journal(JournalError),
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchStep => f.write_str("there is no such unknown step to resolve"),
+            Self::NotResolvable(command) => write!(
+                f,
+                "a step like {command:?} cannot be resolved here: it needs a confirmation of \
+                 its own"
+            ),
+            Self::Journal(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// Records that the operator treats one of `report`'s unknown steps as not
+/// done, and takes it off the list. Only a filter move and an exposure can be
+/// resolved: other steps need a confirmation that this does not give. The
+/// record is all it writes: no device is reached, so nothing moves, and a
+/// filter move is not assumed done: the wheel is read again before the next
+/// capture selects anything.
+///
+/// This blocks; call it off the async executor's threads.
+pub fn resolve(
+    journal: &Journal,
+    report: &mut Report,
+    resolution: Resolution,
+) -> Result<(), ResolveError> {
+    let Resolution { step, command_id } = resolution;
+    let index = report
+        .unknown_steps
+        .iter()
+        .position(|(open, _)| *open == step)
+        .ok_or(ResolveError::NoSuchStep)?;
+    let command = &report.unknown_steps[index].1;
+    if !matches!(
+        command,
+        RecordedStep::Filter { .. } | RecordedStep::Exposure { .. }
+    ) {
+        return Err(ResolveError::NotResolvable(command.clone()));
+    }
+    journal
+        .submit(Entry::OperatorResolved {
+            step,
+            decision: Decision::Reissue,
+            command_id,
+        })
+        .wait()
+        .map_err(ResolveError::Journal)?;
+    report.unknown_steps.remove(index);
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum ReconcileError {
     Io {
@@ -363,7 +436,13 @@ impl History {
                 Entry::StepOutcome { step, outcome, .. } => {
                     history.outcomes.insert(*step, *outcome);
                 }
-                Entry::OperatorResolved { step, .. } => {
+                // Only "not done" counts: nothing records a step as assumed
+                // done, and a filter move is never assumed.
+                Entry::OperatorResolved {
+                    step,
+                    decision: Decision::Reissue,
+                    ..
+                } => {
                     history.resolved.insert(*step);
                 }
                 Entry::CommitIntent {
@@ -412,7 +491,8 @@ impl History {
                     history.attempt(*frame, *attempt).not_saved =
                         Some((reason.clone(), kept_path.clone()));
                 }
-                Entry::SessionStarted { .. }
+                Entry::OperatorResolved { .. }
+                | Entry::SessionStarted { .. }
                 | Entry::RunStarted {}
                 | Entry::SessionEnded { .. } => {}
             }
