@@ -33,9 +33,10 @@ Postvorta will move real equipment. When it exists, the alpha will be a
   confirm it, and after a crash nothing moves until you say so.
 - If the Mac sleeps, loses power or crashes, Postvorta cannot protect the
   mount. A laptop must stay open and on mains power.
-- There is no automatic tracking limit after a meridian flip, until a decision
-  that is still to be written adds one. The mount can keep tracking toward the
-  horizon, for example while the sequence waits for you.
+- There is no automatic tracking limit after a meridian flip.
+  [ADR 0037](docs/adr/0037-second-side-tracking-limit.md) decides on one, but
+  it is not built yet. The mount can keep tracking toward the horizon, for
+  example while the sequence waits for you.
 - The interface uses plain HTTP. Anyone who can capture the network's traffic
   can read the access token and use it. Open Postvorta to a trusted network
   only, and never forward it to the internet.
