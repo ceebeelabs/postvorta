@@ -571,6 +571,67 @@ fn a_flip_on_or_unknown_refuses_and_nothing_is_sent() {
 }
 
 #[test]
+fn fast_exposure_on_or_unsettled_refuses_and_nothing_is_sent() {
+    let off = [("INDI_ENABLED", "Off"), ("INDI_DISABLED", "On")];
+    for case in 0..4 {
+        runtime(async {
+            let rig = ready().await;
+            match case {
+                0 => {
+                    change(
+                        &rig,
+                        "CCD_FAST_TOGGLE",
+                        State::Ok,
+                        &[("INDI_ENABLED", "On")],
+                    )
+                    .await
+                }
+                1 => change(&rig, "CCD_FAST_TOGGLE", State::Busy, &off).await,
+                2 => change(&rig, "CCD_FAST_TOGGLE", State::Alert, &off).await,
+                _ => {
+                    change(&rig, "CCD_FAST_COUNT", State::Ok, &[("FRAMES", "5")]).await;
+                    change(
+                        &rig,
+                        "CCD_FAST_TOGGLE",
+                        State::Ok,
+                        &[("INDI_ENABLED", "On")],
+                    )
+                    .await;
+                }
+            }
+            let (sink, delivered) = sink();
+            let why = refused(rig.camera.expose(light(), sink).await);
+            assert!(why.contains("CCD_FAST_TOGGLE"), "{why}");
+            assert!(commanded(&rig.server).is_empty());
+            assert!(delivered.try_recv().is_err());
+        });
+    }
+}
+
+#[test]
+fn a_driver_without_fast_exposure_is_not_refused() {
+    runtime(async {
+        let rig = ready().await;
+        delete(&rig, "CCD_FAST_TOGGLE").await;
+        delete(&rig, "CCD_FAST_COUNT").await;
+        exposes(&rig).await;
+    });
+}
+
+#[test]
+fn a_property_the_adapter_does_not_know_is_in_the_report() {
+    runtime(async {
+        let rig = ready().await;
+        assert!(rig.camera.report().unattributed.is_empty());
+        let members = vec![Member::new("NEW", "")];
+        let added = Property::new(CAMERA, "DRIVER_ADDED", Kind::Text, "ro", members);
+        rig.server.define(added);
+        let report = reports(&rig, |r| !r.unattributed.is_empty()).await;
+        assert_eq!(report.unattributed, vec!["DRIVER_ADDED".to_string()]);
+    });
+}
+
+#[test]
 fn a_format_frame_or_binning_that_is_not_confirmed_refuses_and_nothing_is_sent() {
     let wrong: [(&str, &str, &str); 8] = [
         ("CCD_VIDEO_FORMAT", "ASI_IMG_RAW16", "Off"),
