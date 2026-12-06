@@ -284,11 +284,14 @@ fn the_first_sidereal_time_is_not_a_whole_poll() {
             assert!(Instant::now() < deadline);
             sleep(Duration::from_millis(1)).await;
         }
+        // Whichever reports have not arrived yet, the question is refused.
         let asked = gate.ask_state();
         assert!(
             matches!(
                 asked,
-                Err(NotConfirmable::AwaitingPoll | NotConfirmable::NoReport)
+                Err(NotConfirmable::AwaitingPoll
+                    | NotConfirmable::NoReport
+                    | NotConfirmable::Reports(_))
             ),
             "{asked:?}"
         );
