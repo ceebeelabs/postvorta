@@ -6,6 +6,10 @@
 //! no device command. No frame file is removed or replaced here; the one change
 //! made to a frame file is the rename that finishes a commit. It can be run
 //! again if it is stopped at any point.
+//!
+//! A finding that the operator has [accepted](accept) is listed and no longer
+//! stops the session. Accepting one writes a journal record and touches no
+//! file.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
@@ -19,7 +23,9 @@ use postvorta_model::{FrameId, JournalError};
 use crate::crash::{self, CrashPoint};
 use crate::folders::{self, Unprepared};
 use crate::fs::{FileSystem, Listed};
-use crate::journal::{Durations, Entry, Journal, Opened, RecordedResult, RecordedStep};
+use crate::journal::{
+    Durations, Entry, Finding, FindingDecision, Journal, Opened, RecordedResult, RecordedStep,
+};
 
 const QUARANTINE: &str = "quarantine";
 const UNCLAIMED: &str = "unclaimed";
@@ -31,11 +37,15 @@ const NO_OUTCOME: &str = "nothing: no outcome was recorded before this run";
 /// What reconcile found, and did, in one session.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
-    /// Each attempt at a frame that the journal knows and that has no problem.
+    /// Each attempt at a frame that the journal knows and that has no finding,
+    /// open or accepted.
     pub frames: Vec<FrameReport>,
-    /// What no single crash should produce. With any of these no frame file
-    /// is changed, and the session stops for the operator.
+    /// What no single crash should produce, and the operator has not
+    /// accepted. With any of these no frame file is changed, and the session
+    /// stops for the operator.
     pub problems: Vec<Problem>,
+    /// The findings the operator has accepted. They stop nothing.
+    pub accepted: Vec<Accepted>,
     /// The steps whose outcome is unknown and that the operator has not
     /// resolved, with what each was.
     pub unknown_steps: Vec<(u64, RecordedStep)>,
@@ -47,8 +57,15 @@ pub struct Report {
 
 impl Report {
     /// Whether the session must not go on until the operator has looked.
+    ///
+    /// A commit still waiting stops it too: after [`accept`], only another
+    /// reconcile finishes it.
     pub fn must_stop(&self) -> bool {
         !self.problems.is_empty()
+            || self
+                .frames
+                .iter()
+                .any(|one| matches!(one.status, Status::Waiting { .. }))
     }
 }
 
@@ -115,6 +132,8 @@ pub enum Problem {
         attempt: u32,
         /// `None` if the journal does not say where the file was.
         path: Option<String>,
+        /// A file of another length is at `path`.
+        changed: bool,
     },
     LostAfterValidation {
         frame: FrameId,
@@ -122,7 +141,41 @@ pub enum Problem {
     },
     UnexplainedFile {
         path: String,
+        /// The attempt whose `commit_intent` the file does not match. `None`
+        /// for a file that no `commit_intent` names.
+        attempt: Option<(FrameId, u32)>,
     },
+}
+
+impl Problem {
+    /// What accepting this finding names and says. `None` for a file that no
+    /// `commit_intent` names: it is no frame's, and the operator moves it
+    /// away.
+    pub fn answer(&self) -> Option<(FrameId, u32, Finding, FindingDecision)> {
+        use FindingDecision::{FrameGone, NotTheFrame};
+        match *self {
+            Self::SavedMissingOrChanged {
+                frame,
+                attempt,
+                changed,
+                ..
+            } => Some((
+                frame,
+                attempt,
+                Finding::SavedMissingOrChanged,
+                if changed { NotTheFrame } else { FrameGone },
+            )),
+            Self::LostAfterValidation { frame, attempt } => {
+                Some((frame, attempt, Finding::LostAfterValidation, FrameGone))
+            }
+            Self::UnexplainedFile { attempt, .. } => attempt
+                .map(|(frame, attempt)| (frame, attempt, Finding::UnexplainedFile, NotTheFrame)),
+        }
+    }
+
+    fn order(&self) -> Option<(FrameId, u32)> {
+        self.answer().map(|(frame, attempt, ..)| (frame, attempt))
+    }
 }
 
 impl fmt::Display for Problem {
@@ -138,9 +191,94 @@ impl fmt::Display for Problem {
             Self::LostAfterValidation { frame, .. } => {
                 write!(f, "Frame lost after validation. ({frame})")
             }
-            Self::UnexplainedFile { path } => write!(f, "Unexplained file. ({path})"),
+            Self::UnexplainedFile { path, .. } => write!(f, "Unexplained file. ({path})"),
         }
     }
+}
+
+/// A finding the operator has accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    pub problem: Problem,
+    pub decision: FindingDecision,
+}
+
+impl fmt::Display for Accepted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let said = match self.decision {
+            FindingDecision::FrameGone => "this frame is gone",
+            FindingDecision::NotTheFrame => "this file is not the frame",
+        };
+        write!(f, "{} Accepted: {said}.", self.problem)
+    }
+}
+
+/// The operator's decision on one finding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Acceptance {
+    pub frame: FrameId,
+    pub attempt: u32,
+    pub finding: Finding,
+    pub decision: FindingDecision,
+    /// The ID of the operator's command (ADR 0009).
+    pub command_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcceptError {
+    /// The report has no such finding open. Nothing was recorded.
+    NoSuchFinding,
+    Journal(JournalError),
+}
+
+impl fmt::Display for AcceptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchFinding => f.write_str("there is no such finding to accept"),
+            Self::Journal(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for AcceptError {}
+
+/// Records that the operator accepts one of `report`'s open findings, and
+/// moves it to the accepted ones. No file is looked at or changed. A commit
+/// that was waiting is finished by the next [`reconcile`].
+///
+/// This blocks; call it off the async executor's threads.
+pub fn accept(
+    journal: &Journal,
+    report: &mut Report,
+    acceptance: Acceptance,
+) -> Result<(), AcceptError> {
+    let Acceptance {
+        frame,
+        attempt,
+        finding,
+        decision,
+        command_id,
+    } = acceptance;
+    let named = Some((frame, attempt, finding, decision));
+    let index = report
+        .problems
+        .iter()
+        .position(|problem| problem.answer() == named)
+        .ok_or(AcceptError::NoSuchFinding)?;
+    journal
+        .submit(Entry::FindingAccepted {
+            frame,
+            attempt,
+            finding,
+            decision,
+            command_id,
+        })
+        .wait()
+        .map_err(AcceptError::Journal)?;
+    let problem = report.problems.remove(index);
+    report.accepted.push(Accepted { problem, decision });
+    report.accepted.sort_by_key(|one| one.problem.order());
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -198,6 +336,9 @@ struct Attempt {
     saved: Option<bool>,
     /// `frame_not_saved`: the reason and the path of a file kept.
     not_saved: Option<(String, Option<String>)>,
+    /// `finding_accepted` since any `frame_saved` that came after it, oldest
+    /// first.
+    accepted: Vec<(Finding, FindingDecision)>,
 }
 
 #[derive(Default)]
@@ -246,7 +387,22 @@ impl History {
                     attempt,
                     recovered,
                     ..
-                } => history.attempt(*frame, *attempt).saved = Some(*recovered),
+                } => {
+                    let attempt = history.attempt(*frame, *attempt);
+                    attempt.saved = Some(*recovered);
+                    // A commit finished after a decision outdates it.
+                    attempt.accepted.clear();
+                }
+                Entry::FindingAccepted {
+                    frame,
+                    attempt,
+                    finding,
+                    decision,
+                    ..
+                } => history
+                    .attempt(*frame, *attempt)
+                    .accepted
+                    .push((*finding, *decision)),
                 Entry::FrameNotSaved {
                     frame,
                     attempt,
@@ -267,6 +423,44 @@ impl History {
     fn attempt(&mut self, frame: FrameId, number: u32) -> &mut Attempt {
         self.attempts.entry((frame, number)).or_default()
     }
+
+    /// Whether a later attempt at the frame has a `commit_intent`, which
+    /// makes the final name that attempt's.
+    fn name_passed_on(&self, frame: FrameId, number: u32) -> bool {
+        self.attempts
+            .range((frame, number)..=(frame, u32::MAX))
+            .skip(1)
+            .any(|(_, later)| later.intended.is_some())
+    }
+}
+
+/// An accepted finding whose files are no longer this attempt's to judge.
+fn as_recorded(
+    frame: FrameId,
+    number: u32,
+    path: Option<String>,
+    (finding, decision): (Finding, FindingDecision),
+) -> Accepted {
+    let problem = match (finding, path) {
+        (Finding::SavedMissingOrChanged, path) => Problem::SavedMissingOrChanged {
+            frame,
+            attempt: number,
+            path,
+            changed: decision == FindingDecision::NotTheFrame,
+        },
+        (Finding::UnexplainedFile, Some(path)) => Problem::UnexplainedFile {
+            path,
+            attempt: Some((frame, number)),
+        },
+        // An unexplained file is only ever accepted with a `commit_intent`.
+        (Finding::LostAfterValidation | Finding::UnexplainedFile, _) => {
+            Problem::LostAfterValidation {
+                frame,
+                attempt: number,
+            }
+        }
+    };
+    Accepted { problem, decision }
 }
 
 /// The names in the session directory that reconcile looks at, relative to it.
@@ -497,6 +691,7 @@ pub fn reconcile(
     let found = scan(files, &session)?;
     let mut frames = Vec::new();
     let mut problems = Vec::new();
+    let mut accepted = Vec::new();
     let mut recoveries = Vec::new();
     // The final names that a saved or a pending attempt accounts for.
     let mut explained = BTreeSet::new();
@@ -519,19 +714,30 @@ pub fn reconcile(
             )),
             None => None,
         };
-        if let Some(recovered) = attempt.saved {
+        if let Some(&last) = attempt.accepted.last()
+            && attempt.not_saved.is_none()
+            && history.name_passed_on(frame, number)
+        {
+            let path = intended.map(|(intended, _)| intended.final_path.clone());
+            accepted.push(as_recorded(frame, number, path, last));
+        } else if let Some(recovered) = attempt.saved {
             let path = intended.map(|(intended, _)| {
                 explained.insert(intended.final_path.clone());
                 (intended.final_path.clone(), intended.length)
             });
+            let found = match &path {
+                Some((path, _)) => length(files, &session, path)?,
+                None => None,
+            };
             match path {
-                Some((path, recorded)) if length(files, &session, &path)? == Some(recorded) => {
+                Some((path, recorded)) if found == Some(recorded) => {
                     report(Status::Saved { path, recovered });
                 }
                 path => problems.push(Problem::SavedMissingOrChanged {
                     frame,
                     attempt: number,
                     path: path.map(|(path, _)| path),
+                    changed: found.is_some(),
                 }),
             }
         } else if let Some((reason, kept)) = &attempt.not_saved {
@@ -578,6 +784,7 @@ pub fn reconcile(
             } else if renamed {
                 problems.push(Problem::UnexplainedFile {
                     path: intended.final_path.clone(),
+                    attempt: Some((frame, number)),
                 });
             } else {
                 let path = intended.temporary.clone();
@@ -641,9 +848,32 @@ pub fn reconcile(
         let unexplained = (name.ends_with(".fits") && !explained.contains(path))
             || (name.ends_with(".part") && !parts.contains(name));
         if unexplained {
-            problems.push(Problem::UnexplainedFile { path: path.clone() });
+            problems.push(Problem::UnexplainedFile {
+                path: path.clone(),
+                attempt: None,
+            });
         }
     }
+
+    // A decision holds while the finding is as it said: a file that appears
+    // after "gone", for one, is a finding again.
+    problems.retain(|problem| {
+        let held = problem
+            .answer()
+            .filter(|&(frame, number, finding, decision)| {
+                history.attempts[&(frame, number)]
+                    .accepted
+                    .contains(&(finding, decision))
+            });
+        if let Some((.., decision)) = held {
+            accepted.push(Accepted {
+                problem: problem.clone(),
+                decision,
+            });
+        }
+        held.is_none()
+    });
+    accepted.sort_by_key(|one| one.problem.order());
 
     // With a problem, no frame file is changed.
     for recovery in recoveries {
@@ -679,6 +909,7 @@ pub fn reconcile(
     let report = Report {
         frames,
         problems,
+        accepted,
         unknown_steps,
         set_aside,
         torn_journals: found.torn.into_iter().map(|(_, name)| name).collect(),

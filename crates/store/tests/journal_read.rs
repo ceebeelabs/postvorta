@@ -8,7 +8,7 @@ use std::fs;
 
 use common::*;
 use postvorta_model::{ImagingRole, Intent, IntentJournal, Step};
-use postvorta_store::journal::{Damage, Entry, OpenError};
+use postvorta_store::journal::{Damage, Entry, Finding, FindingDecision, OpenError};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/journal.jsonl");
 
@@ -193,7 +193,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":3");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":4");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -246,6 +246,42 @@ fn a_disconnect_under_version_1_or_of_the_mount_is_refused() {
     ] {
         let mut changed = FIXTURE.to_vec();
         changed.extend(line(&json.replacen(from, to, 1)));
+        refused(&changed, 6, Damage::NotARecord);
+    }
+}
+
+/// A `finding_accepted` as it is written after the fixture's five records.
+const ACCEPTANCE: &str = "{\"v\":3,\"seq\":6,\"at\":\"2026-01-02T03:04:10.000Z\",\
+    \"run\":\"run-2\",\"type\":\"finding_accepted\",\
+    \"frame\":\"s20260102T030405Z-000000-0001\",\"attempt\":1,\
+    \"finding\":\"lost_after_validation\",\"decision\":\"frame_gone\",\
+    \"command_id\":\"command-2\"}";
+
+#[test]
+fn an_accepted_finding_is_a_version_3_record() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(ACCEPTANCE));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(
+        opened.records[5].entry,
+        Entry::FindingAccepted {
+            frame: frame(1),
+            attempt: 1,
+            finding: Finding::LostAfterValidation,
+            decision: FindingDecision::FrameGone,
+            command_id: "command-2".into(),
+        }
+    );
+    for (from, to) in [
+        ("\"v\":3", "\"v\":2"),
+        ("\"v\":3", "\"v\":1"),
+        ("frame_gone", "frame_back"),
+        ("lost_after_validation", "found"),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&ACCEPTANCE.replacen(from, to, 1)));
         refused(&changed, 6, Damage::NotARecord);
     }
 }

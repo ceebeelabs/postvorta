@@ -293,12 +293,14 @@ impl Journal {
 
     /// Submits a record. It is written whether or not the result is awaited.
     ///
-    /// `session_started` is written by `create` and `step_intent` through
-    /// [`IntentJournal`], which numbers the steps; both are refused here.
+    /// `session_started` is written by `create`, `step_intent` through
+    /// [`IntentJournal`], which numbers the steps, and `finding_accepted` by
+    /// [`accept`](crate::reconcile::accept), which checks that there is such a
+    /// finding; all three are refused here.
     pub fn append(&self, entry: Entry) -> Written {
         if matches!(
             entry,
-            Entry::SessionStarted { .. } | Entry::StepIntent { .. }
+            Entry::SessionStarted { .. } | Entry::StepIntent { .. } | Entry::FindingAccepted { .. }
         ) {
             let (reply, written) = written();
             reply.send(Err(JournalError(
@@ -318,7 +320,7 @@ impl Journal {
         &self.directory
     }
 
-    fn submit(&self, entry: Entry) -> Written {
+    pub(crate) fn submit(&self, entry: Entry) -> Written {
         let (reply, written) = written();
         if let Some(requests) = &self.requests {
             // If the writer is gone, the reply is dropped, which answers.
@@ -395,6 +397,7 @@ fn copy_aside(files: &dyn FileSystem, directory: &Path, torn: &[u8]) -> Result<P
 enum Marked {
     Exposure,
     Saved,
+    Acceptance,
     Other,
 }
 
@@ -424,6 +427,7 @@ impl Writer {
                 ..
             } => Marked::Exposure,
             Entry::FrameSaved { .. } => Marked::Saved,
+            Entry::FindingAccepted { .. } => Marked::Acceptance,
             _ => Marked::Other,
         };
         let line = format::encode(&Record {
@@ -435,6 +439,9 @@ impl Writer {
         .ok_or_else(|| JournalError("the record could not be read back as written".into()))?;
         if marked == Marked::Exposure {
             crash::reached(CrashPoint::BeforeExposureIntent);
+        }
+        if marked == Marked::Acceptance {
+            crash::reached(CrashPoint::BeforeAcceptance);
         }
         if marked == Marked::Saved {
             crash::reached_after(CrashPoint::MidSavedAppend, || {
@@ -455,6 +462,7 @@ impl Writer {
         match marked {
             Marked::Exposure => crash::reached(CrashPoint::AfterExposureIntent),
             Marked::Saved => crash::reached(CrashPoint::AfterSaved),
+            Marked::Acceptance => crash::reached(CrashPoint::AfterAcceptance),
             Marked::Other => {}
         }
         self.length += line.len() as u64;

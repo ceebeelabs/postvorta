@@ -19,8 +19,8 @@ use common::*;
 use postvorta_store::DataLock;
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::{Disk, FileSystem, FrameFile, Listed, StoreFile};
-use postvorta_store::journal::{Entry, Journal};
-use postvorta_store::reconcile::{Report, reconcile};
+use postvorta_store::journal::{Entry, Finding, FindingDecision, Journal};
+use postvorta_store::reconcile::{Acceptance, Report, accept, reconcile};
 
 const RECONCILE_ROOT: &str = "POSTVORTA_TEST_RECONCILE_ROOT";
 const AFTER: &str = "POSTVORTA_TEST_AFTER";
@@ -188,6 +188,7 @@ fn result(root: &TempRoot) -> Outcome {
             Entry::CommitIntent { .. } => Some("commit_intent"),
             Entry::FrameSaved { .. } => Some("frame_saved"),
             Entry::FrameNotSaved { .. } => Some("frame_not_saved"),
+            Entry::FindingAccepted { .. } => Some("finding_accepted"),
             _ => Some("other"),
         })
         .collect();
@@ -224,4 +225,44 @@ fn stopping_during_reconcile_and_running_again_gives_the_same_result() {
         }
         assert!(after > 5, "{point:?}: only {after} calls");
     }
+}
+
+/// A saved frame removed and accepted as gone, with another commit waiting.
+fn accepted_with_a_commit_waiting() -> TempRoot {
+    let root = stopped_at(CrashPoint::AfterSaved);
+    let opened = root.open(disk()).unwrap();
+    let faulty = Faulty::default();
+    faulty.fail(Op::Rename, 0);
+    let frames = postvorta_store::commit::Frames::new(Arc::new(opened.journal), Box::new(faulty));
+    commit(&frames, 2, 1).unwrap_err();
+    drop(frames);
+    fs::remove_file(root.directory().join(saved(1))).unwrap();
+    let (journal, mut report) = reconcile(root.open(disk()).unwrap(), &Disk).unwrap();
+    let acceptance = Acceptance {
+        frame: frame(1),
+        attempt: 1,
+        finding: Finding::SavedMissingOrChanged,
+        decision: FindingDecision::FrameGone,
+        command_id: "command-1".into(),
+    };
+    accept(&journal, &mut report, acceptance).unwrap();
+    drop(journal);
+    root
+}
+
+#[test]
+fn stopping_while_finishing_after_a_decision_gives_the_same_result() {
+    let uninterrupted = result(&accepted_with_a_commit_waiting());
+    assert_eq!(uninterrupted.0.accepted.len(), 1);
+    assert!(!uninterrupted.0.must_stop());
+    let mut after = 0;
+    loop {
+        let root = accepted_with_a_commit_waiting();
+        if !stopped_reconciling(&root, after) {
+            break;
+        }
+        assert_eq!(result(&root), uninterrupted, "call {after}");
+        after += 1;
+    }
+    assert!(after > 5, "only {after} calls");
 }
