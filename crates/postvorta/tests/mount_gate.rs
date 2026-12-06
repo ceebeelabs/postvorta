@@ -235,6 +235,39 @@ fn a_reconnect_with_the_properties_defined_again_leaves_the_mount_unknown_and_se
 }
 
 #[test]
+fn a_connect_prompt_from_before_a_lost_connection_is_refused_after_reconnection() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        driver_connected(&server).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        let _keeping = keep_current(gate.clone(), &wired.client, Duration::from_millis(20));
+        until(&wired.client, |s| {
+            s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+                .settled()
+                .is_some()
+        })
+        .await;
+        let prompt = gate.ask_connect().unwrap();
+        let before = sent(&server).len();
+        server.drop_connections();
+        let deadline = Instant::now() + LONG;
+        while wired.client.snapshot().is_connected() {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        // Let the keeper see the loss, then reconnect.
+        sleep(Duration::from_millis(200)).await;
+        wired.client.connect(LONG).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        let refused = gate.connect(prompt, None).await.unwrap_err();
+        assert_eq!(refused, Refusal::Withdrawn);
+        assert_eq!(sent(&server).len(), before);
+    });
+}
+
+#[test]
 fn the_first_sidereal_time_is_not_a_whole_poll() {
     runtime(async {
         let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());

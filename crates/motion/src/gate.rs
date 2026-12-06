@@ -20,7 +20,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use postvorta_model::{
-    DeviceRole, Intent, IntentJournal, JournalError, MountControl, MountReport, MountStatus,
+    DeviceRole, Intent, IntentJournal, JournalError, Link, MountControl, MountReport, MountStatus,
     NamedNumber, Outcome, Step, StepId, StepResult, Tracking,
 };
 
@@ -154,6 +154,8 @@ struct Inner<C> {
     waiting: Vec<Waiting>,
     /// Tracking commands whose end the reports have shown, not yet recorded.
     ended: Vec<(StepId, StepResult, String)>,
+    /// The last report showed the device connected.
+    linked: bool,
 }
 
 /// Frees the gate for the next command when a command ends or is dropped.
@@ -202,6 +204,7 @@ where
                 epoch: 0,
                 waiting: Vec::new(),
                 ended: Vec::new(),
+                linked: false,
             }),
         }
     }
@@ -216,6 +219,13 @@ where
         let report: MountReport = self.status.report();
         let mut inner = self.lock();
         inner.state.observe(&report);
+        // A loss that the reports show withdraws every earlier confirmation,
+        // also when the device is back in the next report.
+        let linked = report.connection.settled() == Some(&Link::Connected);
+        if inner.linked && !linked {
+            inner.epoch += 1;
+        }
+        inner.linked = linked;
         let state = inner.state.state();
         for one in std::mem::take(&mut inner.waiting) {
             let end = match (&state, one.motion) {
@@ -410,13 +420,18 @@ where
                 return Err(Refusal::Mount(refused));
             }
         };
+        // Registered before the reply is awaited, so that the reports can end
+        // it while the reply is pending.
+        self.lock().waiting.push(Waiting { step: id, motion });
         let outcome = self.control.set_tracking(tracking).await;
         let ended = matches!(outcome, Outcome::Failed(_) | Outcome::Refused(_));
         {
             let mut inner = self.lock();
             inner.state.ended(sent, &outcome);
-            if !ended {
-                inner.waiting.push(Waiting { step: id, motion });
+            if ended {
+                // Recorded below from the answer.
+                inner.waiting.retain(|w| w.step != id);
+                inner.ended.retain(|e| e.0 != id);
             }
         }
         if ended {

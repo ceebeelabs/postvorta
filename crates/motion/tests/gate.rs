@@ -876,3 +876,55 @@ fn clear_sync_data_needs_no_acknowledgment() {
     assert!(prompt.sync().is_clear());
     rig.gate.confirm_state(prompt, None).unwrap();
 }
+
+// Review round 2
+
+#[test]
+fn a_tracking_end_seen_while_the_reply_is_held_is_kept_through_a_stop() {
+    let rig = Rig::known(false);
+    let release = Arc::new(AtomicBool::new(false));
+    rig.mount.with(|sim| sim.hold = Some(release.clone()));
+    let mut first = pin!(rig.gate.set_tracking(Tracking::On, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    // The reports show tracking on while the reply is still pending.
+    rig.poll();
+    rig.poll();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    let _ = block_on(rig.gate.stop(None));
+    release.store(true, Ordering::SeqCst);
+    let executed = match first.as_mut().poll(&mut cx) {
+        Poll::Ready(done) => done.unwrap(),
+        Poll::Pending => panic!("the command did not end"),
+    };
+    block_on(rig.gate.refresh()).unwrap();
+    let step = executed.step.unwrap();
+    let ends: Vec<_> = rig.log.with(|w| {
+        w.outcomes
+            .iter()
+            .filter(|o| o.0 == step)
+            .map(|o| o.1)
+            .collect()
+    });
+    assert_eq!(ends, [StepResult::Done]);
+}
+
+#[test]
+fn a_connect_prompt_from_before_a_reported_loss_is_refused_after_reconnection() {
+    let rig = Rig::new();
+    for _ in 0..3 {
+        rig.poll();
+    }
+    let prompt = rig.gate.ask_connect().unwrap();
+    let whole = rig.mount.report();
+    rig.mount.with(|sim| {
+        sim.report.connection = Reading::Unknown(postvorta_model::Why::ConnectionLost);
+    });
+    block_on(rig.gate.refresh()).unwrap();
+    rig.mount.with(|sim| sim.report = whole);
+    block_on(rig.gate.refresh()).unwrap();
+    let refused = block_on(rig.gate.connect(prompt, None)).unwrap_err();
+    assert_eq!(refused, Refusal::Withdrawn);
+    assert!(rig.mount.received().is_empty());
+    assert!(rig.log.steps().is_empty());
+}
