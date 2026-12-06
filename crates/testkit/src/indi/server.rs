@@ -15,8 +15,10 @@ use super::blob::{self, BlobFault};
 use super::property::{self, Class, Device, Kind, MOUNT, Property, State};
 use super::xml::{self, Element, Stop, escape};
 
+mod camera;
 mod mount;
 
+pub use camera::COOL_TIME;
 pub use mount::{GOTO_TIME, MOUNT_POLL, PULSE_TIMER_LIMIT_MS, RECONNECT};
 
 /// How long the filter wheel stays Busy.
@@ -81,6 +83,8 @@ struct Connection {
     subscriptions: Vec<Subscription>,
     /// Set by an `enableBLOB` without a name.
     blobs: BlobMode,
+    /// Stopped inside an image: nothing more is sent.
+    muted: bool,
 }
 
 impl Connection {
@@ -144,6 +148,9 @@ impl Connection {
     }
 
     fn send(&self, bytes: Vec<u8>) {
+        if self.muted {
+            return;
+        }
         // A closed connection is on its way out of the list.
         let _ = self.queue.send(Outgoing::Bytes(bytes));
     }
@@ -156,6 +163,9 @@ impl Connection {
 
 enum Action {
     ExposureDone,
+    /// The image of an exposure that was answered Ok first.
+    Image,
+    TemperatureReached(String),
     FilterArrived(String),
 }
 
@@ -189,6 +199,8 @@ struct Inner {
     garbled: Vec<(Scope, Vec<u8>)>,
     blob_fault: Option<BlobFault>,
     plain_blobs: bool,
+    /// Ok is sent first, and the image this much later.
+    ok_first: Option<Duration>,
     image: Vec<u8>,
     stopping: bool,
 }
@@ -378,6 +390,10 @@ impl Inner {
         match name {
             "CONNECTION" => self.connect(device, &values),
             "CCD_EXPOSURE" => self.expose(device, &values),
+            "CCD_ABORT_EXPOSURE" => self.abort_exposure(device),
+            "CCD_TEMPERATURE" => self.cool(device, &values),
+            "CCD_COOLER" => self.switch_cooler(device, &values),
+            "CCD_CONTROLS" => self.set_controls(device, &values),
             "FILTER_SLOT" => self.move_filter(device, &values),
             _ => {
                 // One of many: switching one on switches the others off.
@@ -524,9 +540,25 @@ impl Inner {
     fn finish(&mut self, job: Job) {
         match job.action {
             Action::ExposureDone => {
-                // The image comes before Ok (docs/01-indi.md, "Order").
-                self.send_image(&job.device, "CCD1");
+                // The image comes before Ok (docs/01-indi.md, "Order"),
+                // unless a test asked for the other order.
+                if self.ok_first.is_none() {
+                    self.send_image(&job.device, "CCD1");
+                }
                 let values = [("CCD_EXPOSURE_VALUE", "0")];
+                self.update(&job.device, &job.name, State::Ok, &values);
+                if let Some(delay) = self.ok_first {
+                    self.jobs.push(Job {
+                        due: Instant::now() + delay,
+                        device: job.device,
+                        name: "CCD1".to_string(),
+                        action: Action::Image,
+                    });
+                }
+            }
+            Action::Image => self.send_image(&job.device, &job.name),
+            Action::TemperatureReached(target) => {
+                let values = [("CCD_TEMPERATURE_VALUE", target.as_str())];
                 self.update(&job.device, &job.name, State::Ok, &values);
             }
             Action::FilterArrived(slot) => {
@@ -554,7 +586,13 @@ impl Inner {
         for connection in &takers {
             connection.send(bytes.clone());
         }
-        if matches!(fault, Some(BlobFault::Cut(_))) {
+        if matches!(fault, Some(BlobFault::Stall(_))) {
+            let stalled: Vec<u64> = takers.iter().map(|c| c.id).collect();
+            drop(takers);
+            for connection in &mut self.connections {
+                connection.muted |= stalled.contains(&connection.id);
+            }
+        } else if matches!(fault, Some(BlobFault::Cut(_))) {
             let cut: Vec<u64> = takers.iter().map(|c| c.id).collect();
             // Closed once the partial element is written, and gone from now.
             self.connections.retain(|c| {
@@ -614,6 +652,7 @@ impl FakeIndiServer {
                 garbled: Vec::new(),
                 blob_fault: None,
                 plain_blobs: false,
+                ok_first: None,
                 image: blob::tiny_fits(),
                 stopping: false,
             }),
@@ -799,6 +838,18 @@ impl FakeIndiServer {
         self.shared.lock().blob_fault = Some(BlobFault::Short(bytes));
     }
 
+    /// Later exposures are answered Ok first, and the image follows `delay`
+    /// after that.
+    pub fn ok_before_image(&self, delay: Duration) {
+        self.shared.lock().ok_first = Some(delay);
+    }
+
+    /// Fault: the next image stops after `bytes` bytes inside the element, and
+    /// its connection stays open with nothing more sent on it.
+    pub fn stall_next_blob(&self, bytes: usize) {
+        self.shared.lock().blob_fault = Some(BlobFault::Stall(bytes));
+    }
+
     /// Fault: the next image stops after `bytes` bytes and its connection
     /// closes inside the element.
     pub fn cut_next_blob(&self, bytes: usize) {
@@ -841,6 +892,7 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
             everything: false,
             subscriptions: Vec::new(),
             blobs: BlobMode::Never,
+            muted: false,
         });
         thread::spawn(move || {
             for outgoing in queued {

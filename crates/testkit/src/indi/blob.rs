@@ -32,6 +32,8 @@ pub(super) enum BlobFault {
     Short(usize),
     /// The element stops after this many bytes of content.
     Cut(usize),
+    /// Like `Cut`, with the connection left open.
+    Stall(usize),
 }
 
 /// `size` and `enclen` always describe the whole image, whatever the fault.
@@ -46,7 +48,9 @@ pub(super) fn message(
     let size = image.len();
     let encoded_length = size.div_ceil(3) * 4;
     let sent = match fault {
-        Some(BlobFault::Short(n) | BlobFault::Cut(n)) => &image[..n.min(size)],
+        Some(BlobFault::Short(n) | BlobFault::Cut(n) | BlobFault::Stall(n)) => {
+            &image[..n.min(size)]
+        }
         None => image,
     };
     let (device, name) = (escape(device), escape(name));
@@ -65,7 +69,7 @@ pub(super) fn message(
         out.extend(line.iter().map(|&b| char::from(b)));
         out.push('\n');
     }
-    if !matches!(fault, Some(BlobFault::Cut(_))) {
+    if !matches!(fault, Some(BlobFault::Cut(_) | BlobFault::Stall(_))) {
         out.push_str("  </oneBLOB>\n</setBLOBVector>\n");
     }
     out.into_bytes()

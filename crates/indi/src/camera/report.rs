@@ -1,0 +1,116 @@
+//! What the camera's properties read as.
+
+use postvorta_model::{Bayer, CameraReport, CoolerState, FrameSize, PixelSize, Reading};
+
+use super::{EXPOSURE, IndiCamera};
+use crate::Snapshot;
+use crate::mount::chosen;
+use crate::roles::serial_reading;
+use crate::state::{LightState, Property, Value, read};
+
+pub(super) const TEMPERATURE: (&str, &str) = ("CCD_TEMPERATURE", "CCD_TEMPERATURE_VALUE");
+pub(super) const COOLER: &str = "CCD_COOLER";
+pub(super) const CONTROLS: &str = "CCD_CONTROLS";
+pub(super) const INFO: &str = "CCD_INFO";
+const RAMP: (&str, &str) = ("CCD_TEMP_RAMP", "RAMP_THRESHOLD");
+const BAYER: &str = "CCD_CFA";
+
+fn number(property: &Property, member: &str) -> Option<f64> {
+    match property.value(member)? {
+        Value::Number(number) => Some(*number),
+        _ => None,
+    }
+}
+
+/// A whole number of pixels. The base driver defines its sizes as zero until
+/// the camera has said.
+pub(super) fn pixels(property: &Property, member: &str) -> Option<u32> {
+    let value = number(property, member)?;
+    let whole = value.fract() == 0.0 && value >= 1.0 && value <= f64::from(u32::MAX);
+    // Exact: a whole number in the range of the type.
+    whole.then_some(value as u32)
+}
+
+fn size(property: &Property) -> Option<FrameSize> {
+    Some(FrameSize {
+        width: pixels(property, "CCD_MAX_X")?,
+        height: pixels(property, "CCD_MAX_Y")?,
+    })
+}
+
+fn pixel_size(property: &Property) -> Option<PixelSize> {
+    let side = |member| number(property, member).filter(|um| *um > 0.0);
+    Some(PixelSize {
+        x_um: side("CCD_PIXEL_SIZE_X")?,
+        y_um: side("CCD_PIXEL_SIZE_Y")?,
+    })
+}
+
+fn bayer(property: &Property) -> Option<Bayer> {
+    let text = |member| match property.value(member)? {
+        Value::Text(text) if !text.is_empty() => Some(text),
+        _ => None,
+    };
+    Some(Bayer {
+        pattern: text("CFA_TYPE")?.clone(),
+        x_offset: text("CFA_OFFSET_X")?.parse().ok()?,
+        y_offset: text("CFA_OFFSET_Y")?.parse().ok()?,
+    })
+}
+
+impl IndiCamera {
+    pub(super) fn exposure_reading(&self, snapshot: &Snapshot) -> Reading<f64> {
+        snapshot.number(self.handle.device(), EXPOSURE.0, EXPOSURE.1)
+    }
+
+    /// The base driver defines the temperature as an Idle 0 before the camera
+    /// has been read, so that is not a value.
+    pub(super) fn temperature(&self, snapshot: &Snapshot) -> Reading<f64> {
+        let device = self.handle.device();
+        snapshot.whole(device, TEMPERATURE.0, |property| {
+            let value = number(property, TEMPERATURE.1)?;
+            let unread = property.state == Some(LightState::Idle) && value == 0.0;
+            (!unread).then_some(value)
+        })
+    }
+
+    /// The ZWO driver leaves the cooler switch Busy for as long as the cooler
+    /// is on, so Busy with it on says that it is on and not that something is
+    /// in progress.
+    pub(super) fn cooler(&self, snapshot: &Snapshot) -> Reading<CoolerState> {
+        let mut property = match snapshot.property(self.handle.device(), COOLER) {
+            Ok(property) => property.clone(),
+            Err(why) => return Reading::Unknown(why),
+        };
+        let meanings = [
+            ("COOLER_ON", CoolerState::On),
+            ("COOLER_OFF", CoolerState::Off),
+        ];
+        let cooler = chosen(&property, &meanings);
+        if property.state == Some(LightState::Busy) && cooler == Some(CoolerState::On) {
+            property.state = Some(LightState::Ok);
+        }
+        read(&property, cooler)
+    }
+
+    pub(super) fn ramp_threshold(&self, snapshot: &Snapshot) -> Reading<f64> {
+        snapshot.number(self.handle.device(), RAMP.0, RAMP.1)
+    }
+
+    /// Every reading is taken from one snapshot.
+    pub(super) fn read(&self, snapshot: &Snapshot) -> CameraReport {
+        let device = self.handle.device();
+        CameraReport {
+            connection: snapshot.device_link(device),
+            serial: serial_reading(snapshot, device),
+            size: snapshot.whole(device, INFO, size),
+            pixel_size: snapshot.whole(device, INFO, pixel_size),
+            bayer: snapshot.whole(device, BAYER, bayer),
+            gain: snapshot.number(device, CONTROLS, "Gain"),
+            offset: snapshot.number(device, CONTROLS, "Offset"),
+            temperature_celsius: self.temperature(snapshot),
+            cooler: self.cooler(snapshot),
+            exposure_seconds: self.exposure_reading(snapshot),
+        }
+    }
+}
