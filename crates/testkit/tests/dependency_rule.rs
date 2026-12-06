@@ -12,6 +12,7 @@ use toml::{Table, Value};
 /// own tests.
 const RULE: &[(&str, &[&str])] = &[
     ("postvorta-model", &[]),
+    ("postvorta-astro", &["postvorta-model"]),
     ("postvorta-fits", &["postvorta-model"]),
     ("postvorta-motion", &["postvorta-model"]),
     ("postvorta-store", &["postvorta-model", "postvorta-fits"]),
@@ -22,6 +23,7 @@ const RULE: &[(&str, &[&str])] = &[
         "postvorta-core",
         &[
             "postvorta-model",
+            "postvorta-astro",
             "postvorta-fits",
             "postvorta-motion",
             "postvorta-store",
@@ -31,6 +33,7 @@ const RULE: &[(&str, &[&str])] = &[
         "postvorta",
         &[
             "postvorta-model",
+            "postvorta-astro",
             "postvorta-fits",
             "postvorta-motion",
             "postvorta-store",
