@@ -346,8 +346,19 @@ pub trait MountStatus: Send + Sync {
 /// Commands that move the mount. Only the motion gate holds one (ADR 0029).
 pub trait MountControl: Send + Sync {
     fn connect(&self) -> impl Future<Output = Outcome> + Send;
-    /// Slews to the target and then tracks it.
-    fn goto(&self, target: OfDate) -> impl Future<Output = Outcome> + Send;
+    /// Slews to the target and then tracks it. It is two messages, and
+    /// `authorize` is called right before the second, the coordinates, with
+    /// a function that queues them and does not wait. The caller holds
+    /// whatever keeps its mount's state from changing while it checks and
+    /// calls that function, and releases it on return. If it returns false
+    /// (its mount became unknown meanwhile, or the go-to is no longer
+    /// allowed), the coordinates were not queued and the outcome is
+    /// `Refused`. Nothing is aborted by that.
+    fn goto(
+        &self,
+        target: OfDate,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> impl Future<Output = Outcome> + Send;
     fn set_tracking(&self, tracking: Tracking) -> impl Future<Output = Outcome> + Send;
     fn abort(&self) -> impl Future<Output = Outcome> + Send;
 }

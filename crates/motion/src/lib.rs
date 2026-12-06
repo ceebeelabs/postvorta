@@ -10,7 +10,10 @@ mod pose;
 mod state;
 
 pub use cause::{Cause, Change, Contradiction, Ending, Item};
-pub use gate::{ConnectPrompt, Deadlines, Executed, MotionGate, Refusal, StatePrompt, SyncData};
+pub use gate::{
+    ConnectPrompt, Deadlines, Executed, GotoRefusal, MotionGate, Prediction, Refusal, StatePrompt,
+    SyncData,
+};
 pub use state::{
     Clock, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, Sent, State,
 };

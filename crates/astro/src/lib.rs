@@ -85,6 +85,52 @@ impl Utc {
         let ((a1, a2), _) = Utctai(u1, u2).map_err(Error::BadTime)?;
         Ok(Self { tt: Taitt(a1, a2) })
     }
+
+    /// The UTC time of a Unix timestamp: whole seconds since 1970-01-01
+    /// 00:00:00 UTC, which counts no leap second, and nanoseconds within the
+    /// second. The caller reads the clock; this crate reads none.
+    ///
+    /// A leap second itself cannot be named this way, so the time within
+    /// one is a second off. Fails for a nanosecond count of a second or more
+    /// and for a year beyond what ERFA accepts.
+    pub fn from_unix(seconds: i64, nanoseconds: u32) -> Result<Self, Error> {
+        if nanoseconds >= 1_000_000_000 {
+            return Err(Error::BadTime(-4));
+        }
+        let days = seconds.div_euclid(86_400);
+        let of_day = seconds.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(days);
+        let year = i32::try_from(year).map_err(|_| Error::BadTime(-1))?;
+        Self::new(
+            year,
+            month,
+            day,
+            i32::try_from(of_day / 3600).expect("below 24"),
+            i32::try_from(of_day % 3600 / 60).expect("below 60"),
+            (of_day % 60) as f64 + f64::from(nanoseconds) / 1e9,
+        )
+    }
+}
+
+/// The proleptic Gregorian date of a day count since 1970-01-01 (Howard
+/// Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i32, i32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = i32::try_from(day_of_year - (153 * shifted_month + 2) / 5 + 1).expect("1 to 31");
+    let month = i32::try_from(if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    })
+    .expect("1 to 12");
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 type Vector = [f64; 3];
