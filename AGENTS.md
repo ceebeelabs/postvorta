@@ -21,4 +21,9 @@ Guidance for coding agents working in this repository. CLAUDE.md points here.
 - **Rules for every change:** [.daedalus/standing-rules.md](.daedalus/standing-rules.md).
 - **How changes are reviewed:** [CONTRIBUTING.md](CONTRIBUTING.md), "Reviewing".
 - **Decisions:** [docs/adr/](docs/adr/README.md).
+- **A directory under `crates/` without a `Cargo.toml`** makes every cargo
+  command fail, because the workspace members are `crates/*` and the
+  dependency rule test allows no exclusion. If your tooling left one there,
+  do not delete it and do not change the workspace manifest: copy the tree
+  without it to a scratch directory and build there.
 - Read the sections of documents your task points to, not whole documents.
