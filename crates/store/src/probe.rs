@@ -32,9 +32,8 @@ impl fmt::Display for ProbeError {
             "the data root failed the start-up probe: {} failed: {}",
             self.doing, self.error
         )?;
-        match &self.left {
-            Some(path) => write!(f, "; {} was left", path.display())?,
-            None => {}
+        if let Some(path) = &self.left {
+            write!(f, "; {} was left", path.display())?;
         }
         match &self.stale {
             Some(path) => write!(
