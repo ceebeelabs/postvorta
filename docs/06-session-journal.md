@@ -139,6 +139,8 @@ The core should not count on receiving the old image at all. In the [INDI protoc
 
 If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it. An exposure reading in alert, or unknown, blocks it too: only a settled one does not ([ADR 0028](adr/0028-device-interfaces-and-readings.md)).
 
+Reconcile also reads the `PVFRAME` card of each final file it lists. If it is missing or names another frame than the file name does, the file is listed as a name disagreement ([docs/05-fits.md](05-fits.md), section 6). This is only a note: it stops nothing, and no file is renamed or removed because of it.
+
 With any finding of the second table that the operator has not accepted, reconcile changes no frame file at all: a commit it would otherwise finish waits, verified, until the finding is gone or accepted.
 
 ### Accepting a finding
@@ -191,12 +193,13 @@ A session is opened with reconcile. It stays closed on any finding of the second
 
 ### Resolving an unknown step
 
-The operator can decide on a `filter` or an `exposure` step that has `step_outcome: unknown`. The core appends `operator_resolved` with `decision: "reissue"` ("treated as not done") and the command ID, and syncs it. It is a version 1 record: the type and the decision exist in version 1, so no newer reader is needed.
+The operator can decide on any step that has `step_outcome: unknown`. The core appends `operator_resolved` with `decision: "reissue"` ("treated as not done") and the command ID, and syncs it. It is a version 1 record: the type and the decision exist in version 1, so no newer reader is needed.
 
 - The decision writes the record and nothing else. It reaches no device, so it moves no mount and sends nothing.
 - An exposure is then repeated as a new attempt, as in the table above, with no prompt of its own.
 - A filter move is not assumed done or undone. The capture path reads the wheel's position again and selects the slot again before the next exposure, and stops if the wheel does not report it.
-- Any other step (a go-to, flip, tracking change, guiding, dither, connect, cooler, stop) is refused and stays unknown: those need a confirmation of their own, which this does not give.
+- Any other step (a go-to, flip, tracking change, guiding, dither, connect, cooler, stop) is resolved only with the device's state as read now, which the caller got and showed to the operator before they decided (ADR 0008, ADR 0010). Without it the decision is refused, nothing is recorded and the step stays unknown. The state shown is not written to the journal, because the record is a version 1 line.
+- The old command is never replayed, and deciding sends no device command. It does not make the mount known: the gate starts unknown on every start and holds until the operator confirms the mount's state (ADR 0010).
 - A step that is not unknown, or is already resolved, is refused and nothing is recorded.
 - On every later start reconcile replays the record: the step is no longer listed and no longer stops the session. Only `reissue` counts; a `done` or `stop` decision in a journal does not resolve a step.
 

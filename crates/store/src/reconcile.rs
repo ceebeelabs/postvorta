@@ -52,6 +52,10 @@ pub struct Report {
     pub unknown_steps: Vec<(u64, RecordedStep)>,
     /// The files under `quarantine/` and `unclaimed/`.
     pub set_aside: Vec<String>,
+    /// The frame files whose `PVFRAME` header does not name the frame ID in
+    /// their name (docs/05-fits.md, section 6). Listed only: nothing is
+    /// renamed or removed because of it, and it stops nothing.
+    pub name_disagreements: Vec<NameDisagreement>,
     /// The torn journal appends that were copied aside, oldest first.
     pub torn_journals: Vec<String>,
 }
@@ -197,6 +201,35 @@ impl fmt::Display for Problem {
     }
 }
 
+/// A frame file whose header does not name the frame ID of its file name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameDisagreement {
+    /// Relative to the session directory.
+    pub path: String,
+    /// The frame ID in the file name.
+    pub named: String,
+    /// What `PVFRAME` holds. `None` if the header has no readable `PVFRAME`.
+    pub header: Option<String>,
+}
+
+impl fmt::Display for NameDisagreement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.header {
+            Some(header) => write!(
+                f,
+                "File name and header disagree: {} is named {} and its PVFRAME says {header}.",
+                self.path, self.named
+            ),
+            None => write!(
+                f,
+                "File name and header disagree: {} is named {} and its header has no readable \
+                 PVFRAME.",
+                self.path, self.named
+            ),
+        }
+    }
+}
+
 /// A finding the operator has accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Accepted {
@@ -288,15 +321,19 @@ pub struct Resolution {
     pub step: u64,
     /// The ID of the operator's command (ADR 0009).
     pub command_id: String,
+    /// The device's state as read now and shown to the operator before they
+    /// decided (ADR 0008, ADR 0010). Needed for every step but a filter move
+    /// and an exposure; not recorded, since the record is a version 1 line.
+    pub shown_state: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResolveError {
     /// The report has no such unknown step open. Nothing was recorded.
     NoSuchStep,
-    /// Only a filter move and an exposure can be resolved here. Nothing was
-    /// recorded.
-    NotResolvable(RecordedStep),
+    /// The step needs the device's current state, read now and shown to the
+    /// operator, and none was given. Nothing was recorded.
+    StateNotShown(RecordedStep),
     Journal(JournalError),
 }
 
@@ -304,10 +341,10 @@ impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoSuchStep => f.write_str("there is no such unknown step to resolve"),
-            Self::NotResolvable(command) => write!(
+            Self::StateNotShown(command) => write!(
                 f,
-                "a step like {command:?} cannot be resolved here: it needs a confirmation of \
-                 its own"
+                "a step like {command:?} is resolved after the device's state, read now, has \
+                 been shown to the operator; none was given"
             ),
             Self::Journal(error) => error.fmt(f),
         }
@@ -317,10 +354,13 @@ impl fmt::Display for ResolveError {
 impl std::error::Error for ResolveError {}
 
 /// Records that the operator treats one of `report`'s unknown steps as not
-/// done, and takes it off the list. Only a filter move and an exposure can be
-/// resolved: other steps need a confirmation that this does not give. The
-/// record is all it writes: no device is reached, so nothing moves, and a
-/// filter move is not assumed done: the wheel is read again before the next
+/// done, and takes it off the list. A step other than a filter move or an
+/// exposure is resolved only with the device's state as read now
+/// (`shown_state`), which the caller got and showed to the operator first.
+/// The record is all it writes: no device is reached, so nothing is sent and
+/// the old command is never replayed. It does not make the mount known: that
+/// is the gate's confirmation, and it does not survive a restart (ADR 0010).
+/// A filter move is not assumed done: the wheel is read again before the next
 /// capture selects anything.
 ///
 /// This blocks; call it off the async executor's threads.
@@ -329,18 +369,27 @@ pub fn resolve(
     report: &mut Report,
     resolution: Resolution,
 ) -> Result<(), ResolveError> {
-    let Resolution { step, command_id } = resolution;
+    let Resolution {
+        step,
+        command_id,
+        shown_state,
+    } = resolution;
     let index = report
         .unknown_steps
         .iter()
         .position(|(open, _)| *open == step)
         .ok_or(ResolveError::NoSuchStep)?;
     let command = &report.unknown_steps[index].1;
-    if !matches!(
+    let needs_state = !matches!(
         command,
         RecordedStep::Filter { .. } | RecordedStep::Exposure { .. }
-    ) {
-        return Err(ResolveError::NotResolvable(command.clone()));
+    );
+    if needs_state
+        && shown_state
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
+    {
+        return Err(ResolveError::StateNotShown(command.clone()));
     }
     journal
         .submit(Entry::OperatorResolved {
@@ -673,6 +722,47 @@ fn matches(
     Ok(found == (intended.length, intended.crc32))
 }
 
+/// The most header blocks looked at for a `PVFRAME`.
+const HEADER_BLOCKS: usize = 32;
+
+/// The value of the `PVFRAME` card in the file's header: `Ok(None)` if the
+/// header, read up to its `END`, has no readable one.
+fn header_frame(
+    files: &dyn FileSystem,
+    session: &Path,
+    relative: &str,
+) -> Result<Option<String>, ReconcileError> {
+    let path = session.join(relative);
+    let read = || -> io::Result<Option<String>> {
+        let mut file = files.open_read(&path)?;
+        let mut block = [0_u8; 2880];
+        for _ in 0..HEADER_BLOCKS {
+            let mut filled = 0;
+            while filled < block.len() {
+                match file.read(&mut block[filled..]) {
+                    Ok(0) => return Ok(None),
+                    Ok(count) => filled += count,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            for card in block.chunks(80) {
+                if card.starts_with(b"END     ") {
+                    return Ok(None);
+                }
+                if let Some(rest) = card.strip_prefix(b"PVFRAME = '") {
+                    let end = rest.iter().position(|&byte| byte == b'\'');
+                    return Ok(end
+                        .and_then(|end| std::str::from_utf8(&rest[..end]).ok())
+                        .map(|value| value.trim_end().to_owned()));
+                }
+            }
+        }
+        Ok(None)
+    };
+    read().map_err(io_error("reading", &path))
+}
+
 fn milliseconds(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -936,6 +1026,21 @@ pub fn reconcile(
         }
     }
 
+    let mut name_disagreements = Vec::new();
+    for path in &found.frames {
+        if let Some(named) = file_name(path).strip_suffix(".fits") {
+            let header = header_frame(files, &session, path)?;
+            if header.as_deref() != Some(named) {
+                name_disagreements.push(NameDisagreement {
+                    path: path.clone(),
+                    named: named.to_owned(),
+                    header,
+                });
+            }
+        }
+    }
+    name_disagreements.sort_by(|a, b| a.path.cmp(&b.path));
+
     // A decision holds while the finding is as it said: a file that appears
     // after "gone", for one, is a finding again.
     problems.retain(|problem| {
@@ -993,6 +1098,7 @@ pub fn reconcile(
         accepted,
         unknown_steps,
         set_aside,
+        name_disagreements,
         torn_journals: found.torn.into_iter().map(|(_, name)| name).collect(),
     };
     Ok((journal, report))

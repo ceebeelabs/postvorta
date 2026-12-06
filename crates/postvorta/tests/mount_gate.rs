@@ -20,7 +20,7 @@ use postvorta_motion::{Cause, Limits, NotConfirmable, Phase, Refusal, State};
 use postvorta_store::DataLock;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedResult};
-use postvorta_store::reconcile::reconcile;
+use postvorta_store::reconcile::{Resolution, reconcile};
 use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
 use rig::*;
 use tokio::time::{Instant, sleep};
@@ -284,11 +284,14 @@ fn the_first_sidereal_time_is_not_a_whole_poll() {
             assert!(Instant::now() < deadline);
             sleep(Duration::from_millis(1)).await;
         }
+        // Whichever reports have not arrived yet, the question is refused.
         let asked = gate.ask_state();
         assert!(
             matches!(
                 asked,
-                Err(NotConfirmable::AwaitingPoll | NotConfirmable::NoReport)
+                Err(NotConfirmable::AwaitingPoll
+                    | NotConfirmable::NoReport
+                    | NotConfirmable::Reports(_))
             ),
             "{asked:?}"
         );
@@ -452,4 +455,65 @@ fn with_an_unfinished_step_a_restart_sends_nothing_one_confirmation_sends_one_me
             assert_eq!(outcomes, [RecordedResult::Unknown], "{kind:?} {entries:?}");
         });
     }
+}
+
+/// Deciding on the journal step does not make the mount known: the gate built
+/// on the reopened session still refuses, and nothing reaches the mount.
+#[test]
+fn a_resolved_go_to_lets_the_session_open_and_the_gate_still_holds() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        driver_connected(&server).await;
+        let session = create(&root, &spy).await;
+        let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
+        let (_, written) = session.journal.step_intent(Intent {
+            step: Step::Goto { target },
+            command_id: None,
+            cutoff: false,
+        });
+        written.await.unwrap();
+        drop(session);
+        assert!(reopen(&root, &spy).await.is_err());
+
+        drop(root.released());
+        let none = postvorta::wiring::resolve_step(
+            root.path().to_owned(),
+            session_id(),
+            "run-2".into(),
+            spy.environment(),
+            Box::new(spy.clone()),
+            Resolution {
+                step: 1,
+                command_id: "c1".into(),
+                shown_state: None,
+            },
+        )
+        .await;
+        assert!(none.is_err(), "no state was shown");
+        assert!(reopen(&root, &spy).await.is_err());
+
+        postvorta::wiring::resolve_step(
+            root.path().to_owned(),
+            session_id(),
+            "run-3".into(),
+            spy.environment(),
+            Box::new(spy.clone()),
+            Resolution {
+                step: 1,
+                command_id: "c1".into(),
+                shown_state: Some("mount reports: tracking, not parked".into()),
+            },
+        )
+        .await
+        .unwrap();
+        drop(reopen(&root, &spy).await.unwrap());
+        let session = reopen(&root, &spy).await.unwrap();
+        let before = sent(&server).len();
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        assert!(matches!(gate.state(), State::Unknown(Cause::Started)));
+        let refused = gate.set_tracking(Tracking::Off, None).await.unwrap_err();
+        assert!(matches!(refused, Refusal::Mount(_)), "{refused:?}");
+        assert_eq!(sent(&server).len(), before);
+    });
 }
