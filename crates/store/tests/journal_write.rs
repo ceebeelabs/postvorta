@@ -324,14 +324,19 @@ fn a_failed_open_or_repair_loses_nothing() {
         bytes.extend(b"0123abcd {\"v\"");
         bytes
     };
+    // The calls of an open, in order. The probe takes Sync 0 and SyncDir 0.
+    // The torn copy takes Sync 1 and SyncDir 1. The truncation follows, and
+    // then the journal's own sync (Sync 2) and directory sync (SyncDir 2).
     // Until the cut, a failure leaves the journal as it was.
     let calls = [
         (Op::Open, 0),
         (Op::Read, 0),
         (Op::CreateNew, 0),
         (Op::Append, 0),
-        (Op::Sync, 0),
-        (Op::SyncDir, 0),
+        (Op::Sync, 0),    // the probe's
+        (Op::SyncDir, 0), // the probe's
+        (Op::Sync, 1),    // the copy's
+        (Op::SyncDir, 1), // the copy's
         (Op::Truncate, 0),
     ];
     for (op, after) in calls {
@@ -343,8 +348,9 @@ fn a_failed_open_or_repair_loses_nothing() {
         assert_eq!(files.unused_faults(), 0, "{op:?}");
         assert_eq!(root.bytes(), torn, "{op:?}");
     }
-    // After it, the torn bytes are already in a synced copy.
-    for (op, after) in [(Op::Sync, 1), (Op::SyncDir, 1)] {
+    // After it, the torn bytes are already in a synced copy: the journal's
+    // sync and directory sync, each the third of its kind, fail.
+    for (op, after) in [(Op::Sync, 2), (Op::SyncDir, 2)] {
         let root = TempRoot::new();
         root.put(&torn);
         let files = Faulty::default();
