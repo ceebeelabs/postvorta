@@ -18,7 +18,9 @@ use postvorta_model::{
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Entry, RecordedResult};
-use postvorta_store::reconcile::{Problem, ReconcileError, Report, Status, reconcile};
+use postvorta_store::reconcile::{
+    NameDisagreement, Problem, ReconcileError, Report, Status, reconcile,
+};
 
 #[test]
 #[ignore = "run by the other tests of this file, in a process of its own"]
@@ -576,4 +578,40 @@ fn a_commit_intent_naming_another_file_is_refused() {
         matches!(error, Err(ReconcileError::Paths { .. })),
         "{error:?}"
     );
+}
+
+// docs/05-fits.md, section 6: a header that names another frame is reported,
+// and nothing is renamed or removed because of it.
+#[test]
+fn a_header_naming_another_frame_is_listed_and_the_file_is_left() {
+    let root = stopped_at(CrashPoint::AfterSaved);
+    let path = root.directory().join(saved(1));
+    let mut bytes = fs::read(&path).unwrap();
+    let (old, new) = (frame(1).to_string(), frame(2).to_string());
+    assert_eq!(old.len(), new.len());
+    let card = format!("PVFRAME = '{old}'");
+    let at = bytes
+        .windows(card.len())
+        .position(|window| window == card.as_bytes())
+        .unwrap();
+    bytes[at + 11..at + 11 + old.len()].copy_from_slice(new.as_bytes());
+    fs::write(&path, &bytes).unwrap();
+
+    let before = frame_files(&root);
+    let report = reconciled_twice(&root);
+    assert_eq!(frame_files(&root), before);
+    let expected = NameDisagreement {
+        path: saved(1),
+        named: old,
+        header: Some(new.clone()),
+    };
+    assert_eq!(report.name_disagreements, std::slice::from_ref(&expected));
+    assert!(expected.to_string().contains(&new));
+    assert_eq!(report.problems, []);
+}
+
+#[test]
+fn a_header_that_names_its_own_frame_is_not_listed() {
+    let root = stopped_at(CrashPoint::AfterSaved);
+    assert_eq!(reconciled_twice(&root).name_disagreements, []);
 }

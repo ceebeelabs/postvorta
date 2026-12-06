@@ -139,6 +139,8 @@ The core should not count on receiving the old image at all. In the [INDI protoc
 
 If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it. An exposure reading in alert, or unknown, blocks it too: only a settled one does not ([ADR 0028](adr/0028-device-interfaces-and-readings.md)).
 
+Reconcile also reads the `PVFRAME` card of each final file it lists. If it is missing or names another frame than the file name does, the file is listed as a name disagreement ([docs/05-fits.md](05-fits.md), section 6). This is only a note: it stops nothing, and no file is renamed or removed because of it.
+
 With any finding of the second table that the operator has not accepted, reconcile changes no frame file at all: a commit it would otherwise finish waits, verified, until the finding is gone or accepted.
 
 ### Accepting a finding
