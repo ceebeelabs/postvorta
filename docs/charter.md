@@ -128,6 +128,10 @@ The alpha is checked on real hardware against this equipment:
 
 ## Research phase
 
+**This phase is complete.** Its documents, ADRs and backlog are in the
+repository, its bench checks are filed as issues, and implementation began
+with M1.
+
 No implementation until this phase is done. Each part below ends in a
 document in `docs/`. Each document ends in the ADRs (see
 [docs/adr/](adr/README.md)) for the decisions it makes, and in a list of

@@ -11,6 +11,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+postvorta-core = { path = "../core" }
+postvorta-indi = { path = "../indi" }
 postvorta-model = { path = "../model" }
 postvorta-store = { path = "../store" }
+tokio.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+postvorta-fits = { path = "../fits" }
+# With the crash hook, so that the capture path can be stopped at each side of
+# the commit.
+postvorta-store = { path = "../store", features = ["crash-points"] }
+postvorta-testkit = { path = "../testkit" }
