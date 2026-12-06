@@ -285,3 +285,46 @@ fn a_go_to_that_the_caller_no_longer_allows_sends_no_coordinates() {
         );
     });
 }
+
+#[test]
+fn a_stop_that_comes_while_the_go_to_is_authorized_is_queued_after_its_coordinates() {
+    use std::sync::{Arc, Mutex};
+    runtime(async {
+        let rig = connected().await;
+        let control = Arc::new(rig.control);
+        let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
+        let stopper = Mutex::new(None);
+        let allowed = || {
+            // The operator's Stop arrives on another thread right now, while
+            // the go-to is between its last check and queueing the
+            // coordinates. It has to wait for that, not slip in before.
+            let control = control.clone();
+            *stopper.lock().unwrap() = Some(std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(control.abort())
+            }));
+            std::thread::sleep(Duration::from_millis(300));
+            true
+        };
+        let outcome = control.goto(target, &allowed).await;
+        // The coordinates were sent, and the Stop then ended the slew.
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        // Not joined: the Stop's answer comes through this runtime, which is
+        // what is awaited here.
+        drop(stopper.lock().unwrap().take().unwrap());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let names: Vec<_> = sent(&rig.server).into_iter().map(|m| m.0).collect();
+        assert_eq!(
+            names[1..],
+            [
+                "ON_COORD_SET",
+                "EQUATORIAL_EOD_COORD",
+                "TELESCOPE_ABORT_MOTION"
+            ],
+            "{names:?}"
+        );
+    });
+}

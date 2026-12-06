@@ -664,12 +664,15 @@ where
         };
         let motion = Motion::Goto { side: expected };
         self.lock().waiting.push(Waiting { step: id, motion });
-        // Asked again right before the coordinates: a change of the reports
-        // while the first message was answered, an Alert included, has made
-        // the mount unknown by then, and nothing more is sent.
+        // Asked again right before the coordinates, with the latest reports:
+        // the mount must still be in this go-to, and the go-to must still be
+        // allowed and expected to end on the side that was approved. An Alert,
+        // a Stop or the target crossing the meridian while the first message
+        // was answered cancels it, and nothing is aborted by that.
         let allowed = || {
-            self.observe();
+            let report = self.observe();
             matches!(self.lock().state.state(), State::Known(Phase::Goto))
+                && self.go_to_side_of(&report, target, approved_side) == Ok(expected)
         };
         let outcome = self.control.goto(target, &allowed).await;
         let mut record = false;

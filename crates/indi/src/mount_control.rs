@@ -6,7 +6,9 @@
 //!
 //! [`IndiMountStatus`]: crate::IndiMountStatus
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use postvorta_model::{Link, MountControl, OfDate, Outcome, Tracking};
@@ -42,6 +44,10 @@ pub struct IndiMountControl {
     /// Counts the aborts sent, so that a go-to waiting for the answer to its
     /// first message does not send the coordinates after one.
     aborts: AtomicU64,
+    /// Orders the last check of a go-to and the queueing of its coordinates
+    /// against the queueing of an abort. It is held for neither's I/O, only
+    /// for the queueing, which does not wait.
+    order: Mutex<()>,
 }
 
 impl IndiMountControl {
@@ -50,6 +56,7 @@ impl IndiMountControl {
             handle,
             deadlines,
             aborts: AtomicU64::new(0),
+            order: Mutex::new(()),
         }
     }
 }
@@ -86,20 +93,29 @@ impl MountControl for IndiMountControl {
         if first != Outcome::Done {
             return first;
         }
-        // A Stop, or any other change that made the caller's mount unknown,
-        // while the first answer was awaited cancels the go-to.
-        if self.aborts.load(Ordering::SeqCst) != aborts || !allowed() {
-            return Outcome::Refused(
-                "the go-to was cancelled before the coordinates; they were not sent".to_string(),
-            );
-        }
         let coordinates = Command::Number(vec![
             ("RA".to_string(), target.ra().get()),
             ("DEC".to_string(), target.dec().get()),
         ]);
         // The answer to the coordinates comes when the slew ends.
         let within = self.deadlines.goto + self.deadlines.slew;
-        self.handle.send(POSITION, coordinates, within).await
+        let queued = {
+            // The check and the queueing of the coordinates are one step as
+            // far as an abort goes: it is queued before the check, and then
+            // the coordinates are not sent, or after the coordinates.
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+            // A Stop, or any other change that made the caller's mount
+            // unknown or the go-to not allowed, while the first answer was
+            // awaited, cancels the go-to.
+            if self.aborts.load(Ordering::SeqCst) != aborts || !allowed() {
+                return Outcome::Refused(
+                    "the go-to was cancelled before the coordinates; they were not sent"
+                        .to_string(),
+                );
+            }
+            self.handle.send(POSITION, coordinates, within)
+        };
+        queued.await
     }
 
     /// The EQMod driver never answers tracking on with Ok, so this ends
@@ -115,10 +131,12 @@ impl MountControl for IndiMountControl {
             .await
     }
 
-    async fn abort(&self) -> Outcome {
-        // Counted before it is sent, so that no go-to sends coordinates after.
-        self.aborts.fetch_add(1, Ordering::SeqCst);
+    fn abort(&self) -> impl Future<Output = Outcome> + Send {
         let command = Command::Switch(vec![("ABORT".to_string(), true)]);
-        self.handle.send(ABORT, command, self.deadlines.abort).await
+        // Counted and queued together, so that no go-to checks between the
+        // two. Queued when called, not when first polled.
+        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        self.aborts.fetch_add(1, Ordering::SeqCst);
+        self.handle.send(ABORT, command, self.deadlines.abort)
     }
 }

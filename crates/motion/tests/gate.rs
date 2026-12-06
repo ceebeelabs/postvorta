@@ -89,6 +89,8 @@ struct Sim {
     rejects: bool,
     /// The position reads Alert between the two messages of a go-to.
     alert_between: bool,
+    /// The sidereal time is this between the two messages of a go-to.
+    lst_between: Option<f64>,
     /// How many times the coordinates were sent.
     coordinates: usize,
 }
@@ -135,6 +137,7 @@ impl Mount {
             targets: Vec::new(),
             rejects: false,
             alert_between: false,
+            lst_between: None,
             coordinates: 0,
         })))
     }
@@ -228,6 +231,11 @@ impl MountControl for Mount {
                 // The position goes to Alert while the first message is
                 // answered.
                 sim.report.position = Reading::Alert(Shown::nothing());
+            }
+            if let Some(lst) = sim.lst_between {
+                // The sidereal time runs on while the first message waits.
+                sim.lst = lst;
+                sim.report.sidereal_time = ok(SiderealTime::new(Hours::new(lst).unwrap()).unwrap());
             }
             sim.goto_answer.clone()
         });
@@ -1478,4 +1486,25 @@ fn a_go_to_with_nothing_in_between_sends_its_coordinates() {
     let rig = tracking_at(4.0, 40.0, PierSide::West);
     let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
     assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
+}
+
+#[test]
+fn a_target_that_crosses_the_meridian_while_the_first_message_waits_is_not_sent() {
+    // West side, sidereal time 5 h; the target is 0.05 h before the meridian,
+    // so the go-to is expected to end on the west side, as now. While the
+    // first message waits the time runs to 5.2 h: the target is past the
+    // meridian and the go-to would pick the east side, which was not approved.
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    rig.mount.with(|sim| sim.lst_between = Some(5.2));
+    let executed = go_to(&rig, 5.05, 20.0, None).unwrap();
+    assert!(
+        matches!(executed.outcome, Outcome::Refused(_)),
+        "{executed:?}"
+    );
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 0);
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    // The approved side is the one the go-to is checked against: approving
+    // east for the target that is past the meridian now does not help, as
+    // the approval was for what was predicted at the start.
+    assert_eq!(rig.log.results(), [StepResult::Failed]);
 }

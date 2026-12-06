@@ -19,9 +19,7 @@ use postvorta_model::{
     Degrees, DeviceRole, Hours, Intent, IntentJournal, J2000, MountStatus, OfDate, Outcome,
     PierSide, Reading, Step, StepKind, TargetPierSide, Tracking,
 };
-use postvorta_motion::{
-    Cause, Ending, GotoRefusal, Limits, Motion, NotConfirmable, Phase, Refusal, State,
-};
+use postvorta_motion::{Cause, GotoRefusal, Limits, NotConfirmable, Phase, Refusal, State};
 use postvorta_store::DataLock;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedResult};
@@ -817,13 +815,13 @@ fn a_go_to_the_driver_rejects_and_stops_tracking_for_makes_the_mount_unknown_and
             matches!(executed.outcome, Outcome::Failed(_)),
             "{executed:?}"
         );
-        let cause = Cause::Command(
-            Motion::Goto {
-                side: PierSide::West,
-            },
-            Ending::Failed,
-        );
-        state_is(&gate, State::Unknown(cause)).await;
+        // The first cause stays: the answer's, or the position's Alert, which
+        // may come first.
+        let deadline = Instant::now() + LONG;
+        while !matches!(gate.state(), State::Unknown(_)) {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(20)).await;
+        }
         // Two messages, once: no retry.
         sleep(Duration::from_millis(500)).await;
         assert_eq!(sent(&server).len(), before + 2);
