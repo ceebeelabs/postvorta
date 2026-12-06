@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use postvorta_testkit::solver::{
-    FakeSolver, NO_SOLUTION_INI, NOT_ENOUGH_STARS_INI, Run, SOLVED_INI, VERSION_LINE,
+    FLOOD_BYTES, FakeSolver, NO_SOLUTION_INI, NOT_ENOUGH_STARS_INI, Run, SOLVED_INI, VERSION_LINE,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -279,4 +279,22 @@ fn the_directory_goes_with_the_fake() {
     assert!(directory.is_dir());
     drop(solver);
     assert!(!directory.exists());
+}
+
+#[test]
+fn a_solving_call_can_flood_stdout_and_stderr() {
+    let solver = FakeSolver::new();
+    solver.script(&[Run::new(SOLVED_INI, 0)]);
+    solver.flood_output();
+    let scratch = Scratch::new();
+    // Not `-h`, which is never flooded.
+    let output = scratch.run(&solver, &SOLVE);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout.len(), FLOOD_BYTES);
+    assert_eq!(output.stderr.len(), FLOOD_BYTES);
+    assert_eq!(scratch.ini().as_deref(), Some(SOLVED_INI));
+
+    let help = scratch.run(&solver, &["-h"]);
+    assert_eq!(help.stdout, format!("{VERSION_LINE}\n").as_bytes());
+    assert!(help.stderr.is_empty());
 }
