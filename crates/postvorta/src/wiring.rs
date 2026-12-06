@@ -193,7 +193,9 @@ pub async fn open_session(
 /// The operator's decision on one unknown step of an existing session: it is
 /// treated as not done (a filter move is not assumed; the wheel is read again
 /// before the next capture). Opens and reconciles the session, records the
-/// decision and closes it again; open the session afterwards. It reaches no
+/// decision and closes it again; open the session afterwards. A step other
+/// than a filter move or an exposure needs the device's state, read now and
+/// shown to the operator, in the resolution. It does not make the mount known. It reaches no
 /// device, so it moves nothing. Returns what reconcile found, without the
 /// resolved step.
 pub async fn resolve_step(
