@@ -252,6 +252,31 @@ fn a_wheel_that_is_busy_disconnected_or_out_of_reach_gets_no_select() {
     });
 }
 
+/// A first position report must not be taken as the answer to a move that was
+/// asked while no position was known.
+#[test]
+fn a_wheel_that_has_not_reported_a_position_gets_no_select() {
+    runtime(async {
+        let rig = ready().await;
+        // Idle is what the driver holds before the wheel has said where it is.
+        let values = [("FILTER_SLOT_VALUE", "1")];
+        rig.server
+            .update(FILTER_WHEEL, "FILTER_SLOT", State::Idle, &values);
+        let report = reports(&rig, |r| r.slot.settled().is_none()).await;
+        unknown_because(report.slot, Why::Unreadable);
+        let why = refused(rig.wheel.select(2).await);
+        assert!(why.contains("has not reported a position"), "{why}");
+        assert!(selected(&rig.server).is_empty());
+
+        // Once it reports, a select goes through.
+        let values = [("FILTER_SLOT_VALUE", "1")];
+        rig.server
+            .update(FILTER_WHEEL, "FILTER_SLOT", State::Ok, &values);
+        reports(&rig, |r| r.slot.settled() == Some(&1)).await;
+        assert_eq!(rig.wheel.select(2).await, Outcome::Done);
+    });
+}
+
 #[test]
 fn the_wheel_verifies_its_own_role() {
     runtime(async {
