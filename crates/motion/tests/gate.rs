@@ -89,6 +89,7 @@ impl Mount {
         };
         let report = MountReport {
             connection: ok(Link::Connected),
+            connection_losses: 0,
             park: ok(Park::Unparked),
             tracking: idle(Tracking::Off),
             ra_axis: axis(),

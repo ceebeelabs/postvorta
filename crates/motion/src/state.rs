@@ -142,6 +142,8 @@ pub struct MountState<C> {
     /// The latest report, or why it is not complete.
     last: Option<Result<Pose, Cause>>,
     heartbeat: Option<Heartbeat>,
+    /// The adapter's count of connection losses at the last report.
+    losses: Option<u64>,
     /// Counts what withdraws a prompt.
     revision: u64,
     /// The deadlines of commands whose end is not settled by an answer. They
@@ -157,6 +159,7 @@ impl<C: Clock> MountState<C> {
             inner: Inner::Unknown(Cause::Started),
             last: None,
             heartbeat: None,
+            losses: None,
             revision: 0,
             unanswered: Vec::new(),
         }
@@ -186,6 +189,15 @@ impl<C: Clock> MountState<C> {
     /// Takes in a report. Every change the mount reports has to be passed in.
     pub fn observe(&mut self, report: &MountReport) {
         self.check_time();
+        // A loss that is over before this report leaves the connection
+        // reading as it did, but the count has grown.
+        let lost = self
+            .losses
+            .is_some_and(|seen| report.connection_losses != seen);
+        self.losses = Some(report.connection_losses);
+        if lost {
+            self.connection_lost();
+        }
         let link = match &report.connection {
             Reading::Unknown(why) => Err(Cause::Missing(Item::Connection, *why)),
             Reading::Alert(_) => Err(Cause::Alert(Item::Connection)),

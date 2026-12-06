@@ -175,7 +175,7 @@ impl Shared {
             return;
         }
         inner.connection = None;
-        inner.state = Snapshot::new(Link::Lost(why.to_string()));
+        inner.state = inner.state.after(Link::Lost(why.to_string()), true);
         inner.tell(DeviceEvent::Lost {
             reason: why.to_string(),
         });
@@ -249,7 +249,8 @@ impl Client {
         }
         inner.generations += 1;
         let generation = inner.generations;
-        inner.state = Snapshot::new(Link::Connected);
+        // A snapshot that was already lost has been counted.
+        inner.state = inner.state.after(Link::Connected, false);
         // The tasks cannot act before the lock is released.
         let reader = tokio::spawn(read(reading, Arc::downgrade(&self.shared), generation));
         let writer = tokio::spawn(write(

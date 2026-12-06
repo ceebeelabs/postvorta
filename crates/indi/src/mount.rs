@@ -46,6 +46,7 @@ impl MountStatus for IndiMountStatus {
         let sidereal_time = sidereal_time(&snapshot, device);
         MountReport {
             connection: snapshot.device_link(device),
+            connection_losses: snapshot.connection_losses(device),
             park: snapshot.whole(device, PARK, |p| {
                 chosen(p, &[("PARK", Park::Parked), ("UNPARK", Park::Unparked)])
             }),

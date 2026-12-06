@@ -601,3 +601,52 @@ fn reading_a_connected_disconnected_and_restarted_mount_sends_no_command() {
         );
     });
 }
+
+#[test]
+fn the_loss_count_grows_for_a_loss_that_is_over_before_the_next_read() {
+    runtime(async {
+        let rig = rig().await;
+        let other = other(&rig.server).await;
+        other.connect().await;
+        reports(&rig, |r| r.tracking.settled().is_some()).await;
+        let before = rig.status.report().connection_losses;
+        assert_eq!(rig.status.report().connection_losses, before);
+
+        // The link drops and the driver connects again by itself, with no
+        // read in between.
+        rig.server.drop_mount_link();
+        let deadline = Instant::now() + LONG;
+        let mut lost = false;
+        let mut back = false;
+        while !back {
+            assert!(Instant::now() < deadline);
+            let snapshot = rig.client.snapshot();
+            let link = snapshot.switch(MOUNT, "CONNECTION", "CONNECT");
+            lost |= link.settled() == Some(&false);
+            back = lost && link.settled() == Some(&true);
+            sleep(Duration::from_millis(5)).await;
+        }
+        let report = reports(&rig, |r| r.tracking.settled().is_some()).await;
+        assert_eq!(report.connection_losses, before + 1);
+
+        // The same device, restarted: its properties are deleted.
+        rig.server.restart_mount_driver();
+        reports(&rig, |r| {
+            r.connection.settled() == Some(&Link::Disconnected)
+        })
+        .await;
+        other.connect().await;
+        let report = reports(&rig, |r| r.tracking.settled().is_some()).await;
+        assert!(report.connection_losses > before + 1);
+
+        // The server connection itself.
+        let before = report.connection_losses;
+        rig.server.drop_connections();
+        reports(&rig, |r| r.connection.settled().is_none()).await;
+        assert!(rig.status.report().connection_losses > before);
+        let during = rig.status.report().connection_losses;
+        rig.client.connect(LONG).await.unwrap();
+        let report = reports(&rig, |r| r.tracking.settled().is_some()).await;
+        assert_eq!(report.connection_losses, during);
+    });
+}
