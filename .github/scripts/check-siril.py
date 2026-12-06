@@ -50,6 +50,10 @@ HEADER_CASES = {
     },
 }
 
+# What Siril's saved copy must hold, where the job's log has shown it: Siril
+# 1.4.5 keeps GAIN 0 and does not treat it as unset.
+SAVED_CASES = {"gain-zero": {"GAIN": "0"}}
+
 
 class Failure(Exception):
     pass
@@ -196,7 +200,7 @@ def dumped_value(output, keyword):
     return value[1:-1].rstrip() if value.startswith("'") else value
 
 
-def check_header(siril, work, expected, environment):
+def check_header(siril, work, expected, environment, saved_expected=None):
     output = run_siril(
         siril, work, ["load frame.fits", "dumpheader", "save saved"], environment
     )
@@ -208,11 +212,18 @@ def check_header(siril, work, expected, environment):
         print(f"      {keyword}: wrote {want!r}, dumpheader shows {got!r}")
         if not same:
             wrong.append(keyword)
-    # For the record only: what Siril writes again from the values it parsed.
-    for saved in sorted(work.glob("saved.fit*")):
+    # What Siril writes again from the values it parsed: printed for the
+    # record, and checked where saved_expected names a keyword.
+    copies = sorted(work.glob("saved.fit*"))
+    if saved_expected and len(copies) != 1:
+        raise Failure(f"expected one saved copy, found {[c.name for c in copies]}")
+    for saved in copies:
         cards, _ = read_cards(saved.read_bytes())
         kept = {keyword: cards.get(keyword) for keyword in expected}
         print(f"      note, Siril's saved copy holds: {kept}")
+        for keyword, want in (saved_expected or {}).items():
+            if cards.get(keyword) != want:
+                wrong.append(f"{keyword} in the saved copy ({cards.get(keyword)!r}, wrote {want!r})")
     if wrong:
         raise Failure(f"dumpheader differs in {', '.join(wrong)}")
 
@@ -296,7 +307,11 @@ def main():
             check(
                 f"header/{case}",
                 lambda case=case, expected=expected: check_header(
-                    siril, copy(f"header/{case}"), expected, environment
+                    siril,
+                    copy(f"header/{case}"),
+                    expected,
+                    environment,
+                    SAVED_CASES.get(case),
                 ),
             )
 
