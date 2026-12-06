@@ -194,7 +194,7 @@ the added lines of these files, unless `.github/repo-check-allow.txt` exempts
 one. They match the bytes as committed, so they do not see text that a file
 holds compressed or encoded.
 
-The same job runs `shellcheck` on `scripts/` and the offline tests of the
+The same job runs `shellcheck` on every tracked `*.sh` file and the offline tests of the
 INDI build script, `scripts/test-build-indi.sh`.
 
 ### Hardware claims
