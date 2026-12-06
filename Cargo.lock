@@ -120,6 +120,11 @@ dependencies = [
 [[package]]
 name = "postvorta-astap"
 version = "0.0.0"
+dependencies = [
+ "postvorta-model",
+ "postvorta-testkit",
+ "tokio",
+]
 
 [[package]]
 name = "postvorta-core"
