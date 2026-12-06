@@ -110,6 +110,7 @@ dependencies = [
  "postvorta-fits",
  "postvorta-indi",
  "postvorta-model",
+ "postvorta-motion",
  "postvorta-store",
  "postvorta-testkit",
  "tokio",

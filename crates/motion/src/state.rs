@@ -96,6 +96,8 @@ pub enum NotConfirmable {
     AwaitingPoll,
     /// What the mount reports changed after the question was asked.
     Changed,
+    /// The driver holds sync data and the operator did not acknowledge it.
+    SyncDataNotAcknowledged,
 }
 
 #[derive(Debug)]

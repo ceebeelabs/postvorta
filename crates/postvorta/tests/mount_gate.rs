@@ -1,0 +1,455 @@
+//! The motion gate against the fake INDI server and a real journal: what the
+//! mount is sent, what it is not, and what a restart with an unfinished
+//! mount step does.
+//!
+//! A fake shows that the code and its assumptions agree, not how a mount or
+//! its driver behaves.
+
+mod rig;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use postvorta::wiring::{MountGate, Session, SessionError, keep_current, mount_gate};
+use postvorta_indi::{Client, Command, MountDeadlines};
+use postvorta_model::{
+    Degrees, DeviceRole, Hours, Intent, IntentJournal, MountStatus, OfDate, Outcome, Reading, Step,
+    StepKind, Tracking,
+};
+use postvorta_motion::{Cause, Limits, NotConfirmable, Phase, Refusal, State};
+use postvorta_store::DataLock;
+use postvorta_store::fs::Disk;
+use postvorta_store::journal::{Entry, Environment, Journal, RecordedResult};
+use postvorta_store::reconcile::reconcile;
+use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
+use rig::*;
+use tokio::time::{Instant, sleep};
+
+const DEADLINES: MountDeadlines = MountDeadlines {
+    connect: LONG,
+    goto: LONG,
+    tracking: Duration::from_secs(1),
+    abort: LONG,
+};
+
+/// What the reports get after the adapter's wait for an answer.
+const SETTLE: Duration = Duration::from_secs(5);
+
+fn limits() -> Limits {
+    Limits {
+        status_timeout: Duration::from_secs(3),
+        position_jump: Degrees::new(0.5).unwrap(),
+    }
+}
+
+/// What a client sent to the mount, as the property and the members it set.
+fn sent(server: &FakeIndiServer) -> Vec<String> {
+    server
+        .received()
+        .into_iter()
+        .filter(|r| r.element.name.starts_with("new"))
+        .filter(|r| r.element.attribute("device") == Some(MOUNT))
+        .map(|r| {
+            let members: Vec<_> = r
+                .element
+                .children
+                .iter()
+                .map(|c| format!("{}={}", c.attribute("name").unwrap(), c.text))
+                .collect();
+            format!(
+                "{} {}",
+                r.element.attribute("name").unwrap(),
+                members.join(",")
+            )
+        })
+        .collect()
+}
+
+struct Wired {
+    client: Client,
+    gate: Arc<MountGate>,
+}
+
+/// A gate on its own connection to the server.
+async fn wired(server: &FakeIndiServer, journal: Arc<Journal>) -> Wired {
+    let (client, mut claims) = Client::new(server.address());
+    client.connect(LONG).await.unwrap();
+    until(&client, |s| {
+        s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
+    })
+    .await;
+    let handle = claims.take(MOUNT).unwrap();
+    let gate = mount_gate(client.clone(), handle, journal, DEADLINES, SETTLE, limits());
+    Wired {
+        client,
+        gate: Arc::new(gate),
+    }
+}
+
+/// The mount's driver connected by another client, as if it had been before.
+async fn driver_connected(server: &FakeIndiServer) {
+    let (client, mut claims) = Client::new(server.address());
+    client.connect(LONG).await.unwrap();
+    until(&client, |s| {
+        s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
+    })
+    .await;
+    let handle = claims.take(MOUNT).unwrap();
+    let command = Command::Switch(vec![("CONNECT".to_string(), true)]);
+    assert_eq!(
+        handle.send("CONNECTION", command, LONG).await,
+        Outcome::Done
+    );
+    until(&client, |s| {
+        s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+            .settled()
+            .is_some()
+    })
+    .await;
+}
+
+/// Waits until the operator can be asked, and says the mount is as reported.
+async fn confirm(gate: &MountGate) {
+    let deadline = Instant::now() + LONG;
+    let prompt = loop {
+        match gate.ask_state() {
+            Ok(prompt) => break prompt,
+            Err(why) => {
+                assert!(Instant::now() < deadline, "{why:?}");
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    gate.confirm_state(prompt, None).unwrap();
+}
+
+async fn state_is(gate: &MountGate, wanted: State) {
+    let deadline = Instant::now() + LONG;
+    while gate.state() != wanted {
+        assert!(Instant::now() < deadline, "{:?}", gate.state());
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn started(session: &Session) -> Arc<Journal> {
+    session.journal.clone()
+}
+
+fn kinds_of(root: &TempRoot) -> Vec<String> {
+    kinds(&root.entries())
+}
+
+// The whole path
+
+#[test]
+fn connect_then_confirm_then_tracking_each_send_one_message_and_the_reports_end_it() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        let keeping = keep_current(gate.clone(), &wired.client, Duration::from_millis(50));
+
+        // Unknown: refused, and the mount is sent nothing.
+        let refused = gate.set_tracking(Tracking::On, None).await.unwrap_err();
+        assert!(matches!(refused, Refusal::Mount(_)), "{refused:?}");
+        assert!(sent(&server).is_empty());
+
+        // Connect, with the operator's confirmation, and nothing else.
+        let prompt = gate.ask_connect().unwrap();
+        let executed = gate.connect(prompt, Some("c1")).await.unwrap();
+        assert_eq!(executed.outcome, Outcome::Done);
+        assert_eq!(sent(&server), ["CONNECTION CONNECT=On"]);
+        assert!(matches!(gate.state(), State::Unknown(Cause::Started)));
+        until(&wired.client, |s| {
+            s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+                .settled()
+                .is_some()
+        })
+        .await;
+        // Still refused: connecting did not make it known.
+        assert!(gate.set_tracking(Tracking::On, None).await.is_err());
+        assert_eq!(sent(&server).len(), 1);
+
+        confirm(&gate).await;
+        assert_eq!(gate.state(), State::Known(Phase::Stopped));
+
+        // The driver answers tracking on with Busy and never Ok.
+        let executed = gate.set_tracking(Tracking::On, Some("c2")).await.unwrap();
+        assert!(matches!(executed.outcome, Outcome::Unknown(_)));
+        assert_eq!(sent(&server).len(), 2);
+        assert_eq!(sent(&server)[1], "TELESCOPE_TRACK_STATE TRACK_ON=On");
+        state_is(&gate, State::Known(Phase::Tracking)).await;
+        // The reports ended it, and that is what the journal says.
+        // The journal is read once the gate has let go of it, so wait for the
+        // task that records the end to have done so.
+        sleep(Duration::from_millis(300)).await;
+        keeping.abort();
+        let _ = keeping.await;
+        drop(gate);
+        drop(wired);
+        drop(session);
+        let words = kinds_of(&root);
+        assert_eq!(words, ["connect", "done", "TrackingOn", "done"]);
+    });
+}
+
+#[test]
+fn a_reconnect_with_the_properties_defined_again_leaves_the_mount_unknown_and_sends_nothing() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        driver_connected(&server).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        let _keeping = keep_current(gate.clone(), &wired.client, Duration::from_millis(20));
+        confirm(&gate).await;
+        assert_eq!(gate.state(), State::Known(Phase::Stopped));
+        let before = sent(&server).len();
+
+        server.drop_connections();
+        let deadline = Instant::now() + LONG;
+        while !matches!(gate.state(), State::Unknown(_)) {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        wired.client.connect(LONG).await.unwrap();
+        // Every property is defined again, and the reports are whole.
+        until(&wired.client, |s| {
+            s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+                .settled()
+                .is_some()
+        })
+        .await;
+        sleep(Duration::from_millis(600)).await;
+        assert!(wired.client.snapshot().is_connected());
+        assert!(matches!(gate.state(), State::Unknown(_)));
+        let report = postvorta_indi::IndiMountStatus::new(wired.client.clone(), MOUNT).report();
+        assert!(matches!(report.tracking, Reading::Settled(_)));
+
+        for on in [Tracking::On, Tracking::Off] {
+            assert!(gate.set_tracking(on, None).await.is_err());
+        }
+        assert_eq!(sent(&server).len(), before);
+    });
+}
+
+#[test]
+fn a_connect_prompt_from_before_a_lost_connection_is_refused_after_reconnection() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        driver_connected(&server).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        let _keeping = keep_current(gate.clone(), &wired.client, Duration::from_millis(20));
+        until(&wired.client, |s| {
+            s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+                .settled()
+                .is_some()
+        })
+        .await;
+        let prompt = gate.ask_connect().unwrap();
+        let before = sent(&server).len();
+        server.drop_connections();
+        let deadline = Instant::now() + LONG;
+        while wired.client.snapshot().is_connected() {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        // Let the keeper see the loss, then reconnect.
+        sleep(Duration::from_millis(200)).await;
+        wired.client.connect(LONG).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        let refused = gate.connect(prompt, None).await.unwrap_err();
+        assert_eq!(refused, Refusal::Withdrawn);
+        assert_eq!(sent(&server).len(), before);
+    });
+}
+
+#[test]
+fn the_first_sidereal_time_is_not_a_whole_poll() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        let status = postvorta_indi::IndiMountStatus::new(wired.client.clone(), MOUNT);
+        let prompt = gate.ask_connect().unwrap();
+        let _ = gate.connect(prompt, None).await.unwrap();
+        // Between the first sidereal time and the position that follows it, the
+        // position holds the driver's start value.
+        let deadline = Instant::now() + LONG;
+        while status.report().sidereal_time.settled().is_none() {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(1)).await;
+        }
+        let asked = gate.ask_state();
+        assert!(
+            matches!(
+                asked,
+                Err(NotConfirmable::AwaitingPoll | NotConfirmable::NoReport)
+            ),
+            "{asked:?}"
+        );
+        assert!(gate.set_tracking(Tracking::On, None).await.is_err());
+        assert_eq!(sent(&server).len(), 1, "only the connect");
+    });
+}
+
+#[test]
+fn stop_is_sent_in_any_state_with_a_journal_that_fails_and_the_state_stays_unknown() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        driver_connected(&server).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        spy.0.lock().unwrap().fail_record = Some("step_intent");
+        let executed = gate.stop(Some("c1")).await;
+        assert!(executed.recorded.is_err());
+        assert_eq!(sent(&server)[1..], ["TELESCOPE_ABORT_MOTION ABORT=On"]);
+        assert!(matches!(gate.state(), State::Unknown(Cause::Started)));
+        // Not made known by it, however long the reports are whole.
+        sleep(Duration::from_millis(500)).await;
+        assert!(matches!(gate.state(), State::Unknown(Cause::Started)));
+    });
+}
+
+#[test]
+fn a_failed_intent_write_refuses_connect_and_tracking_and_the_mount_is_sent_nothing() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        spy.0.lock().unwrap().fail_record = Some("step_intent");
+        let prompt = gate.ask_connect().unwrap();
+        let refused = gate.connect(prompt, None).await.unwrap_err();
+        assert!(matches!(refused, Refusal::Journal(_)), "{refused:?}");
+        assert!(sent(&server).is_empty());
+    });
+}
+
+// A restart with an unfinished step
+
+fn mount_steps() -> Vec<Step> {
+    let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
+    vec![
+        Step::Connect(DeviceRole::Mount),
+        Step::Goto { target },
+        Step::Flip { target },
+        Step::TrackingOn,
+        Step::TrackingOff,
+        Step::Stop,
+    ]
+}
+
+/// The journal as a restarted core has it: opened and reconciled, with the
+/// steps that have no outcome listed.
+fn restarted(root: &TempRoot) -> (Arc<Journal>, Vec<u64>) {
+    let lock = DataLock::acquire(root.path()).unwrap();
+    let opened = Journal::open(lock, Environment::default(), session_id(), "run-2".into()).unwrap();
+    let (journal, report) = reconcile(opened, &Disk).unwrap();
+    let unknown = report.unknown_steps.iter().map(|(step, _)| *step).collect();
+    (Arc::new(journal), unknown)
+}
+
+#[test]
+fn with_an_unfinished_step_a_restart_sends_nothing_one_confirmation_sends_one_message_and_an_old_one_none()
+ {
+    for step in mount_steps() {
+        let kind = step.kind();
+        runtime(async move {
+            let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+            driver_connected(&server).await;
+
+            // Before the restart: a core that asked the operator both questions.
+            let session = create(&root, &spy).await;
+            let before = wired(&server, started(&session)).await;
+            let old_state = {
+                let deadline = Instant::now() + LONG;
+                loop {
+                    match before.gate.ask_state() {
+                        Ok(prompt) => break prompt,
+                        Err(why) => {
+                            assert!(Instant::now() < deadline, "{why:?}");
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+            };
+            let old_connect = before.gate.ask_connect().unwrap();
+            // The core stops after the intent and before any outcome.
+            let (id, written) = session.journal.step_intent(Intent {
+                step,
+                command_id: None,
+                cutoff: false,
+            });
+            written.await.unwrap();
+            drop(before);
+            drop(session);
+
+            // The session itself stays closed until the operator resolves it.
+            match reopen(&root, &spy).await {
+                Err(SessionError::Stopped { report, .. }) => {
+                    assert_eq!(report.unknown_steps.len(), 1, "{kind:?}");
+                    assert_eq!(report.unknown_steps[0].0, id.0);
+                }
+                other => panic!("{kind:?}: {:?}", other.map(|_| ())),
+            }
+
+            // The restarted gate is built on the journal with the unfinished step.
+            let (journal, unknown) = restarted(&root);
+            assert_eq!(unknown, [id.0]);
+            let sent_before = sent(&server).len();
+            let after = wired(&server, journal).await;
+            let gate = after.gate.clone();
+            sleep(Duration::from_millis(500)).await;
+
+            // Nothing is sent by the restart or by any command: unknown.
+            assert!(matches!(gate.state(), State::Unknown(Cause::Started)));
+            for on in [Tracking::On, Tracking::Off] {
+                assert!(gate.set_tracking(on, None).await.is_err(), "{kind:?}");
+            }
+            assert_eq!(sent(&server).len(), sent_before, "{kind:?}");
+
+            // An old confirmation, from before the restart, confirms nothing.
+            assert!(gate.confirm_state(old_state, None).is_err());
+            let refused = gate.connect(old_connect, None).await.unwrap_err();
+            assert_eq!(refused, Refusal::Withdrawn);
+            assert_eq!(sent(&server).len(), sent_before, "{kind:?}");
+
+            // One confirmation, and one command: exactly one message.
+            if kind == StepKind::Connect {
+                let prompt = gate.ask_connect().unwrap();
+                let executed = gate.connect(prompt, None).await.unwrap();
+                assert!(executed.step.unwrap().0 > id.0, "a new step, not a replay");
+                assert_eq!(sent(&server).len(), sent_before + 1, "{kind:?}");
+                assert_eq!(sent(&server).last().unwrap(), "CONNECTION CONNECT=On");
+            } else {
+                confirm(&gate).await;
+                let executed = gate.set_tracking(Tracking::On, None).await.unwrap();
+                assert!(executed.step.unwrap().0 > id.0, "a new step, not a replay");
+                assert_eq!(sent(&server).len(), sent_before + 1, "{kind:?}");
+                assert_eq!(
+                    sent(&server).last().unwrap(),
+                    "TELESCOPE_TRACK_STATE TRACK_ON=On"
+                );
+            }
+            // The unfinished step was not touched.
+            drop(gate);
+            drop(after);
+            let entries = root.entries();
+            let outcomes: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::StepOutcome { step, outcome, .. } if *step == id.0 => Some(*outcome),
+                    _ => None,
+                })
+                .collect();
+            // Only what reconcile recorded for it: no outcome was recorded.
+            assert_eq!(outcomes, [RecordedResult::Unknown], "{kind:?} {entries:?}");
+        });
+    }
+}

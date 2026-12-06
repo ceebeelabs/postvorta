@@ -12,7 +12,8 @@
 //! [`verify`], when called, connects the camera or the filter wheel, checks
 //! that it is the one assigned and disconnects it if it is not (ADR 0004);
 //! [`IndiCamera`] is the camera, [`IndiFilterWheel`] the filter wheel and
-//! [`IndiMountStatus`] reads the mount.
+//! [`IndiMountStatus`] reads the mount and [`IndiMountControl`] commands it;
+//! only the motion gate holds the latter (ADR 0029).
 
 mod camera;
 mod client;
@@ -22,6 +23,7 @@ mod element;
 mod events;
 mod image;
 mod mount;
+mod mount_control;
 mod roles;
 mod state;
 mod wheel;
@@ -32,6 +34,7 @@ pub use command::Command;
 pub use events::DeviceWatch;
 pub use image::{Delivery, ImageStream, Unarmed};
 pub use mount::IndiMountStatus;
+pub use mount_control::{IndiMountControl, MountDeadlines};
 pub use roles::{Aftermath, Assignment, Problem, RoleStop, Verified, verify};
 pub use state::{LightState, Snapshot};
 pub use wheel::{IndiFilterWheel, WheelDeadlines};
