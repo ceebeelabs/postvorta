@@ -258,11 +258,11 @@ An operator-pressed **Stop** may send an abort in any state, including unknown: 
 `postvorta-motion` implements the above. Where the text leaves room, it does this (design; nothing here is checked on hardware):
 
 - **Stopped updates:** the sidereal time has not changed for longer than a timeout. The driver reads nothing while it times a guide pulse (a source reading, copied by the fake), so the timeout has to be longer than the longest pulse.
-- **Position jumps:** the position moved by more than a limit between two reports, comparing right ascension while tracking and hour angle while stopped. Slow motion in steps below the limit is not noticed.
+- **Position jumps:** the position moved by more than a limit between two reports, comparing right ascension while tracking and hour angle while stopped. While tracking is being turned on or off, the declination holds and the right ascension may gain anything from nothing to the sidereal time that passed. Slow motion in steps below the limit is not noticed.
 - Neither limit has a default; the caller gives both.
 - **Tracking on** that the core sent is a phase of its own until the switch reads on and `RARunning` shows running.
-- **A go-to** ends when the position has been Busy and then is not, tracking is on, `RARunning` shows running and the pier side is the expected one.
-- **Confirmation** waits for two changes of the sidereal time, so that one whole poll has passed: the sync point count reads 0 until the driver has loaded its file. A question the operator has not answered is withdrawn when the connection, park state, tracking state, motors, pier side or position change. The Dec motor of a tracking mount does not count, because guide pulses run it.
+- **A go-to** ends when the position has been Busy and then is Ok, not Idle, tracking is on, `RARunning` shows running and the pier side is the expected one.
+- **Confirmation** waits for two changes of the sidereal time, so that one whole poll has passed. The count starts again when a command is sent, when it fails and when a Stop is answered, so that older reports are not confirmed. The wait also covers the sync point count, which reads 0 until the driver has loaded its file. A question the operator has not answered is withdrawn when the connection, park state, tracking state, motors, pier side or position change. The Dec motor of a tracking mount does not count, because guide pulses run it.
 - A connection loss that is over before the next report has to be passed to the state machine by whoever reads the mount.
 
 ### Why a reconnect is not enough

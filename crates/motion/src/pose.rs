@@ -1,6 +1,8 @@
 //! What one complete report says the mount is doing.
 
-use postvorta_model::{Degrees, Motor, MountReport, OfDate, Park, PierSide, Reading, Tracking};
+use postvorta_model::{
+    Degrees, IdleOrOk, Motor, MountReport, OfDate, Park, PierSide, Reading, Tracking,
+};
 
 use crate::{Cause, Contradiction, Item};
 
@@ -14,6 +16,8 @@ pub(crate) struct Pose {
     pub dec: Motor,
     pub pier_side: PierSide,
     pub position: Option<OfDate>,
+    /// The state of the position property, unless it is busy.
+    pub position_state: Option<IdleOrOk>,
     /// The next coordinate's meaning is busy.
     pub on_coord_set_busy: bool,
     lst_hours: f64,
@@ -47,6 +51,10 @@ impl Pose {
         }
         let pier_side = settled(&report.pier_side, Item::PierSide)?;
         let position = read(&report.position, Item::Position)?;
+        let position_state = match &report.position {
+            Reading::Settled(settled) => Some(settled.state()),
+            _ => None,
+        };
         let lst = settled(&report.sidereal_time, Item::SiderealTime)?;
         settled(&report.target_pier_side, Item::TargetPierSide)?;
         let on_coord_set = read(&report.on_coord_set, Item::OnCoordSet)?;
@@ -59,6 +67,7 @@ impl Pose {
             dec,
             pier_side,
             position,
+            position_state,
             on_coord_set_busy: on_coord_set.is_none(),
             lst_hours: lst.hours().get(),
         })
@@ -112,6 +121,20 @@ impl Pose {
             return false;
         };
         separation((from_hours, from.dec().get()), (to_hours, to.dec().get())) > limit.get()
+    }
+
+    /// Whether the position moved further than `limit` from anywhere that
+    /// starting or stopping to track explains. The declination holds, and the
+    /// right ascension gains from nothing, with the RA axis following the sky
+    /// throughout, to all the sidereal time that passed, with it stopped.
+    pub fn jumped_while_tracking_changes(&self, before: &Self, limit: Degrees) -> bool {
+        let (Some(from), Some(to)) = (before.position, self.position) else {
+            return false;
+        };
+        let passed = (self.lst_hours - before.lst_hours).rem_euclid(24.0);
+        let gained = (to.ra().get() - from.ra().get() + 12.0).rem_euclid(24.0) - 12.0;
+        let explained = gained.clamp(0.0, passed);
+        separation((explained, from.dec().get()), (gained, to.dec().get())) > limit.get()
     }
 
     /// Whether what the operator would be confirming is no longer the same.

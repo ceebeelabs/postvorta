@@ -56,8 +56,10 @@ struct Rig {
     mount: MountState<TestClock>,
     report: MountReport,
     lst: f64,
-    /// Right ascension while tracking, hour angle otherwise.
+    /// Right ascension while following the sky, hour angle otherwise.
     held: f64,
+    /// The RA axis follows the sky, whatever the tracking switch reads.
+    follows_sky: bool,
     dec: f64,
 }
 
@@ -96,6 +98,7 @@ impl Rig {
             report,
             lst: 5.0,
             held: 1.0,
+            follows_sky: false,
             dec: 40.0,
         }
     }
@@ -113,8 +116,7 @@ impl Rig {
     }
 
     fn set_position(&mut self) {
-        let tracking = self.report.tracking.settled() == Some(&Tracking::On);
-        self.report.position = if tracking {
+        self.report.position = if self.follows_sky {
             ok(of_date(self.held, self.dec))
         } else {
             idle(of_date(self.lst - self.held, self.dec))
@@ -129,8 +131,9 @@ impl Rig {
 
     /// The mount tracks: switch on, RA running.
     fn track(&mut self) {
-        if self.report.tracking.settled() != Some(&Tracking::On) {
+        if !self.follows_sky {
             self.held = self.lst - self.held;
+            self.follows_sky = true;
         }
         self.report.tracking = ok(Tracking::On);
         self.report.ra_axis.motor = ok(Motor::Running);
@@ -140,8 +143,9 @@ impl Rig {
 
     /// The mount is stopped: switch off, both axes stopped.
     fn halt(&mut self) {
-        if self.report.tracking.settled() == Some(&Tracking::On) {
+        if self.follows_sky {
             self.held = self.lst - self.held;
+            self.follows_sky = false;
         }
         self.report.tracking = idle(Tracking::Off);
         self.report.ra_axis.motor = ok(Motor::Stopped);
@@ -864,4 +868,156 @@ fn a_cause_says_what_is_unknown() {
     assert_eq!(cause.to_string(), "the pier side is unknown: unreadable");
     let cause = Cause::Command(Motion::Flip, Ending::TimedOut);
     assert_eq!(cause.to_string(), "the flip did not end in time");
+}
+
+// Confirmation needs reports from after the last command
+
+#[test]
+fn a_stop_needs_a_fresh_full_poll_before_a_confirmation() {
+    let mut unknown = Rig::new();
+    unknown.track();
+    for _ in 0..3 {
+        unknown.poll();
+    }
+    // A go-to and a tracking on that the stop cuts short.
+    let mut slewing = Rig::tracking();
+    let _goto = slewing.mount.begin(GOTO, WITHIN).unwrap();
+    let mut starting = Rig::tracking();
+    let _on = starting.mount.begin(Motion::TrackingOn, WITHIN).unwrap();
+    // A stop that times out before any report.
+    let timed_out = Rig::tracking();
+    for (mut rig, within) in [
+        (unknown, WITHIN),
+        (slewing, WITHIN),
+        (starting, WITHIN),
+        (timed_out, Duration::ZERO),
+    ] {
+        let _stop = rig.mount.begin(Motion::Stop, within).unwrap();
+        assert_eq!(rig.confirm(), Err(NotConfirmable::AwaitingPoll));
+        rig.poll();
+        assert_eq!(rig.confirm(), Err(NotConfirmable::AwaitingPoll));
+        rig.poll();
+        rig.confirm().unwrap();
+    }
+}
+
+#[test]
+fn reports_from_before_a_stop_was_answered_do_not_confirm() {
+    for outcome in [Outcome::Done, Outcome::Failed("scripted".into())] {
+        let mut rig = Rig::new();
+        rig.track();
+        rig.poll();
+        let stop = rig.mount.begin(Motion::Stop, WITHIN).unwrap();
+        for _ in 0..3 {
+            rig.poll();
+        }
+        let prompt = rig.mount.ask().unwrap();
+        rig.mount.ended(stop, &outcome);
+        assert_eq!(rig.mount.confirm(prompt), Err(NotConfirmable::Changed));
+        assert_eq!(rig.confirm(), Err(NotConfirmable::AwaitingPoll));
+        rig.poll();
+        rig.poll();
+        rig.confirm().unwrap();
+    }
+}
+
+#[test]
+fn a_command_that_failed_at_once_needs_a_fresh_full_poll() {
+    for motion in EVERY_MOTION {
+        let mut rig = Rig::tracking();
+        let sent = rig.mount.begin(motion, WITHIN).unwrap();
+        rig.mount.ended(sent, &Outcome::Failed("scripted".into()));
+        assert_eq!(rig.confirm(), Err(NotConfirmable::AwaitingPoll));
+    }
+}
+
+// Position jumps while tracking changes
+
+#[test]
+fn a_position_jump_while_tracking_changes_is_unknown() {
+    for (motion, mut rig) in [
+        (Motion::TrackingOn, Rig::stopped()),
+        (Motion::TrackingOff, Rig::tracking()),
+        (Motion::Stop, Rig::tracking()),
+    ] {
+        let _sent = rig.mount.begin(motion, WITHIN).unwrap();
+        // The switch is busy, so the command has not ended.
+        rig.report.tracking = busy();
+        let position = *rig.report.position.settled().unwrap();
+        rig.report.position = idle(of_date(position.ra().get(), position.dec().get() - 10.0));
+        let jumped = Cause::Unexplained(Change::Position);
+        assert_eq!(rig.observe(), State::Unknown(jumped), "{motion:?}");
+    }
+    // The report that would end the command, in right ascension.
+    for (motion, mut rig) in [
+        (Motion::TrackingOn, Rig::stopped()),
+        (Motion::TrackingOff, Rig::tracking()),
+    ] {
+        let _sent = rig.mount.begin(motion, WITHIN).unwrap();
+        if motion == Motion::TrackingOn {
+            rig.track();
+        } else {
+            rig.halt();
+        }
+        rig.held += 1.0;
+        let jumped = Cause::Unexplained(Change::Position);
+        assert_eq!(rig.poll(), State::Unknown(jumped), "{motion:?}");
+    }
+}
+
+/// The RA motor starts or stops anywhere between two reports: here 36 seconds
+/// apart in sidereal time, which is more than the jump limit.
+#[test]
+fn sky_motion_while_tracking_changes_is_not_a_jump() {
+    for early in [true, false] {
+        let mut rig = Rig::stopped();
+        let _sent = rig.mount.begin(Motion::TrackingOn, WITHIN).unwrap();
+        if !early {
+            rig.lst += 0.01;
+        }
+        rig.track();
+        if early {
+            rig.lst += 0.01;
+        }
+        assert_eq!(rig.poll(), State::Known(Phase::Tracking), "{early}");
+
+        let _sent = rig.mount.begin(Motion::TrackingOff, WITHIN).unwrap();
+        if !early {
+            rig.lst += 0.01;
+        }
+        rig.halt();
+        if early {
+            rig.lst += 0.01;
+        }
+        assert_eq!(rig.poll(), State::Known(Phase::Stopped), "{early}");
+    }
+}
+
+// A go-to ends with the position Ok
+
+/// Another client's abort: the position goes Idle at once, while the tracking
+/// switch and the motor lights still show what they did before the slew.
+#[test]
+fn a_go_to_aborted_before_the_next_poll_does_not_end_as_expected() {
+    for motion in [GOTO, Motion::Flip] {
+        let mut rig = Rig::tracking();
+        if motion == Motion::Flip {
+            rig = Rig::new();
+            rig.report.pier_side = ok(PierSide::East);
+            rig.track();
+            rig = rig.confirmed();
+        }
+        let _sent = rig.mount.begin(motion, STATUS_TIMEOUT).unwrap();
+        let tracked = rig.report.position.clone();
+        let at = *tracked.settled().unwrap();
+        rig.report.position = busy();
+        assert_eq!(rig.observe(), State::Known(Phase::Goto));
+        rig.report.position = idle(at);
+        assert_eq!(rig.observe(), State::Known(Phase::Goto), "{motion:?}");
+        // Nor does an Ok that follows the Idle.
+        rig.report.position = tracked;
+        assert_eq!(rig.observe(), State::Known(Phase::Goto), "{motion:?}");
+        rig.clock.advance(STATUS_TIMEOUT);
+        assert_eq!(rig.cause(), Cause::Command(motion, Ending::TimedOut));
+    }
 }

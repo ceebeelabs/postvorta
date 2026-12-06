@@ -3,7 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use postvorta_model::{Degrees, Link, Motor, MountReport, Outcome, PierSide, Reading, Tracking};
+use postvorta_model::{
+    Degrees, IdleOrOk, Link, Motor, MountReport, Outcome, PierSide, Reading, Tracking,
+};
 
 use crate::pose::Pose;
 use crate::{Cause, Change, Ending, Item};
@@ -216,6 +218,7 @@ impl<C: Clock> MountState<C> {
         self.check_time();
         let deadline = self.clock.now() + within;
         if motion == Motion::Stop {
+            self.await_full_poll();
             self.stop(deadline);
             return Ok(Sent { motion });
         }
@@ -240,6 +243,7 @@ impl<C: Clock> MountState<C> {
             Motion::TrackingOn => Inner::StartingTracking { deadline },
             Motion::TrackingOff | Motion::Stop => Inner::Stopping { motion, deadline },
         };
+        self.await_full_poll();
         Ok(Sent { motion })
     }
 
@@ -247,6 +251,10 @@ impl<C: Clock> MountState<C> {
     /// reports show that.
     pub fn ended(&mut self, sent: Sent, outcome: &Outcome) {
         self.check_time();
+        // What a stop does is read from reports after its answer.
+        if sent.motion == Motion::Stop {
+            self.await_full_poll();
+        }
         let ending = match outcome {
             Outcome::Done => return,
             Outcome::Failed(_) | Outcome::Refused(_) => Ending::Failed,
@@ -258,6 +266,7 @@ impl<C: Clock> MountState<C> {
             }
             Outcome::Unknown(_) => Ending::NoReply,
         };
+        self.await_full_poll();
         self.unknown(Cause::Command(sent.motion, ending));
     }
 
@@ -306,6 +315,16 @@ impl<C: Clock> MountState<C> {
             .map_err(|found| NotConfirmable::Reports(Cause::Contradiction(found)))
     }
 
+    /// Reports from before a command, or a command's end, cannot be
+    /// confirmed: a whole poll has to follow, and a question already asked is
+    /// withdrawn.
+    fn await_full_poll(&mut self) {
+        self.revision += 1;
+        if let Some(beat) = &mut self.heartbeat {
+            beat.changes = 0;
+        }
+    }
+
     /// Keeps the first reason: what came after it may follow from it.
     fn unknown(&mut self, cause: Cause) {
         self.revision += 1;
@@ -323,8 +342,7 @@ impl<C: Clock> MountState<C> {
     fn stop(&mut self, deadline: Instant) {
         let motion = Motion::Stop;
         match self.inner {
-            // What the stop does is not to be confirmed from before it.
-            Inner::Unknown(_) => self.revision += 1,
+            Inner::Unknown(_) => {}
             Inner::Stopped | Inner::Tracking => {
                 self.inner = Inner::Stopping { motion, deadline };
             }
@@ -434,9 +452,12 @@ impl<C: Clock> MountState<C> {
             }
             Inner::Goto { side, slewed, .. } => {
                 // A report from before the driver took the command looks like
-                // an end; the position going busy comes first.
+                // an end; the position going busy comes first. Ok has to
+                // follow it: the driver's Idle is a mount that stopped.
                 if pose.position.is_none() {
                     *slewed = true;
+                } else if pose.position_state == Some(IdleOrOk::Idle) {
+                    *slewed = false;
                 } else if *slewed
                     && !pose.on_coord_set_busy
                     && pose.pier_side == *side
@@ -446,14 +467,14 @@ impl<C: Clock> MountState<C> {
                 }
             }
             Inner::StartingTracking { .. } => {
-                if let Some(cause) = unexplained_while_tracking_changes(pose) {
+                if let Some(cause) = unexplained_while_tracking_changes(pose, before, limit) {
                     self.unknown(cause);
                 } else if pose.agrees() == Ok(Tracking::On) {
                     self.inner = Inner::Tracking;
                 }
             }
             Inner::Stopping { .. } => {
-                if let Some(cause) = unexplained_while_tracking_changes(pose) {
+                if let Some(cause) = unexplained_while_tracking_changes(pose, before, limit) {
                     self.unknown(cause);
                 } else if pose.tracking == Some(Tracking::Off)
                     && pose.ra == Motor::Stopped
@@ -466,12 +487,20 @@ impl<C: Clock> MountState<C> {
     }
 }
 
-/// A tracking command explains a busy tracking switch and nothing else busy.
-fn unexplained_while_tracking_changes(pose: &Pose) -> Option<Cause> {
+/// A tracking command explains a busy tracking switch and nothing else busy,
+/// and no motion but the RA axis starting or stopping to follow the sky.
+fn unexplained_while_tracking_changes(
+    pose: &Pose,
+    before: Option<&Pose>,
+    limit: Degrees,
+) -> Option<Cause> {
     if pose.position.is_none() {
         Some(Cause::Unexplained(Change::Goto))
+    } else if pose.on_coord_set_busy {
+        Some(Cause::Busy(Item::OnCoordSet))
     } else {
-        pose.on_coord_set_busy
-            .then_some(Cause::Busy(Item::OnCoordSet))
+        before
+            .is_some_and(|before| pose.jumped_while_tracking_changes(before, limit))
+            .then_some(Cause::Unexplained(Change::Position))
     }
 }
