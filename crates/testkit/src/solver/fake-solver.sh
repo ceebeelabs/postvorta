@@ -26,6 +26,9 @@ hang() {
 
 claim "$here/calls"
 call=$here/calls/$n
+# The process id, which stays the program's own through exec: a test asks
+# whether an earlier call's process is still there.
+echo "$$" >"$call/pid" || fail "cannot record the process id"
 if [ $# -gt 0 ]; then
     printf '%s\0' "$@" >"$call/partial"
 else

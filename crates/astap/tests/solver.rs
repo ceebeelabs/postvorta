@@ -683,6 +683,55 @@ async fn a_caller_that_stops_waiting_does_not_leave_the_solver_running() {
     ));
 }
 
+/// Whether the process exists, a process that was killed and not yet waited
+/// for included.
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run kill")
+        .success()
+}
+
+#[tokio::test]
+async fn a_solve_dropped_and_followed_at_once_never_overlaps_the_next() {
+    for _ in 0..5 {
+        let bench = Bench::new();
+        let astap = bench.start().await;
+        bench.solver.script(&[hang()]);
+        let task = {
+            let astap = astap.clone();
+            let frame = bench.frame.clone();
+            tokio::spawn(async move { astap.solve(&frame, hint(DEADLINE)).await })
+        };
+        wait_for_the_solve(&bench).await;
+        let first = *bench.solver.pids().last().expect("the first solve's pid");
+        task.abort();
+        let _ = task.await;
+        // The next solve is asked for at once and then again until the slot is
+        // free; it may be refused meanwhile, but it never runs beside the
+        // first.
+        bench.solver.script(&[Run::new(SOLVED_INI, 0)]);
+        let start = Instant::now();
+        loop {
+            let outcome = astap.solve(&bench.frame, hint(DEADLINE)).await;
+            if bench.solves().len() > 1 {
+                assert!(
+                    !alive(first),
+                    "the second solve ran while the first process was alive"
+                );
+            }
+            if matches!(outcome, SolveOutcome::Solved(_)) {
+                break;
+            }
+            assert!(start.elapsed() < DEADLINE, "{outcome:?}");
+            tokio::task::yield_now().await;
+        }
+        assert!(!alive(first));
+    }
+}
+
 #[tokio::test]
 async fn a_solve_finishes_when_the_solver_floods_stdout_and_stderr() {
     let bench = Bench::new();
