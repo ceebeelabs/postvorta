@@ -1,6 +1,6 @@
-//! The records of format versions 1 to 3 (docs/06-session-journal.md,
+//! The records of format versions 1 to 4 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
-//! `finding_accepted` record.
+//! `finding_accepted` record and version 4 the `image_not_kept` record.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -101,10 +101,18 @@ pub enum Entry {
         decision: FindingDecision,
         command_id: String,
     },
+    /// An image that no exposure was waiting for, which could not be kept, or
+    /// not whole. It has no frame. Since format version 4.
+    ImageNotKept {
+        reason: String,
+        /// The path, relative to the session directory, of a file kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kept_path: Option<String>,
+    },
 }
 
-/// Every `type` of versions 1 to 3.
-pub(super) const TYPES: [&str; 10] = [
+/// Every `type` of versions 1 to 4.
+pub(super) const TYPES: [&str; 11] = [
     "session_started",
     "run_started",
     "step_intent",
@@ -115,6 +123,7 @@ pub(super) const TYPES: [&str; 10] = [
     "operator_resolved",
     "session_ended",
     "finding_accepted",
+    "image_not_kept",
 ];
 
 /// The kind and parameters of a `step_intent`.
