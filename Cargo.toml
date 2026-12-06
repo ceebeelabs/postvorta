@@ -14,6 +14,8 @@ publish = false
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+postvorta-testkit = { path = "crates/testkit" }
+postvorta-model = { version = "0.0.0", path = "crates/model" }
 rustix = { version = "1.1.6", features = ["fs"] }
 tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 quick-xml = { version = "0.42", default-features = false, features = ["async-tokio"] }
