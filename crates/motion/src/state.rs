@@ -199,10 +199,13 @@ impl<C: Clock> MountState<C> {
             return;
         }
         self.beat(report);
-        let pose = match Pose::new(report) {
+        let mut pose = match Pose::new(report) {
             Ok(pose) => pose,
             Err(cause) => return self.fail(cause),
         };
+        if let Some(Ok(before)) = &self.last {
+            pose.pair_time(before);
+        }
         let before = self.last.replace(Ok(pose.clone())).and_then(Result::ok);
         let limit = self.limits.position_jump;
         if before

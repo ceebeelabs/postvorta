@@ -21,6 +21,9 @@ pub(crate) struct Pose {
     /// The next coordinate's meaning is busy.
     pub on_coord_set_busy: bool,
     lst_hours: f64,
+    /// The sidereal time that goes with the position. The driver sends the
+    /// time of a poll first, so it may be older than `lst_hours`.
+    position_lst: f64,
 }
 
 /// The value, `None` if busy, or why there is neither.
@@ -70,7 +73,22 @@ impl Pose {
             position_state,
             on_coord_set_busy: on_coord_set.is_none(),
             lst_hours: lst.hours().get(),
+            position_lst: lst.hours().get(),
         })
+    }
+
+    /// Keeps an unchanged position with the time it was reported at. With the
+    /// RA axis running, a position that is not sent again still holds, as of
+    /// the poll before a new time.
+    pub fn pair_time(&mut self, before: &Self) {
+        if self.position != before.position || self.position_state != before.position_state {
+            return;
+        }
+        self.position_lst = if self.ra == Motor::Running && self.lst_hours != before.lst_hours {
+            before.lst_hours
+        } else {
+            before.position_lst
+        };
     }
 
     /// The first busy reading, which only a command in progress explains.
@@ -105,18 +123,22 @@ impl Pose {
     /// Whether the position moved further than `limit` since `before`. While
     /// tracking the right ascension holds, and while stopped the hour angle
     /// does. Reports on either side of a tracking change are not compared.
+    /// A position whose state changed was sent on the other side of one.
     pub fn jumped_from(&self, before: &Self, limit: Degrees) -> bool {
         let (Some(from), Some(to)) = (before.position, self.position) else {
             return false;
         };
-        let along = |pose: &Self, position: OfDate| match pose.tracking {
-            Some(Tracking::On) => Some(position.ra().get()),
-            Some(Tracking::Off) => Some(pose.lst_hours - position.ra().get()),
-            None => None,
-        };
         if before.tracking != self.tracking {
             return false;
         }
+        if before.position_state != self.position_state {
+            return self.jumped_while_tracking_changes(before, limit);
+        }
+        let along = |pose: &Self, position: OfDate| match pose.tracking {
+            Some(Tracking::On) => Some(position.ra().get()),
+            Some(Tracking::Off) => Some(pose.position_lst - position.ra().get()),
+            None => None,
+        };
         let (Some(from_hours), Some(to_hours)) = (along(before, from), along(self, to)) else {
             return false;
         };
@@ -131,7 +153,7 @@ impl Pose {
         let (Some(from), Some(to)) = (before.position, self.position) else {
             return false;
         };
-        let passed = (self.lst_hours - before.lst_hours).rem_euclid(24.0);
+        let passed = (self.position_lst - before.position_lst).rem_euclid(24.0);
         let gained = (to.ra().get() - from.ra().get() + 12.0).rem_euclid(24.0) - 12.0;
         let explained = gained.clamp(0.0, passed);
         separation((explained, from.dec().get()), (gained, to.dec().get())) > limit.get()

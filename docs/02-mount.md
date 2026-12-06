@@ -258,7 +258,7 @@ An operator-pressed **Stop** may send an abort in any state, including unknown: 
 `postvorta-motion` implements the above. Where the text leaves room, it does this (design; nothing here is checked on hardware):
 
 - **Stopped updates:** the sidereal time has not changed for longer than a timeout. The driver reads nothing while it times a guide pulse (a source reading, copied by the fake), so the timeout has to be longer than the longest pulse.
-- **Position jumps:** the position moved by more than a limit between two reports, comparing right ascension while tracking and hour angle while stopped. While tracking is being turned on or off, the declination holds and the right ascension may gain anything from nothing to the sidereal time that passed. Slow motion in steps below the limit is not noticed.
+- **Position jumps:** the position moved by more than a limit between two reports, comparing right ascension while tracking and hour angle while stopped. The driver sends the sidereal time of a poll before the position, so each position is compared with the time it was reported at. Where its Idle or Ok state changed, it is judged as during a tracking change. While tracking is being turned on or off, the declination holds and the right ascension may gain anything from nothing to the sidereal time that passed. Slow motion in steps below the limit is not noticed.
 - Neither limit has a default; the caller gives both.
 - **Tracking on** that the core sent is a phase of its own until the switch reads on and `RARunning` shows running.
 - **A go-to** ends when the position has been Busy and then is Ok, not Idle, tracking is on, `RARunning` shows running and the pier side is the expected one.

@@ -66,10 +66,14 @@ struct Rig {
 impl Rig {
     /// Connected, stopped, and not yet observed.
     fn new() -> Self {
+        Self::with_jump_limit(0.1)
+    }
+
+    fn with_jump_limit(degrees: f64) -> Self {
         let clock = TestClock(Arc::new(Mutex::new(Instant::now())));
         let limits = Limits {
             status_timeout: STATUS_TIMEOUT,
-            position_jump: Degrees::new(0.1).unwrap(),
+            position_jump: Degrees::new(degrees).unwrap(),
         };
         let axis = || Axis {
             initialized: ok(true),
@@ -1110,4 +1114,101 @@ fn the_deadline_of_an_answered_stop_withdraws_nothing() {
     let prompt = rig.mount.ask().unwrap();
     rig.clock.advance(POLL);
     rig.mount.confirm(prompt).unwrap();
+}
+
+// Property updates that arrive one at a time
+
+/// Less than the 0.0042 degrees of one second of sidereal time at the equator.
+const FINE: f64 = 0.001;
+
+impl Rig {
+    /// A poll as the driver sends it: the sidereal time, then the position.
+    fn split_poll(&mut self) -> [State; 2] {
+        self.clock.advance(POLL);
+        self.lst += 1.0 / 3600.0;
+        self.report.sidereal_time =
+            ok(SiderealTime::new(Hours::new(self.lst.rem_euclid(24.0)).unwrap()).unwrap());
+        let time = self.observe();
+        self.set_position();
+        [time, self.observe()]
+    }
+
+    /// At the equator, with a jump limit finer than a poll of sky motion.
+    fn fine(tracking: bool) -> Self {
+        let mut rig = Self::with_jump_limit(FINE);
+        rig.dec = 0.0;
+        if tracking {
+            rig.track();
+        } else {
+            rig.halt();
+        }
+        for _ in 0..3 {
+            rig.split_poll();
+        }
+        rig.confirm().unwrap();
+        rig
+    }
+}
+
+#[test]
+fn a_time_that_arrives_before_the_position_is_not_a_jump() {
+    for (tracking, phase) in [(false, Phase::Stopped), (true, Phase::Tracking)] {
+        let mut rig = Rig::fine(tracking);
+        for _ in 0..10 {
+            assert_eq!(rig.split_poll(), [(); 2].map(|()| State::Known(phase)));
+        }
+        // A real jump of the same size is still seen.
+        // Not one second, which a poll of sky motion would hide.
+        rig.held += 2.0 / 3600.0;
+        let jumped = State::Unknown(Cause::Unexplained(Change::Position));
+        assert_eq!(rig.split_poll()[1], jumped);
+    }
+}
+
+#[test]
+fn a_prompt_stands_while_updates_arrive_one_at_a_time() {
+    let mut rig = Rig::with_jump_limit(FINE);
+    rig.dec = 0.0;
+    rig.halt();
+    for _ in 0..3 {
+        rig.split_poll();
+    }
+    let prompt = rig.mount.ask().unwrap();
+    for _ in 0..5 {
+        rig.split_poll();
+    }
+    rig.mount.confirm(prompt).unwrap();
+}
+
+/// The switch and the motors can show the new state while the position is
+/// still the one from before, and the RA motor changed between two polls.
+#[test]
+fn a_tracking_change_with_a_late_position_is_not_a_jump() {
+    for (motion, was_tracking, phase) in [
+        (Motion::TrackingOn, false, Phase::Tracking),
+        (Motion::TrackingOff, true, Phase::Stopped),
+    ] {
+        let mut rig = Rig::fine(was_tracking);
+        let _sent = rig.mount.begin(motion, WITHIN).unwrap();
+        // Half a poll after the last one.
+        rig.lst += 0.5 / 3600.0;
+        let late = rig.report.position.clone();
+        if was_tracking {
+            rig.halt();
+        } else {
+            rig.track();
+        }
+        rig.lst += 0.5 / 3600.0;
+        // The position as of this poll's time, which has yet to arrive.
+        rig.set_position();
+        let new = std::mem::replace(&mut rig.report.position, late);
+        rig.clock.advance(POLL);
+        rig.report.sidereal_time = ok(SiderealTime::new(Hours::new(rig.lst).unwrap()).unwrap());
+        assert_eq!(rig.observe(), State::Known(phase), "{motion:?}");
+        rig.report.position = new;
+        assert_eq!(rig.observe(), State::Known(phase), "{motion:?}");
+        for _ in 0..3 {
+            assert_eq!(rig.split_poll()[1], State::Known(phase), "{motion:?}");
+        }
+    }
 }
