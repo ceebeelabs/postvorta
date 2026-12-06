@@ -9,3 +9,10 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+postvorta-model.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+postvorta-testkit.workspace = true
