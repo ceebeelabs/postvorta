@@ -363,7 +363,8 @@ fn a_final_file_without_a_commit_intent_is_unexplained() {
             only_problem(&root),
             Problem::UnexplainedFile {
                 path: path.into(),
-                attempt: None
+                attempt: None,
+                verified_part: None
             }
         );
     }
@@ -378,10 +379,64 @@ fn a_final_file_that_differs_from_its_commit_intent_is_unexplained() {
         only_problem(&root),
         Problem::UnexplainedFile {
             path: saved(1),
-            attempt: Some((frame(1), 1))
+            attempt: Some((frame(1), 1)),
+            verified_part: None
         }
     );
     assert!(saved_records(&root).is_empty());
+}
+
+// The other file differs, and the attempt's verified `.part` is still on disk.
+#[test]
+fn a_differing_final_file_names_the_verified_part_beside_it() {
+    let root = stopped_at(CrashPoint::AfterRename);
+    let dir = root.directory();
+    fs::copy(dir.join(saved(1)), dir.join(part(1, 1))).unwrap();
+    fs::write(dir.join(saved(1)), b"other").unwrap();
+    let problem = only_problem(&root);
+    assert_eq!(
+        problem,
+        Problem::UnexplainedFile {
+            path: saved(1),
+            attempt: Some((frame(1), 1)),
+            verified_part: Some(part(1, 1)),
+        }
+    );
+    let text = problem.to_string();
+    assert!(text.contains(&part(1, 1)), "{text}");
+    assert!(text.contains("move"), "{text}");
+    assert!(text.contains("saves the frame"), "{text}");
+    // Nothing is deleted or overwritten by the report.
+    assert_eq!(fs::read(dir.join(saved(1))).unwrap(), b"other");
+    assert!(dir.join(part(1, 1)).exists());
+
+    // Moving the differing file away saves the frame from the `.part`.
+    fs::remove_file(dir.join(saved(1))).unwrap();
+    let report = reconciled(&root);
+    assert_eq!(report.problems, []);
+    assert_eq!(saved_records(&root).len(), 1);
+}
+
+// A `.part` that does not match its `commit_intent` is not offered.
+#[test]
+fn a_differing_part_is_not_named_beside_a_differing_final_file() {
+    let root = stopped_at(CrashPoint::AfterRename);
+    let dir = root.directory();
+    fs::write(dir.join(part(1, 1)), b"torn").unwrap();
+    fs::write(dir.join(saved(1)), b"other").unwrap();
+    let problem = only_problem(&root);
+    assert_eq!(
+        problem,
+        Problem::UnexplainedFile {
+            path: saved(1),
+            attempt: Some((frame(1), 1)),
+            verified_part: None,
+        }
+    );
+    assert_eq!(
+        problem.to_string(),
+        format!("Unexplained file. ({})", saved(1))
+    );
 }
 
 #[test]
