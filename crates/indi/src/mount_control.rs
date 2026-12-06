@@ -83,7 +83,11 @@ impl MountControl for IndiMountControl {
     /// Asks the driver to track after the slew, then sends the coordinates.
     /// The coordinates are not sent unless the first answer is Ok. Whether the
     /// slew arrived is for the reports to show.
-    async fn goto(&self, target: OfDate, allowed: &(dyn Fn() -> bool + Send + Sync)) -> Outcome {
+    async fn goto(
+        &self,
+        target: OfDate,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
         let aborts = self.aborts.load(Ordering::SeqCst);
         let meaning = Command::Switch(vec![("TRACK".to_string(), true)]);
         let first = self
@@ -99,23 +103,25 @@ impl MountControl for IndiMountControl {
         ]);
         // The answer to the coordinates comes when the slew ends.
         let within = self.deadlines.goto + self.deadlines.slew;
-        let queued = {
-            // The check and the queueing of the coordinates are one step as
-            // far as an abort goes: it is queued before the check, and then
-            // the coordinates are not sent, or after the coordinates.
+        let mut queued = None;
+        let authorized = {
+            // The last check and the queueing of the coordinates are one
+            // step as far as an abort goes, and, through `authorize`, as far
+            // as the caller's own changes of state go: neither waits for I/O.
             let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-            // A Stop, or any other change that made the caller's mount
-            // unknown or the go-to not allowed, while the first answer was
-            // awaited, cancels the go-to.
-            if self.aborts.load(Ordering::SeqCst) != aborts || !allowed() {
-                return Outcome::Refused(
-                    "the go-to was cancelled before the coordinates; they were not sent"
-                        .to_string(),
-                );
-            }
-            self.handle.send(POSITION, coordinates, within)
+            // A Stop that was queued while the first answer was awaited
+            // cancels the go-to; so does the caller's refusal.
+            self.aborts.load(Ordering::SeqCst) == aborts
+                && authorize(&mut || {
+                    queued = Some(self.handle.send(POSITION, coordinates.clone(), within));
+                })
         };
-        queued.await
+        match queued {
+            Some(queued) if authorized => queued.await,
+            _ => Outcome::Refused(
+                "the go-to was cancelled before the coordinates; they were not sent".to_string(),
+            ),
+        }
     }
 
     /// The EQMod driver never answers tracking on with Ok, so this ends

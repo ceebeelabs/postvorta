@@ -664,17 +664,25 @@ where
         };
         let motion = Motion::Goto { side: expected };
         self.lock().waiting.push(Waiting { step: id, motion });
-        // Asked again right before the coordinates, with the latest reports:
-        // the mount must still be in this go-to, and the go-to must still be
-        // allowed and expected to end on the side that was approved. An Alert,
-        // a Stop or the target crossing the meridian while the first message
-        // was answered cancels it, and nothing is aborted by that.
-        let allowed = || {
+        // Asked again right before the coordinates, with the latest reports,
+        // and kept valid until they are queued: the gate's lock is held from
+        // the check through the queueing, which does not wait, so a report
+        // that makes the mount unknown (an Alert, say) or a Stop is
+        // processed before the check or after the coordinates. The mount
+        // must still be in this go-to, and the go-to still allowed and
+        // expected to end on the side that was approved. Nothing is aborted
+        // by a refusal.
+        let authorize = |queue: &mut dyn FnMut()| {
             let report = self.observe();
-            matches!(self.lock().state.state(), State::Known(Phase::Goto))
-                && self.go_to_side_of(&report, target, approved_side) == Ok(expected)
+            let mut inner = self.lock();
+            let ok = matches!(inner.state.state(), State::Known(Phase::Goto))
+                && self.go_to_side_of(&report, target, approved_side) == Ok(expected);
+            if ok {
+                queue();
+            }
+            ok
         };
-        let outcome = self.control.goto(target, &allowed).await;
+        let outcome = self.control.goto(target, &authorize).await;
         let mut record = false;
         {
             let mut inner = self.lock();

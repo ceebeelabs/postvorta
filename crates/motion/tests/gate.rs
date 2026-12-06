@@ -89,6 +89,8 @@ struct Sim {
     rejects: bool,
     /// The position reads Alert between the two messages of a go-to.
     alert_between: bool,
+    /// Run while the coordinates are being queued, before they count.
+    queue_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The sidereal time is this between the two messages of a go-to.
     lst_between: Option<f64>,
     /// How many times the coordinates were sent.
@@ -137,6 +139,7 @@ impl Mount {
             targets: Vec::new(),
             rejects: false,
             alert_between: false,
+            queue_hook: None,
             lst_between: None,
             coordinates: 0,
         })))
@@ -223,7 +226,11 @@ impl MountControl for Mount {
         Outcome::Done
     }
 
-    async fn goto(&self, target: OfDate, allowed: &(dyn Fn() -> bool + Send + Sync)) -> Outcome {
+    async fn goto(
+        &self,
+        target: OfDate,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
         let _ = self.with(|sim| {
             sim.received.push("goto");
             sim.targets.push(target);
@@ -239,11 +246,17 @@ impl MountControl for Mount {
             }
             sim.goto_answer.clone()
         });
-        if !allowed() {
+        let hook = self.with(|sim| sim.queue_hook.clone());
+        let queue = &mut || {
+            if let Some(hook) = &hook {
+                hook();
+            }
+            self.with(|sim| sim.coordinates += 1);
+        };
+        if !authorize(queue) {
             return Outcome::Refused("cancelled".to_string());
         }
         self.with(|sim| {
-            sim.coordinates += 1;
             if sim.rejects {
                 sim.halt();
             }
@@ -1507,4 +1520,39 @@ fn a_target_that_crosses_the_meridian_while_the_first_message_waits_is_not_sent(
     // east for the target that is past the meridian now does not help, as
     // the approval was for what was predicted at the start.
     assert_eq!(rig.log.results(), [StepResult::Failed]);
+}
+
+#[test]
+fn a_change_that_makes_the_mount_unknown_waits_for_the_coordinates_to_be_queued() {
+    use std::sync::mpsc;
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let (started, begun) = mpsc::channel::<()>();
+    let started = Mutex::new(started);
+    rig.mount.with(|sim| {
+        sim.queue_hook = Some(Arc::new(move || {
+            // Inside the gate's check-and-queue step: another thread's report
+            // of an Alert starts now and has to wait for it to end.
+            started.lock().unwrap().send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }));
+    });
+    let seen_by_the_other = std::thread::scope(|scope| {
+        let rig = &rig;
+        let other = scope.spawn(move || {
+            begun.recv().unwrap();
+            rig.mount
+                .with(|sim| sim.report.position = Reading::Alert(Shown::nothing()));
+            // Takes the gate's lock for the report: it returns only once the
+            // step has ended.
+            let state = rig.gate.state();
+            (state, rig.mount.with(|sim| sim.coordinates))
+        });
+        let executed = go_to(rig, 6.0, 20.0, None).unwrap();
+        assert_eq!(executed.outcome, Outcome::Done);
+        other.join().unwrap()
+    });
+    // The coordinates were queued first, and the mount is unknown after.
+    assert_eq!(seen_by_the_other.1, 1);
+    assert!(matches!(seen_by_the_other.0, State::Unknown(_)));
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
 }

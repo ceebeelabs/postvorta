@@ -161,7 +161,13 @@ fn a_go_to_asks_to_track_after_the_slew_and_then_sends_the_coordinates() {
     runtime(async {
         let rig = connected().await;
         let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
-        let outcome = rig.control.goto(target, &|| true).await;
+        let outcome = rig
+            .control
+            .goto(target, &|queue| {
+                queue();
+                true
+            })
+            .await;
         assert_eq!(outcome, Outcome::Done, "the driver answers Ok on arrival");
         let messages: Vec<_> = sent(&rig.server).split_off(1);
         assert_eq!(
@@ -183,7 +189,13 @@ fn the_coordinates_are_not_sent_unless_the_meaning_was_accepted() {
         let rig = connected().await;
         rig.server.alert_next(MOUNT, "ON_COORD_SET");
         let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
-        let outcome = rig.control.goto(target, &|| true).await;
+        let outcome = rig
+            .control
+            .goto(target, &|queue| {
+                queue();
+                true
+            })
+            .await;
         assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
         let messages: Vec<_> = sent(&rig.server).split_off(1);
         assert_eq!(messages.len(), 1, "{messages:?}");
@@ -203,7 +215,12 @@ fn a_mount_that_is_not_connected_is_sent_nothing() {
         assert!(matches!(rig.control.abort().await, Outcome::Refused(_)));
         let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
         assert!(matches!(
-            rig.control.goto(target, &|| true).await,
+            rig.control
+                .goto(target, &|queue| {
+                    queue();
+                    true
+                })
+                .await,
             Outcome::Refused(_)
         ));
         assert!(sent(&rig.server).is_empty());
@@ -217,7 +234,10 @@ fn an_abort_while_the_first_answer_is_awaited_stops_the_coordinates_being_sent()
         let rig = connected().await;
         rig.server.ignore_next(MOUNT, "ON_COORD_SET");
         let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
-        let goto = rig.control.goto(target, &|| true);
+        let goto = rig.control.goto(target, &|queue| {
+            queue();
+            true
+        });
         let abort = async {
             // Not `wait_for`, which blocks the thread the go-to runs on.
             while !sent(&rig.server).iter().any(|m| m.0 == "ON_COORD_SET") {
@@ -264,7 +284,13 @@ fn a_slew_longer_than_the_reply_timeout_is_waited_for_by_the_slew_allowance() {
             .await;
             let target =
                 OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
-            let outcome = rig.control.goto(target, &|| true).await;
+            let outcome = rig
+                .control
+                .goto(target, &|queue| {
+                    queue();
+                    true
+                })
+                .await;
             assert_eq!(outcome == Outcome::Done, done, "{outcome:?}");
         });
     }
@@ -275,7 +301,7 @@ fn a_go_to_that_the_caller_no_longer_allows_sends_no_coordinates() {
     runtime(async {
         let rig = connected().await;
         let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
-        let outcome = rig.control.goto(target, &|| false).await;
+        let outcome = rig.control.goto(target, &|_| false).await;
         assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
         let names: Vec<_> = sent(&rig.server).into_iter().map(|m| m.0).collect();
         assert_eq!(names.last().map(String::as_str), Some("ON_COORD_SET"));
@@ -294,7 +320,7 @@ fn a_stop_that_comes_while_the_go_to_is_authorized_is_queued_after_its_coordinat
         let control = Arc::new(rig.control);
         let target = OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap();
         let stopper = Mutex::new(None);
-        let allowed = || {
+        let allowed = |queue: &mut dyn FnMut()| {
             // The operator's Stop arrives on another thread right now, while
             // the go-to is between its last check and queueing the
             // coordinates. It has to wait for that, not slip in before.
@@ -307,6 +333,7 @@ fn a_stop_that_comes_while_the_go_to_is_authorized_is_queued_after_its_coordinat
                     .block_on(control.abort())
             }));
             std::thread::sleep(Duration::from_millis(300));
+            queue();
             true
         };
         let outcome = control.goto(target, &allowed).await;

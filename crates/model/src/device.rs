@@ -347,13 +347,17 @@ pub trait MountStatus: Send + Sync {
 pub trait MountControl: Send + Sync {
     fn connect(&self) -> impl Future<Output = Outcome> + Send;
     /// Slews to the target and then tracks it. It is two messages, and
-    /// `allowed` is asked right before the second, the coordinates: if it
-    /// says no (the caller's mount became unknown meanwhile), they are not
-    /// sent and the outcome is `Refused`. Nothing is aborted by that.
+    /// `authorize` is called right before the second, the coordinates, with
+    /// a function that queues them and does not wait. The caller holds
+    /// whatever keeps its mount's state from changing while it checks and
+    /// calls that function, and releases it on return. If it returns false
+    /// (its mount became unknown meanwhile, or the go-to is no longer
+    /// allowed), the coordinates were not queued and the outcome is
+    /// `Refused`. Nothing is aborted by that.
     fn goto(
         &self,
         target: OfDate,
-        allowed: &(dyn Fn() -> bool + Send + Sync),
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
     ) -> impl Future<Output = Outcome> + Send;
     fn set_tracking(&self, tracking: Tracking) -> impl Future<Output = Outcome> + Send;
     fn abort(&self) -> impl Future<Output = Outcome> + Send;
