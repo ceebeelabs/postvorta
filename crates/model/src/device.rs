@@ -449,9 +449,25 @@ pub trait GuiderControl: Send + Sync {
     fn connect_profile(&self, name: &str) -> impl Future<Output = Outcome> + Send;
     /// `Done` once guiding has settled. `recalibrate` clears the calibration
     /// first.
-    fn guide(&self, settle: Settle, recalibrate: bool) -> impl Future<Output = Outcome> + Send;
+    ///
+    /// `authorize` is as for [`MountControl::goto`]: called right before the
+    /// request is queued, after every read the command makes, with the gate's
+    /// lock held; the request is queued by calling the closure it passes, and
+    /// not at all if `authorize` returns false (then the answer is `Refused`).
+    fn guide(
+        &self,
+        settle: Settle,
+        recalibrate: bool,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> impl Future<Output = Outcome> + Send;
     /// `Done` once guiding has settled again.
-    fn dither(&self, amount_pixels: f64, settle: Settle) -> impl Future<Output = Outcome> + Send;
+    /// `authorize` is as for [`GuiderControl::guide`].
+    fn dither(
+        &self,
+        amount_pixels: f64,
+        settle: Settle,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> impl Future<Output = Outcome> + Send;
     /// `Done` once capture and guiding have stopped: the guider reported
     /// `Stopped`. Anything else is not `Done`, and a go-to must not follow.
     fn stop(&self) -> impl Future<Output = Outcome> + Send;

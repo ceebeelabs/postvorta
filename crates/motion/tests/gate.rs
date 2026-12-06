@@ -1655,6 +1655,12 @@ struct GSim {
     amounts: Vec<f64>,
     /// The operator's confirmations the gate passed on.
     confirmations: Vec<&'static str>,
+    /// Run after the guider's own reads, right before the request is queued.
+    before_queue: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The stop stays pending for this many polls.
+    stop_polls: usize,
+    /// How many requests were queued.
+    queued: usize,
 }
 
 #[derive(Clone)]
@@ -1680,6 +1686,9 @@ impl Guider {
             stop_makes_stopped: true,
             amounts: Vec::new(),
             confirmations: Vec::new(),
+            before_queue: None,
+            stop_polls: 0,
+            queued: 0,
         })))
     }
 
@@ -1693,6 +1702,16 @@ impl Guider {
 
     fn set_state(&self, state: Reading<GuiderState>) {
         self.with(|g| g.report.state = state);
+    }
+}
+
+impl Guider {
+    /// The client's queueing, after its reads: the hook runs first.
+    fn queue(&self, authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync)) -> bool {
+        if let Some(hook) = self.with(|g| g.before_queue.clone()) {
+            hook();
+        }
+        authorize(&mut || self.with(|g| g.queued += 1))
     }
 }
 
@@ -1712,14 +1731,30 @@ impl GuiderControl for Guider {
         Outcome::Done
     }
 
-    async fn guide(&self, _settle: Settle, _recalibrate: bool) -> Outcome {
+    async fn guide(
+        &self,
+        _settle: Settle,
+        _recalibrate: bool,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        if !self.queue(authorize) {
+            return Outcome::Refused("withdrawn".to_string());
+        }
         self.with(|g| {
             g.received.push("guide");
             g.guide_answer.clone()
         })
     }
 
-    async fn dither(&self, amount_pixels: f64, _settle: Settle) -> Outcome {
+    async fn dither(
+        &self,
+        amount_pixels: f64,
+        _settle: Settle,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        if !self.queue(authorize) {
+            return Outcome::Refused("withdrawn".to_string());
+        }
         self.with(|g| {
             g.received.push("dither");
             g.amounts.push(amount_pixels);
@@ -1728,6 +1763,17 @@ impl GuiderControl for Guider {
     }
 
     async fn stop(&self) -> Outcome {
+        let mut waits = self.with(|g| g.stop_polls);
+        poll_fn(|cx| {
+            if waits == 0 {
+                Poll::Ready(())
+            } else {
+                waits -= 1;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
         self.with(|g| {
             g.received.push("stop");
             if g.stop_makes_stopped && g.stop_answer == Outcome::Done {
@@ -2136,4 +2182,69 @@ fn a_stop_without_a_guider_has_no_guider_outcome() {
     let executed = block_on(rig.gate.stop(None));
     assert_eq!(executed.guider, None);
     assert_eq!(rig.log.steps(), [Step::Stop]);
+}
+
+#[test]
+fn a_stop_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let hold = rig.clone();
+        // The operator's Stop lands while the client waits for PHD2.
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || {
+                let _ = block_on(hold.gate.stop(None));
+            }));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(!rig.guider.received().contains(&"guide"));
+        assert!(!rig.guider.received().contains(&"dither"));
+    }
+}
+
+#[test]
+fn a_lost_mount_state_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let hold = rig.clone();
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || hold.gate.connection_lost()));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(rig.guider.received().is_empty());
+    }
+}
+
+#[test]
+fn a_guide_whose_checks_still_hold_is_queued_once() {
+    let rig = GRig::tracking();
+    let _ = guide(&rig).unwrap();
+    assert_eq!(rig.guider.with(|g| g.queued), 1);
+}
+
+#[test]
+fn a_stop_polls_the_guider_intent_only_until_it_is_written() {
+    // The intents are written at once, and the guider's stop needs more polls.
+    let rig = GRig::tracking();
+    rig.guider.with(|g| g.stop_polls = 5);
+    let executed = block_on(rig.gate.stop(None));
+    assert_eq!(executed.guider, Some(Outcome::Done));
+    assert_eq!(rig.log.steps(), [Step::Stop, Step::GuideStop]);
 }

@@ -322,7 +322,11 @@ enum CallError {
     Refused(String),
     /// Nothing says whether it was carried out.
     NoAnswer(String),
+    /// The gate's authorization ended before the request was queued.
+    Withdrawn,
 }
+
+type Authorize<'a> = &'a (dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync);
 
 /// The reading side of the connection to PHD2. Clones share it.
 #[derive(Clone)]
@@ -502,15 +506,27 @@ impl Client {
         self.call_guarded(method, params, within, None).await
     }
 
-    /// As [`Client::call`]. With a token the request is sent only while that
-    /// connection and stretch of information still hold, checked when it is
-    /// queued and again when it is about to be written.
     async fn call_guarded(
         &self,
         method: &str,
         params: Option<Value>,
         within: Duration,
         token: Option<Token>,
+    ) -> Result<Value, CallError> {
+        self.call_authorized(method, params, within, token, None)
+            .await
+    }
+
+    /// As [`Client::call`]. With a token the request is sent only while that
+    /// connection and stretch of information still hold, checked when it is
+    /// queued and again when it is about to be written.
+    async fn call_authorized(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        within: Duration,
+        token: Option<Token>,
+        authorize: Option<Authorize<'_>>,
     ) -> Result<Value, CallError> {
         let (id, answer, deadline) = {
             let mut inner = self.shared.lock();
@@ -537,16 +553,33 @@ impl Client {
             let Some(deadline) = Instant::now().checked_add(within) else {
                 return Err(CallError::NoAnswer("the deadline is out of range".into()));
             };
-            if connection
-                .queue
-                .send(Outgoing {
-                    id,
-                    token,
-                    bytes,
-                    deadline,
-                })
-                .is_err()
-            {
+            // The gate's authorization holds, with its lock, until the
+            // request is queued; the client's lock is held too.
+            let mut out = Some(Outgoing {
+                id,
+                token,
+                bytes,
+                deadline,
+            });
+            let mut queued = None;
+            let allowed = {
+                let mut queue = || {
+                    if let Some(out) = out.take() {
+                        queued = Some(connection.queue.send(out).is_ok());
+                    }
+                };
+                match authorize {
+                    Some(authorize) => authorize(&mut queue),
+                    None => {
+                        queue();
+                        true
+                    }
+                }
+            };
+            if !allowed {
+                return Err(CallError::Withdrawn);
+            }
+            if queued != Some(true) {
                 return Err(CallError::NotConnected);
             }
             inner.next_id = id;
@@ -731,6 +764,7 @@ impl Control {
             return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
         };
         let unanswered = |what: &str, why: CallError| match why {
+            CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
             CallError::NotConnected => Outcome::Failed(format!("{what}: not connected to PHD2")),
             CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
             CallError::NoAnswer(m) => Outcome::Failed(format!("{what}: no answer ({m})")),
@@ -777,6 +811,7 @@ impl Control {
                 );
             }
             let uncertain = |what: &str, why: CallError| match why {
+                CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
                 CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
                 CallError::NotConnected => {
                     Outcome::Failed(format!("{what}: not connected to PHD2"))
@@ -825,6 +860,7 @@ impl Control {
         let read = client.shared.deadlines.read;
         let stop = |why: String| Outcome::Failed(why);
         let unread = |what: &str, why: CallError| match why {
+            CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
             CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
             CallError::NotConnected => Outcome::Failed(format!("{what}: not connected to PHD2")),
             CallError::NoAnswer(m) => Outcome::Failed(format!("{what}: no answer ({m})")),
@@ -963,6 +999,7 @@ impl Control {
         let read = client.shared.deadlines.read;
         let refuse = |why: String| Outcome::Refused(format!("{why}; nothing was sent"));
         let unread = |what: &str, why: CallError| match why {
+            CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
             CallError::NotConnected => refuse(format!("{what}: not connected to PHD2")),
             CallError::Refused(m) => refuse(format!("{what}: PHD2 refused: {m}")),
             CallError::NoAnswer(m) => refuse(format!("{what}: no answer ({m})")),
@@ -1027,7 +1064,7 @@ impl Control {
     /// `guide` or `dither`, and the wait for the settle. Nothing is sent
     /// again, whatever happens: an end that is not known ends the
     /// operator's confirmation instead.
-    async fn settling(&self, what: Settling, settle: Settle) -> Outcome {
+    async fn settling(&self, what: Settling, settle: Settle, authorize: Authorize<'_>) -> Outcome {
         let client = &self.client;
         let shared = &client.shared;
         let own = match own_deadline(settle, shared.deadlines.settle_margin) {
@@ -1088,9 +1125,22 @@ impl Control {
             return Outcome::Refused("the deadline is out of range; nothing was sent".into());
         };
         let reply = client
-            .call_guarded(method, Some(params), shared.deadlines.read, Some(token))
+            .call_authorized(
+                method,
+                Some(params),
+                shared.deadlines.read,
+                Some(token),
+                Some(authorize),
+            )
             .await;
         match reply {
+            Err(CallError::Withdrawn) => {
+                wait.seen = true;
+                return Outcome::Refused(
+                    "the gate withdrew the command before it was queued; nothing was sent"
+                        .to_string(),
+                );
+            }
             Err(CallError::NotConnected) => {
                 wait.seen = true;
                 return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
@@ -1189,16 +1239,28 @@ impl GuiderControl for Control {
         self.select_and_connect(name).await
     }
 
-    async fn guide(&self, settle: Settle, recalibrate: bool) -> Outcome {
-        self.settling(Settling::Guide { recalibrate }, settle).await
+    async fn guide(
+        &self,
+        settle: Settle,
+        recalibrate: bool,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        self.settling(Settling::Guide { recalibrate }, settle, authorize)
+            .await
     }
 
-    async fn dither(&self, amount_pixels: f64, settle: Settle) -> Outcome {
+    async fn dither(
+        &self,
+        amount_pixels: f64,
+        settle: Settle,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
         self.settling(
             Settling::Dither {
                 amount: amount_pixels,
             },
             settle,
+            authorize,
         )
         .await
     }
@@ -1220,6 +1282,9 @@ impl GuiderControl for Control {
         let left = |end: Instant| end.saturating_duration_since(Instant::now());
         match client.call("stop_capture", None, left(end)).await {
             Ok(_) => {}
+            Err(CallError::Withdrawn) => {
+                return Outcome::Refused("withdrawn; nothing was sent".to_string());
+            }
             Err(CallError::NotConnected) => {
                 return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
             }

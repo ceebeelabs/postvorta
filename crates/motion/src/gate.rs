@@ -939,6 +939,7 @@ where
             None => (None, None),
         };
         let mut guide_written = pin!(guide_written);
+        let mut guide_recorded = false;
         let mut guide_stop = pin!(self.guider.stop_capture());
         let mut aborted = None;
         let mut guided = None;
@@ -949,8 +950,8 @@ where
             {
                 recorded = Some(result);
             }
-            if let Some(fut) = guide_written.as_mut().as_pin_mut() {
-                let _ = fut.poll(cx);
+            if !guide_recorded && let Some(fut) = guide_written.as_mut().as_pin_mut() {
+                guide_recorded = fut.poll(cx).is_ready();
             }
             if aborted.is_none()
                 && let Poll::Ready(outcome) = abort.as_mut().poll(cx)
@@ -1170,10 +1171,9 @@ where
             settle,
             recalibrate,
         };
-        self.settling(step, epoch, command_id, || {
-            self.guider.control.guide(settle, recalibrate)
-        })
-        .await
+        let authorize = self.authorizer(epoch);
+        let send = self.guider.control.guide(settle, recalibrate, &authorize);
+        self.settling(step, epoch, command_id, send).await
     }
 
     /// A dither and the wait for the settle. As [`MotionGate::guide`], and
@@ -1190,21 +1190,41 @@ where
             amount_pixels,
             settle,
         };
-        self.settling(step, epoch, command_id, || {
-            self.guider.control.dither(amount_pixels, settle)
-        })
-        .await
+        let authorize = self.authorizer(epoch);
+        let send = self
+            .guider
+            .control
+            .dither(amount_pixels, settle, &authorize);
+        self.settling(step, epoch, command_id, send).await
     }
 
-    async fn settling<F, Fut>(
+    /// Asked right before the request is queued, after the client's own
+    /// reads, which may have waited: a Stop, a loss of the mount's state, a
+    /// change of the mount's phase or of the guider's readings withdraws the
+    /// command. The gate's lock is held through the queueing, which does not
+    /// wait.
+    fn authorizer(&self, epoch: u64) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + '_ {
+        move |queue: &mut dyn FnMut()| {
+            self.observe();
+            let mut inner = self.lock();
+            let ok = inner.epoch == epoch
+                && matches!(inner.state.state(), State::Known(Phase::Tracking))
+                && self.guider_readable().is_ok();
+            if ok {
+                queue();
+            }
+            ok
+        }
+    }
+
+    async fn settling<Fut>(
         &self,
         step: Step,
         epoch: u64,
         command_id: Option<&str>,
-        send: F,
+        send: Fut,
     ) -> Result<Executed, Refusal>
     where
-        F: FnOnce() -> Fut,
         Fut: Future<Output = Outcome>,
     {
         let id = self.write_intent(step, command_id).await?;
@@ -1224,7 +1244,7 @@ where
                 .await;
             return Err(refusal);
         }
-        let outcome = send().await;
+        let outcome = send.await;
         self.record(id, &outcome).await;
         Ok(Executed {
             outcome,
