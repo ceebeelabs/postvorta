@@ -9,3 +9,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+postvorta-fits = { path = "../fits" }
+postvorta-model = { path = "../model" }
+postvorta-store = { path = "../store" }

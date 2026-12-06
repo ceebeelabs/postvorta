@@ -1,10 +1,11 @@
 //! The Postvorta binary's parts: where it keeps its files, its configuration,
 //! the instance lock and the log (ADR 0036). The binary is a library too so
-//! that tests can reach them.
+//! that tests can reach them. [`wiring`] puts the capture path together.
 
 pub mod config;
 mod lock;
 mod log;
+pub mod wiring;
 
 use std::fmt;
 use std::fs;
