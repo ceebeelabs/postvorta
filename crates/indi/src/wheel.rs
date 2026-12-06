@@ -88,8 +88,12 @@ impl IndiFilterWheel {
         if snapshot.device_link(device).settled() != Some(&Link::Connected) {
             return Some("the filter wheel is not reported connected".to_string());
         }
-        if matches!(self.slot(snapshot), Reading::Busy(_)) {
-            return Some("the filter wheel is busy".to_string());
+        match self.slot(snapshot) {
+            Reading::Busy(_) => return Some("the filter wheel is busy".to_string()),
+            Reading::Unknown(_) => {
+                return Some("the filter wheel has not reported a position".to_string());
+            }
+            Reading::Alert(_) | Reading::Settled(_) => {}
         }
         let names = self.slot_names(snapshot);
         let Some(names) = names.settled() else {
