@@ -61,7 +61,7 @@ jobs:
         run: .github/scripts/check-repo.sh --self-test
       - name: Lint the scripts
         if: ${{ !cancelled() }}
-        run: shellcheck scripts/*.sh
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
       # Offline: stand-ins replace git, CMake and the other tools. Covers
       # --dry-run and the checks that stop a build.
       - name: Test the INDI build script
@@ -141,8 +141,8 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
-      - name: Run the store and binary tests
-        run: cargo test --locked -p postvorta-store -p postvorta
+      - name: Run the store, binary and testkit tests
+        run: cargo test --locked -p postvorta-store -p postvorta -p postvorta-testkit
 
   # Independent readers of the FITS writer's output (docs/05-fits.md, "Proof").
   # Not a required check: it depends on downloads from outside the toolchain.
