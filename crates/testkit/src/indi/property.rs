@@ -302,7 +302,7 @@ pub(super) fn when_connected(device: &Device) -> Vec<Property> {
 }
 
 /// What the camera adapter reads and commands besides the exposure and the
-/// image, under the names of `indiccd.cpp` at v2.2.6 and of the ZWO driver
+/// image, under the names of `indiccd.cpp` at v2.2.6 (fast exposure included) and of the ZWO driver
 /// (`asi_base.cpp`) for `CCD_COOLER`, `CCD_VIDEO_FORMAT`, `CCD_CONTROLS` and
 /// `FLIP`. The sensor is as large as the default image.
 fn camera(device: &str) -> Vec<Property> {
@@ -415,6 +415,15 @@ fn camera(device: &str) -> Vec<Property> {
                 ("Offset", "8", (0.0, 100.0, 1.0)),
                 ("BandWidth", "40", (40.0, 100.0, 1.0)),
             ],
+        ),
+        one_of(
+            "CCD_FAST_TOGGLE",
+            &[("INDI_ENABLED", "Off"), ("INDI_DISABLED", "On")],
+        ),
+        numbers(
+            "CCD_FAST_COUNT",
+            "rw",
+            &[("FRAMES", "1", (0.0, 100_000.0, 1.0))],
         ),
         switch(
             "FLIP",

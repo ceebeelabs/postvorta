@@ -1,6 +1,6 @@
 //! What must hold before an exposure, and what is asked for to make it so.
 
-use postvorta_model::{ExposureRequest, FrameType, Outcome, Reading};
+use postvorta_model::{ExposureRequest, FrameType, Outcome, Reading, Why};
 
 use super::report::{CONTROLS, INFO, pixels};
 use super::{EXPOSURE, IndiCamera};
@@ -51,6 +51,14 @@ const CHECKED: [Switches; 2] = [
         what: "the 16-bit raw format",
     },
 ];
+
+/// The base class's fast exposure switch and count (`indiccd.cpp` at v2.2.6;
+/// not checked on a camera, and the ZWO driver was not read for an override
+/// or a rename). With `INDI_ENABLED` on and a count above one the driver
+/// starts the next capture at once, and its extra images arrive unclaimed.
+pub(super) const FAST_TOGGLE: &str = "CCD_FAST_TOGGLE";
+pub(super) const FAST_COUNT: &str = "CCD_FAST_COUNT";
+const FAST_ON: &str = "INDI_ENABLED";
 
 fn frame_type_member(frame_type: FrameType) -> &'static str {
     match frame_type {
@@ -128,6 +136,7 @@ impl IndiCamera {
                 return Err(format!("the camera does not report {}", wanted.what));
             }
         }
+        self.fast_exposure_off(snapshot)?;
         let info = |member: &str| {
             let reading = snapshot.whole(device, INFO, |p| pixels(p, member));
             reading.settled().copied()
@@ -158,6 +167,28 @@ impl IndiCamera {
             return Err("the camera's gain and offset cannot be read".to_string());
         }
         Ok(())
+    }
+
+    /// A driver that does not define the fast exposure switch has none to
+    /// refuse. One that does must read it settled and off; nothing is sent
+    /// to change it.
+    fn fast_exposure_off(&self, snapshot: &Snapshot) -> Result<(), String> {
+        let device = self.handle.device();
+        let defined = snapshot.property(device, FAST_TOGGLE);
+        if matches!(defined, Err(Why::NeverReported | Why::Deleted)) {
+            return Ok(());
+        }
+        match snapshot.switch(device, FAST_TOGGLE, FAST_ON).settled() {
+            Some(false) => Ok(()),
+            Some(true) => Err(format!(
+                "fast exposure is on ({FAST_TOGGLE} {FAST_ON}): the driver would send extra \
+                 images; turn it off at the driver"
+            )),
+            None => Err(format!(
+                "{FAST_TOGGLE} cannot be read as settled, so whether fast exposure is on \
+                 is unknown"
+            )),
+        }
     }
 
     fn takes(&self, snapshot: &Snapshot, request: &ExposureRequest) -> bool {
