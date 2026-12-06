@@ -144,7 +144,10 @@ self_test() {
   t "Dependabot" 0 "dependabot[bot]" ""
   t "Dependabot with bad ref" 0 "dependabot[bot]" "Fixes #99"
   t "other bot is not exempt" 1 "renovate[bot]" ""
+  # Single quotes keep the metacharacters literal on purpose.
+  # shellcheck disable=SC2016
   t "metacharacters, no ref" 1 alice '$(touch pwned) `id` ; rm -rf / | #1 "'"'"
+  # shellcheck disable=SC2016
   t "metacharacters with ref" 0 alice 'Fixes #1 $(touch pwned) `id` ; "x" '"'"
   if [ -e pwned ]; then
     echo "FAIL: body was executed"

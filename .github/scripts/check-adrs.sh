@@ -135,7 +135,10 @@ self_test() {
   fresh status; edit "$d/0001-one.md" 's/^- Status: .*/- Status: Maybe/'; expect fail "invalid status"
   fresh date; edit "$d/0001-one.md" 's/^- Date: .*/- Date: 2026-13-40/'; expect fail "invalid date"
   fresh nodate; edit "$d/0001-one.md" '/^- Date:/d'; expect fail "missing date"
+  # The sed scripts in single quotes keep their $ on purpose.
+  # shellcheck disable=SC2016
   fresh unlisted; edit "$d/README.md" '$d'; expect fail "not in index"
+  # shellcheck disable=SC2016
   fresh drift; edit "$d/README.md" '$s/Proposed/Accepted/'; expect fail "index status differs"
   fresh sup2; make_adr "$d" 0003 three; edit "$d/0001-one.md" 's/^- Status: .*/- Status: Superseded by [0003](0003-three.md)/'; edit "$d/README.md" '3s/| Accepted |/| Superseded by [0003](0003-three.md) |/'; expect pass "earlier ADR superseded by a later one"
   fresh sup; make_adr "$d" 0003 three "Superseded by [0002](0002-two.md)"; expect pass "superseded status"

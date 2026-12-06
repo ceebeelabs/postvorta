@@ -377,6 +377,8 @@ check() {
   echo "Repo check passed."
 }
 
+# SELF_DIR is overridden in a subshell on purpose, to make gitleaks fail.
+# shellcheck disable=SC2030,SC2031
 self_test() {
   local fails=0 u h r d w lw at token step
   command -v gitleaks >/dev/null || {
