@@ -10,7 +10,8 @@
 //! (ADR 0005). So a sink is armed only when the camera reads idle and no
 //! earlier exposure of this adapter can still have an image on its way. An
 //! exposure that ends without its image, for no known reason, leaves that
-//! open until a confirmed [`abort`](Camera::abort).
+//! open until an [`abort`](Camera::abort) asked after it was sent is
+//! confirmed.
 //!
 //! Before an exposure the adapter asks for FITS, no compression and upload to
 //! the client (ADR 0005), and for the frame type, gain and offset. The 16-bit
@@ -22,7 +23,6 @@ mod report;
 mod setup;
 
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ use postvorta_model::{
     Camera, CameraReport, CoolerSetting, CoolerState, ExposureRequest, FrameSink, IdleOrOk,
     IntentJournal, Link, Outcome, Reading, Serial, UnclaimedImages,
 };
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout};
 
 use crate::connection::{self, wait_for};
@@ -65,8 +66,11 @@ pub struct IndiCamera {
     exposing: tokio::sync::Mutex<()>,
     /// How many aborts have been asked for.
     aborts: Mutex<u64>,
-    /// An earlier exposure's image may still be on its way.
-    owed: AtomicBool,
+    /// The number of the last abort the camera confirmed.
+    confirmed: watch::Sender<u64>,
+    /// An exposure's image may still be on its way: how many aborts had been
+    /// asked for when it was sent.
+    owed: Mutex<Option<u64>>,
 }
 
 /// A panic elsewhere leaves each of these values whole.
@@ -88,7 +92,8 @@ impl IndiCamera {
             opening: tokio::sync::Mutex::new(()),
             exposing: tokio::sync::Mutex::new(()),
             aborts: Mutex::new(0),
-            owed: AtomicBool::new(false),
+            confirmed: watch::Sender::new(0),
+            owed: Mutex::new(None),
         }
     }
 
@@ -162,12 +167,22 @@ impl IndiCamera {
         sink.map(|sink| fail_aside(sink, why.to_string())).is_some()
     }
 
+    /// Whether an earlier image may still be on its way: no abort asked
+    /// after its exposure was sent has been confirmed.
+    fn owing(&self) -> bool {
+        lock(&self.owed).is_some_and(|sent_after| *self.confirmed.borrow() <= sent_after)
+    }
+
+    fn settle(&self) {
+        *lock(&self.owed) = None;
+    }
+
     async fn take_exposure(&self, request: ExposureRequest, sink: Box<dyn FrameSink>) -> Outcome {
         let Ok(_one) = self.exposing.try_lock() else {
             return refused("an exposure is already being taken");
         };
         let aborts = *lock(&self.aborts);
-        if self.owed.load(Ordering::SeqCst) {
+        if self.owing() {
             return refused(
                 "an earlier exposure's image may still be on its way: abort the camera first",
             );
@@ -178,6 +193,9 @@ impl IndiCamera {
         else {
             return refused("the exposure time is not a usable number of seconds");
         };
+        // A sink still armed is of an exposure that was aborted and that
+        // nobody waits for.
+        self.withdraw("the exposure was aborted");
         if let Err(why) = self.ready(&self.snapshot()) {
             return refused(why);
         }
@@ -221,7 +239,7 @@ impl IndiCamera {
                 Ok(delivery) => delivery,
                 Err(why) => return not_taken(why),
             };
-            self.owed.store(true, Ordering::SeqCst);
+            *lock(&self.owed) = Some(aborts);
             let command = Command::Number(vec![(EXPOSURE.1.to_string(), request.seconds)]);
             (delivery, self.handle.send(EXPOSURE.0, command, within))
         };
@@ -237,7 +255,7 @@ impl IndiCamera {
             // The image came first. The answer is waited for so that the
             // camera reads idle again, but the image is the result.
             Ok(delivered) => {
-                let outcome = self.delivered(delivered);
+                let outcome = self.delivered(delivered, &progress);
                 let _ = timeout(self.deadlines.image, answer).await;
                 return outcome;
             }
@@ -248,12 +266,12 @@ impl IndiCamera {
             // Ok alone saves nothing: the image is still to come.
             Outcome::Done => {
                 let from = Instant::now().max(started + seconds);
-                return self.await_image(finished, from, &progress).await;
+                return self.await_image(finished, from, &progress, aborts).await;
             }
             Outcome::Refused(why) => {
                 // Nothing was sent, so the sink is dropped without a call.
                 drop(lock(&self.images).as_ref().and_then(ImageStream::withdraw));
-                self.owed.store(false, Ordering::SeqCst);
+                self.settle();
                 return not_taken(why);
             }
             Outcome::Failed(why) => (
@@ -280,11 +298,14 @@ impl IndiCamera {
             Outcome::Done | Outcome::Refused(_) => String::new(),
         };
         if self.withdraw(&why) {
-            self.owed.store(owed, Ordering::SeqCst);
+            if !owed {
+                self.settle();
+            }
             return outcome;
         }
         // The image has started: a whole one is still taken.
-        match self.await_image(finished, Instant::now(), &progress).await {
+        let rest = self.await_image(finished, Instant::now(), &progress, aborts);
+        match rest.await {
             Outcome::Done => Outcome::Done,
             _ => outcome,
         }
@@ -383,7 +404,7 @@ impl Camera for IndiCamera {
         let outcome = connection::disconnect(&self.handle, self.deadlines.connect).await;
         if outcome == Outcome::Done {
             self.close_images();
-            self.owed.store(false, Ordering::SeqCst);
+            self.settle();
         }
         outcome
     }
@@ -409,13 +430,15 @@ impl Camera for IndiCamera {
     }
 
     /// Sent whatever the camera reads. `Done` once it answered Ok and the
-    /// exposure reads Idle.
+    /// exposure reads Idle. An exposure sent before it that still waits for
+    /// an image not yet started then ends.
     async fn abort(&self) -> Outcome {
-        let sent = {
+        let (number, sent) = {
             let mut aborts = lock(&self.aborts);
             *aborts += 1;
             let command = Command::Switch(vec![(ABORT.1.to_string(), true)]);
-            self.handle.send(ABORT.0, command, self.deadlines.command)
+            let sent = self.handle.send(ABORT.0, command, self.deadlines.command);
+            (*aborts, sent)
         };
         let outcome = sent.await;
         if outcome != Outcome::Done {
@@ -436,10 +459,13 @@ impl Camera for IndiCamera {
                 "the camera answered Ok but does not report its exposure idle".to_string(),
             );
         }
-        // An exposure still being taken settles this for itself.
-        if let Ok(_none) = self.exposing.try_lock() {
+        self.confirmed
+            .send_modify(|confirmed| *confirmed = number.max(*confirmed));
+        // An exposure still being taken withdraws its own sink.
+        if let Ok(_none) = self.exposing.try_lock()
+            && !self.owing()
+        {
             self.withdraw("the exposure was aborted");
-            self.owed.store(false, Ordering::SeqCst);
         }
         Outcome::Done
     }

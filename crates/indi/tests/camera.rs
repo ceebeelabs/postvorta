@@ -432,6 +432,79 @@ fn ok_without_an_image_saves_nothing_and_stops_until_an_abort() {
     });
 }
 
+/// Waits until the fake has answered Ok and the client has it.
+async fn answered_ok(rig: &Rig) {
+    let deadline = Instant::now() + LONG;
+    while !(rig
+        .server
+        .property(CAMERA, "CCD_EXPOSURE")
+        .is_some_and(|p| p.state == State::Ok)
+        && rig.camera.report().exposure_seconds.settled().is_some())
+    {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn drop_image_connection(server: &FakeIndiServer) {
+    let received = server.received();
+    let enabled = received.iter().find(|r| r.element.name == "enableBLOB");
+    server.drop_connection(enabled.unwrap().connection);
+}
+
+/// The image is still to come when its connection is lost, so another
+/// exposure's sink could take it.
+#[test]
+fn an_image_connection_lost_before_the_image_wants_an_abort() {
+    for after_ok in [false, true] {
+        runtime(async {
+            let rig = ready().await;
+            rig.server.ok_before_image(LONG);
+            let (first, delivered) = sink();
+            let during = async {
+                if after_ok {
+                    answered_ok(&rig).await;
+                }
+                drop_image_connection(&rig.server);
+            };
+            let exposure = rig.camera.expose(seconds(0.5), first);
+            let (outcome, ()) = while_exposing(&rig, exposure, during).await;
+            assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+            assert!(matches!(ended(&delivered), End::Failed(_)));
+            answered_ok(&rig).await;
+            let (second, second_ended) = sink();
+            let why = refused(rig.camera.expose(light(), second).await);
+            assert!(why.contains("on its way"), "{why}");
+            assert!(second_ended.try_recv().is_err());
+            assert_eq!(exposures(&rig.server), 1);
+
+            assert_eq!(rig.camera.abort().await, Outcome::Done);
+            rig.server.ok_before_image(Duration::from_millis(10));
+            exposes(&rig).await;
+        });
+    }
+}
+
+#[test]
+fn an_abort_between_ok_and_the_image_ends_the_wait() {
+    runtime(async {
+        let rig = ready().await;
+        rig.server.ok_before_image(LONG * 3);
+        let (first, delivered) = sink();
+        let during = async {
+            answered_ok(&rig).await;
+            rig.camera.abort().await
+        };
+        let exposure = rig.camera.expose(light(), first);
+        let (outcome, abort) = while_exposing(&rig, exposure, during).await;
+        assert_eq!(abort, Outcome::Done);
+        assert_eq!(outcome, Outcome::Failed("the exposure was aborted".into()));
+        assert!(matches!(ended(&delivered), End::Failed(_)));
+        rig.server.ok_before_image(Duration::from_millis(10));
+        exposes(&rig).await;
+    });
+}
+
 #[test]
 fn a_flip_on_or_unknown_refuses_and_nothing_is_sent() {
     for case in 0..5 {

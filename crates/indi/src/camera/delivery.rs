@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -82,9 +81,12 @@ pub(super) fn fail_aside(mut sink: Box<dyn FrameSink>, why: String) {
 }
 
 impl IndiCamera {
-    /// What a delivery that ended makes of its exposure.
-    pub(super) fn delivered(&self, result: Result<(), SinkError>) -> Outcome {
-        self.owed.store(false, Ordering::SeqCst);
+    /// What a delivery that ended makes of its exposure. One that failed
+    /// before its image started leaves that image owed.
+    pub(super) fn delivered(&self, result: Result<(), SinkError>, progress: &Progress) -> Outcome {
+        if result.is_ok() || lock(&progress.0).started {
+            self.settle();
+        }
         match result {
             Ok(()) => Outcome::Done,
             Err(error) => {
@@ -97,19 +99,36 @@ impl IndiCamera {
     }
 
     /// Waits for the image for as long as it keeps coming: the deadline for
-    /// each step runs from `from` or from the sink's last call.
+    /// each step runs from `from` or from the sink's last call. The wait for
+    /// an image not yet started also ends when an abort numbered above
+    /// `sent_after` is confirmed.
     pub(super) async fn await_image(
         &self,
         mut finished: Pin<&mut impl Future<Output = Result<(), SinkError>>>,
         mut from: Instant,
         progress: &Progress,
+        sent_after: u64,
     ) -> Outcome {
+        let mut confirmed = self.confirmed.subscribe();
+        let mut listening = true;
         loop {
             let moved = lock(&progress.0).moved;
             let limit = from.max(moved) + self.deadlines.image;
             tokio::select! {
                 biased;
-                delivered = &mut finished => return self.delivered(delivered),
+                delivered = &mut finished => return self.delivered(delivered, progress),
+                () = async {
+                    // The sender lives as long as the camera.
+                    let _ = confirmed.wait_for(|number| *number > sent_after).await;
+                }, if listening => {
+                    if self.withdraw("the exposure was aborted") {
+                        self.settle();
+                        return Outcome::Failed("the exposure was aborted".to_string());
+                    }
+                    // It has started: a whole one is still taken.
+                    listening = false;
+                    continue;
+                }
                 () = sleep_until(limit) => {}
             }
             let state = *lock(&progress.0);
@@ -125,12 +144,12 @@ impl IndiCamera {
                 from = Instant::now();
             } else if state.in_sink {
                 // Closing the connection would not stop the sink's call.
-                self.owed.store(false, Ordering::SeqCst);
+                self.settle();
                 return Outcome::Unknown(
                     "the image is still being taken in by its sink".to_string(),
                 );
             } else {
-                self.owed.store(false, Ordering::SeqCst);
+                self.settle();
                 self.close_images();
                 return Outcome::Unknown(
                     "the image stopped arriving: the image connection was closed".to_string(),
