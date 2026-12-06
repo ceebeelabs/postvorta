@@ -181,3 +181,25 @@ pub trait IntentJournal: Send + Sync {
         reported: &str,
     ) -> impl Future<Output = Result<(), JournalError>> + Send;
 }
+
+/// A journal that is shared stays one journal.
+impl<J: IntentJournal> IntentJournal for std::sync::Arc<J> {
+    fn step_intent(
+        &self,
+        intent: Intent,
+    ) -> (
+        StepId,
+        impl Future<Output = Result<(), JournalError>> + Send,
+    ) {
+        (**self).step_intent(intent)
+    }
+
+    fn step_outcome(
+        &self,
+        step: StepId,
+        result: StepResult,
+        reported: &str,
+    ) -> impl Future<Output = Result<(), JournalError>> + Send {
+        (**self).step_outcome(step, result, reported)
+    }
+}

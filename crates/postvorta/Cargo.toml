@@ -14,6 +14,7 @@ workspace = true
 postvorta-core = { path = "../core" }
 postvorta-indi = { path = "../indi" }
 postvorta-model = { path = "../model" }
+postvorta-motion = { path = "../motion" }
 postvorta-store = { path = "../store" }
 tokio.workspace = true
 toml.workspace = true
