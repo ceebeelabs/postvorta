@@ -76,7 +76,7 @@ impl MountControl for IndiMountControl {
     /// Asks the driver to track after the slew, then sends the coordinates.
     /// The coordinates are not sent unless the first answer is Ok. Whether the
     /// slew arrived is for the reports to show.
-    async fn goto(&self, target: OfDate) -> Outcome {
+    async fn goto(&self, target: OfDate, allowed: &(dyn Fn() -> bool + Send + Sync)) -> Outcome {
         let aborts = self.aborts.load(Ordering::SeqCst);
         let meaning = Command::Switch(vec![("TRACK".to_string(), true)]);
         let first = self
@@ -86,10 +86,11 @@ impl MountControl for IndiMountControl {
         if first != Outcome::Done {
             return first;
         }
-        // A Stop while the first answer was awaited cancels the go-to.
-        if self.aborts.load(Ordering::SeqCst) != aborts {
+        // A Stop, or any other change that made the caller's mount unknown,
+        // while the first answer was awaited cancels the go-to.
+        if self.aborts.load(Ordering::SeqCst) != aborts || !allowed() {
             return Outcome::Refused(
-                "an abort was sent before the coordinates; they were not sent".to_string(),
+                "the go-to was cancelled before the coordinates; they were not sent".to_string(),
             );
         }
         let coordinates = Command::Number(vec![

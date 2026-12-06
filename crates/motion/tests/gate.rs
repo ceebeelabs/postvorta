@@ -87,6 +87,10 @@ struct Sim {
     targets: Vec<OfDate>,
     /// The driver rejects a go-to and aborts: tracking is off at once.
     rejects: bool,
+    /// The position reads Alert between the two messages of a go-to.
+    alert_between: bool,
+    /// How many times the coordinates were sent.
+    coordinates: usize,
 }
 
 #[derive(Clone)]
@@ -130,6 +134,8 @@ impl Mount {
             goto_answer: Outcome::Done,
             targets: Vec::new(),
             rejects: false,
+            alert_between: false,
+            coordinates: 0,
         })))
     }
 
@@ -214,10 +220,22 @@ impl MountControl for Mount {
         Outcome::Done
     }
 
-    async fn goto(&self, target: OfDate) -> Outcome {
-        self.with(|sim| {
+    async fn goto(&self, target: OfDate, allowed: &(dyn Fn() -> bool + Send + Sync)) -> Outcome {
+        let _ = self.with(|sim| {
             sim.received.push("goto");
             sim.targets.push(target);
+            if sim.alert_between {
+                // The position goes to Alert while the first message is
+                // answered.
+                sim.report.position = Reading::Alert(Shown::nothing());
+            }
+            sim.goto_answer.clone()
+        });
+        if !allowed() {
+            return Outcome::Refused("cancelled".to_string());
+        }
+        self.with(|sim| {
+            sim.coordinates += 1;
             if sim.rejects {
                 sim.halt();
             }
@@ -1436,4 +1454,28 @@ fn a_go_to_is_withdrawn_when_something_happens_while_its_intent_is_written() {
     let refused = block_on(goto).unwrap_err();
     assert_eq!(refused, Refusal::Withdrawn);
     assert_eq!(rig.mount.received(), ["abort"]);
+}
+
+#[test]
+fn an_alert_between_the_two_messages_of_a_go_to_stops_the_coordinates() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    rig.mount.with(|sim| sim.alert_between = true);
+    let executed = go_to(&rig, 6.0, 20.0, None).unwrap();
+    assert!(
+        matches!(executed.outcome, Outcome::Refused(_)),
+        "{executed:?}"
+    );
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 0);
+    assert_eq!(
+        rig.unknown_cause(),
+        Cause::Alert(postvorta_motion::Item::Position)
+    );
+    assert_eq!(rig.log.results(), [StepResult::Failed]);
+}
+
+#[test]
+fn a_go_to_with_nothing_in_between_sends_its_coordinates() {
+    let rig = tracking_at(4.0, 40.0, PierSide::West);
+    let _ = go_to(&rig, 6.0, 20.0, None).unwrap();
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
 }

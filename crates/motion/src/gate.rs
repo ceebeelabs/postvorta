@@ -664,7 +664,14 @@ where
         };
         let motion = Motion::Goto { side: expected };
         self.lock().waiting.push(Waiting { step: id, motion });
-        let outcome = self.control.goto(target).await;
+        // Asked again right before the coordinates: a change of the reports
+        // while the first message was answered, an Alert included, has made
+        // the mount unknown by then, and nothing more is sent.
+        let allowed = || {
+            self.observe();
+            matches!(self.lock().state.state(), State::Known(Phase::Goto))
+        };
+        let outcome = self.control.goto(target, &allowed).await;
         let mut record = false;
         {
             let mut inner = self.lock();
