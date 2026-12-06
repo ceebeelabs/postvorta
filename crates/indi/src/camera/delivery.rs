@@ -16,6 +16,8 @@ struct State {
     started: bool,
     /// A call of the sink has not returned.
     in_sink: bool,
+    /// The sink's `fail` has been called.
+    failing: bool,
     moved: Instant,
 }
 
@@ -27,6 +29,7 @@ impl Default for Progress {
         Self(Arc::new(Mutex::new(State {
             started: false,
             in_sink: false,
+            failing: false,
             moved: Instant::now(),
         })))
     }
@@ -71,6 +74,11 @@ impl FrameSink for Tracked {
     }
 
     fn fail(&mut self, reason: &str) {
+        {
+            let mut state = lock(&self.progress.0);
+            state.failing = true;
+            state.moved = Instant::now();
+        }
         self.sink.fail(reason);
     }
 }
@@ -111,6 +119,8 @@ impl IndiCamera {
     ) -> Outcome {
         let mut confirmed = self.confirmed.subscribe();
         let mut listening = true;
+        // The stream had already taken the sink when its deadline passed.
+        let mut taken = false;
         loop {
             let moved = lock(&progress.0).moved;
             let limit = from.max(moved) + self.deadlines.image;
@@ -137,11 +147,21 @@ impl IndiCamera {
             }
             if !state.started {
                 let why = "no image arrived in time";
-                if self.withdraw(why) {
+                if !state.failing && self.withdraw(why) {
                     return Outcome::Unknown(why.to_string());
                 }
-                // It is starting now.
-                from = Instant::now();
+                // The stream has the sink: it gets one more deadline to call
+                // it, unless it has already failed it.
+                if !state.failing && !taken {
+                    taken = true;
+                    from = Instant::now();
+                    continue;
+                }
+                // The image stays owed.
+                self.close_images();
+                return Outcome::Unknown(
+                    "the delivery did not start, and its sink has not returned".to_string(),
+                );
             } else if state.in_sink {
                 // Closing the connection would not stop the sink's call.
                 self.settle();

@@ -22,7 +22,7 @@ use postvorta_model::{
     FrameType, Link, Outcome, Reading, Serial, SinkError, StepKind, UnclaimedImages, Why,
 };
 use postvorta_testkit::indi::{CAMERA, FakeIndiServer, Kind, Member, Property, State};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 const SERIAL: &str = "EXAMPLE-CAMERA-0001";
 /// For the deadlines a test means to reach.
@@ -62,6 +62,8 @@ enum Fault {
     Panics,
     /// `finish` returns once told to.
     SlowFinish(Receiver<()>),
+    /// `fail` returns once told to.
+    SlowFail(Receiver<()>),
 }
 
 struct Sink {
@@ -95,6 +97,9 @@ impl FrameSink for Sink {
     }
 
     fn fail(&mut self, reason: &str) {
+        if let Fault::SlowFail(release) = &self.fault {
+            let _ = release.recv_timeout(LONG);
+        }
         let _ = self.end.send(End::Failed(reason.to_string()));
     }
 }
@@ -481,6 +486,44 @@ fn an_image_connection_lost_before_the_image_wants_an_abort() {
             assert_eq!(rig.camera.abort().await, Outcome::Done);
             rig.server.ok_before_image(Duration::from_millis(10));
             exposes(&rig).await;
+        });
+    }
+}
+
+/// A sink may block in `fail`, as one that writes to the journal does. The
+/// exposure still ends by its deadline.
+#[test]
+fn a_blocked_fail_after_a_lost_image_connection_does_not_hold_the_exposure() {
+    for aborted in [false, true] {
+        runtime(async {
+            let rig = ready_with(IMAGE_SOON).await;
+            rig.server.ok_before_image(LONG * 3);
+            let (release, held) = mpsc::channel();
+            let (first, delivered) = sink_with(Fault::SlowFail(held));
+            let during = async {
+                drop_image_connection(&rig.server);
+                if aborted {
+                    answered_ok(&rig).await;
+                    assert_eq!(rig.camera.abort().await, Outcome::Done);
+                }
+            };
+            let exposure = rig.camera.expose(light(), first);
+            let both = while_exposing(&rig, exposure, during);
+            let (outcome, ()) = timeout(LONG / 2, both).await.expect("still waiting");
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+            assert!(delivered.try_recv().is_err());
+            if !aborted {
+                answered_ok(&rig).await;
+                let (second, _) = sink();
+                let why = refused(rig.camera.expose(light(), second).await);
+                assert!(why.contains("on its way"), "{why}");
+                assert_eq!(rig.camera.abort().await, Outcome::Done);
+            }
+            // The next exposure does not wait for the blocked sink.
+            rig.server.ok_before_image(Duration::from_millis(10));
+            exposes(&rig).await;
+            release.send(()).unwrap();
+            assert!(matches!(ended(&delivered), End::Failed(_)));
         });
     }
 }
