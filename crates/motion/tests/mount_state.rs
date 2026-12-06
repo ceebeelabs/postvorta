@@ -10,8 +10,8 @@ use postvorta_model::{
     Outcome, Park, PierSide, Reading, Shown, SiderealTime, TargetPierSide, Tracking, Why,
 };
 use postvorta_motion::{
-    Cause, Change, Clock, Contradiction, Ending, Item, Limits, Motion, MountState, NotConfirmable,
-    Phase, Refused, State,
+    Cause, Change, Clock, Contradiction, Ending, Item, Limits, Miss, Motion, MountState,
+    NotConfirmable, Phase, Refused, State,
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -551,7 +551,7 @@ fn a_go_to_or_flip_allows_slewing_reports_until_its_expected_end() {
 }
 
 #[test]
-fn a_go_to_that_ends_on_the_other_side_of_the_pier_does_not_end_as_expected() {
+fn a_go_to_that_ends_on_the_other_side_of_the_pier_is_unknown_when_seen() {
     for (motion, wrong) in [(GOTO, PierSide::East), (Motion::Flip, PierSide::West)] {
         let mut rig = Rig::tracking();
         let _sent = rig.mount.begin(motion, STATUS_TIMEOUT).unwrap();
@@ -559,11 +559,8 @@ fn a_go_to_that_ends_on_the_other_side_of_the_pier_does_not_end_as_expected() {
         rig.poll();
         rig.report.pier_side = ok(wrong);
         rig.track();
-        for _ in 0..3 {
-            assert_eq!(rig.poll(), State::Known(Phase::Goto));
-        }
         rig.poll();
-        assert_eq!(rig.cause(), Cause::Command(motion, Ending::TimedOut));
+        assert_eq!(rig.cause(), Cause::WrongArrival(Miss::Side));
     }
 }
 
@@ -593,7 +590,7 @@ fn a_go_to_with_a_target_ends_where_the_position_reaches_it() {
 }
 
 #[test]
-fn a_go_to_that_ends_tracking_on_the_right_side_elsewhere_does_not_end_as_expected() {
+fn a_go_to_that_ends_tracking_on_the_right_side_elsewhere_is_unknown_when_seen() {
     // Another client's go-to that replaced this one: right side, tracking,
     // but not at the target.
     for (ra, dec) in [(2.0 + 0.2 / 15.0, 40.0), (2.0, 40.2)] {
@@ -605,17 +602,12 @@ fn a_go_to_that_ends_tracking_on_the_right_side_elsewhere_does_not_end_as_expect
             .begin_goto(PierSide::West, target, STATUS_TIMEOUT)
             .unwrap();
         go_to_ends_at(&mut rig, PierSide::West, ra);
-        for _ in 0..3 {
-            assert_eq!(rig.poll(), State::Known(Phase::Goto), "{ra} {dec}");
-        }
         rig.poll();
-        let cause = Cause::Command(
-            Motion::Goto {
-                side: PierSide::West,
-            },
-            Ending::TimedOut,
+        assert_eq!(
+            rig.cause(),
+            Cause::WrongArrival(Miss::Position),
+            "{ra} {dec}"
         );
-        assert_eq!(rig.cause(), cause);
     }
 }
 
