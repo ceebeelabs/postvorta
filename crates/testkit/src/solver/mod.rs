@@ -15,6 +15,9 @@
 //!   for `-o <base>`.
 //! - The script's own errors (nothing scripted, no `-o`, a file it cannot
 //!   write) exit 64, which is not one of ASTAP's documented codes.
+//! - After [`FakeSolver::flood_output`], a solving call writes
+//!   [`FLOOD_BYTES`] to stdout and then as many to stderr before anything
+//!   else.
 //! - Every call's arguments are recorded.
 //!
 //! The `.ini` fixtures were written by hand from the same section; no solver
@@ -34,6 +37,8 @@ const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/solver/fake-solve
 
 /// What `-h` prints unless a test sets another line.
 pub const VERSION_LINE: &str = "ASTAP astrometric solver version CLI-2026.11.01";
+/// How much each of stdout and stderr gets after [`FakeSolver::flood_output`].
+pub const FLOOD_BYTES: usize = 4 * 1024 * 1024;
 /// A solved field.
 pub const SOLVED_INI: &[u8] = include_bytes!("../../tests/fixtures/solver/solved.ini");
 /// No solution, with no cause given.
@@ -138,6 +143,12 @@ impl FakeSolver {
     /// From now on `-h` prints nothing and stays until it is killed.
     pub fn hang_on_help(&self) {
         write(&self.directory.join("help-hangs"), "");
+    }
+
+    /// From now on a solving call first fills stdout and then stderr with
+    /// [`FLOOD_BYTES`] of zeros each.
+    pub fn flood_output(&self) {
+        write(&self.directory.join("flood"), "");
     }
 
     /// The arguments of every call so far, in the order the calls started,

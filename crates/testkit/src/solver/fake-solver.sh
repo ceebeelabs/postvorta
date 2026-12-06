@@ -57,6 +57,13 @@ while [ ! -d "$here/runs/$n" ]; do
 done
 run=$here/runs/$n
 
+# Four MiB to stdout and then four MiB to stderr, far past a pipe's buffer:
+# a client that does not drain both stalls here.
+if [ -e "$here/flood" ]; then
+    /bin/dd if=/dev/zero bs=65536 count=64 2>/dev/null
+    { /bin/dd if=/dev/zero bs=65536 count=64 2>/dev/null; } >&2
+fi
+
 if [ -f "$run/ini" ]; then
     [ -n "$base" ] || fail "no -o, so nowhere to write the .ini"
     /bin/cat "$run/ini" >"$base.ini" || fail "cannot write $base.ini"
