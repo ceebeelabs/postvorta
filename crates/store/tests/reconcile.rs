@@ -522,6 +522,32 @@ fn a_failed_folder_sync_leaves_nothing_saved() {
     }
 }
 
+// The commit removes a partial file without syncing the removal. The file a
+// loss of power could bring back is put there by hand.
+#[test]
+fn a_removed_partial_file_that_is_back_is_kept_as_unverified() {
+    let root = TempRoot::new();
+    let faulty = Faulty::default();
+    faulty.fail(Op::Sync, 0);
+    let frames = frames(&root, faulty);
+    let not_saved = commit(&frames, 1, 1).unwrap_err();
+    drop(frames);
+    assert_eq!(not_saved.kept, None);
+    assert!(frame_files(&root).is_empty());
+    assert!(matches!(
+        reconciled(&root).frames[0].status,
+        Status::NotSaved { .. }
+    ));
+
+    fs::write(root.directory().join(part(1, 1)), b"invented").unwrap();
+    let report = reconciled_twice(&root);
+    assert_eq!(
+        *only_status(&report),
+        Status::UnverifiedKept { path: part(1, 1) }
+    );
+    assert_eq!(frame_files(&root), [(part(1, 1), b"invented".to_vec())]);
+}
+
 #[test]
 fn a_commit_intent_naming_another_file_is_refused() {
     let root = TempRoot::new();

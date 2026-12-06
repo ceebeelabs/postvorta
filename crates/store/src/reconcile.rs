@@ -537,7 +537,14 @@ pub fn reconcile(
         } else if let Some((reason, kept)) = &attempt.not_saved {
             let kept = match kept {
                 Some(path) if length(files, &session, path)?.is_some() => Some(path.clone()),
-                _ => None,
+                Some(_) => None,
+                // The removal of a partial file is not synced, so a loss of
+                // power can bring the file back.
+                None => {
+                    let part = format!("{frame}.a{number}.part");
+                    let back = found.frames.iter().find(|path| file_name(path) == part);
+                    back.cloned()
+                }
             };
             report(match kept {
                 Some(path) if path.starts_with("quarantine/") => Status::QuarantinedKept { path },
