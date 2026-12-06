@@ -130,7 +130,7 @@ Notes:
 ### Rules
 
 1. Store rows in the order received. Write `ROWORDER = 'TOP-DOWN'` only if INDI's file says so; any other value or none stops.
-2. Color camera: require `BAYERPAT` (`RGGB`, `BGGR`, `GRBG` or `GBRG`) and both integer offsets. Mono camera: none of the three. A contradiction with the camera's INDI properties stops.
+2. Color camera: require `BAYERPAT` (`RGGB`, `BGGR`, `GRBG` or `GBRG`) and both integer offsets. Mono camera: none of the three. A contradiction with the camera's INDI properties stops. A camera is taken as color when it reports `CCD_CFA`, and as mono when, past its role check, it has never reported it: the base driver defines it on connecting only for a camera with a filter array ([`indiccd.cpp` at v2.2.6](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/indiccd.cpp), `updateProperties`). A `CCD_CFA` that cannot be read, or was deleted, starts no exposure.
 3. The camera's horizontal and vertical flip must be reported off. On or unknown stops.
 4. In Siril's viewer a top-down frame may look vertically mirrored. That follows from "reads bottom-up" and is not a reason to flip pixels. The stock script mirrors only the final result (`mirrorx -bottomup`).
 

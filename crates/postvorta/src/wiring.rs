@@ -1,0 +1,286 @@
+//! Puts the parts of the capture path together: the session on disk, the
+//! devices on the INDI server and the core's [`Capture`]. Nothing on the
+//! command line or the network reaches it yet.
+//!
+//! Opening a session and its journal blocks, so it runs on a thread that may
+//! block (ADR 0030).
+
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use postvorta_core::{Aside, Capture, History};
+use postvorta_indi::{
+    CameraDeadlines, Client, ConnectError, IndiCamera, IndiFilterWheel, RoleStop, WheelDeadlines,
+};
+use postvorta_model::{Camera, FrameSink, SessionId, SinkError, UnclaimedImages};
+use postvorta_store::DataLock;
+use postvorta_store::fs::FileSystem;
+use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
+use postvorta_store::reconcile::{Report, reconcile};
+
+use crate::config::{Config, Device};
+
+/// Tokio's blocking threads.
+pub struct BlockingThreads;
+
+impl Aside for BlockingThreads {
+    fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> impl Future<Output = Option<T>> + Send {
+        let task = tokio::task::spawn_blocking(work);
+        async { task.await.ok() }
+    }
+}
+
+/// A session that is open for capture.
+pub struct Session {
+    pub journal: Arc<Journal>,
+    /// What its frames are reconciled and committed through.
+    files: Box<dyn FileSystem>,
+    history: History,
+    /// A torn journal append that was repaired on opening; the operator is to
+    /// be told.
+    pub repaired: Option<Repair>,
+    /// What reconcile found; `None` for a new session.
+    pub report: Option<Report>,
+}
+
+/// Why there is no session to capture into.
+#[derive(Debug)]
+pub enum SessionError {
+    /// The data lock, the journal or reconcile failed.
+    Failed(String),
+    /// Reconcile found something the operator must look at first.
+    Stopped {
+        report: Box<Report>,
+        repaired: Option<Repair>,
+    },
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(why) => f.write_str(why),
+            Self::Stopped { report, repaired } => {
+                f.write_str("the session stops for the operator")?;
+                for problem in &report.problems {
+                    write!(f, "; {problem}")?;
+                }
+                for (step, command) in unresolved(report) {
+                    write!(f, "; the outcome of step {step} ({command:?}) is unknown")?;
+                }
+                if let Some(repair) = repaired {
+                    write!(
+                        f,
+                        "; an unfinished journal record was moved to {}",
+                        repair.copy.display()
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// The unknown steps that must not be repeated without the operator's
+/// confirmation: all but exposures (ADR 0008).
+fn unresolved(report: &Report) -> impl Iterator<Item = &(u64, RecordedStep)> {
+    report
+        .unknown_steps
+        .iter()
+        .filter(|(_, command)| !matches!(command, RecordedStep::Exposure { .. }))
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, SessionError> + Send + 'static,
+) -> Result<T, SessionError> {
+    let done = BlockingThreads.run(work).await;
+    done.unwrap_or_else(|| Err(SessionError::Failed("opening the session failed".into())))
+}
+
+fn failed(error: impl fmt::Display) -> SessionError {
+    SessionError::Failed(error.to_string())
+}
+
+/// A new session under `data_root`, after the start-up probe.
+pub async fn new_session(
+    data_root: PathBuf,
+    id: SessionId,
+    run: String,
+    start: SessionStart,
+    environment: Environment,
+    files: Box<dyn FileSystem>,
+) -> Result<Session, SessionError> {
+    blocking(move || {
+        let history = History::new(start.frames.iter().copied());
+        let lock = DataLock::acquire(&data_root).map_err(failed)?;
+        let journal = Journal::create(lock, environment, id, run, start).map_err(failed)?;
+        Ok(Session {
+            journal: Arc::new(journal),
+            files,
+            history,
+            repaired: None,
+            report: None,
+        })
+    })
+    .await
+}
+
+/// An existing session, reconciled. It stops if reconcile says so, or if a
+/// step other than an exposure has an unknown outcome that the operator has
+/// not resolved. It sends no device command.
+pub async fn open_session(
+    data_root: PathBuf,
+    id: SessionId,
+    run: String,
+    environment: Environment,
+    files: Box<dyn FileSystem>,
+) -> Result<Session, SessionError> {
+    blocking(move || {
+        let lock = DataLock::acquire(&data_root).map_err(failed)?;
+        let opened = Journal::open(lock, environment, id, run).map_err(failed)?;
+        let planned: Vec<_> = opened
+            .records
+            .iter()
+            .filter_map(|record| match &record.entry {
+                Entry::SessionStarted { frames, .. } => Some(frames.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let repaired = opened.repaired.clone();
+        let (journal, report) = reconcile(opened, files.as_ref()).map_err(failed)?;
+        if report.must_stop() || unresolved(&report).next().is_some() {
+            return Err(SessionError::Stopped {
+                report: Box::new(report),
+                repaired,
+            });
+        }
+        Ok(Session {
+            journal: Arc::new(journal),
+            files,
+            history: History::resumed(planned, &report.frames),
+            repaired,
+            report: Some(report),
+        })
+    })
+    .await
+}
+
+/// How long the devices may take. Nothing here has a default: no figure is
+/// measured on hardware.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadlines {
+    pub camera: CameraDeadlines,
+    pub wheel: WheelDeadlines,
+}
+
+/// The camera and the filter wheel, past their role checks.
+pub struct Devices {
+    /// The reading side of the control connection, for what shows status. It
+    /// cannot send a command.
+    pub client: Client,
+    camera: IndiCamera,
+    wheel: IndiFilterWheel,
+    /// What the role checks want the operator told.
+    pub warnings: Vec<String>,
+}
+
+/// Why there are no devices to capture with. Nothing more is sent to either.
+#[derive(Debug)]
+pub enum DeviceError {
+    /// The configuration assigns no device to this role.
+    NotAssigned(&'static str),
+    /// Both roles name one device.
+    SameDevice,
+    Server(ConnectError),
+    Role(RoleStop),
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAssigned(role) => write!(f, "no {role} is configured"),
+            Self::SameDevice => f.write_str("the camera and the filter wheel name one device"),
+            Self::Server(error) => error.fmt(f),
+            Self::Role(stop) => stop.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DeviceError {}
+
+/// An image no exposure waits for is not kept yet; it is never given a frame.
+struct NotKept;
+
+impl UnclaimedImages for NotKept {
+    fn sink(&self) -> Result<Box<dyn FrameSink>, SinkError> {
+        Err(SinkError("unclaimed images are not kept yet".to_owned()))
+    }
+}
+
+/// Connects to the INDI server and checks the camera's role, then the filter
+/// wheel's (ADR 0004). It claims no other device.
+pub async fn connect_devices(
+    config: &Config,
+    deadlines: Deadlines,
+    journal: &Journal,
+) -> Result<Devices, DeviceError> {
+    let assigned = |role: &'static str, device: &Option<Device>| {
+        device.clone().ok_or(DeviceError::NotAssigned(role))
+    };
+    let camera_role = assigned("camera", &config.camera)?;
+    let wheel_role = assigned("filter wheel", &config.filter_wheel)?;
+
+    let (client, mut claims) = Client::new(config.indi_address);
+    client
+        .connect(deadlines.camera.connect)
+        .await
+        .map_err(DeviceError::Server)?;
+    let camera = claims
+        .take(&camera_role.device)
+        .ok_or(DeviceError::SameDevice)?;
+    let wheel = claims
+        .take(&wheel_role.device)
+        .ok_or(DeviceError::SameDevice)?;
+    let camera = IndiCamera::new(camera, deadlines.camera);
+    let wheel = IndiFilterWheel::new(wheel, deadlines.wheel);
+    camera.keep_unclaimed(Arc::new(NotKept));
+
+    let checked = camera
+        .verify(camera_role.serial.as_ref(), None, journal)
+        .await
+        .map_err(DeviceError::Role)?;
+    let mut warnings: Vec<String> = checked.warning.into_iter().collect();
+    let checked = wheel
+        .verify(wheel_role.serial.as_ref(), None, journal)
+        .await
+        .map_err(DeviceError::Role)?;
+    warnings.extend(checked.warning);
+    Ok(Devices {
+        client,
+        camera,
+        wheel,
+        warnings,
+    })
+}
+
+/// The core's capture path, wired.
+pub fn capture(
+    session: Session,
+    devices: Devices,
+) -> Capture<IndiCamera, IndiFilterWheel, BlockingThreads> {
+    Capture::new(
+        session.journal,
+        session.files,
+        session.history,
+        devices.camera,
+        devices.wheel,
+        BlockingThreads,
+    )
+}

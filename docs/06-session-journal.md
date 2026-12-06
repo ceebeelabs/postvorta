@@ -160,6 +160,14 @@ A confirmation never replays the old message. The core first reads the current s
 
 **Exception:** an operator's stop or abort command is sent even if the journal cannot be written. A full disk must not block a stop. The automatic tracking cutoff's two commands, PHD2 `stop_capture` and tracking off, are also sent if their `step_intent` cannot be written or the write has not finished in 2 seconds ([ADR 0024](adr/0024-cutoff-without-a-journal-record.md)).
 
+### What stops the capture path
+
+The core's capture of a light frame checks the camera's and the wheel's reports, the wheel's position among them, and the free space before it sends anything; a refusal there sends nothing and may be asked again. Once a command may have been sent, a step that does not end `done`, any frame that is not saved, or a journal that cannot be written stops the path: it sends neither the camera nor the wheel anything more, and keeps the reason in memory.
+
+A session is opened with reconcile. It stays closed on any finding of the second table above, and while a step other than an exposure has an unknown outcome: there is no way yet for the operator to resolve one.
+
+An image that no exposure waits for is not kept yet.
+
 ## Full disk
 
 - [`write`](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/write.2) fails with `ENOSPC`, or `EDQUOT` for a quota. Rust reports [`StorageFull` (1.83) and `QuotaExceeded` (1.85)](https://doc.rust-lang.org/std/io/enum.ErrorKind.html).

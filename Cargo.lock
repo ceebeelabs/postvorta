@@ -106,8 +106,12 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 name = "postvorta"
 version = "0.0.0"
 dependencies = [
+ "postvorta-core",
+ "postvorta-fits",
+ "postvorta-indi",
  "postvorta-model",
  "postvorta-store",
+ "postvorta-testkit",
  "tokio",
  "toml",
 ]
@@ -119,6 +123,11 @@ version = "0.0.0"
 [[package]]
 name = "postvorta-core"
 version = "0.0.0"
+dependencies = [
+ "postvorta-fits",
+ "postvorta-model",
+ "postvorta-store",
+]
 
 [[package]]
 name = "postvorta-fits"
