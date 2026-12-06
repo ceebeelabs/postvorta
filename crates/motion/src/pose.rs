@@ -175,10 +175,18 @@ impl Pose {
 
 /// The angle between two points on the sphere, in degrees. Each is an angle
 /// along the equator in hours and a declination in degrees.
-fn separation(from: (f64, f64), to: (f64, f64)) -> f64 {
+pub(crate) fn separation(from: (f64, f64), to: (f64, f64)) -> f64 {
     let along = ((to.0 - from.0) * 15.0).to_radians();
     let (from_dec, to_dec) = (from.1.to_radians(), to.1.to_radians());
     let half = |angle: f64| (angle / 2.0).sin().powi(2);
     let h = half(to_dec - from_dec) + from_dec.cos() * to_dec.cos() * half(along);
     (2.0 * h.clamp(0.0, 1.0).sqrt().asin()).to_degrees()
+}
+
+/// The angle between two positions, in degrees.
+pub(crate) fn between(from: OfDate, to: OfDate) -> f64 {
+    separation(
+        (from.ra().get(), from.dec().get()),
+        (to.ra().get(), to.dec().get()),
+    )
 }

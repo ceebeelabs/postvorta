@@ -1,6 +1,6 @@
 //! Hour angle against docs/02-mount.md, "Trigger and sides".
 
-use postvorta_model::{Degrees, HourAngle, Hours, OfDate, SiderealTime};
+use postvorta_model::{Degrees, HourAngle, Hours, OfDate, PierSide, SiderealTime};
 
 /// `H` in hours for a sidereal time and a right ascension, both in hours.
 fn h(lst: f64, ra: f64) -> f64 {
@@ -66,4 +66,20 @@ fn right_ascension_and_sidereal_time_are_from_zero_up_to_24_hours() {
         assert!(SiderealTime::new(hours).is_none());
         assert!(OfDate::new(hours, dec).is_none());
     }
+}
+
+fn side(lst: f64, ra: f64) -> PierSide {
+    let lst = SiderealTime::new(Hours::new(lst).unwrap()).unwrap();
+    let target = OfDate::new(Hours::new(ra).unwrap(), Degrees::new(0.0).unwrap()).unwrap();
+    HourAngle::new(lst, target).driver_side()
+}
+
+#[test]
+fn the_driver_picks_east_past_the_meridian_and_west_before_it_and_at_it() {
+    assert_eq!(side(5.0, 6.0), PierSide::West);
+    assert_eq!(side(6.0, 6.0), PierSide::West);
+    assert_eq!(side(6.0, 5.0), PierSide::East);
+    // Across zero hours.
+    assert_eq!(side(hm(0.0, 5.0), hm(23.0, 59.0)), PierSide::East);
+    assert_eq!(side(hm(23.0, 59.0), hm(0.0, 5.0)), PierSide::West);
 }

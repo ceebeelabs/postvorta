@@ -153,7 +153,7 @@ If step 1 or 2 has not finished when `H` reaches `H_max`, the core still sends t
 
 `L` must cover steps 1 to 4. Its value is not set here: it depends on how PHD2 stops (part D) and on bench check 9. The sequence refuses to start unless `H_min` is earlier than `H_max − L`.
 
-**No go-to between the meridian and the flip.** While on `PIER_WEST` with `H >= 0` (plus a margin before 0), the core refuses centering or any other go-to to that target, because it would flip. Guiding and dithering by pulses are unaffected.
+**No go-to between the meridian and the flip.** While on `PIER_WEST` with `H >= 0` (plus a margin before 0), the core refuses centering or any other go-to to that target, because it would flip. Guiding and dithering by pulses are unaffected. The gate reads "that target" as a target within the arrival limit of the position the mount reports, and the margin as a setting without a default (`Limits::meridian_margin`); a go-to to any other target is a new target, and needs the operator's approval of its side if the side changes. The fake mount's go-to limit is a scripted hour angle (`set_mount_goto_limit`), because how the driver's RA limit maps to the hour angle is not verified.
 
 ### The step
 

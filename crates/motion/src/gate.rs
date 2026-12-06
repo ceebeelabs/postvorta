@@ -9,7 +9,9 @@
 //! it holds no lock across either, and an operator's [`MotionGate::stop`]
 //! never waits for the journal or for another command.
 //!
-//! It has no go-to, flip, sync, park or unpark yet (issues P25 and later).
+//! It has go-to, tracking on and off and Stop. It has no flip, sync, park or
+//! unpark yet (the flip comes with its own issue; the alpha has no sync, park
+//! or unpark).
 
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -20,11 +22,15 @@ use std::task::Poll;
 use std::time::Duration;
 
 use postvorta_model::{
-    DeviceRole, Intent, IntentJournal, JournalError, Link, MountControl, MountReport, MountStatus,
-    NamedNumber, Outcome, Step, StepId, StepResult, Tracking,
+    DeviceRole, HourAngle, Hours, Intent, IntentJournal, JournalError, Link, MountControl,
+    MountReport, MountStatus, NamedNumber, OfDate, Outcome, Park, PierSide, Step, StepId,
+    StepResult, TargetPierSide, Tracking,
 };
 
-use crate::{Clock, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, State};
+use crate::pose::between;
+use crate::{
+    Clock, Item, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, State,
+};
 
 /// How long each command may take before the mount is unknown. No figure is
 /// measured on hardware, so there is no default.
@@ -32,13 +38,18 @@ use crate::{Clock, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Re
 pub struct Deadlines {
     pub tracking: Duration,
     pub stop: Duration,
+    /// From the first message of a go-to to the mount tracking at the target:
+    /// the slew itself included.
+    pub goto: Duration,
 }
 
 /// Why a command was not sent.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Refusal {
     /// The mount is unknown, or another command is in progress.
     Mount(Refused),
+    /// A go-to that the mount's readings do not allow.
+    Goto(GotoRefusal),
     /// Only an unknown mount is connected.
     NotUnknown,
     /// Another command of the gate has not ended.
@@ -59,6 +70,7 @@ impl fmt::Display for Refusal {
             Self::Mount(Refused::InProgress(phase)) => {
                 write!(f, "a mount command is in progress ({phase:?})")
             }
+            Self::Goto(why) => why.fmt(f),
             Self::NotUnknown => f.write_str("the mount's state is known"),
             Self::Busy => f.write_str("another mount command has not ended"),
             Self::Journal(error) => error.fmt(f),
@@ -68,6 +80,69 @@ impl fmt::Display for Refusal {
 }
 
 impl std::error::Error for Refusal {}
+
+/// Why a go-to was not sent, from what the mount reports. Nothing was sent.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GotoRefusal {
+    /// The mount reports that it is parked.
+    Parked,
+    /// `TARGETPIERSIDE` is not `AUTO`: the driver would not pick the side
+    /// from the target, and may collide when forced. The core never changes
+    /// it.
+    TargetPierSide(TargetPierSide),
+    /// A reading the go-to needs is not settled.
+    NotRead(Item),
+    /// The mount is on the west side with the target within the margin of
+    /// the meridian or past it, and the go-to would flip, which only the
+    /// flip step does after the operator confirms it.
+    WouldFlip {
+        hour_angle: HourAngle,
+        margin: Hours,
+    },
+    /// The target is on the other side of the pier, and the operator did not
+    /// approve this target for that side.
+    SideChange { now: PierSide, expected: PierSide },
+}
+
+impl fmt::Display for GotoRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parked => f.write_str("the mount reports that it is parked"),
+            Self::TargetPierSide(side) => write!(f, "the target pier side is {side:?}, not AUTO"),
+            Self::NotRead(item) => write!(f, "the mount's {item} is not settled"),
+            Self::WouldFlip { hour_angle, margin } => write!(
+                f,
+                "the target is at hour angle {:.4} h with the mount on the west side, within \
+                 {:.4} h of the meridian or past it: a go-to would flip",
+                hour_angle.hours().get(),
+                margin.get()
+            ),
+            Self::SideChange { now, expected } => write!(
+                f,
+                "the target puts the mount on the {expected:?} side, now {now:?}: the operator \
+                 has to approve this target for that side"
+            ),
+        }
+    }
+}
+
+/// What a go-to to a target would do, from what the mount reports now. Show
+/// it to the operator before they approve a new target that changes sides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Prediction {
+    /// The target's hour angle at the mount's sidereal time.
+    pub hour_angle: HourAngle,
+    /// The pier side the mount reports.
+    pub now: PierSide,
+    /// The side the go-to is expected to end on.
+    pub expected: PierSide,
+}
+
+impl Prediction {
+    pub fn changes_side(&self) -> bool {
+        self.now != self.expected
+    }
+}
 
 /// A command that was sent.
 #[derive(Debug)]
@@ -139,7 +214,7 @@ fn sync_of(report: &MountReport) -> Option<SyncData> {
 /// answered at another.
 static GATES: AtomicU64 = AtomicU64::new(1);
 
-/// A tracking command whose end the reports are to show.
+/// A tracking command or go-to whose end the reports are to show.
 struct Waiting {
     step: StepId,
     motion: Motion,
@@ -177,6 +252,7 @@ pub struct MotionGate<M, J, S, C> {
     journal: J,
     status: S,
     deadlines: Deadlines,
+    limits: Limits,
     id: u64,
     inner: Mutex<Inner<C>>,
 }
@@ -202,6 +278,7 @@ where
             journal,
             status,
             deadlines,
+            limits,
             id: GATES.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(Inner {
                 state: MountState::new(clock, limits),
@@ -243,7 +320,7 @@ where
         let state = inner.state.state();
         for one in std::mem::take(&mut inner.waiting) {
             let end = match (&state, one.motion) {
-                (State::Known(Phase::Tracking), Motion::TrackingOn)
+                (State::Known(Phase::Tracking), Motion::TrackingOn | Motion::Goto { .. })
                 | (State::Known(Phase::Stopped), Motion::TrackingOff) => {
                     Some((StepResult::Done, "the reports show it".to_string()))
                 }
@@ -472,6 +549,171 @@ where
         })
     }
 
+    /// What a go-to to `target` would do, from what the mount reports now, or
+    /// why it may not be sent. The go-to itself is [`MotionGate::goto`].
+    ///
+    /// `target` is in the epoch of date, converted for this command. The
+    /// hour angle is the target's at the mount's sidereal time; the side is
+    /// the one the driver picks from it, which the reports verify after the
+    /// go-to. A mount that is parked, one whose `TARGETPIERSIDE` is not
+    /// `AUTO` and one whose state is unknown get no prediction.
+    pub fn predict(&self, target: OfDate) -> Result<Prediction, Refusal> {
+        let report = self.observe();
+        if let State::Unknown(cause) = self.lock().state.state() {
+            return Err(Refusal::Mount(Refused::Unknown(cause)));
+        }
+        self.predict_from(&report, target).map_err(Refusal::Goto)
+    }
+
+    fn predict_from(
+        &self,
+        report: &MountReport,
+        target: OfDate,
+    ) -> Result<Prediction, GotoRefusal> {
+        if *needed(report.park.settled(), Item::Park)? == Park::Parked {
+            return Err(GotoRefusal::Parked);
+        }
+        match needed(report.target_pier_side.settled(), Item::TargetPierSide)? {
+            TargetPierSide::Auto => {}
+            other => return Err(GotoRefusal::TargetPierSide(*other)),
+        }
+        let now = *needed(report.pier_side.settled(), Item::PierSide)?;
+        let lst = *needed(report.sidereal_time.settled(), Item::SiderealTime)?;
+        let position = *needed(report.position.settled(), Item::Position)?;
+        let hour_angle = HourAngle::new(lst, target);
+        // A go-to to where the mount already is, from the west side, with
+        // the target at or near the meridian or past it, is the flip.
+        let margin = self.limits.meridian_margin;
+        let there = between(position, target) <= self.limits.arrival.get();
+        if now == PierSide::West && there && hour_angle.hours().get() >= -margin.get() {
+            return Err(GotoRefusal::WouldFlip { hour_angle, margin });
+        }
+        Ok(Prediction {
+            hour_angle,
+            now,
+            expected: hour_angle.driver_side(),
+        })
+    }
+
+    /// A go-to to `target`, which the mount then tracks. The target is in the
+    /// epoch of date, converted for this command (ADR 0013), and the adapter
+    /// sends `ON_COORD_SET=TRACK` before the coordinates.
+    ///
+    /// It is refused, with nothing sent, when the mount is unknown or busy,
+    /// parked, has `TARGETPIERSIDE` other than `AUTO`, or has a reading
+    /// missing; when the target is where the mount already points and is
+    /// within the margin of the meridian or past it from the west side (that
+    /// would flip, which only the flip step does); and when the side the go-to
+    /// is expected to end on is not the one the mount is on, unless
+    /// `approved_side` is that side: the operator's approval of this new
+    /// target, after [`MotionGate::predict`] showed it.
+    ///
+    /// The go-to ends when the reports show the mount tracking at the target
+    /// on the expected side. Anything else ends it as unknown: the answer
+    /// failing, no reply, an Alert, a rejection, or the deadline passing.
+    /// There is no retry. Only an operator's press may pass `approved_side`:
+    /// the gate cannot tell who asked.
+    pub async fn goto(
+        &self,
+        target: OfDate,
+        approved_side: Option<PierSide>,
+        command_id: Option<&str>,
+    ) -> Result<Executed, Refusal> {
+        let within = self.deadlines.goto;
+        let (_busy, epoch) = self.allowed()?;
+        let expected = self.go_to_side(target, approved_side)?;
+        let id = self.write_intent(Step::Goto { target }, command_id).await?;
+        // Something may have happened while the intent was written.
+        // The readings are looked at again: they may have changed too.
+        let now = self.observe();
+        let begun = {
+            let mut inner = self.lock();
+            if inner.epoch == epoch {
+                let again = self.go_to_side_of(&now, target, approved_side);
+                let begun = match again {
+                    Ok(side) if side == expected => inner
+                        .state
+                        .begin_goto(side, target, within)
+                        .map_err(Refusal::Mount),
+                    Ok(_) => Err(Refusal::Withdrawn),
+                    Err(refusal) => Err(refusal),
+                };
+                if begun.is_ok() {
+                    inner.epoch += 1;
+                }
+                Some(begun)
+            } else {
+                None
+            }
+        };
+        let sent = match begun {
+            Some(Ok(sent)) => sent,
+            Some(Err(refusal)) => {
+                self.not_sent(id, "the mount's state changed before it was sent")
+                    .await;
+                return Err(refusal);
+            }
+            None => {
+                self.not_sent(
+                    id,
+                    "something happened to the mount while the intent was written",
+                )
+                .await;
+                return Err(Refusal::Withdrawn);
+            }
+        };
+        let motion = Motion::Goto { side: expected };
+        self.lock().waiting.push(Waiting { step: id, motion });
+        let outcome = self.control.goto(target).await;
+        let mut record = false;
+        {
+            let mut inner = self.lock();
+            inner.state.ended(sent, &outcome);
+            if !matches!(outcome, Outcome::Done) && !inner.queued.contains(&id) {
+                // Failed, refused or unanswered: the mount is unknown now,
+                // and the answer is the record.
+                inner.waiting.retain(|w| w.step != id);
+                inner.ended.retain(|e| e.0 != id);
+                record = true;
+            }
+        }
+        if record {
+            self.record(id, &outcome).await;
+        }
+        Ok(Executed {
+            outcome,
+            step: Some(id),
+            recorded: Ok(()),
+        })
+    }
+
+    fn go_to_side(
+        &self,
+        target: OfDate,
+        approved_side: Option<PierSide>,
+    ) -> Result<PierSide, Refusal> {
+        let report = self.status.report();
+        self.go_to_side_of(&report, target, approved_side)
+    }
+
+    /// The side a go-to is to end on, if the readings and the operator's
+    /// approval allow it.
+    fn go_to_side_of(
+        &self,
+        report: &MountReport,
+        target: OfDate,
+        approved_side: Option<PierSide>,
+    ) -> Result<PierSide, Refusal> {
+        let predicted = self.predict_from(report, target).map_err(Refusal::Goto)?;
+        if predicted.changes_side() && approved_side != Some(predicted.expected) {
+            return Err(Refusal::Goto(GotoRefusal::SideChange {
+                now: predicted.now,
+                expected: predicted.expected,
+            }));
+        }
+        Ok(predicted.expected)
+    }
+
     /// The operator's Stop. It is sent in any state, whatever another command
     /// is doing and whether or not the journal can be written, and leaves an
     /// unknown mount unknown.
@@ -581,6 +823,11 @@ where
         // A journal that cannot be written refuses the next command's intent.
         let _ = self.journal.step_outcome(step, result, &reported).await;
     }
+}
+
+/// A reading that has to be settled for a go-to.
+fn needed<T>(found: Option<&T>, item: Item) -> Result<&T, GotoRefusal> {
+    found.ok_or(GotoRefusal::NotRead(item))
 }
 
 fn describe(outcome: &Outcome) -> (StepResult, String) {

@@ -11,13 +11,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use postvorta_core::{Aside, Capture, History};
+use postvorta_astro::Utc;
+use postvorta_core::{Aside, Capture, History, goto};
 use postvorta_indi::{
     CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
     IndiMountControl, IndiMountStatus, MountDeadlines, RoleStop, WheelDeadlines,
 };
-use postvorta_model::{Camera, SessionId};
-use postvorta_motion::{Clock, Deadlines as GateDeadlines, Limits, MotionGate};
+use postvorta_model::{Camera, J2000, PierSide, SessionId};
+use postvorta_motion::{
+    Clock, Deadlines as GateDeadlines, Executed, Limits, MotionGate, Prediction, Refusal,
+};
 use postvorta_store::DataLock;
 use postvorta_store::commit::{Frames, Unclaimed};
 use postvorta_store::fs::FileSystem;
@@ -383,20 +386,23 @@ pub type MountGate = MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus,
 /// The client reads a property busy until the deadline of the command sent to
 /// it, so the reports cannot show that a tracking command worked before then.
 /// The gate therefore gives each command `settle` more than the adapter
-/// waits for its answer, to be read from the reports. There is no default:
-/// no figure is measured on hardware.
+/// waits for its answer, to be read from the reports. A go-to is two
+/// messages, and its slew takes up to `slew` more. There is no default for
+/// any of them: no figure is measured on hardware.
 pub fn mount_gate(
     client: Client,
     handle: DeviceHandle,
     journal: Arc<Journal>,
     deadlines: MountDeadlines,
     settle: Duration,
+    slew: Duration,
     limits: Limits,
 ) -> MountGate {
     let device = handle.device().to_owned();
     let gate_deadlines = GateDeadlines {
         tracking: deadlines.tracking + settle,
         stop: deadlines.abort + settle,
+        goto: deadlines.goto * 2 + slew + settle,
     };
     MotionGate::new(
         IndiMountControl::new(handle, deadlines),
@@ -432,4 +438,95 @@ pub fn keep_current(
             let _ = gate.refresh().await;
         }
     })
+}
+
+/// The mount's gate with the task that keeps it current, which stops when
+/// this is dropped. The gate is not made without the task: a deadline that
+/// passes is noticed only when the gate is given the reports again.
+pub struct RunningMount {
+    pub gate: Arc<MountGate>,
+    keeper: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningMount {
+    fn drop(&mut self) {
+        self.keeper.abort();
+    }
+}
+
+/// [`mount_gate`], started with [`keep_current`], which looks at least every
+/// `every`. It has to run on a Tokio runtime. The mount is unknown until the
+/// operator confirms it. Nothing is sent.
+#[allow(clippy::too_many_arguments)]
+pub fn start_mount(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    slew: Duration,
+    limits: Limits,
+    every: Duration,
+) -> RunningMount {
+    let gate = Arc::new(mount_gate(
+        client.clone(),
+        handle,
+        journal,
+        deadlines,
+        settle,
+        slew,
+        limits,
+    ));
+    let keeper = keep_current(gate.clone(), &client, every);
+    RunningMount { gate, keeper }
+}
+
+/// Why a go-to was not made.
+#[derive(Debug)]
+pub enum GoToError {
+    /// The system clock does not give a UTC time, so the target cannot be
+    /// converted. Nothing was sent.
+    Clock(String),
+    Refused(Refusal),
+}
+
+impl fmt::Display for GoToError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Clock(why) => write!(f, "the time is not known: {why}"),
+            Self::Refused(refusal) => refusal.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for GoToError {}
+
+/// The time of the system clock, which is the only clock the conversion of a
+/// target reads (the astronomy crate reads none).
+fn utc_now() -> Result<Utc, GoToError> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| GoToError::Clock(error.to_string()))?;
+    let seconds = i64::try_from(since.as_secs()).map_err(|e| GoToError::Clock(e.to_string()))?;
+    Utc::from_unix(seconds, since.subsec_nanos()).map_err(|e| GoToError::Clock(e.to_string()))
+}
+
+/// What a go-to to the J2000 `target` would do now, to show the operator.
+pub fn predict_go_to(gate: &MountGate, target: J2000) -> Result<Prediction, GoToError> {
+    let at = utc_now()?;
+    goto::predict(gate, target, at).map_err(GoToError::Refused)
+}
+
+/// A go-to to the J2000 `target`, converted to the epoch of date at the time
+/// of the system clock now and sent through the gate ([`goto::goto`]).
+pub async fn go_to(
+    gate: &MountGate,
+    target: J2000,
+    approved_side: Option<PierSide>,
+    command_id: Option<&str>,
+) -> Result<Executed, GoToError> {
+    let at = utc_now()?;
+    goto::goto(gate, target, at, approved_side, command_id)
+        .await
+        .map_err(GoToError::Refused)
 }
