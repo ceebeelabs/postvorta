@@ -81,6 +81,7 @@ impl Rig {
         };
         let report = MountReport {
             connection: ok(Link::Connected),
+            connection_losses: 0,
             park: ok(Park::Unparked),
             tracking: idle(Tracking::Off),
             ra_axis: axis(),
@@ -248,6 +249,26 @@ fn a_lost_server_connection_makes_the_mount_unknown_for_good() {
     assert_eq!(rig.cause(), Cause::ConnectionLost);
     for _ in 0..5 {
         assert_eq!(rig.poll(), State::Unknown(Cause::ConnectionLost));
+    }
+}
+
+#[test]
+fn a_loss_that_is_over_before_the_next_report_makes_the_mount_unknown_for_good() {
+    for mut rig in [Rig::stopped(), Rig::tracking()] {
+        // The connection reads as it did; only the count has grown.
+        rig.report.connection_losses += 1;
+        assert_eq!(rig.poll(), State::Unknown(Cause::ConnectionLost));
+        for _ in 0..5 {
+            assert!(matches!(rig.poll(), State::Unknown(_)));
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_loss_count_leaves_the_mount_known() {
+    let mut rig = Rig::tracking();
+    for _ in 0..5 {
+        assert_eq!(rig.poll(), State::Known(Phase::Tracking));
     }
 }
 

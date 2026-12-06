@@ -159,6 +159,8 @@ struct Inner<C> {
     queued: Vec<StepId>,
     /// The last report showed the device connected.
     linked: bool,
+    /// The adapter's count of connection losses at the last report.
+    losses: Option<u64>,
 }
 
 /// Frees the gate for the next command when a command ends or is dropped.
@@ -209,6 +211,7 @@ where
                 ended: Vec::new(),
                 queued: Vec::new(),
                 linked: false,
+                losses: None,
             }),
         }
     }
@@ -230,6 +233,13 @@ where
             inner.epoch += 1;
         }
         inner.linked = linked;
+        if inner
+            .losses
+            .is_some_and(|seen| seen != report.connection_losses)
+        {
+            inner.epoch += 1;
+        }
+        inner.losses = Some(report.connection_losses);
         let state = inner.state.state();
         for one in std::mem::take(&mut inner.waiting) {
             let end = match (&state, one.motion) {
