@@ -547,10 +547,10 @@ impl DeviceHandle {
     }
 
     /// Like [`send`](Self::send) for a command that the device answers Busy
-    /// and then Ok: an Idle update before the device has reported Busy is not
-    /// the answer, and the wait goes on. An Alert, an Ok or an Idle after
-    /// Busy ends it as in `send`; the deadline ends a wait that no answer
-    /// comes to.
+    /// and then Ok: an Idle or Ok update before the device has reported Busy
+    /// is not the answer, and the wait goes on. An Alert at any time, or an Ok
+    /// or Idle after Busy, ends it as in `send`; the deadline ends a wait that
+    /// no answer comes to.
     pub fn send_busy_first(
         &self,
         property: &str,

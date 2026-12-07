@@ -21,7 +21,7 @@ The findings that shape the design:
 | Source | State on 2026-12-05 | License |
 | --- | --- | --- |
 | [indi-eqmod](https://github.com/indilib/indi-3rdparty/tree/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod) | last commit to the directory `6cb899c` (2026-11-19); repository release v2.2.6 (2026-12-01); driver version 1.5 | `eqmodbase.cpp` header: GPL-3.0-or-later. A separate program, never linked. |
-| [INDI core](https://github.com/indilib/indi) | release v2.2.6 (2026-12-01); files read from `master` | not re-checked here |
+| [INDI core](https://github.com/indilib/indi) | release v2.2.6 (2026-12-01); files read from `master`, except the go-to answers of section 1, read at tag v2.2.6 | not re-checked here |
 | [Sky-Watcher Motor Controller Command Set](https://inter-static.skywatcher.com/downloads/skywatcher_motor_controller_command_set.pdf) | listed as 25-08-2021 on the [vendor page](https://skywatcher.com/download/manual/application-development/) | vendor document |
 | [EQ6-R instruction manual](https://inter-static.skywatcher.com/downloads/neq6-r.pdf) | edition `EQ6-R-S-31091815V1-EN` | vendor document |
 | [PHD2](https://github.com/OpenPHDGuiding/phd2) | latest release v2.6.14dev1 (2026-08-30); `scope_indi.cpp` read from `master` | not checked here |
@@ -33,6 +33,7 @@ Short names below: [base.cpp] = `eqmodbase.cpp`, [sky.cpp] = `skywatcher.cpp`, [
 [base.cpp]: https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/eqmodbase.cpp
 [sky.cpp]: https://github.com/indilib/indi-3rdparty/blob/6cb899c3f52520661a7c567a9686794895885b3e/indi-eqmod/skywatcher.cpp
 [tel.cpp]: https://github.com/indilib/indi/blob/master/libs/indibase/inditelescope.cpp
+[tel.cpp v2.2.6]: https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/inditelescope.cpp
 
 ## 1. What the EQMod driver reports and accepts
 
@@ -45,7 +46,7 @@ Short names below: [base.cpp] = `eqmodbase.cpp`, [sky.cpp] = `skywatcher.cpp`, [
 
 | Property | Meaning | Notes |
 | --- | --- | --- |
-| `EQUATORIAL_EOD_COORD` | position and go-to or sync command, RA in hours, Dec in degrees, [epoch of date](https://docs.indilib.org/drivers/standard-properties/) | Busy while slewing or parking, Ok while tracking, Idle while stopped or parked ([tel.cpp], `NewRaDec`). Out-of-range values are ignored with no reply. Rejected while parked. |
+| `EQUATORIAL_EOD_COORD` | position and go-to or sync command, RA in hours, Dec in degrees, [epoch of date](https://docs.indilib.org/drivers/standard-properties/) | Busy while slewing or parking, Ok while tracking, Idle while stopped or parked ([tel.cpp], `NewRaDec`). Out-of-range values are ignored with no reply. A go-to while parked is refused with Alert ("Go-to answers", below). |
 | `ON_COORD_SET` | what the next coordinate means: `SLEW`, `TRACK`, `SYNC` | Shared with every client. Set it before **every** coordinate command; a leftover `SYNC` turns a go-to into a sync. |
 | `TELESCOPE_PIER_SIDE` | `PIER_WEST` (pointing east), `PIER_EAST` (pointing west) | Read-only. Both switches off means unknown ([tel.cpp]). |
 | `TELESCOPE_TRACK_STATE`, `_MODE`, `_RATE` | tracking on or off; sidereal (default), solar, lunar, custom | Disabling stops both motors. |
@@ -57,6 +58,17 @@ Short names below: [base.cpp] = `eqmodbase.cpp`, [sky.cpp] = `skywatcher.cpp`, [
 | `TELESCOPE_TIMED_GUIDE_NS`, `_WE`, `GUIDE_RATE` | guide pulses | Section 6. |
 
 Declared capabilities are park, sync, go-to, abort, time, location, pier side, track rate, track mode and track control ([base.cpp], constructor). **There is no flip capability.**
+
+### Go-to answers
+
+From INDI's `libs/indibase/inditelescope.cpp` at tag v2.2.6 ([tel.cpp v2.2.6]), read and not run:
+
+- A go-to the driver accepts sets `EQUATORIAL_EOD_COORD` to Busy. One it refuses, including a go-to while parked, sets it to Alert.
+- Position updates (`NewRaDec`) carry the state of the tracking state: Idle when parked or idle, Busy while slewing, Ok while tracking.
+
+So the adapter takes an Idle or Ok update that comes before Busy as a position update, not as the answer. Alert ends the go-to as Failed at any time. After Busy, Ok is Done and Idle is Unknown. A go-to with no such answer by its deadline is Unknown. A failed or unknown go-to, and an Alert, make the mount unknown (section 5).
+
+What indi-eqmod adds to the base class is not checked on hardware ("Not verified").
 
 ### Tracking and rates
 
@@ -385,16 +397,16 @@ Record: whether RA stopped and whether it started again when the pulse timer ran
 ## Not verified
 
 - **Method:** source files were read through a page-summarizing fetch tool that returns short quotes, not as raw text. Citations name file and function, not line numbers. Inferences are marked; the code task should confirm the quoted conditions against the raw source.
-- Whether the version installed on the Mac matches the commit read. INDI core, KStars and PHD2 files were read from `master`, not a release tag.
+- Whether the version installed on the Mac matches the commit read. INDI core, KStars and PHD2 files were read from `master`, not a release tag, except for "Go-to answers" (section 1).
 - The EQ6-R Pro's built-in USB port and its baud rate. The manual edition read shows no USB port, and the [product page](https://skywatcher.com/product/eq6r-pro/) mentions an RS232-to-USB adapter. 115200 baud rests on forum posts only.
 - Any limit or meridian behavior of the SynScan hand controller (its manual was not read), and any firmware behavior the command set does not document.
 - Southern-hemisphere pier-side behavior.
 - Whether the driver loads its saved configuration (limits, modes) automatically.
 - Whether `TIME_LST` is mean or apparent sidereal time, and its effect (small compared with `H_min`/`H_max` margins is expected, not shown). The behavior with an unset location or wrong clock.
-- The pending-pulse behavior of `SetTrackEnabled` and `timedguideWECallback`, and the tracking state reported during a slew by `NewRaDec`, were not observed running. The raw source could not be re-read when the cutoff and motion phases were written; both rest on a review's reading of the linked files.
+- The pending-pulse behavior of `SetTrackEnabled` and `timedguideWECallback`, and the tracking state reported during a slew by `NewRaDec`, were not observed running. The raw source could not be re-read when the cutoff and motion phases were written; the pending-pulse behavior rests on a review's reading of the linked files.
 - The cutoff lead `L`, and the longest guide pulse PHD2 will send (part D).
 - The mount's INDI device name, whether its serial port name stays the same across replugs and restarts, and how the driver reports an unplugged cable. The mount's identity ([ADR 0004](adr/0004-device-identity-and-roles.md)) is not settled here.
 - Whether the nearest-point model takes pier side into account.
-- How the driver's answer to a go-to is told from its drift updates. The adapter takes an Idle update of `EQUATORIAL_EOD_COORD` as drift, not as the answer, until the property has been reported Busy after the coordinates were sent; then Ok is Done, Alert is Failed, Idle is Unknown. This rests on the expectation that EQMod sets the property Busy and then Ok for a go-to, and sends Idle position updates while stopped. The source of indi-eqmod and of INDI's telescope base class could not be reached from this environment, so none of it was read, and the fake's behavior is the only basis. A go-to the driver refuses with an Idle answer (the fake does this while parked) now ends Unknown at the deadline instead of at once. **Bench check:** with the mount stopped, send a go-to and record every `EQUATORIAL_EOD_COORD` update (state and time) from before the go-to to after the arrival (the INDI command-line client `indi_getprop` can print them); confirm Idle updates while stopped, Busy from the go-to, and Ok on arrival. Repeat with the mount parked and with a target past the limit, and record the states.
+- What indi-eqmod itself adds to the go-to answers and position updates of the INDI telescope base ("Go-to answers", section 1): its own refusals, any other state it sends for `EQUATORIAL_EOD_COORD`, and the order of the messages on the wire. **Not checked on hardware.** **Bench check:** with the mount stopped, send a go-to and record every `EQUATORIAL_EOD_COORD` update (state and time) from before the go-to to after the arrival (the INDI command-line client `indi_getprop` can print them); confirm Idle updates while stopped, Busy from the go-to before any Ok, and Ok on arrival. Repeat from a tracking mount, with the mount parked (from a client other than Postvorta, which refuses it) and with a target past the limit, and record the states.
 - Whether INDI server shutdown disconnects the device (and so stops the motors).
 - A Rust astronomy library for the conversion (parts A and H).

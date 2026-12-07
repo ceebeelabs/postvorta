@@ -37,7 +37,8 @@
 //!   and the driver reconnecting after [`RECONNECT`]; home written after the
 //!   mount lost power; coordinates out of range ignored; the park switch
 //!   defined with neither member on and then set from what was saved; a go-to
-//!   and tracking on refused while parked; the sync point count and delta.
+//!   refused with Alert, and tracking on refused, while parked; the sync point
+//!   count and delta.
 //!
 //! These are the fake's own and are not confirmed against a driver or a mount:
 //!

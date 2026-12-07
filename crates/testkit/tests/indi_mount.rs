@@ -514,6 +514,7 @@ fn a_parked_mount_refuses_a_go_to_and_tracking() {
     let mut client = connect(&server);
     client.next("RASTATUS");
     client.go_to(3.0, 20.0);
+    client.until("EQUATORIAL_EOD_COORD", |e| state(e) == "Alert");
     client.switch("TELESCOPE_TRACK_STATE", "TRACK_ON");
     client.gather(SETTLE);
     assert_eq!(running(&mut client), ("Busy".into(), "Busy".into()));
