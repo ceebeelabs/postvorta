@@ -291,6 +291,10 @@ impl FilterWheel for NoWheel {
     async fn select(&self, _slot: u32) -> Outcome {
         Outcome::Refused("there is no filter wheel".to_owned())
     }
+
+    fn absent_by_configuration(&self) -> bool {
+        true
+    }
 }
 
 impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
@@ -331,6 +335,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// What the camera reports now.
     pub fn camera_report(&self) -> CameraReport {
         self.parts.camera.report()
+    }
+
+    /// Whether the rig has no wheel by its configuration.
+    pub fn wheel_absent(&self) -> bool {
+        self.parts.wheel.absent_by_configuration()
     }
 
     /// What the wheel reports now.
