@@ -30,6 +30,7 @@ use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Deadlines as Phd2Deadlines, Expected,
 };
 use postvorta_store::DataLock;
+use postvorta_store::calibration::CalibrationFile;
 use postvorta_store::commit::{Frames, Unclaimed};
 use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
@@ -592,6 +593,9 @@ pub struct GuiderSetup {
     pub address: SocketAddr,
     pub expected: Expected,
     pub deadlines: Phd2Deadlines,
+    /// The folder the calibration record is kept in, which must exist: the
+    /// support folder of ADR 0036.
+    pub support: PathBuf,
 }
 
 /// The motion gate for the mount, with the mount's send handle moved into it.
@@ -751,7 +755,9 @@ pub async fn go_to<G: Attachment>(
         .map_err(GoToError::Refused)
 }
 
-/// [`mount_gate`] with PHD2's client attached. The client is not connected:
+/// [`mount_gate`] with PHD2's client attached. The calibration record kept in
+/// `guider.support` is read, which blocks; show the operator
+/// [`Phd2Client::record_warning`] if it gives one. The client is not connected:
 /// connect it with [`Phd2Client::connect`], and the operator's confirmations
 /// reach it through the gate. Nothing is sent to the mount or to PHD2.
 pub fn guided_mount_gate(
@@ -763,7 +769,12 @@ pub fn guided_mount_gate(
     limits: Limits,
     guider: GuiderSetup,
 ) -> (GuidedMountGate, Phd2Client) {
-    let (phd2, control) = Phd2Client::new(guider.address, guider.expected, guider.deadlines);
+    let (phd2, control) = Phd2Client::with_record_store(
+        guider.address,
+        guider.expected,
+        guider.deadlines,
+        Arc::new(CalibrationFile::in_folder(&guider.support)),
+    );
     let gate = mount_gate(client, handle, journal, deadlines, settle, limits)
         .with_guider(control, phd2.clone());
     (gate, phd2)

@@ -1,5 +1,6 @@
 //! Journal, frame commit and reconciliation
 
+pub mod calibration;
 pub mod commit;
 pub mod crash;
 pub mod folders;

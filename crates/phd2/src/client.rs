@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use postvorta_model::{
-    Calibration, FrameSize, GuiderControl, GuiderEvent, GuiderReport, GuiderState, GuiderStatus,
-    IdleOrOk, Link, Outcome, PierSide, Reading, Settle, Why,
+    Calibration, CalibrationRecord, CalibrationStore, FrameSize, GuiderControl, GuiderEvent,
+    GuiderReport, GuiderState, GuiderStatus, IdleOrOk, Link, Outcome, PierSide, Reading,
+    RecalibrationOffer, Settle, Why,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -139,12 +140,12 @@ struct Pending {
     same_side_after: bool,
 }
 
-/// A calibration whose saved pier side is established (ADR 0016).
-struct Record {
-    profile: String,
-    side: PierSide,
-    /// `get_calibration_data`'s reply when it was made.
-    data: String,
+/// The record of a calibration whose saved pier side is established.
+struct Held {
+    record: CalibrationRecord,
+    /// Read from the store, from an earlier run. It is reused only with the
+    /// mount on the record's own side.
+    restored: bool,
 }
 
 struct Inner {
@@ -168,7 +169,9 @@ struct Inner {
     /// `CalibrationComplete` came while the current `guide` was waited on.
     calibration_seen: bool,
     unchecked: Option<Pending>,
-    record: Option<Record>,
+    record: Option<Held>,
+    /// Why the stored record could not be read, until one replaces it.
+    record_unreadable: Option<String>,
     /// Where the end of the one `guide` or `dither` being waited on goes.
     settle: Option<oneshot::Sender<Ended>>,
     /// Counts each loss of information: a lost connection, or a line that
@@ -323,9 +326,18 @@ struct Shared {
     deadlines: Deadlines,
     inner: Mutex<Inner>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<GuiderEvent>>,
+    /// Where the calibration record is kept across restarts, if anywhere.
+    store: Option<Arc<dyn CalibrationStore>>,
+    /// Held while the store is changed together with the record in memory,
+    /// never while `inner` is locked.
+    storing: Mutex<()>,
 }
 
 impl Shared {
+    fn storing(&self) -> MutexGuard<'_, ()> {
+        self.storing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -377,7 +389,42 @@ pub struct Client {
 impl Client {
     /// A client that is not connected yet, and the one control object that
     /// goes with it. The control object cannot be copied or asked for again.
+    ///
+    /// The calibration record is held in memory only:
+    /// [`Client::with_record_store`] keeps it across restarts.
     pub fn new(server: SocketAddr, expected: Expected, deadlines: Deadlines) -> (Self, Control) {
+        Self::build(server, expected, deadlines, None)
+    }
+
+    /// [`Client::new`] with the calibration record kept in `store`, which is
+    /// read now, blocking. A stored record sends nothing by itself. One that
+    /// cannot be read is no record, and [`Client::record_warning`] says why.
+    pub fn with_record_store(
+        server: SocketAddr,
+        expected: Expected,
+        deadlines: Deadlines,
+        store: Arc<dyn CalibrationStore>,
+    ) -> (Self, Control) {
+        Self::build(server, expected, deadlines, Some(store))
+    }
+
+    fn build(
+        server: SocketAddr,
+        expected: Expected,
+        deadlines: Deadlines,
+        store: Option<Arc<dyn CalibrationStore>>,
+    ) -> (Self, Control) {
+        let (record, record_unreadable) = match store.as_ref().map(|store| store.load()) {
+            Some(Ok(Some(record))) => (
+                Some(Held {
+                    record,
+                    restored: true,
+                }),
+                None,
+            ),
+            Some(Err(why)) => (None, Some(why)),
+            Some(Ok(None)) | None => (None, None),
+        };
         let (events, receiver) = mpsc::unbounded_channel();
         let client = Self {
             shared: Arc::new(Shared {
@@ -396,13 +443,16 @@ impl Client {
                     recalibration_confirmed: None,
                     calibration_seen: false,
                     unchecked: None,
-                    record: None,
+                    record,
+                    record_unreadable,
                     settle: None,
                     epoch: 0,
                     state_rev: 0,
                     events,
                 }),
                 events: tokio::sync::Mutex::new(receiver),
+                store,
+                storing: Mutex::new(()),
             }),
         };
         let control = Control {
@@ -414,7 +464,18 @@ impl Client {
     /// The pier side of the calibration that is recorded for reuse, if one
     /// is: Postvorta made it, and the operator checked it in PHD2.
     pub fn recorded_pier_side(&self) -> Option<PierSide> {
-        self.shared.lock().record.as_ref().map(|r| r.side)
+        let inner = self.shared.lock();
+        inner.record.as_ref().map(|held| held.record.pier_side)
+    }
+
+    /// What the operator is to be told if the stored calibration record could
+    /// not be read: there is no record then.
+    pub fn record_warning(&self) -> Option<String> {
+        let why = self.shared.lock().record_unreadable.clone()?;
+        Some(format!(
+            "the stored calibration record cannot be read ({why}); there is no record, so \
+             guiding needs a recalibration"
+        ))
     }
 
     /// Connects within `within`. There is no automatic reconnect: after a
@@ -1008,6 +1069,10 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// How a command that settles ends: its outcome, or the offer of a
+/// recalibration, with nothing sent.
+type End = Result<Outcome, RecalibrationOffer>;
+
 /// Which of the two commands that settle.
 #[derive(Clone, Copy, PartialEq)]
 enum Settling {
@@ -1057,12 +1122,14 @@ impl Control {
     }
 
     /// Reads what must hold before `what` is sent. Read-only requests.
-    async fn check_before(&self, what: Settling, token: Token) -> Result<(), Outcome> {
+    /// The error is how the command ends with nothing sent.
+    async fn check_before(&self, what: Settling, token: Token) -> Result<(), End> {
         let client = &self.client;
         let read = client.shared.deadlines.read;
-        let refuse = |why: String| Outcome::Refused(format!("{why}; nothing was sent"));
+        let refuse =
+            |why: String| -> End { Ok(Outcome::Refused(format!("{why}; nothing was sent"))) };
         let unread = |what: &str, why: CallError| match why {
-            CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
+            CallError::Withdrawn => Ok(Outcome::Failed(format!("{what}: withdrawn"))),
             CallError::NotConnected => refuse(format!("{what}: not connected to PHD2")),
             CallError::Refused(m) => refuse(format!("{what}: PHD2 refused: {m}")),
             CallError::NoAnswer(m) => refuse(format!("{what}: no answer ({m})")),
@@ -1112,24 +1179,19 @@ impl Control {
             }
         }
         if let Settling::Guide {
-            recalibrate: false, ..
+            recalibrate: false,
+            side,
         } = what
         {
             // The calibration is reused only if it is the one Postvorta
             // recorded (ADR 0016). Each condition that is missing sends no
             // `guide` and offers recalibration, for the operator to confirm.
-            let offer = |why: &str| {
-                refuse(format!(
-                    "{why}; the saved calibration's pier side is not established, so no guide \
-                     was sent: recalibration can be offered to the operator for confirmation"
-                ))
-            };
             let data = match client.call("get_calibration_data", None, read).await {
                 Ok(data) => data,
                 Err(why) => return Err(unread("reading the calibration", why)),
             };
             if data.get("calibrated").and_then(Value::as_bool) != Some(true) {
-                return Err(offer("PHD2 does not report a calibration"));
+                return Err(Err(RecalibrationOffer::NotCalibrated));
             }
             let profile = match client.call("get_profile", None, read).await {
                 Ok(profile) => profile,
@@ -1141,21 +1203,27 @@ impl Control {
                 .map(str::to_string);
             let now = data.to_string();
             let inner = client.shared.lock();
-            match (&inner.record, profile) {
-                (None, _) => {
-                    return Err(offer(
-                        "Postvorta has no record of a calibration it made and the operator checked",
-                    ));
-                }
-                (Some(record), found) if found.as_deref() != Some(record.profile.as_str()) => {
-                    return Err(offer(
-                        "the record is for another profile than PHD2's current one",
-                    ));
-                }
-                (Some(record), _) if record.data != now => {
-                    return Err(offer("the calibration data differs from the record's"));
-                }
-                (Some(_), _) => {}
+            let Some(held) = &inner.record else {
+                return Err(Err(match &inner.record_unreadable {
+                    Some(why) => RecalibrationOffer::RecordUnreadable { why: why.clone() },
+                    None => RecalibrationOffer::NoRecord,
+                }));
+            };
+            let record = &held.record;
+            if profile.as_deref() != Some(record.profile.as_str()) {
+                return Err(Err(RecalibrationOffer::OtherProfile {
+                    recorded: record.profile.clone(),
+                    current: profile,
+                }));
+            }
+            if record.data != now {
+                return Err(Err(RecalibrationOffer::DataDiffers));
+            }
+            if held.restored && record.pier_side != side {
+                return Err(Err(RecalibrationOffer::OtherPierSide {
+                    recorded: record.pier_side,
+                    current: side,
+                }));
             }
         }
         // What was read is for the connection and information it was read on.
@@ -1168,12 +1236,12 @@ impl Control {
     /// `guide` or `dither`, and the wait for the settle. Nothing is sent
     /// again, whatever happens: an end that is not known ends the
     /// operator's confirmation instead.
-    async fn settling(&self, what: Settling, settle: Settle, authorize: Authorize<'_>) -> Outcome {
+    async fn settling(&self, what: Settling, settle: Settle, authorize: Authorize<'_>) -> End {
         let client = &self.client;
         let shared = &client.shared;
         let mut own = match own_deadline(settle, shared.deadlines.settle_margin) {
             Ok(own) => own,
-            Err(why) => return Outcome::Refused(format!("{why}; nothing was sent")),
+            Err(why) => return Ok(Outcome::Refused(format!("{why}; nothing was sent"))),
         };
         let calibrating = matches!(
             what,
@@ -1187,26 +1255,33 @@ impl Control {
             own = match own.checked_add(shared.deadlines.calibration) {
                 Some(own) => own,
                 None => {
-                    return Outcome::Refused(
+                    return Ok(Outcome::Refused(
                         "the calibration deadline is out of range; nothing was sent".into(),
-                    );
+                    ));
                 }
             };
         }
         if let Settling::Dither { amount } = what
             && !(amount.is_finite() && amount > 0.0)
         {
-            return Outcome::Refused(
+            return Ok(Outcome::Refused(
                 "the dither amount must be a positive number of pixels; nothing was sent"
                     .to_string(),
-            );
+            ));
         }
         let token = match self.allowed_to_settle(what) {
             Ok(token) => token,
-            Err(refused) => return refused,
+            Err(refused) => return Ok(refused),
         };
-        if let Err(refused) = self.check_before(what, token).await {
-            return refused;
+        if let Err(end) = self.check_before(what, token).await {
+            return end;
+        }
+        // The stored record goes before the request does: a stop during the
+        // calibration must not leave it to be reused.
+        if calibrating && let Err(why) = self.forget_stored_record().await {
+            return Ok(Outcome::Refused(format!(
+                "the stored calibration record could not be removed ({why}); nothing was sent"
+            )));
         }
         let (method, params) = match what {
             Settling::Guide { recalibrate, .. } => (
@@ -1227,10 +1302,10 @@ impl Control {
                 || inner.guiding_confirmed != Some(token.generation)
                 || inner.settle.is_some()
             {
-                return Outcome::Refused(
+                return Ok(Outcome::Refused(
                     "the confirmation or the information from PHD2 changed; nothing was sent"
                         .to_string(),
-                );
+                ));
             }
             if calibrating {
                 // Used up by this attempt, whatever comes of it. PHD2 clears
@@ -1252,7 +1327,9 @@ impl Control {
         };
         let mut wait = wait;
         let Some(end) = started.checked_add(own) else {
-            return Outcome::Refused("the deadline is out of range; nothing was sent".into());
+            return Ok(Outcome::Refused(
+                "the deadline is out of range; nothing was sent".into(),
+            ));
         };
         let reply = client
             .call_authorized(
@@ -1266,30 +1343,32 @@ impl Control {
         match reply {
             Err(CallError::Withdrawn) => {
                 wait.seen = true;
-                return Outcome::Refused(
+                return Ok(Outcome::Refused(
                     "the gate withdrew the command before it was queued; nothing was sent"
                         .to_string(),
-                );
+                ));
             }
             Err(CallError::NotConnected) => {
                 wait.seen = true;
-                return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
+                return Ok(Outcome::Refused(
+                    "not connected to PHD2; nothing was sent".to_string(),
+                ));
             }
             Err(CallError::Refused(message)) => {
                 // A failed step is not repeated under the same confirmation
                 // (ADR 0038): dropping `wait` ends it.
-                return Outcome::Failed(format!("PHD2 refused {method}: {message}"));
+                return Ok(Outcome::Failed(format!("PHD2 refused {method}: {message}")));
             }
             Err(CallError::NoAnswer(why)) => {
-                return Outcome::Unknown(format!(
+                return Ok(Outcome::Unknown(format!(
                     "{method}: no answer ({why}); whether PHD2 carried it out is not known, \
                      and PHD2 may be moving the mount. The operator's confirmation is used up, \
                      and nothing is sent again"
-                ));
+                )));
             }
             Ok(_) => {}
         }
-        match timeout_at(end, ended).await {
+        Ok(match timeout_at(end, ended).await {
             Ok(Ok(Ended::Settled)) => {
                 wait.seen = true;
                 if let Settling::Guide {
@@ -1321,7 +1400,28 @@ impl Control {
                  used up, and nothing is sent again",
                 own.as_secs_f64()
             )),
+        })
+    }
+
+    /// Removes the record from the store and from memory, and with it any
+    /// calibration still waiting for the operator's check.
+    async fn forget_stored_record(&self) -> Result<(), String> {
+        let shared = self.client.shared.clone();
+        if shared.store.is_none() {
+            return Ok(());
         }
+        let removed = tokio::task::spawn_blocking(move || {
+            let _storing = shared.storing();
+            if let Some(store) = &shared.store {
+                store.remove()?;
+            }
+            let mut inner = shared.lock();
+            inner.record = None;
+            inner.record_unreadable = None;
+            inner.unchecked = None;
+            Ok(())
+        });
+        removed.await.unwrap_or_else(|error| Err(error.to_string()))
     }
 
     /// The name of PHD2's selected profile.
@@ -1433,7 +1533,7 @@ impl GuiderControl for Control {
         recalibrate: bool,
         pier_side: PierSide,
         authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
-    ) -> Outcome {
+    ) -> Result<Outcome, RecalibrationOffer> {
         self.settling(
             Settling::Guide {
                 recalibrate,
@@ -1465,30 +1565,57 @@ impl GuiderControl for Control {
         Ok(())
     }
 
+    /// With a record store, the record is saved before this returns, which
+    /// blocks. If it cannot be saved, nothing is recorded and the check can be
+    /// confirmed again.
     fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
-        let mut inner = self.client.shared.lock();
-        let current = inner.connection.as_ref().map(|c| c.generation);
-        let Some(pending) = inner.unchecked.take() else {
-            return Err("no calibration of this client's waits for the operator's check".into());
+        let shared = &self.client.shared;
+        let _storing = shared.storing();
+        let record = {
+            let mut inner = shared.lock();
+            let current = inner.connection.as_ref().map(|c| c.generation);
+            let Some(pending) = inner.unchecked.take() else {
+                return Err(
+                    "no calibration of this client's waits for the operator's check".into(),
+                );
+            };
+            if current != Some(pending.generation) || !pending.same_side_after {
+                return Err(
+                    "the calibration cannot be recorded: the connection changed, or the mount \
+                     was not seen on the same known side before and after"
+                        .into(),
+                );
+            }
+            if pending.side != pier_side {
+                return Err(format!(
+                    "the operator named {pier_side:?}, but the mount was on {:?} for the \
+                     calibration; it is not recorded",
+                    pending.side
+                ));
+            }
+            let record = CalibrationRecord {
+                profile: pending.profile.clone(),
+                pier_side: pending.side,
+                data: pending.data.clone(),
+            };
+            // Kept until it is saved.
+            inner.unchecked = Some(pending);
+            record
         };
-        if current != Some(pending.generation) || !pending.same_side_after {
-            return Err(
-                "the calibration cannot be recorded: the connection changed, or the mount was \
-                 not seen on the same known side before and after"
-                    .into(),
-            );
+        if let Some(store) = &shared.store {
+            store.save(&record).map_err(|why| {
+                format!(
+                    "the calibration could not be saved ({why}), so it is not used; the check \
+                     can be confirmed again"
+                )
+            })?;
         }
-        if pending.side != pier_side {
-            return Err(format!(
-                "the operator named {pier_side:?}, but the mount was on {:?} for the \
-                 calibration; it is not recorded",
-                pending.side
-            ));
-        }
-        inner.record = Some(Record {
-            profile: pending.profile,
-            side: pending.side,
-            data: pending.data,
+        let mut inner = shared.lock();
+        inner.unchecked = None;
+        inner.record_unreadable = None;
+        inner.record = Some(Held {
+            record,
+            restored: false,
         });
         Ok(())
     }
@@ -1507,6 +1634,8 @@ impl GuiderControl for Control {
             authorize,
         )
         .await
+        // A dither offers nothing; the text would say the same.
+        .unwrap_or_else(|offer| Outcome::Refused(offer.to_string()))
     }
 
     /// `stop_capture`, then reads until the app state is `Stopped`. The `0`

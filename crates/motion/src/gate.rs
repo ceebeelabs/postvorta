@@ -27,7 +27,7 @@ use std::time::Duration;
 use postvorta_model::{
     DeviceRole, GuiderControl, GuiderState, GuiderStatus, HourAngle, Hours, Intent, IntentJournal,
     JournalError, Link, MountControl, MountReport, MountStatus, NamedNumber, OfDate, Outcome, Park,
-    PierSide, Settle, Step, StepId, StepResult, TargetPierSide, Tracking,
+    PierSide, RecalibrationOffer, Settle, Step, StepId, StepResult, TargetPierSide, Tracking,
 };
 
 use crate::pose::between;
@@ -287,6 +287,10 @@ pub struct Executed {
     /// For a Stop with a guider attached: how `stop_capture` ended. Its
     /// record is queued, not waited for.
     pub guider: Option<Outcome>,
+    /// For a `guide` that did not reuse the saved calibration: the missing
+    /// condition, for the operator to be offered a recalibration. `outcome`
+    /// is then `Refused` with its text.
+    pub offer: Option<RecalibrationOffer>,
 }
 
 /// The operator's go-ahead to connect the mount driver, which is allowed
@@ -675,6 +679,7 @@ where
             step: Some(id),
             recorded: Ok(()),
             guider: None,
+            offer: None,
         })
     }
 
@@ -748,6 +753,7 @@ where
             step: Some(id),
             recorded: Ok(()),
             guider: None,
+            offer: None,
         })
     }
 
@@ -919,6 +925,7 @@ where
             step: Some(id),
             recorded: Ok(()),
             guider: None,
+            offer: None,
         })
     }
 
@@ -1096,6 +1103,7 @@ where
             step: Some(id),
             recorded,
             guider,
+            offer: None,
         }
     }
 
@@ -1218,6 +1226,7 @@ where
             step: Some(id),
             recorded: Ok(()),
             guider: None,
+            offer: None,
         })
     }
 
@@ -1273,7 +1282,8 @@ where
             settle,
             recalibrate,
         };
-        let authorize = self.authorizer(epoch);
+        // A calibration is reused only on the side it was checked against.
+        let authorize = self.authorizer(epoch, (!recalibrate).then_some(side));
         let send = self
             .guider
             .control
@@ -1311,27 +1321,35 @@ where
             amount_pixels,
             settle,
         };
-        let authorize = self.authorizer(epoch);
+        let authorize = self.authorizer(epoch, None);
         let send = self
             .guider
             .control
             .dither(amount_pixels, settle, &authorize);
-        self.settling(step, epoch, command_id, send).await
+        self.settling(step, epoch, command_id, async { Ok(send.await) })
+            .await
     }
 
     /// Asked right before the request is queued, after the client's own
     /// reads, which may have waited: a Stop, a loss of the mount's state, a
     /// change of the mount's phase or of the guider's readings withdraws the
-    /// command. The gate's lock is held through the queueing, which does not
+    /// command. So does a pier side that is no longer `side`, where one is
+    /// given. The gate's lock is held through the queueing, which does not
     /// wait.
-    fn authorizer(&self, epoch: u64) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + '_ {
+    fn authorizer(
+        &self,
+        epoch: u64,
+        side: Option<PierSide>,
+    ) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + '_ {
         move |queue: &mut dyn FnMut()| {
-            self.observe();
+            let reported = self.observe();
+            let same_side = side.is_none_or(|side| reported.pier_side.settled() == Some(&side));
             let mut inner = self.lock();
             // The guider's own readings are not read here: the client holds
             // its lock while it queues, and checks its connection and
             // information at that moment (its token), which any loss changes.
-            let ok = inner.epoch == epoch
+            let ok = same_side
+                && inner.epoch == epoch
                 && matches!(inner.state.state(), State::Known(Phase::Tracking));
             if ok {
                 queue();
@@ -1348,7 +1366,7 @@ where
         send: Fut,
     ) -> Result<Executed, Refusal>
     where
-        Fut: Future<Output = Outcome>,
+        Fut: Future<Output = Result<Outcome, RecalibrationOffer>>,
     {
         let id = self.write_intent(step, command_id).await?;
         // Something may have happened while the intent was written.
@@ -1367,13 +1385,17 @@ where
                 .await;
             return Err(refusal);
         }
-        let outcome = send.await;
+        let (outcome, offer) = match send.await {
+            Ok(outcome) => (outcome, None),
+            Err(offer) => (Outcome::Refused(offer.to_string()), Some(offer)),
+        };
         self.record(id, &outcome).await;
         Ok(Executed {
             outcome,
             step: Some(id),
             recorded: Ok(()),
             guider: None,
+            offer,
         })
     }
 }
