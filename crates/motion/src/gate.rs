@@ -709,7 +709,7 @@ where
         }
         let (busy, epoch) = self.allowed()?;
         let id = self.write_intent(step, command_id).await?;
-        self.tracking_after_intent(id, tracking, motion, epoch, busy)
+        self.tracking_after_intent(id, tracking, motion, epoch, busy, false)
             .await
     }
 
@@ -723,6 +723,7 @@ where
         motion: Motion,
         epoch: u64,
         _busy: Busy<'_, C>,
+        queue_outcome: bool,
     ) -> Result<Executed, Refusal> {
         let within = self.deadlines.tracking;
         self.observe();
@@ -774,7 +775,11 @@ where
                 record = true;
             }
         }
-        if record {
+        if record && queue_outcome {
+            // The cutoff's: not waited for, so that a stalled journal cannot
+            // hold up its alerts.
+            self.record_cutoff_outcome(id, &outcome);
+        } else if record {
             self.record(id, &outcome).await;
         }
         Ok(Executed {
@@ -798,7 +803,7 @@ where
                 return Err(refusal);
             }
         };
-        self.tracking_after_intent(id, Tracking::Off, Motion::TrackingOff, epoch, busy)
+        self.tracking_after_intent(id, Tracking::Off, Motion::TrackingOff, epoch, busy, true)
             .await
     }
 

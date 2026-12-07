@@ -192,7 +192,7 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         &mut self,
         light: &Light,
         fits: Fits,
-        now: impl Fn() -> Instant,
+        now: impl Fn() -> Instant + Send + Sync,
     ) -> Result<Saved, CaptureError> {
         if fits.seconds() != light.seconds {
             return Err(CaptureError::Refused(
@@ -214,7 +214,7 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
     async fn take(
         &mut self,
         light: &Light,
-        limit: Option<(Option<Instant>, &dyn Fn() -> Instant)>,
+        limit: Option<(Option<Instant>, &(dyn Fn() -> Instant + Send + Sync))>,
     ) -> Result<Saved, CaptureError> {
         use CaptureError::Refused;
         if let Some(why) = &self.stopped {
@@ -287,7 +287,12 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
             ));
             return Err(self.stop("the time before the tracking cutoff ran out; nothing was sent"));
         }
-        let outcome = self.camera.expose(request, sink).await;
+        // The camera checks the deadline again where it queues the command,
+        // after its settings were confirmed.
+        let outcome = match limit {
+            Some((Some(start_by), _)) => self.camera.expose_by(request, sink, start_by).await,
+            _ => self.camera.expose(request, sink).await,
+        };
         // Whatever the camera said, the commit says what is on disk.
         let committed = commit.await;
         let reported = match &outcome {

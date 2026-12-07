@@ -1147,3 +1147,33 @@ fn a_cooler_command_that_cannot_be_carried_out_is_refused_and_nothing_is_sent() 
         assert!(commanded(&rig.server).is_empty());
     });
 }
+
+#[test]
+fn an_exposure_whose_deadline_passed_during_setup_is_not_sent() {
+    runtime(async {
+        let rig = ready().await;
+        let (first, ended) = sink();
+        let past = std::time::Instant::now();
+        let outcome = rig.camera.expose_by(light(), first, past).await;
+        assert!(
+            matches!(outcome, Outcome::Refused(_) | Outcome::Failed(_)),
+            "{outcome:?}"
+        );
+        assert!(ended.try_recv().is_err());
+        let sent = rig
+            .server
+            .received()
+            .into_iter()
+            .filter(|r| r.element.attribute("name") == Some("CCD_EXPOSURE"))
+            .count();
+        assert_eq!(sent, 0);
+        // The same exposure with time left is taken.
+        let (second, ended) = sink();
+        let later = std::time::Instant::now() + LONG;
+        assert_eq!(
+            rig.camera.expose_by(light(), second, later).await,
+            Outcome::Done
+        );
+        assert_eq!(ended.try_recv(), Ok(End::Saved(5760)));
+    });
+}

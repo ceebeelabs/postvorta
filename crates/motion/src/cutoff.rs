@@ -762,6 +762,16 @@ where
                 // Already off and stopped, as the reports have shown: there
                 // is nothing to send, and the axes are confirmed next.
                 State::Known(Phase::Stopped) => {
+                    // An intent that was submitted gets its end.
+                    if let Some(unsent) = intent.take() {
+                        gate.record_cutoff_outcome(
+                            unsent.id,
+                            &Outcome::Refused(
+                                "the mount already reads stopped; no command was needed"
+                                    .to_string(),
+                            ),
+                        );
+                    }
                     self.stage = Stage::Confirm {
                         stopped_since: None,
                     };

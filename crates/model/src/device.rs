@@ -233,6 +233,17 @@ pub trait Camera: Send + Sync {
         request: ExposureRequest,
         sink: S,
     ) -> impl Future<Output = Outcome> + Send;
+    /// As [`Camera::expose`], but the exposure command is not queued after
+    /// `latest`: the check is made at the moment it would be, after the
+    /// camera's settings are confirmed, and an exposure that would miss it
+    /// is `Refused` or `Failed` with nothing taken. For an exposure that has
+    /// to end before the tracking cutoff.
+    fn expose_by<S: FrameSink + 'static>(
+        &self,
+        request: ExposureRequest,
+        sink: S,
+        latest: std::time::Instant,
+    ) -> impl Future<Output = Outcome> + Send;
     fn abort(&self) -> impl Future<Output = Outcome> + Send;
     /// Sets where unclaimed images go. Call it before `connect`: until then
     /// there is nowhere to keep one.

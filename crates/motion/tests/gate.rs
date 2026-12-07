@@ -2962,3 +2962,47 @@ fn a_command_waiting_for_its_journal_is_withdrawn_when_the_cutoff_begins() {
         assert!(!rig.mount.received().contains(&"tracking on"), "{what}");
     }
 }
+
+#[test]
+fn a_failed_tracking_off_with_a_stalled_outcome_write_still_alerts() {
+    let rig = Rig::known(true);
+    rig.mount.with(|sim| {
+        sim.obeys = false;
+        sim.tracking_answer = Outcome::Failed("alert".to_string());
+    });
+    rig.log
+        .with(|w| w.hold_outcomes = Some(Arc::new(AtomicBool::new(false))));
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 70);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| matches!(a, Alert::TrackingOffFailed(_))),
+        "{alerts:?}"
+    );
+}
+
+#[test]
+fn a_stop_during_the_tracking_off_intent_wait_closes_the_intent() {
+    let rig = Rig::known(true);
+    rig.log
+        .with(|w| w.hold_intents = Some(Arc::new(AtomicBool::new(false))));
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 58);
+    assert_eq!(rig.log.steps(), [Step::TrackingOff]);
+    assert!(rig.mount.received().is_empty());
+    // The operator's Stop halts the mount before the intent is synced.
+    rig.log.with(|w| w.hold_intents = None);
+    let _ = block_on(rig.gate.stop(None));
+    rig.mount.with(|sim| sim.halt());
+    let _ = run(&|| rig.poll(), &mut cutoff, 3);
+    assert_eq!(rig.mount.received(), ["abort"]);
+    let ended: Vec<_> = rig.log.with(|w| {
+        w.outcomes
+            .iter()
+            .filter(|o| o.0 == StepId(0))
+            .map(|o| o.1)
+            .collect()
+    });
+    assert_eq!(ended, [StepResult::Failed]);
+}
