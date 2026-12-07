@@ -32,7 +32,8 @@ use postvorta_model::{
 
 use crate::pose::between;
 use crate::{
-    Clock, Item, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, State,
+    Clock, Item, Limits, Motion, MountState, NoRoom, NotConfirmable, Phase, Plan, Prompt, Refused,
+    State,
 };
 
 /// How long each command may take before the mount is unknown. No figure is
@@ -65,6 +66,11 @@ pub enum Refusal {
     /// A command that involves the guider, which the guider's readings or
     /// its own answer do not allow.
     Guider(GuiderRefusal),
+    /// The tracking cutoff has begun, and nothing that would move the mount
+    /// is sent until the operator stands it down.
+    CutoffUnderway,
+    /// The time before the tracking cutoff does not allow the exposure.
+    NoRoom(NoRoom),
 }
 
 impl fmt::Display for Refusal {
@@ -82,6 +88,10 @@ impl fmt::Display for Refusal {
             Self::Journal(error) => error.fmt(f),
             Self::Withdrawn => f.write_str("the confirmation is no longer valid"),
             Self::Guider(why) => why.fmt(f),
+            Self::CutoffUnderway => f.write_str(
+                "the tracking cutoff has begun, so nothing that moves the mount is sent",
+            ),
+            Self::NoRoom(why) => why.fmt(f),
         }
     }
 }
@@ -372,6 +382,8 @@ struct Inner<C> {
     was_unknown: bool,
     /// The adapter's count of connection losses at the last report.
     losses: Option<u64>,
+    /// The tracking cutoff has begun (see [`crate::Cutoff`]).
+    cutoff: bool,
 }
 
 impl<C: Clock> Inner<C> {
@@ -441,6 +453,7 @@ where
                 lapses: 0,
                 was_unknown: true,
                 losses: None,
+                cutoff: false,
             }),
         }
     }
@@ -690,15 +703,37 @@ where
             Tracking::On => (Motion::TrackingOn, Step::TrackingOn),
             Tracking::Off => (Motion::TrackingOff, Step::TrackingOff),
         };
-        let within = self.deadlines.tracking;
-        let (_busy, epoch) = self.allowed()?;
+        if tracking == Tracking::On {
+            // Tracking off only reduces motion: it stays allowed.
+            self.not_cut_off()?;
+        }
+        let (busy, epoch) = self.allowed()?;
         let id = self.write_intent(step, command_id).await?;
+        self.tracking_after_intent(id, tracking, motion, epoch, busy, false)
+            .await
+    }
+
+    /// The rest of a tracking command, once its intent is written (or, for the
+    /// cutoff, once it need not be waited for): the state machine is asked
+    /// again, the command is sent and its end is left to the reports.
+    async fn tracking_after_intent(
+        &self,
+        id: StepId,
+        tracking: Tracking,
+        motion: Motion,
+        epoch: u64,
+        _busy: Busy<'_, C>,
+        queue_outcome: bool,
+    ) -> Result<Executed, Refusal> {
+        let within = self.deadlines.tracking;
         self.observe();
         let begun = {
             let mut inner = self.lock();
             // A Stop, a loss or a confirmation while the intent was written
             // cancels this command.
-            if inner.epoch == epoch {
+            // Tracking on is not sent once the cutoff has begun.
+            let allowed = motion != Motion::TrackingOn || !inner.cutoff;
+            if inner.epoch == epoch && allowed {
                 let begun = inner.state.begin(motion, within);
                 if begun.is_ok() {
                     inner.epoch += 1;
@@ -740,7 +775,11 @@ where
                 record = true;
             }
         }
-        if record {
+        if record && queue_outcome {
+            // The cutoff's: not waited for, so that a stalled journal cannot
+            // hold up its alerts.
+            self.record_cutoff_outcome(id, &outcome);
+        } else if record {
             self.record(id, &outcome).await;
         }
         Ok(Executed {
@@ -749,6 +788,124 @@ where
             recorded: Ok(()),
             guider: None,
         })
+    }
+
+    /// Tracking off for the cutoff, whose intent was submitted by the cutoff
+    /// (ADR 0024: it is not waited for). The mount's state is checked here,
+    /// right before it is sent, as for any command: an unknown mount gets
+    /// nothing, and the step then ends as not sent.
+    pub(crate) async fn cutoff_tracking_off(&self, id: StepId) -> Result<Executed, Refusal> {
+        let (busy, epoch) = match self.allowed_for_cutoff() {
+            Ok(allowed) => allowed,
+            Err(refusal) => {
+                self.not_sent(id, "the mount may not be sent a command now")
+                    .await;
+                return Err(refusal);
+            }
+        };
+        self.tracking_after_intent(id, Tracking::Off, Motion::TrackingOff, epoch, busy, true)
+            .await
+    }
+
+    /// The cutoff has begun: from now on a go-to, tracking on, guide and
+    /// dither are refused.
+    ///
+    /// Whatever awaits its own I/O is withdrawn: the epoch moves, so a
+    /// command that checks it before it is queued is refused, and each
+    /// final authorization checks the flag under the gate's lock.
+    pub(crate) fn cutoff_begins(&self) {
+        let mut inner = self.lock();
+        inner.cutoff = true;
+        inner.epoch += 1;
+    }
+
+    /// As [`Self::allowed`], but not held back by a command that is only
+    /// waiting for its journal or its answer: the cutoff supersedes it, and
+    /// the withdrawn command is refused when it next checks.
+    fn allowed_for_cutoff(&self) -> Result<(Busy<'_, C>, u64), Refusal> {
+        self.observe();
+        let mut inner = self.lock();
+        match inner.state.state() {
+            State::Unknown(cause) => Err(Refusal::Mount(Refused::Unknown(cause))),
+            State::Known(Phase::Stopped | Phase::Tracking) => {
+                inner.busy = true;
+                Ok((Busy(&self.inner), inner.epoch))
+            }
+            State::Known(phase) => Err(Refusal::Mount(Refused::InProgress(phase))),
+        }
+    }
+
+    pub(crate) fn cutoff_ends(&self) {
+        self.lock().cutoff = false;
+    }
+
+    fn not_cut_off(&self) -> Result<(), Refusal> {
+        if self.lock().cutoff {
+            Err(Refusal::CutoffUnderway)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn observe_report(&self) -> MountReport {
+        self.observe()
+    }
+
+    /// The gate's clock now.
+    pub fn now(&self) -> std::time::Instant {
+        self.lock().state.now()
+    }
+
+    pub(crate) fn journal(&self) -> &J {
+        &self.journal
+    }
+
+    pub(crate) fn guider_present(&self) -> bool {
+        self.guider.present()
+    }
+
+    pub(crate) fn guider_stopped(&self) -> Option<bool> {
+        self.guider.stopped()
+    }
+
+    pub(crate) fn stop_guider(&self) -> impl Future<Output = Option<Outcome>> + Send + '_ {
+        self.guider.stop_capture()
+    }
+
+    /// Queues the end of a cutoff command's step, which is not waited for.
+    pub(crate) fn record_cutoff_outcome(&self, step: StepId, outcome: &Outcome) {
+        let (result, reported) = describe(outcome);
+        drop(self.journal.step_outcome(step, result, &reported));
+    }
+
+    /// Whether an exposure of `exposure` may start before the tracking
+    /// cutoff, from the mount's own sidereal time: only if it and `margin`
+    /// fit before the cutoff begins. Call it after settling, right before the
+    /// exposure. The time budget applies on the west side of the pier, for
+    /// the `target` that is to be flipped; on the east side it returns
+    /// `Ok(None)`, as there is no flip left to make (the limit there is
+    /// ADR 0037's). An unknown mount, or a reading that is not settled, is a
+    /// refusal, never a default.
+    pub fn exposure_room(
+        &self,
+        plan: &Plan,
+        target: OfDate,
+        exposure: Duration,
+        margin: Duration,
+    ) -> Result<Option<Duration>, Refusal> {
+        let report = self.observe();
+        if let State::Unknown(cause) = self.lock().state.state() {
+            return Err(Refusal::Mount(Refused::Unknown(cause)));
+        }
+        let side = *needed(report.pier_side.settled(), Item::PierSide).map_err(Refusal::Goto)?;
+        let lst =
+            *needed(report.sidereal_time.settled(), Item::SiderealTime).map_err(Refusal::Goto)?;
+        if side != PierSide::West {
+            return Ok(None);
+        }
+        plan.fits(HourAngle::new(lst, target), exposure, margin)
+            .map(Some)
+            .map_err(Refusal::NoRoom)
     }
 
     /// What a go-to to `target` would do, from what the mount reports now, or
@@ -829,6 +986,7 @@ where
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
         let within = self.deadlines.goto;
+        self.not_cut_off()?;
         let (_busy, epoch) = self.allowed()?;
         let expected = self.go_to_side(target, approved_side)?;
         self.stop_guiding_first(command_id).await?;
@@ -889,7 +1047,8 @@ where
         let authorize = |queue: &mut dyn FnMut()| {
             let report = self.observe();
             let mut inner = self.lock();
-            let ok = matches!(inner.state.state(), State::Known(Phase::Goto))
+            let ok = !inner.cutoff
+                && matches!(inner.state.state(), State::Known(Phase::Goto))
                 && self.guider.stopped() != Some(false)
                 && self.go_to_side_of(&report, target, approved_side) == Ok(expected);
             if ok {
@@ -1137,12 +1296,13 @@ where
     /// Ends a step whose intent was written and whose command was not sent.
     async fn not_sent(&self, step: StepId, why: &str) {
         let reported = format!("not sent: {why}");
-        // If this cannot be written either, the step stays dangling, which
-        // only asks the operator more.
-        let _ = self
-            .journal
-            .step_outcome(step, StepResult::Failed, &reported)
-            .await;
+        // Queued, not awaited: a journal that stalls must not hold up what
+        // follows (the cutoff among it). If it cannot be written, the step
+        // stays dangling, which only asks the operator more.
+        drop(
+            self.journal
+                .step_outcome(step, StepResult::Failed, &reported),
+        );
     }
 
     async fn record(&self, step: StepId, outcome: &Outcome) {
@@ -1266,6 +1426,7 @@ where
         recalibrate: bool,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.not_cut_off()?;
         let (_busy, epoch) = self.allowed_to_guide()?;
         self.guider_readable()?;
         let side = self.known_pier_side()?;
@@ -1305,6 +1466,7 @@ where
         settle: Settle,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.not_cut_off()?;
         let (_busy, epoch) = self.allowed_to_guide()?;
         self.guider_readable()?;
         let step = Step::Dither {
@@ -1332,6 +1494,7 @@ where
             // its lock while it queues, and checks its connection and
             // information at that moment (its token), which any loss changes.
             let ok = inner.epoch == epoch
+                && !inner.cutoff
                 && matches!(inner.state.state(), State::Known(Phase::Tracking));
             if ok {
                 queue();
@@ -1355,7 +1518,9 @@ where
         self.observe();
         let still = {
             let mut inner = self.lock();
-            inner.epoch == epoch && matches!(inner.state.state(), State::Known(Phase::Tracking))
+            inner.epoch == epoch
+                && !inner.cutoff
+                && matches!(inner.state.state(), State::Known(Phase::Tracking))
         };
         let why = if !still {
             Some(Refusal::Withdrawn)
@@ -1383,7 +1548,7 @@ fn needed<T>(found: Option<&T>, item: Item) -> Result<&T, GotoRefusal> {
     found.ok_or(GotoRefusal::NotRead(item))
 }
 
-fn describe(outcome: &Outcome) -> (StepResult, String) {
+pub(crate) fn describe(outcome: &Outcome) -> (StepResult, String) {
     match outcome {
         Outcome::Done => (StepResult::Done, "done".to_string()),
         Outcome::Refused(why) => (StepResult::Failed, format!("refused: {why}")),

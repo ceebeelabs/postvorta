@@ -9,6 +9,7 @@
 //! offset, with solves of its own exposures. Nothing here holds a mount
 //! command: the gate does.
 
+pub mod budget;
 mod capture;
 pub mod center;
 pub mod goto;

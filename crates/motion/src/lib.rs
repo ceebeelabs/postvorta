@@ -5,11 +5,15 @@
 //! of `postvorta-model`.
 
 mod cause;
+mod cutoff;
 mod gate;
 mod pose;
 mod state;
 
 pub use cause::{Cause, Change, Contradiction, Ending, Item, Miss};
+pub use cutoff::{
+    Alert, ApprovalRefusal, Cutoff, JOURNAL_WAIT, NoRoom, Plan, PlanRefusal, Proposal,
+};
 pub use gate::{
     Attachment, ConnectPrompt, Deadlines, Executed, GotoRefusal, Guided, GuiderRefusal, MotionGate,
     NoGuider, Prediction, Refusal, StatePrompt, SyncData,

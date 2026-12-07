@@ -179,6 +179,11 @@ impl<C: Clock> MountState<C> {
         }
     }
 
+    /// The clock's time now.
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
     /// The state now, with deadlines that have passed taken into account.
     pub fn state(&mut self) -> State {
         self.check_time();

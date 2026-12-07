@@ -15,7 +15,9 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
+use crate::budget::Fits;
 use postvorta_fits::{Bayer, BayerPattern, Expected, Kind, Text};
 use postvorta_model::{
     Camera, CameraReport, CoolerSetting, ExposureRequest, FilterWheel, FilterWheelReport, FrameId,
@@ -364,6 +366,37 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// stopped the path.
     pub async fn light(&mut self, light: &Light) -> Result<Saved, CaptureError> {
         self.take(&Shot::from(light)).await
+    }
+
+    /// As [`Capture::light`], for an exposure that [`crate::budget::fits`]
+    /// found room for before the cutoff. The proof is for one length: another
+    /// exposure is refused, with nothing sent.
+    ///
+    /// The filter move and the journal sync take time, so the proof expires:
+    /// `now` is read again right before the exposure is sent, and by the
+    /// camera adapter at the last point before the command is queued, after
+    /// its settings are confirmed. An exposure that can no longer end before
+    /// the cutoff is not sent, its step is recorded as failed, and the call
+    /// is [`CaptureError::Refused`].
+    pub async fn light_fitting(
+        &mut self,
+        light: &Light,
+        fits: Fits,
+        now: impl Fn() -> Instant + Send + Sync,
+    ) -> Result<Saved, CaptureError> {
+        if fits.seconds() != light.seconds {
+            return Err(CaptureError::Refused(
+                "the time budget was checked for an exposure of another length".to_owned(),
+            ));
+        }
+        let start_by = fits.start_by();
+        self.take_checked(&Shot::from(light), move |_| match start_by {
+            Some(latest) if now() > latest => {
+                Err("the time before the tracking cutoff ran out".to_owned())
+            }
+            _ => Ok(()),
+        })
+        .await
     }
 
     /// Sets the cooler's target: intent, command, outcome. Nothing is sent

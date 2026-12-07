@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
-    Axis, Degrees, Hours, IdleOrOk, Link, Motor, MountReport, NamedNumber, OfDate, OnCoordSet,
-    Outcome, Park, PierSide, Reading, Shown, SiderealTime, TargetPierSide, Tracking, Why,
+    Axis, Degrees, Hours, IdleOrOk, Link, Motor, MountReport, NamedNumber, NoPulse, OfDate,
+    OnCoordSet, Outcome, Park, PierSide, Reading, Shown, SiderealTime, TargetPierSide, Tracking,
+    Why,
 };
 use postvorta_motion::{
     Cause, Change, Clock, Contradiction, Ending, Item, Limits, Miss, Motion, MountState,
@@ -98,6 +99,8 @@ impl Rig {
                 name: "STANDARDSYNC_RA".to_string(),
                 value: 0.0,
             }]),
+            guide_ns: idle(NoPulse),
+            guide_we: idle(NoPulse),
         };
         Self {
             mount: MountState::new(clock.clone(), limits),
