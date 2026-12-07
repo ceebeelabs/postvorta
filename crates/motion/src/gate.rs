@@ -27,7 +27,8 @@ use std::time::Duration;
 use postvorta_model::{
     DeviceRole, GuiderControl, GuiderState, GuiderStatus, HourAngle, Hours, Intent, IntentJournal,
     JournalError, Link, MountControl, MountReport, MountStatus, NamedNumber, OfDate, Outcome, Park,
-    PierSide, RecalibrationOffer, Settle, Step, StepId, StepResult, TargetPierSide, Tracking,
+    PierSide, Reading, RecalibrationOffer, Settle, Step, StepId, StepResult, TargetPierSide,
+    Tracking,
 };
 
 use crate::pose::between;
@@ -388,6 +389,8 @@ struct Inner<C> {
     losses: Option<u64>,
     /// The tracking cutoff has begun (see [`crate::Cutoff`]).
     cutoff: bool,
+    /// How many go-tos and tracking commands have been begun.
+    moves: u64,
 }
 
 impl<C: Clock> Inner<C> {
@@ -458,6 +461,7 @@ where
                 was_unknown: true,
                 losses: None,
                 cutoff: false,
+                moves: 0,
             }),
         }
     }
@@ -548,6 +552,29 @@ where
     pub fn interruptions(&self) -> u64 {
         self.observe();
         self.lock().lapses
+    }
+
+    /// How many go-tos and tracking commands the gate has begun. It only
+    /// grows. A caller that holds where it pointed the mount compares it: if
+    /// it moved, something else has commanded the mount since.
+    pub fn moves(&self) -> u64 {
+        self.lock().moves
+    }
+
+    /// Whether the tracking cutoff has begun and has not been stood down.
+    pub fn cutoff_underway(&self) -> bool {
+        self.lock().cutoff
+    }
+
+    /// The sync data the driver reports now (ADR 0012), `None` if either
+    /// reading is not settled.
+    pub fn sync_data(&self) -> Option<SyncData> {
+        sync_of(&self.observe())
+    }
+
+    /// What the mount reports about tracking now.
+    pub fn tracking_reading(&self) -> Reading<Tracking> {
+        self.observe().tracking
     }
 
     /// The state now.
@@ -742,6 +769,7 @@ where
                 let begun = inner.state.begin(motion, within);
                 if begun.is_ok() {
                     inner.epoch += 1;
+                    inner.moves += 1;
                 }
                 Some(begun)
             } else {
@@ -991,6 +1019,22 @@ where
         approved_side: Option<PierSide>,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.goto_while(target, approved_side, command_id, &|| true)
+            .await
+    }
+
+    /// [`MotionGate::goto`], withdrawn unless `still` holds once the guider is
+    /// stopped and the intent written, and again right before the coordinates
+    /// are queued. The first refusal sends the mount nothing and leaves its
+    /// state; the second ends as any withdrawal there does. `still` is called
+    /// with the gate's lock held, so it must not wait or call the gate.
+    pub async fn goto_while(
+        &self,
+        target: OfDate,
+        approved_side: Option<PierSide>,
+        command_id: Option<&str>,
+        still: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Executed, Refusal> {
         let within = self.deadlines.goto;
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed()?;
@@ -1009,7 +1053,7 @@ where
                     Ok(_) if self.guider.stopped() == Some(false) => {
                         Err(Refusal::Guider(GuiderRefusal::LeftStopped))
                     }
-                    Ok(side) if side == expected => inner
+                    Ok(side) if side == expected && still() => inner
                         .state
                         .begin_goto(side, target, within)
                         .map_err(Refusal::Mount),
@@ -1018,6 +1062,7 @@ where
                 };
                 if begun.is_ok() {
                     inner.epoch += 1;
+                    inner.moves += 1;
                 }
                 Some(begun)
             } else {
@@ -1056,7 +1101,8 @@ where
             let ok = !inner.cutoff
                 && matches!(inner.state.state(), State::Known(Phase::Goto))
                 && self.guider.stopped() != Some(false)
-                && self.go_to_side_of(&report, target, approved_side) == Ok(expected);
+                && self.go_to_side_of(&report, target, approved_side) == Ok(expected)
+                && still();
             if ok {
                 queue();
             }
@@ -1435,6 +1481,21 @@ where
         recalibrate: bool,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.guide_while(settle, recalibrate, command_id, &|| true)
+            .await
+    }
+
+    /// [`MotionGate::guide`], withdrawn with nothing sent unless `still` holds
+    /// right before the request is queued, after the client's own reads. It is
+    /// called with locks held, so it must not wait or call the gate or the
+    /// guider.
+    pub async fn guide_while(
+        &self,
+        settle: Settle,
+        recalibrate: bool,
+        command_id: Option<&str>,
+        still: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Executed, Refusal> {
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed_to_guide()?;
         self.guider_readable()?;
@@ -1444,7 +1505,7 @@ where
             recalibrate,
         };
         // A calibration is reused only on the side it was checked against.
-        let authorize = self.authorizer(epoch, (!recalibrate).then_some(side));
+        let authorize = self.authorizer(epoch, (!recalibrate).then_some(side), still);
         let send = self
             .guider
             .control
@@ -1476,6 +1537,19 @@ where
         settle: Settle,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.dither_while(amount_pixels, settle, command_id, &|| true)
+            .await
+    }
+
+    /// [`MotionGate::dither`] with the condition of
+    /// [`MotionGate::guide_while`].
+    pub async fn dither_while(
+        &self,
+        amount_pixels: f64,
+        settle: Settle,
+        command_id: Option<&str>,
+        still: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Executed, Refusal> {
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed_to_guide()?;
         self.guider_readable()?;
@@ -1483,7 +1557,7 @@ where
             amount_pixels,
             settle,
         };
-        let authorize = self.authorizer(epoch, None);
+        let authorize = self.authorizer(epoch, None, still);
         let send = self
             .guider
             .control
@@ -1496,13 +1570,14 @@ where
     /// reads, which may have waited: a Stop, a loss of the mount's state, a
     /// change of the mount's phase or of the guider's readings withdraws the
     /// command. So does a pier side that is no longer `side`, where one is
-    /// given. The gate's lock is held through the queueing, which does not
-    /// wait.
-    fn authorizer(
-        &self,
+    /// given, and a `still` that does not hold. The gate's lock is held
+    /// through the queueing, which does not wait.
+    fn authorizer<'a>(
+        &'a self,
         epoch: u64,
         side: Option<PierSide>,
-    ) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + '_ {
+        still: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'a {
         move |queue: &mut dyn FnMut()| {
             let reported = self.observe();
             let same_side = side.is_none_or(|side| reported.pier_side.settled() == Some(&side));
@@ -1513,7 +1588,8 @@ where
             let ok = same_side
                 && inner.epoch == epoch
                 && !inner.cutoff
-                && matches!(inner.state.state(), State::Known(Phase::Tracking));
+                && matches!(inner.state.state(), State::Known(Phase::Tracking))
+                && still();
             if ok {
                 queue();
             }

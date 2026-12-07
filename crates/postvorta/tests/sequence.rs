@@ -15,6 +15,7 @@ use postvorta::wiring::{
     BlockingThreads, ResolutionError, SessionError, TokioTimer, capture, new_session, resolve_step,
 };
 use postvorta_core::plan::{Block, Cooling, Plan};
+use postvorta_core::pointing::Unpointed;
 use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
 use postvorta_core::{Capture, History, NoWheel};
 use postvorta_indi::{IndiCamera, IndiFilterWheel};
@@ -53,6 +54,8 @@ fn events() -> (UnboundedSender<DeviceEvent>, Events) {
 fn light_block(count: u32) -> Block {
     Block::Light {
         target: "Test Target".to_owned(),
+        position: None,
+        dither_every: 1,
         filter_slot: Some(2),
         seconds: 0.05,
         count,
@@ -1040,5 +1043,32 @@ fn a_dark_accepted_as_gone_still_means_the_cover_may_be_on_after_a_restart() {
             "{pause}"
         );
         assert_eq!(exposures(&server), before);
+    });
+}
+
+#[test]
+fn a_sequence_that_points_refuses_a_light_block_with_no_position() {
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let plan = Plan {
+            cooling: None,
+            blocks: vec![Block::Light {
+                target: "M31".into(),
+                position: None,
+                dither_every: 1,
+                filter_slot: Some(2),
+                seconds: 0.05,
+                count: 1,
+                gain: 139,
+                offset: 21,
+            }],
+        };
+        let session = create_for(&root, &spy, &plan).await;
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let refused = sequence_of(session, devices, &plan)
+            .with_pointing(Unpointed)
+            .err()
+            .expect("refused");
+        assert!(refused.to_string().contains("no position"), "{refused}");
     });
 }

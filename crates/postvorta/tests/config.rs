@@ -31,6 +31,8 @@ fn the_smallest_configuration_gets_the_documented_defaults_and_no_others() {
         (1.5, 10.0, 60.0)
     );
     assert_eq!(config.phd2.dither_pixels, 3.0);
+    assert_eq!(config.phd2.star_loss, Duration::from_secs(20));
+    assert_eq!(config.meridian.exposure_margin, None);
     assert_eq!(
         config.solver.path.to_str(),
         Some("/usr/local/bin/astap_cli")
@@ -105,6 +107,7 @@ settle_pixels = 2
 settle_time_seconds = 0
 settle_timeout_seconds = 90
 dither_pixels = 4.5
+star_loss_seconds = 12
 [solver]
 path = "/opt/test/astap_cli"
 database_dir = "/opt/test/db"
@@ -115,15 +118,16 @@ focal_length_mm = 500
 h_min_seconds = 0
 h_max_seconds = 1800
 cutoff_lead_seconds = 90.5
+exposure_margin_seconds = 15
 "#,
     )
     .unwrap();
     assert_eq!(config.listen, Some("0.0.0.0:9000".parse().unwrap()));
-    let camera = config.camera.unwrap();
+    let camera = config.camera.as_ref().unwrap();
     assert_eq!(camera.device, "Test Camera");
-    assert_eq!(camera.serial.unwrap().expose(), "TEST-SERIAL-1");
-    assert_eq!(config.filter_wheel.unwrap().serial, None);
-    assert_eq!(config.mount.unwrap().device, "Test Mount");
+    assert_eq!(camera.serial.as_ref().unwrap().expose(), "TEST-SERIAL-1");
+    assert_eq!(config.filter_wheel.as_ref().unwrap().serial, None);
+    assert_eq!(config.mount.as_ref().unwrap().device, "Test Mount");
     assert_eq!(config.indi_address.port(), 1);
     assert_eq!(config.phd2.address, "[::1]:2".parse().unwrap());
     assert_eq!(config.phd2.profile.as_deref(), Some("Test profile"));
@@ -133,6 +137,8 @@ cutoff_lead_seconds = 90.5
     assert_eq!(config.phd2.settle.time_seconds, 0.0);
     assert_eq!(config.phd2.settle.timeout_seconds, 90.0);
     assert_eq!(config.phd2.dither_pixels, 4.5);
+    assert_eq!(config.phd2.star_loss, Duration::from_secs(12));
+    assert_eq!(config.exposure_margin().unwrap(), Duration::from_secs(15));
     assert_eq!(config.solver.database.as_deref(), Some("d50"));
     assert_eq!(config.solver.field_height_degrees, Some(1.3));
     assert_eq!(config.solver.focal_length_mm, Some(500.0));
@@ -142,6 +148,18 @@ cutoff_lead_seconds = 90.5
         config.meridian.cutoff_lead,
         Some(Duration::from_millis(90_500))
     );
+}
+
+#[test]
+fn the_exposure_margin_has_no_default_and_is_asked_for_by_name() {
+    let home = TempHome::new();
+    let config = parse(&home, "").unwrap();
+    let error = config.exposure_margin().unwrap_err().to_string();
+    assert!(
+        error.contains("meridian.exposure_margin_seconds"),
+        "{error}"
+    );
+    assert!(error.contains("no default"), "{error}");
 }
 
 #[test]

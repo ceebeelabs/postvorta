@@ -119,6 +119,8 @@ struct Inner {
     /// A method whose next request is not answered, and whether it is run.
     drops: Vec<(String, bool)>,
     damage: Option<Damage>,
+    /// A method whose next reply follows these events and this pause.
+    preceded: Option<(String, Vec<String>, Duration)>,
     /// Counts the dithers, to vary their offsets.
     random: u64,
     stopping: bool,
@@ -238,6 +240,16 @@ impl Inner {
             // Everything the request brings, before its reply.
             while !self.steps.is_empty() && !self.held_up() {
                 self.advance();
+            }
+        }
+        if self.preceded.as_ref().is_some_and(|p| p.0 == method)
+            && let Some((_, events, pause)) = self.preceded.take()
+        {
+            for name in &events {
+                self.emit(name, &[]);
+            }
+            if let Some(connection) = self.connections.iter().find(|c| c.id == id) {
+                connection.send(Outgoing::Pause(pause));
             }
         }
         if let Some(rpc_id) = &request.id {
@@ -693,6 +705,7 @@ impl FakePhd2Server {
                 errors: Vec::new(),
                 drops: Vec::new(),
                 damage: None,
+                preceded: None,
                 random: 0,
                 stopping: false,
             }),
@@ -874,6 +887,13 @@ impl FakePhd2Server {
     /// Fault: the next line arrives in two halves, `pause` apart.
     pub fn split_next_line(&self, pause: Duration) {
         self.shared.lock().damage = Some(Damage::Split(pause));
+    }
+
+    /// Fault: the next request of `method` is answered after `events`, sent to
+    /// every client, and then `pause`, in which its connection gets nothing.
+    pub fn before_reply(&self, method: &str, events: &[&str], pause: Duration) {
+        let events = events.iter().map(|e| e.to_string()).collect();
+        self.shared.lock().preceded = Some((method.to_string(), events, pause));
     }
 
     /// Fault: closes every connection. New ones are still accepted.

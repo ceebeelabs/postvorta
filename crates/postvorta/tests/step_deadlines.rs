@@ -85,6 +85,8 @@ fn events() -> (UnboundedSender<DeviceEvent>, Events) {
 fn light_block(filter_slot: Option<u32>) -> Block {
     Block::Light {
         target: "Test Target".to_owned(),
+        position: None,
+        dither_every: 1,
         filter_slot,
         seconds: 0.05,
         count: 1,

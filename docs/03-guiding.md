@@ -211,6 +211,24 @@ Built so far (issues #130 and #131):
 - **Stop.** The operator's Stop sends the mount's abort and `stop_capture` together, in any state, and returns both outcomes. It waits for `Stopped` up to the stop deadline. It does not wait for the journal.
 - **Deadlines.** `stop`, `poll`, `settle_margin` and `calibration` have no defaults, like the others; the figures wait for the bench checks.
 
+### The sequence
+
+Built for issue #135: `postvorta_core::pointing::Pointed`, which a sequence takes with `Sequence::with_pointing`. It sends the mount and PHD2 nothing but through the gate; its own requests to PHD2 only read the app state. The binary does not start sequences yet.
+
+Each light target goes: approve, slew, center ([ADR 0012](adr/0012-center-by-offset.md)), `guide`, then for each frame expose, and `dither` with its settle before the next one. The time budget before the meridian is checked after settling, right before each light.
+
+- **Plan.** A light block gives its target's J2000 position and `dither_every`: a dither follows every that many saved lights of the block, default 1, and 0 sends none. It is sent before the next light of the same target, so none follows the last frame, and none is sent after a go-to, which starts guiding afresh.
+- **Approval.** A new target pauses the sequence with the side of the pier it is expected on. The approval lapses with a Stop, an unknown mount, tracking not on, or a go-to or tracking command that was not the sequence's, also one made between the approval and the slew. It is not remembered across a restart. Such a command during centering stops it: the solution is not taken for the target.
+- **Sync data.** Non-empty sync data in the driver is shown and needs the operator's acknowledgment before the sequence points ([ADR 0012](adr/0012-center-by-offset.md)). Postvorta never clears it.
+- **Meridian.** A go-to that would be the flip of a target being imaged is refused: only the flip step makes it. A target imaged before a restart counts as imaged on the west side, because the side is not recorded.
+- **Guider loss** ([ADR 0015](adr/0015-guider-loss-pauses-the-sequence.md)). The triggers are those of the ADR. An exposure in progress finishes, is committed, and gets a `guiding_interrupted` record ([journal](06-session-journal.md#the-journal)). The pause lasts until the operator confirms the recovery. A `guide` or `dither` still being prepared when the loss is seen is withdrawn before it is queued. The time without a locked star is measured as the frames arrive, so a loss longer than the limit that ends during a cooling wait or while the sequence is paused still counts, at the sequence's next look. A star loss during an exposure that is shorter than `star_loss_seconds` is recorded on that frame and does not pause. A frame with a locked star is taken to be a `GuideStep` event, or a `Settling` event with `StarLocked` true. **Not checked on hardware** (bench G3 to G5); were it wrong, guiding would be called lost when it is not.
+- **Failed `guide` or `dither`** ([ADR 0038](adr/0038-failed-guiding-keeps-mount-known.md)). The same pause, which says what failed, that PHD2 may still be moving the mount, the tracking reading and whether the mount's state is known. A `guide` or `dither` that may have been sent is not sent again by itself; one refused with nothing sent stays due.
+- **Tracking.** Guiding or an exposure with the mount not tracking the target pauses.
+- **Calibration.** The sequence guides with the saved calibration. An offer of recalibration pauses it with the offer's text; `approve_recalibration` makes the next `guide` calibrate.
+- **Darks and bias.** The guider is not watched during them, because the cover takes the star away. A loss already seen still pauses before any frame, and the next light starts guiding again.
+- **Devices.** A device that appears or goes, a restarted driver included, pauses the sequence and says to check guiding. It is looked for before each go-to, centering exposure, `guide` and `dither`, and again right before the command is sent, after the guider is stopped, the camera set up or PHD2 read; none starts after it, and one under way is finished. The pause says to check guiding; this is what the pause says even when the change also left the mount unknown.
+- **Not built.** The tracking cutoff watches the one target it is given and does not follow the sequence's current target. The centering settings and the equipment PHD2 is expected to have are arguments that no configuration key feeds.
+
 ## 5. PHD2 on macOS with Apple silicon
 
 - Release 2.6.14 offers two Mac ZIPs, "Sonoma+" and "Ventura and older", both labeled `OSX-64` ([downloads](https://openphdguiding.org/downloads/)). Neither the page nor the [snapshots page](https://openphdguiding.org/development-snapshots/) states an architecture. **Whether the release is native Apple silicon is not verified** (bench G1).

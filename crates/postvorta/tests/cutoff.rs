@@ -9,6 +9,7 @@
 
 mod rig;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +55,7 @@ fn plan() -> Plan {
         h_min: Duration::from_secs(1),
         h_max: Some(Duration::from_secs(20)),
         cutoff_lead: Some(Duration::from_secs(12)),
+        exposure_margin: None,
     };
     let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
     proposal.approve(proposal.h_max()).unwrap()
@@ -449,6 +451,7 @@ fn a_configuration_without_h_max_or_the_lead_or_with_a_late_h_min_refuses_the_se
         h_min: secs(h_min),
         h_max: h_max.map(secs),
         cutoff_lead: lead.map(secs),
+        exposure_margin: None,
     };
     let refused = |meridian: Meridian| cutoff_proposal(&meridian, &limits()).unwrap_err();
     assert_eq!(refused(meridian(300, None, Some(60))), PlanRefusal::NoHMax);
@@ -492,6 +495,37 @@ fn a_budget_that_ran_out_while_the_exposure_waited_sends_nothing() {
             .await
             .unwrap_err();
         assert!(matches!(error, CaptureError::Refused(_)), "{error:?}");
+        assert_eq!(exposures(&capture.server), 0);
+    });
+}
+
+#[test]
+fn a_budget_that_runs_out_during_camera_setup_sends_no_exposure() {
+    runtime(async {
+        let cut = tracking_cutoff(-3000.0).await;
+        cut.track().await;
+        let fits = budget::fits(
+            cut.gate(),
+            &plan(),
+            cut.target,
+            0.05,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let capture = rig().await;
+        let mut path = capture.path;
+        // In time at the check before the setup, and not after it.
+        let looks = AtomicU32::new(0);
+        let now = || {
+            if looks.fetch_add(1, Ordering::Relaxed) == 0 {
+                StdInstant::now()
+            } else {
+                StdInstant::now() + Duration::from_secs(1_000_000)
+            }
+        };
+        let error = path.light_fitting(&light(1), fits, now).await.unwrap_err();
+        assert!(matches!(error, CaptureError::Refused(_)), "{error:?}");
+        assert_eq!(looks.load(Ordering::Relaxed), 2);
         assert_eq!(exposures(&capture.server), 0);
     });
 }

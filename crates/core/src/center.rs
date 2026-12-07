@@ -35,6 +35,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use postvorta_astro::{Offset, Utc, displace, offset, separation, to_of_date};
@@ -145,6 +146,10 @@ pub struct Centered {
     pub attempts: Vec<Attempt>,
     /// From the target to the position the mount now tracks.
     pub offset: Offset,
+    /// The gate's count of go-tos and tracking commands ([`MotionGate::moves`])
+    /// as of the last solve: a higher one means something moved the mount
+    /// since.
+    pub moves: u64,
 }
 
 /// The centering stopped and asks the operator.
@@ -215,6 +220,9 @@ fn said(outcome: &Outcome) -> &str {
     }
 }
 
+/// Asked whether a run may send its next command; the error says why not.
+pub type GoOn<'a> = &'a mut (dyn FnMut() -> Result<(), String> + Send);
+
 impl<A: Aside, T: Time> Centering<A, T> {
     /// `images` is a keeper of its own for the centering images (from
     /// [`Frames::unclaimed`](postvorta_store::commit::Frames::unclaimed)), so
@@ -228,6 +236,11 @@ impl<A: Aside, T: Time> Centering<A, T> {
             time,
             held: None,
         }
+    }
+
+    /// The clock the targets are converted with.
+    pub(crate) fn time(&self) -> &T {
+        &self.time
     }
 
     /// The target that was centered and the offset held for it, from the
@@ -301,7 +314,9 @@ impl<A: Aside, T: Time> Centering<A, T> {
             }
             None => return Err("no offset is held for this target".to_owned()),
         };
-        let sent = self.slew(gate, held.commanded, approved_side).await;
+        let sent = self
+            .slew(gate, held.commanded, approved_side, &mut || Ok(()))
+            .await;
         if sent.is_err() {
             self.held = None;
         }
@@ -332,9 +347,48 @@ impl<A: Aside, T: Time> Centering<A, T> {
         Cam: Camera,
         Sol: Solver,
     {
+        self.center_while(
+            gate,
+            camera,
+            solver,
+            target,
+            approved_side,
+            settings,
+            &mut || Ok(()),
+        )
+        .await
+    }
+
+    /// [`Centering::center`], asking `go_on` before each go-to and exposure,
+    /// and again right before its command is sent, after whatever the gate or
+    /// the camera did first. It must not wait or call the gate. Its refusal ends the run with nothing more sent; an exposure
+    /// or slew already under way is not cut short.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn center_while<M, J, S, C, G, Cam, Sol>(
+        &mut self,
+        gate: &MotionGate<M, J, S, C, G>,
+        camera: &Cam,
+        solver: &Sol,
+        target: J2000,
+        approved_side: Option<PierSide>,
+        settings: &Settings,
+        go_on: GoOn<'_>,
+    ) -> Result<Centered, NotCentered>
+    where
+        M: MountControl,
+        J: IntentJournal,
+        S: MountStatus,
+        C: Clock,
+        G: Attachment,
+        Cam: Camera,
+        Sol: Solver,
+    {
         // A new target starts from scratch, whatever happens next.
         self.held = None;
         let began = gate.interruptions();
+        // The go-tos and tracking commands the gate should have begun: only
+        // this run's own are added.
+        let mut moves = gate.moves();
         let mut attempts = Vec::new();
         let mut sent = false;
         let result = self
@@ -348,6 +402,8 @@ impl<A: Aside, T: Time> Centering<A, T> {
                 &mut attempts,
                 &mut sent,
                 began,
+                &mut moves,
+                go_on,
             )
             .await;
         match result {
@@ -359,7 +415,11 @@ impl<A: Aside, T: Time> Centering<A, T> {
                     interruptions: began,
                 });
                 self.forget_if_unknown(gate);
-                Ok(Centered { attempts, offset })
+                Ok(Centered {
+                    attempts,
+                    offset,
+                    moves,
+                })
             }
             Err(why) => {
                 self.held = None;
@@ -384,6 +444,8 @@ impl<A: Aside, T: Time> Centering<A, T> {
         attempts: &mut Vec<Attempt>,
         sent: &mut bool,
         began: u64,
+        moves: &mut u64,
+        go_on: GoOn<'_>,
     ) -> Result<(J2000, Offset), String>
     where
         M: MountControl,
@@ -407,17 +469,19 @@ impl<A: Aside, T: Time> Centering<A, T> {
         let mut commanded = target;
         let mut previous: Option<Degrees> = None;
         for round in 1..=settings.max_attempts {
+            go_on()?;
             *sent = true;
-            self.slew(gate, commanded, approved_side)
+            self.slew(gate, commanded, approved_side, go_on)
                 .await
                 .map_err(|why| format!("round {round}: {why}"))?;
-            steady(gate, began)?;
-            let image = self.take_image(camera, settings.exposure).await?;
-            steady(gate, began)?;
+            *moves += 1;
+            steady(gate, began, *moves)?;
+            let image = self.take_image(camera, settings.exposure, go_on).await?;
+            steady(gate, began, *moves)?;
             let (solved, wider_search) = self.solve(solver, &image, commanded, settings).await?;
             // A Stop or a loss during the solve ends the run, whatever the
             // solve said: nothing is sent after it, and no offset is held.
-            steady(gate, began)?;
+            steady(gate, began, *moves)?;
             let error = separation(solved, target);
             attempts.push(Attempt {
                 commanded,
@@ -464,6 +528,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         gate: &MotionGate<M, J, S, C, G>,
         commanded: J2000,
         approved_side: Option<PierSide>,
+        go_on: GoOn<'_>,
     ) -> Result<(), String>
     where
         M: MountControl,
@@ -476,8 +541,10 @@ impl<A: Aside, T: Time> Centering<A, T> {
             .time
             .utc()
             .map_err(|why| format!("the time is not known: {why}"))?;
+        let go_on = Mutex::new(go_on);
+        let still = || (go_on.lock().unwrap_or_else(PoisonError::into_inner))().is_ok();
         let executed = gate
-            .goto(to_of_date(commanded, at), approved_side, None)
+            .goto_while(to_of_date(commanded, at), approved_side, None, &still)
             .await
             .map_err(|refusal| format!("the go-to was not sent: {refusal}"))?;
         if executed.outcome != Outcome::Done {
@@ -508,6 +575,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         &self,
         camera: &Cam,
         request: ExposureRequest,
+        go_on: GoOn<'_>,
     ) -> Result<String, String> {
         ready(camera)?;
         // Anything left from before is not this image's.
@@ -519,7 +587,13 @@ impl<A: Aside, T: Time> Centering<A, T> {
             .await
             .ok_or("the centering image could not be prepared")?
             .map_err(|error| format!("the centering image cannot be kept: {}", error.0))?;
-        let outcome = camera.expose(request, Delivery(sink)).await;
+        // Asked again: preparing the file took time. An unused sink leaves
+        // nothing behind.
+        go_on()?;
+        // And once more after whatever the camera has to set first.
+        let outcome = camera
+            .expose_when(request, Delivery(sink), |_| go_on())
+            .await;
         let mut kept = None;
         let mut lost = Vec::new();
         for notice in self.images.take_notices() {
@@ -585,8 +659,13 @@ impl<A: Aside, T: Time> Centering<A, T> {
 }
 
 /// The mount has not been stopped or become unknown since `began`, and is
-/// tracking.
-fn steady<M, J, S, C, G>(gate: &MotionGate<M, J, S, C, G>, began: u64) -> Result<(), String>
+/// tracking, and nothing but this run has moved it: `moves` is the gate's count
+/// with this run's go-tos.
+fn steady<M, J, S, C, G>(
+    gate: &MotionGate<M, J, S, C, G>,
+    began: u64,
+    moves: u64,
+) -> Result<(), String>
 where
     M: MountControl,
     J: IntentJournal,
@@ -596,6 +675,9 @@ where
 {
     if gate.interruptions() != began {
         return Err("the mount was stopped, or its state became unknown, during centering".into());
+    }
+    if gate.moves() != moves {
+        return Err("the mount was commanded from outside centering during it".into());
     }
     match gate.state() {
         State::Known(Phase::Tracking) => Ok(()),
