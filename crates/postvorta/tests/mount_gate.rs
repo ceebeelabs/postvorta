@@ -723,6 +723,8 @@ fn an_unknown_parked_or_forced_side_mount_is_refused_a_go_to_and_the_mount_is_se
         server.set_mount_parked(true);
         let (_wired, gate, _keeping) = known(&server, started(&session)).await;
         let before = sent(&server).len();
+        let state = gate.state();
+        assert_eq!(state, State::Known(Phase::Stopped));
         let refused = go_to(&gate, j2000(6.0, 20.0), None, None)
             .await
             .unwrap_err();
@@ -734,6 +736,7 @@ fn an_unknown_parked_or_forced_side_mount_is_refused_a_go_to_and_the_mount_is_se
             "{refused:?}"
         );
         assert_eq!(sent(&server).len(), before);
+        assert_eq!(gate.state(), state);
     });
     // The target pier side is not AUTO: the mount stays known.
     for (member, side) in [
