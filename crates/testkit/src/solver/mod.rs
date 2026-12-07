@@ -74,11 +74,14 @@ impl Run {
 
 /// One fake solver, in a directory removed on drop.
 ///
-/// Script it before the program is started, not while it runs. A setup step
-/// that fails panics.
+/// Script it before the program is started. A script set while a call runs
+/// is safe: the call keeps the one it began with. A setup step that fails
+/// panics.
 #[derive(Debug)]
 pub struct FakeSolver {
     directory: PathBuf,
+    /// How many scripts were set; each has a directory of its own.
+    scripts: AtomicU32,
 }
 
 impl FakeSolver {
@@ -99,13 +102,15 @@ impl FakeSolver {
                 Err(error) => panic!("{}: {error}", path.display()),
             }
         };
-        let solver = Self { directory };
+        let solver = Self {
+            directory,
+            scripts: AtomicU32::new(0),
+        };
         // A link, not a copy: running a file that was just written can fail
         // while another thread's child still holds it open for writing.
         symlink(SCRIPT, solver.program()).expect("link the fake solver");
-        for name in ["calls", "runs", "solves"] {
-            fs::create_dir(solver.directory.join(name)).expect("the fake's directories");
-        }
+        fs::create_dir(solver.directory.join("calls")).expect("the fake's directories");
+        fs::create_dir(solver.directory.join("scripts")).expect("the fake's directories");
         solver.set_help_line(VERSION_LINE);
         solver
     }
@@ -116,14 +121,18 @@ impl FakeSolver {
     }
 
     /// The solving calls from now on take these in turn; the last repeats.
+    ///
+    /// Each script gets directories of its own and nothing is cleared, so a
+    /// call of an earlier script that is still alive, such as a dropped
+    /// solve's, never loses its files under it.
     pub fn script(&self, runs: &[Run]) {
-        for name in ["runs", "solves"] {
-            let path = self.directory.join(name);
-            fs::remove_dir_all(&path).expect("clear the old script");
-            fs::create_dir(&path).expect("the fake's directories");
+        let number = self.scripts.fetch_add(1, Ordering::SeqCst) + 1;
+        let script = self.directory.join("scripts").join(number.to_string());
+        for name in ["", "runs", "solves"] {
+            fs::create_dir(script.join(name)).expect("the fake's directories");
         }
         for (index, run) in runs.iter().enumerate() {
-            let path = self.directory.join("runs").join((index + 1).to_string());
+            let path = script.join("runs").join((index + 1).to_string());
             fs::create_dir(&path).expect("a run's directory");
             write(&path.join("code"), format!("{}\n", run.exit_code));
             if let Some(ini) = &run.ini {
@@ -133,6 +142,10 @@ impl FakeSolver {
                 write(&path.join("hang"), "");
             }
         }
+        // Renamed into place, so that a call never reads half a number.
+        let pending = self.directory.join("current.new");
+        write(&pending, format!("{number}\n"));
+        fs::rename(&pending, self.directory.join("current")).expect("select the script");
     }
 
     /// What `-h` prints from now on, such as the line of another program.

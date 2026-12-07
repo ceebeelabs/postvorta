@@ -696,7 +696,10 @@ fn alive(pid: u32) -> bool {
 
 #[tokio::test]
 async fn a_solve_dropped_and_followed_at_once_never_overlaps_the_next() {
-    for _ in 0..5 {
+    // The first process dies within one poll of the drop, and the next call
+    // must not start before that: many rounds, so that the old code, which
+    // freed the slot at the drop, is caught however the timing falls.
+    for _ in 0..30 {
         let bench = Bench::new();
         let astap = bench.start().await;
         bench.solver.script(&[hang()]);
