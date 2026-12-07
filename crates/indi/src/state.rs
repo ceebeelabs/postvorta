@@ -230,6 +230,16 @@ impl Snapshot {
         }
     }
 
+    /// Whether the device has reported Busy for a command to this property
+    /// that it has not yet answered.
+    pub(crate) fn acknowledged(&self, device: &str, name: &str) -> bool {
+        let key = (device.to_string(), name.to_string());
+        let property = self.properties.get(&key);
+        property
+            .and_then(|property| property.pending)
+            .is_some_and(|pending| pending.reported)
+    }
+
     /// Whether the connection to the server was up. It says nothing about any
     /// device.
     pub fn is_connected(&self) -> bool {

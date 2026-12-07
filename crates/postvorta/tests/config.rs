@@ -329,12 +329,13 @@ fn a_refusal_never_repeats_a_value() {
     }
 }
 
-const STEP_KEYS: [&str; 7] = [
+const STEP_KEYS: [&str; 8] = [
     "camera_connect_seconds",
     "camera_command_seconds",
     "cooler_command_seconds",
     "cooling_wait_seconds",
-    "exposure_overrun_seconds",
+    "exposure_start_seconds",
+    "exposure_download_seconds",
     "wheel_connect_seconds",
     "filter_change_seconds",
 ];
@@ -379,14 +380,22 @@ fn every_deadline_is_read_from_its_key_and_a_missing_one_is_named() {
             all.camera_command,
             all.cooler_command,
             all.cooling_wait,
-            all.exposure_overrun
+            all.exposure_start,
+            all.exposure_download
         ),
-        (seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))
+        (
+            seconds(1),
+            seconds(2),
+            seconds(3),
+            seconds(4),
+            seconds(5),
+            seconds(6)
+        )
     );
     let wheel = all.wheel.unwrap();
     assert_eq!(
         (wheel.connect, wheel.filter_change),
-        (seconds(6), seconds(7))
+        (seconds(7), seconds(8))
     );
     for key in STEP_KEYS {
         let text = format!("{WHEEL}{}", deadlines_without(key));
@@ -396,6 +405,15 @@ fn every_deadline_is_read_from_its_key_and_a_missing_one_is_named() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn the_key_that_bounded_the_start_and_the_download_together_is_refused_by_name() {
+    let message = refusal("[deadlines]\nexposure_overrun_seconds = 60");
+    assert!(
+        message.contains("deadlines.exposure_overrun_seconds"),
+        "{message}"
+    );
 }
 
 #[test]

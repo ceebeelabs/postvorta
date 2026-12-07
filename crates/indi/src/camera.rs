@@ -50,9 +50,11 @@ pub struct CameraDeadlines {
     pub command: Duration,
     /// Reaching a cooling target.
     pub cooler: Duration,
-    /// What an exposure may take beyond its own time, and how long its image
-    /// may stand still.
-    pub image: Duration,
+    /// The camera acknowledging an exposure sent to it.
+    pub start: Duration,
+    /// What the image may take to arrive once the exposure's time is over,
+    /// and how long it may stand still.
+    pub download: Duration,
 }
 
 pub struct IndiCamera {
@@ -223,7 +225,10 @@ impl IndiCamera {
         let progress = Progress::default();
         let tracked = Box::new(Tracked::new(sink, progress.clone()));
         let started = Instant::now();
-        let Some(within) = seconds.checked_add(self.deadlines.image) else {
+        let within = seconds
+            .checked_add(self.deadlines.start)
+            .and_then(|within| within.checked_add(self.deadlines.download));
+        let Some(within) = within else {
             return not_taken("the exposure time is out of range".to_string());
         };
         let (delivery, answer) = {
@@ -259,13 +264,16 @@ impl IndiCamera {
             biased;
             delivered = &mut finished => Ok(delivered),
             outcome = &mut answer => Err(outcome),
+            why = self.overdue(started, seconds, &progress) => {
+                Err(Outcome::Unknown(why.to_string()))
+            }
         };
         let outcome = match first {
             // The image came first. The answer is waited for so that the
             // camera reads idle again, but the image is the result.
             Ok(delivered) => {
                 let outcome = self.delivered(delivered, &progress);
-                let _ = timeout(self.deadlines.image, answer).await;
+                let _ = timeout(self.deadlines.download, answer).await;
                 return outcome;
             }
             Err(outcome) => outcome,

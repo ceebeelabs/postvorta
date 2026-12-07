@@ -473,7 +473,8 @@ pub const DEADLINES: Deadlines = Deadlines {
         connect: LONG,
         command: LONG,
         cooler: LONG,
-        image: LONG,
+        start: LONG,
+        download: LONG,
     },
     wheel: WheelDeadlines {
         connect: LONG,
