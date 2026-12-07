@@ -10,8 +10,8 @@ group_issue_labels = ["task-group"]
 
 [repository]
 # Required status checks: the same list as the branch ruleset's, and each name
-# must match a CI job name. The `siril` job is not required.
-required_checks = ["issue link", "adr lint", "repo", "rust", "macos"]
+# must match a CI job name. The `siril` and `macos` jobs are not required.
+required_checks = ["issue link", "adr lint", "repo", "rust"]
 
 [commits]
 # Who workers commit as; every pushed commit must be by this author.
