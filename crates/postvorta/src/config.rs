@@ -30,6 +30,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "settle_time_seconds",
             "settle_timeout_seconds",
             "dither_pixels",
+            "star_loss_seconds",
         ],
     ),
     (
@@ -44,7 +45,12 @@ const KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "meridian",
-        &["h_min_seconds", "h_max_seconds", "cutoff_lead_seconds"],
+        &[
+            "h_min_seconds",
+            "h_max_seconds",
+            "cutoff_lead_seconds",
+            "exposure_margin_seconds",
+        ],
     ),
     (
         "deadlines",
@@ -74,6 +80,8 @@ const SETTLE: Settle = Settle {
     timeout_seconds: 60.0,
 };
 const DITHER_PIXELS: f64 = 3.0;
+/// ADR 0015: no frame with a locked star for this long is a lost guider.
+const STAR_LOSS: Duration = Duration::from_secs(20);
 /// ADR 0040: the wait for the camera's temperature is at most this.
 const LONGEST_COOLING_WAIT: Duration = Duration::from_secs(15 * 60);
 /// ADR 0011.
@@ -97,6 +105,8 @@ pub struct Phd2 {
     pub frame_size: Option<FrameSize>,
     pub settle: Settle,
     pub dither_pixels: f64,
+    /// How long without a locked star counts as a lost guider (ADR 0015).
+    pub star_loss: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +126,9 @@ pub struct Meridian {
     pub h_max: Option<Duration>,
     /// No default.
     pub cutoff_lead: Option<Duration>,
+    /// What has to be left beyond an exposure's own time before the cutoff.
+    /// No default. See [`Config::exposure_margin`].
+    pub exposure_margin: Option<Duration>,
 }
 
 /// How long each step of the sequence may take. Nothing here has a default:
@@ -298,6 +311,7 @@ impl Config {
                     .unwrap_or(SETTLE.timeout_seconds),
             },
             dither_pixels: phd2.positive("dither_pixels")?.unwrap_or(DITHER_PIXELS),
+            star_loss: phd2.seconds("star_loss_seconds")?.unwrap_or(STAR_LOSS),
         };
 
         let mut solver = Section::take(&mut file, "solver")?;
@@ -327,6 +341,7 @@ impl Config {
                 }
                 lead => lead,
             },
+            exposure_margin: meridian.seconds("exposure_margin_seconds")?,
         };
 
         let mut deadlines = Section::take(&mut file, "deadlines")?;
@@ -360,6 +375,19 @@ impl Config {
             solver,
             meridian,
             deadlines,
+        })
+    }
+
+    /// The exposure margin of the time budget before the meridian (ADR
+    /// 0011), which a sequence that points the mount needs. It has no
+    /// default; a missing one is refused by its key.
+    pub fn exposure_margin(&self) -> Result<Duration, ConfigError> {
+        self.meridian.exposure_margin.ok_or_else(|| {
+            refused(
+                "meridian",
+                "exposure_margin_seconds",
+                "is required and has no default",
+            )
         })
     }
 

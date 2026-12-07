@@ -1811,6 +1811,20 @@ impl Guider {
 }
 
 impl GuiderStatus for Guider {
+    async fn read_state(&self) -> Option<GuiderState> {
+        self.report().state.settled().copied()
+    }
+
+    fn restart_star_watch(&self) {}
+
+    fn longest_without_star(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn locked_frames(&self) -> u64 {
+        0
+    }
+
     fn report(&self) -> GuiderReport {
         self.with(|g| g.report.clone())
     }
@@ -2537,6 +2551,53 @@ fn a_side_lost_or_changed_before_the_queue_withdraws_a_reuse() {
         );
         assert!(rig.guider.received().is_empty(), "{after:?}");
     }
+}
+
+#[test]
+fn a_reuse_is_withdrawn_when_the_callers_condition_stops_holding_before_the_queue() {
+    // `holds` is what the caller's condition says by the time of the queue,
+    // `side` what the mount reports then. Both have to be right.
+    for (holds, side, sent) in [
+        (true, PierSide::West, true),
+        (false, PierSide::West, false),
+        (true, PierSide::East, false),
+        (false, PierSide::East, false),
+    ] {
+        let rig = GRig::tracking();
+        let still = Arc::new(AtomicBool::new(true));
+        let (mount, flag) = (rig.mount.clone(), still.clone());
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || {
+                flag.store(holds, Ordering::SeqCst);
+                mount.with(|sim| sim.report.pier_side = ok(side));
+            }));
+        });
+        let executed = block_on(
+            rig.gate
+                .guide_while(GUIDE_SETTLE, false, None, &|| still.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        assert_eq!(
+            executed.outcome == Outcome::Done,
+            sent,
+            "{holds} {side:?}: {executed:?}"
+        );
+        assert_eq!(!rig.guider.received().is_empty(), sent, "{holds} {side:?}");
+    }
+}
+
+#[test]
+fn a_recalibration_and_a_dither_are_withdrawn_by_the_callers_condition_too() {
+    let rig = GRig::tracking();
+    let recalibration = block_on(rig.gate.guide_while(GUIDE_SETTLE, true, None, &|| false));
+    let dithered = block_on(rig.gate.dither_while(3.0, GUIDE_SETTLE, None, &|| false));
+    for executed in [recalibration.unwrap(), dithered.unwrap()] {
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+    }
+    assert!(rig.guider.received().is_empty());
 }
 
 // The tracking cutoff (ADR 0011, ADR 0024)

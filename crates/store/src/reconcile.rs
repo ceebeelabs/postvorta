@@ -624,7 +624,10 @@ impl History {
                 Entry::OperatorResolved { .. }
                 | Entry::SessionStarted { .. }
                 | Entry::RunStarted {}
-                | Entry::SessionEnded { .. } => {}
+                | Entry::SessionEnded { .. }
+                // A mark on an attempt: it changes nothing about whether the
+                // frame is saved.
+                | Entry::GuidingInterrupted { .. } => {}
                 Entry::ImageNotKept {
                     reason,
                     kept_path: Some(path),

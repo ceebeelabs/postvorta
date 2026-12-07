@@ -1,6 +1,7 @@
-//! The records of format versions 1 to 4 (docs/06-session-journal.md,
+//! The records of format versions 1 to 5 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
-//! `finding_accepted` record and version 4 the `image_not_kept` record.
+//! `finding_accepted` record, version 4 the `image_not_kept` record and
+//! version 5 the `guiding_interrupted` record.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -109,10 +110,22 @@ pub enum Entry {
         #[serde(skip_serializing_if = "Option::is_none")]
         kept_path: Option<String>,
     },
+    /// Guiding was interrupted while this attempt was being exposed
+    /// (ADR 0015). The frame is still committed as usual. Since format
+    /// version 5.
+    GuidingInterrupted {
+        #[serde(with = "frame_id")]
+        frame: FrameId,
+        attempt: u32,
+        reason: String,
+        /// Whether it pauses the sequence: a lost guider, or a mount that
+        /// stopped tracking the target. A shorter star loss does not.
+        pauses: bool,
+    },
 }
 
-/// Every `type` of versions 1 to 4.
-pub(super) const TYPES: [&str; 11] = [
+/// Every `type` of versions 1 to 5.
+pub(super) const TYPES: [&str; 12] = [
     "session_started",
     "run_started",
     "step_intent",
@@ -124,6 +137,7 @@ pub(super) const TYPES: [&str; 11] = [
     "session_ended",
     "finding_accepted",
     "image_not_kept",
+    "guiding_interrupted",
 ];
 
 /// The kind and parameters of a `step_intent`.

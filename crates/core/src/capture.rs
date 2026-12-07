@@ -329,6 +329,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         &self.parts.camera
     }
 
+    /// The session's journal, for a record the capture path does not write
+    /// itself.
+    pub(crate) fn journal(&self) -> Arc<Journal> {
+        self.parts.journal.clone()
+    }
+
     /// Why the path has stopped, if it has.
     pub fn stopped(&self) -> Option<&str> {
         self.parts.stopped.as_deref()
@@ -384,17 +390,31 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         fits: Fits,
         now: impl Fn() -> Instant + Send + Sync,
     ) -> Result<Saved, CaptureError> {
-        if fits.seconds() != light.seconds {
+        self.take_fitting(&Shot::from(light), fits, now, |_| Ok(()))
+            .await
+    }
+
+    /// [`Capture::take_checked`] for an exposure that
+    /// [`crate::budget::fits`] found room for, as [`Capture::light_fitting`]
+    /// describes: `ready` and the time left are both looked at.
+    pub async fn take_fitting(
+        &mut self,
+        shot: &Shot,
+        fits: Fits,
+        now: impl Fn() -> Instant + Send + Sync,
+        mut ready: impl FnMut(&CameraReport) -> Result<(), String> + Send,
+    ) -> Result<Saved, CaptureError> {
+        if fits.seconds() != shot.seconds {
             return Err(CaptureError::Refused(
                 "the time budget was checked for an exposure of another length".to_owned(),
             ));
         }
         let start_by = fits.start_by();
-        self.take_checked(&Shot::from(light), move |_| match start_by {
-            Some(latest) if now() > latest => {
-                Err("the time before the tracking cutoff ran out".to_owned())
+        self.take_checked(shot, move |report| {
+            if start_by.is_some_and(|latest| now() > latest) {
+                return Err("the time before the tracking cutoff ran out".to_owned());
             }
-            _ => Ok(()),
+            ready(report)
         })
         .await
     }

@@ -17,6 +17,8 @@ const DISCONNECT_VERSION: u64 = 2;
 const ACCEPTANCE_VERSION: u64 = 3;
 /// Adds the `image_not_kept` record.
 const UNCLAIMED_VERSION: u64 = 4;
+/// Adds the `guiding_interrupted` record.
+const GUIDING_VERSION: u64 = 5;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -26,6 +28,7 @@ fn version(entry: &Entry) -> u64 {
         } => DISCONNECT_VERSION,
         Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         Entry::ImageNotKept { .. } => UNCLAIMED_VERSION,
+        Entry::GuidingInterrupted { .. } => GUIDING_VERSION,
         _ => FIRST_VERSION,
     }
 }
@@ -108,7 +111,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=UNCLAIMED_VERSION) => v,
+        Some(v @ FIRST_VERSION..=GUIDING_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };

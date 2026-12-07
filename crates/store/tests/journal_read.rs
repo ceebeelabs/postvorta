@@ -193,7 +193,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":5");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":6");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -329,6 +329,42 @@ fn an_image_not_kept_is_a_version_4_record() {
     ] {
         let mut changed = FIXTURE.to_vec();
         changed.extend(line(&NOT_KEPT.replacen(from, to, 1)));
+        refused(&changed, 6, Damage::NotARecord);
+    }
+}
+
+/// A `guiding_interrupted` as it is written after the fixture's five records.
+/// Written by hand from the format in `docs/06-session-journal.md`.
+const INTERRUPTED: &str = "{\"v\":5,\"seq\":6,\"at\":\"2026-01-02T03:04:10.000Z\",\
+    \"run\":\"run-2\",\"type\":\"guiding_interrupted\",\
+    \"frame\":\"s20260102T030405Z-000000-0001\",\"attempt\":1,\
+    \"reason\":\"invented\",\"pauses\":true}";
+
+#[test]
+fn an_interrupted_guiding_is_a_version_5_record() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(INTERRUPTED));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(
+        opened.records[5].entry,
+        Entry::GuidingInterrupted {
+            frame: frame(1),
+            attempt: 1,
+            reason: "invented".into(),
+            pauses: true,
+        }
+    );
+    drop(opened);
+    for (from, to) in [
+        ("\"v\":5", "\"v\":4"),
+        ("\"v\":5", "\"v\":1"),
+        (",\"pauses\":true", ""),
+        ("\"reason\"", "\"extra\":1,\"reason\""),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&INTERRUPTED.replacen(from, to, 1)));
         refused(&changed, 6, Damage::NotARecord);
     }
 }

@@ -180,6 +180,16 @@ struct Inner {
     /// Counts each change of the app state that an event or a loss made, so
     /// that an older reply does not overwrite it.
     state_rev: u64,
+    /// Guide and settle frames that reported a locked star.
+    locked_frames: u64,
+    /// When the last of those arrived, or the star watch was restarted.
+    locked_at: Option<Instant>,
+    /// The longest time between two of them since the restart.
+    longest_unlocked: Duration,
+    /// Counts the pauses, stops and lost lock positions PHD2 reported, so
+    /// that a `guide` or `dither` is not sent after one that came while it
+    /// was being prepared.
+    breaks: u64,
     events: mpsc::UnboundedSender<GuiderEvent>,
 }
 
@@ -200,6 +210,18 @@ impl Inner {
         )));
         self.observed = Observed::all(Why::Stale);
         self.tell(GuiderEvent::Lost { reason });
+    }
+
+    fn star_locked(&mut self) {
+        self.locked_frames += 1;
+        self.longest_unlocked = self.without_star();
+        self.locked_at = Some(Instant::now());
+    }
+
+    /// The longest time without a locked star, the one still going included.
+    fn without_star(&self) -> Duration {
+        let now = self.locked_at.map(|at| at.elapsed()).unwrap_or_default();
+        self.longest_unlocked.max(now)
     }
 
     /// Every confirmation of the operator's lapses.
@@ -258,6 +280,18 @@ impl Inner {
                 return;
             }
             "StarLost" => GuiderEvent::StarLost,
+            // A guide step is a frame with a star to correct on; a settle's
+            // frame says so itself (docs/03-guiding.md, section 2).
+            "GuideStep" => {
+                self.star_locked();
+                return;
+            }
+            "Settling" => {
+                if body.get("StarLocked").and_then(Value::as_bool) == Some(true) {
+                    self.star_locked();
+                }
+                return;
+            }
             "LockPositionLost" => GuiderEvent::LockPositionLost,
             "GuidingStopped" => GuiderEvent::GuidingStopped,
             "LoopingExposuresStopped" => GuiderEvent::LoopingExposuresStopped,
@@ -296,6 +330,15 @@ impl Inner {
             // Events this client does not use, and ones it does not know.
             _ => return,
         };
+        if matches!(
+            event,
+            GuiderEvent::Paused
+                | GuiderEvent::LockPositionLost
+                | GuiderEvent::GuidingStopped
+                | GuiderEvent::LoopingExposuresStopped
+        ) {
+            self.breaks += 1;
+        }
         self.tell(event);
     }
 }
@@ -364,6 +407,28 @@ impl Shared {
         inner.tell(GuiderEvent::Lost {
             reason: why.to_string(),
         });
+    }
+}
+
+impl Client {
+    /// Reads the app state and publishes it, unless an event or a loss has
+    /// come since. The state, if the reply gave one.
+    async fn fetch_state(&self, within: Duration) -> Option<GuiderState> {
+        let client = self;
+        let (token, state_rev) = {
+            let inner = client.shared.lock();
+            (inner.token(), inner.state_rev)
+        };
+        let reply = client.call("get_app_state", None, within).await.ok()?;
+        let state = reply.as_str().and_then(app_state);
+        let mut inner = client.shared.lock();
+        if inner.token() == token && inner.state_rev == state_rev {
+            inner.observed.state = match state {
+                Some(state) => Reading::reported(state, IdleOrOk::Ok),
+                None => Reading::Unknown(Why::Unreadable),
+            };
+        }
+        state
     }
 }
 
@@ -448,6 +513,10 @@ impl Client {
                     settle: None,
                     epoch: 0,
                     state_rev: 0,
+                    locked_frames: 0,
+                    locked_at: None,
+                    longest_unlocked: Duration::ZERO,
+                    breaks: 0,
                     events,
                 }),
                 events: tokio::sync::Mutex::new(receiver),
@@ -624,7 +693,7 @@ impl Client {
         within: Duration,
         token: Option<Token>,
     ) -> Result<Value, CallError> {
-        self.call_authorized(method, params, within, token, None)
+        self.call_authorized(method, params, within, token, None, None)
             .await
     }
 
@@ -638,6 +707,7 @@ impl Client {
         within: Duration,
         token: Option<Token>,
         authorize: Option<Authorize<'_>>,
+        breaks: Option<u64>,
     ) -> Result<Value, CallError> {
         let (id, answer, deadline) = {
             let mut inner = self.shared.lock();
@@ -645,6 +715,9 @@ impl Client {
                 return Err(CallError::NoAnswer(
                     "information from PHD2 was lost; nothing was sent".to_string(),
                 ));
+            }
+            if breaks.is_some_and(|seen| inner.breaks != seen) {
+                return Err(CallError::Withdrawn);
             }
             let Some(connection) = &inner.connection else {
                 return Err(CallError::NotConnected);
@@ -741,6 +814,25 @@ impl GuiderStatus for Client {
         events.recv().await.unwrap_or(GuiderEvent::Lost {
             reason: "the event queue closed".to_string(),
         })
+    }
+
+    async fn read_state(&self) -> Option<GuiderState> {
+        let within = self.shared.deadlines.read;
+        self.fetch_state(within).await
+    }
+
+    fn locked_frames(&self) -> u64 {
+        self.shared.lock().locked_frames
+    }
+
+    fn restart_star_watch(&self) {
+        let mut inner = self.shared.lock();
+        inner.locked_at = Some(Instant::now());
+        inner.longest_unlocked = Duration::ZERO;
+    }
+
+    fn longest_without_star(&self) -> Duration {
+        self.shared.lock().without_star()
     }
 }
 
@@ -1273,6 +1365,8 @@ impl Control {
             Ok(token) => token,
             Err(refused) => return Ok(refused),
         };
+        // A pause or a stop PHD2 reports from here on withdraws the command.
+        let breaks = shared.lock().breaks;
         if let Err(end) = self.check_before(what, token).await {
             return end;
         }
@@ -1338,14 +1432,14 @@ impl Control {
                 shared.deadlines.read,
                 Some(token),
                 Some(authorize),
+                Some(breaks),
             )
             .await;
         match reply {
             Err(CallError::Withdrawn) => {
                 wait.seen = true;
                 return Ok(Outcome::Refused(
-                    "the gate withdrew the command before it was queued; nothing was sent"
-                        .to_string(),
+                    "the command was withdrawn before it was queued; nothing was sent".to_string(),
                 ));
             }
             Err(CallError::NotConnected) => {
@@ -1466,26 +1560,6 @@ impl Control {
                 same_side_after: false,
             });
         }
-    }
-
-    /// Reads the app state and publishes it, unless an event or a loss has
-    /// come since. The state, if the reply gave one.
-    async fn read_state(&self, within: Duration) -> Option<GuiderState> {
-        let client = &self.client;
-        let (token, state_rev) = {
-            let inner = client.shared.lock();
-            (inner.token(), inner.state_rev)
-        };
-        let reply = client.call("get_app_state", None, within).await.ok()?;
-        let state = reply.as_str().and_then(app_state);
-        let mut inner = client.shared.lock();
-        if inner.token() == token && inner.state_rev == state_rev {
-            inner.observed.state = match state {
-                Some(state) => Reading::reported(state, IdleOrOk::Ok),
-                None => Reading::Unknown(Why::Unreadable),
-            };
-        }
-        state
     }
 }
 
@@ -1671,7 +1745,7 @@ impl GuiderControl for Control {
             }
         }
         loop {
-            if self.read_state(left(end)).await == Some(GuiderState::Stopped) {
+            if client.fetch_state(left(end)).await == Some(GuiderState::Stopped) {
                 return Outcome::Done;
             }
             if Instant::now() >= end {
