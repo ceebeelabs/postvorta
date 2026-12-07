@@ -6,8 +6,8 @@
 //! none of it run.
 
 use postvorta_model::{
-    Axis, Degrees, Hours, Motor, MountReport, MountStatus, NamedNumber, OfDate, OnCoordSet, Park,
-    PierSide, Reading, SiderealTime, TargetPierSide, Tracking, Why,
+    Axis, Degrees, Hours, Motor, MountReport, MountStatus, NamedNumber, NoPulse, OfDate,
+    OnCoordSet, Park, PierSide, Reading, SiderealTime, TargetPierSide, Tracking, Why,
 };
 
 use crate::state::{LightState, Property, Value, read};
@@ -22,6 +22,8 @@ const TARGET_PIER_SIDE: &str = "TARGETPIERSIDE";
 const ON_COORD_SET: &str = "ON_COORD_SET";
 const SYNC_POINTS: (&str, &str) = ("ALIGNCOUNT", "ALIGNCOUNT_POINTS");
 const SYNC_DELTA: &str = "STANDARDSYNC";
+const GUIDE_NS: &str = "TELESCOPE_TIMED_GUIDE_NS";
+const GUIDE_WE: &str = "TELESCOPE_TIMED_GUIDE_WE";
 
 /// Reads the mount. It holds no send handle, so it cannot command it.
 pub struct IndiMountStatus {
@@ -77,6 +79,8 @@ impl MountStatus for IndiMountStatus {
             }),
             sync_points: sync_points(&snapshot, device),
             sync_delta: snapshot.whole(device, SYNC_DELTA, all_numbers),
+            guide_ns: snapshot.whole(device, GUIDE_NS, |_| Some(NoPulse)),
+            guide_we: snapshot.whole(device, GUIDE_WE, |_| Some(NoPulse)),
         }
     }
 }
