@@ -1,4 +1,4 @@
-# 0042. The exposure's start and its download have separate deadlines
+# 0043. The exposure's start and its download have separate deadlines
 
 - Status: Proposed
 - Date: 2026-12-07
@@ -14,8 +14,9 @@ before `Ok` with fast exposure off (same document, "Order").
 
 ## Decision
 
-This amends ADR 0041: its one key for the exposure becomes two, both required,
-neither with a default. The rest of ADR 0041 stands.
+This amends ADR 0041's single exposure key, `exposure_overrun_seconds`: it
+becomes two keys, both required, neither with a default. The rest of ADR 0041
+stands.
 
 - `exposure_start_seconds`: from sending the exposure until the camera
   acknowledges it, by reporting `Busy`. An answer or the first of the image
