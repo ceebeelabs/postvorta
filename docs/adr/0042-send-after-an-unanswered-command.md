@@ -1,6 +1,6 @@
 # 0042. A command left unanswered does not stop later ones to the same property
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-07
 
 ## Context
