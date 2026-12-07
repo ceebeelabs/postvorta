@@ -6,12 +6,12 @@
 
 use postvorta_astro::{Utc, to_of_date};
 use postvorta_model::{IntentJournal, J2000, MountControl, MountStatus, PierSide};
-use postvorta_motion::{Clock, Executed, MotionGate, Prediction, Refusal};
+use postvorta_motion::{Attachment, Clock, Executed, MotionGate, Prediction, Refusal};
 
 /// What a go-to to `target` would do at `at`: the side it is expected to end
 /// on, to show the operator before they approve a new target that changes it.
-pub fn predict<M, J, S, C>(
-    gate: &MotionGate<M, J, S, C>,
+pub fn predict<M, J, S, C, G>(
+    gate: &MotionGate<M, J, S, C, G>,
     target: J2000,
     at: Utc,
 ) -> Result<Prediction, Refusal>
@@ -20,16 +20,17 @@ where
     J: IntentJournal,
     S: MountStatus,
     C: Clock,
+    G: Attachment,
 {
     gate.predict(to_of_date(target, at))
 }
 
 /// Slews to `target` and tracks it: the target is converted to the epoch of
 /// date at `at`, and the gate then refuses or sends the go-to
-/// ([`MotionGate::goto`]). `approved_side` is the operator's approval of this
+/// ([`MotionGate::goto`], which with a guider attached stops PHD2's capture first). `approved_side` is the operator's approval of this
 /// target for the side [`predict`] showed, needed only when it changes sides.
-pub async fn goto<M, J, S, C>(
-    gate: &MotionGate<M, J, S, C>,
+pub async fn goto<M, J, S, C, G>(
+    gate: &MotionGate<M, J, S, C, G>,
     target: J2000,
     at: Utc,
     approved_side: Option<PierSide>,
@@ -40,6 +41,7 @@ where
     J: IntentJournal,
     S: MountStatus,
     C: Clock,
+    G: Attachment,
 {
     gate.goto(to_of_date(target, at), approved_side, command_id)
         .await

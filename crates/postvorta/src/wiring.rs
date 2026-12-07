@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +22,11 @@ use postvorta_indi::{
 };
 use postvorta_model::{Camera, J2000, PierSide, SessionId};
 use postvorta_motion::{
-    Clock, Deadlines as GateDeadlines, Executed, Limits, MotionGate, Prediction, Refusal,
+    Attachment, Clock, Deadlines as GateDeadlines, Executed, Guided, Limits, MotionGate, NoGuider,
+    Prediction, Refusal,
+};
+use postvorta_phd2::{
+    Client as Phd2Client, Control as Phd2Control, Deadlines as Phd2Deadlines, Expected,
 };
 use postvorta_store::DataLock;
 use postvorta_store::commit::{Frames, Unclaimed};
@@ -450,6 +455,27 @@ impl Clock for MonotonicClock {
 /// The only holder of the mount's commands (ADR 0029).
 pub type MountGate = MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock>;
 
+/// The mount's gate with PHD2's client attached: a go-to stops PHD2's capture
+/// first, and guide and dither go through the gate (ADR 0016, ADR 0029).
+pub type GuidedMountGate = MotionGate<
+    IndiMountControl,
+    Arc<Journal>,
+    IndiMountStatus,
+    MonotonicClock,
+    Guided<Phd2Control, Phd2Client>,
+>;
+
+/// Where PHD2 is and what the operator expects of its profile. Every
+/// deadline is a required field of [`Phd2Deadlines`]: no figure is measured
+/// on hardware, so there is no default.
+#[derive(Clone, Debug)]
+pub struct GuiderSetup {
+    /// PHD2's event server (loopback; see the configuration).
+    pub address: SocketAddr,
+    pub expected: Expected,
+    pub deadlines: Phd2Deadlines,
+}
+
 /// The motion gate for the mount, with the mount's send handle moved into it.
 /// The mount is unknown until the operator confirms it. Nothing is sent.
 ///
@@ -489,11 +515,14 @@ pub fn mount_gate(
 /// Passes every change of the mount's reports to the gate, and looks again at
 /// least every `every`, so that a deadline that passes is noticed without a
 /// change. It sends nothing and waits for nothing but the next change.
-pub fn keep_current(
-    gate: Arc<MountGate>,
+pub fn keep_current<G>(
+    gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
     client: &Client,
     every: Duration,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<()>
+where
+    G: Attachment + 'static,
+{
     let mut changes = client.changes();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
@@ -515,12 +544,12 @@ pub fn keep_current(
 /// The mount's gate with the task that keeps it current, which stops when
 /// this is dropped. The gate is not made without the task: a deadline that
 /// passes is noticed only when the gate is given the reports again.
-pub struct RunningMount {
-    pub gate: Arc<MountGate>,
+pub struct RunningMount<G = NoGuider> {
+    pub gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
     keeper: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for RunningMount {
+impl<G> Drop for RunningMount<G> {
     fn drop(&mut self) {
         self.keeper.abort();
     }
@@ -582,15 +611,18 @@ fn utc_now() -> Result<Utc, GoToError> {
 }
 
 /// What a go-to to the J2000 `target` would do now, to show the operator.
-pub fn predict_go_to(gate: &MountGate, target: J2000) -> Result<Prediction, GoToError> {
+pub fn predict_go_to<G: Attachment>(
+    gate: &MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>,
+    target: J2000,
+) -> Result<Prediction, GoToError> {
     let at = utc_now()?;
     goto::predict(gate, target, at).map_err(GoToError::Refused)
 }
 
 /// A go-to to the J2000 `target`, converted to the epoch of date at the time
 /// of the system clock now and sent through the gate ([`goto::goto`]).
-pub async fn go_to(
-    gate: &MountGate,
+pub async fn go_to<G: Attachment>(
+    gate: &MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>,
     target: J2000,
     approved_side: Option<PierSide>,
     command_id: Option<&str>,
@@ -599,4 +631,49 @@ pub async fn go_to(
     goto::goto(gate, target, at, approved_side, command_id)
         .await
         .map_err(GoToError::Refused)
+}
+
+/// [`mount_gate`] with PHD2's client attached. The client is not connected:
+/// connect it with [`Phd2Client::connect`], and the operator's confirmations
+/// reach it through the gate. Nothing is sent to the mount or to PHD2.
+pub fn guided_mount_gate(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    limits: Limits,
+    guider: GuiderSetup,
+) -> (GuidedMountGate, Phd2Client) {
+    let (phd2, control) = Phd2Client::new(guider.address, guider.expected, guider.deadlines);
+    let gate = mount_gate(client, handle, journal, deadlines, settle, limits)
+        .with_guider(control, phd2.clone());
+    (gate, phd2)
+}
+
+/// [`guided_mount_gate`], started with [`keep_current`] as [`start_mount`]
+/// is. It has to run on a Tokio runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn start_guided_mount(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    limits: Limits,
+    every: Duration,
+    guider: GuiderSetup,
+) -> (RunningMount<Guided<Phd2Control, Phd2Client>>, Phd2Client) {
+    let (gate, phd2) = guided_mount_gate(
+        client.clone(),
+        handle,
+        journal,
+        deadlines,
+        settle,
+        limits,
+        guider,
+    );
+    let gate = Arc::new(gate);
+    let keeper = keep_current(gate.clone(), &client, every);
+    (RunningMount { gate, keeper }, phd2)
 }
