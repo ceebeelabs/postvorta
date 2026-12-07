@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use postvorta_astro::Utc;
-use postvorta_core::{Aside, Capture, History, goto};
+use postvorta_core::sequence::Timer;
+use postvorta_core::{Aside, Capture, History, NoWheel, goto};
 use postvorta_indi::{
     CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
     IndiMountControl, IndiMountStatus, MountDeadlines, RoleStop, WheelDeadlines,
@@ -368,6 +369,36 @@ pub fn capture(
         devices.wheel,
         BlockingThreads,
     )
+}
+
+/// The core's capture path for a rig with no filter wheel: the wheel the
+/// devices hold is let go, and nothing is ever asked of one. Lights then have
+/// no filter slot (`Subject::Light { filter_slot: None, .. }`).
+pub fn capture_without_wheel(
+    session: Session,
+    devices: Devices,
+) -> Capture<IndiCamera, NoWheel, BlockingThreads> {
+    Capture::new(
+        session.journal,
+        session.frames,
+        session.history,
+        devices.camera,
+        NoWheel,
+        BlockingThreads,
+    )
+}
+
+/// Waits with tokio's clock, for the sequence.
+pub struct TokioTimer;
+
+impl Timer for TokioTimer {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(duration)
+    }
 }
 
 /// The monotonic clock of the operating system.
