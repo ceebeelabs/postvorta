@@ -1812,6 +1812,12 @@ impl GuiderStatus for Guider {
         self.report().state.settled().copied()
     }
 
+    fn restart_star_watch(&self) {}
+
+    fn longest_without_star(&self) -> Duration {
+        Duration::ZERO
+    }
+
     fn locked_frames(&self) -> u64 {
         0
     }

@@ -198,8 +198,9 @@ struct Health {
     frames: u64,
     /// When a locked star was last seen. `None` until the first.
     locked: Option<Instant>,
-    /// A star loss that has been noted and not ended.
-    star_gone: bool,
+    /// The count of locked frames when the last star loss was noted. A loss
+    /// has ended once the count is higher.
+    star_gone: Option<u64>,
     /// Journal marks that are not yet written: the reason, and whether it
     /// pauses the sequence.
     marks: Vec<(String, bool)>,
@@ -224,7 +225,8 @@ impl Health {
         }
     }
 
-    fn event(&mut self, event: GuiderEvent) {
+    /// `frames` is the guider's count of locked frames now.
+    fn event(&mut self, event: GuiderEvent, frames: u64) {
         match event {
             GuiderEvent::Lost { reason } => self.lose(format!(
                 "the connection to PHD2 closed or sent an unreadable line: {reason}"
@@ -234,8 +236,8 @@ impl Health {
             GuiderEvent::LockPositionLost => self.lose("PHD2 lost the lock position"),
             GuiderEvent::Paused => self.lose("PHD2 is paused"),
             GuiderEvent::StarLost => {
-                if !self.star_gone {
-                    self.star_gone = true;
+                if self.star_gone.is_none_or(|noted| frames > noted) {
+                    self.star_gone = Some(frames);
                     self.marks.push(("a guide star was lost".to_owned(), false));
                 }
             }
@@ -249,19 +251,26 @@ impl Health {
         }
     }
 
-    fn stars(&mut self, frames: u64, now: Instant, limit: Duration) {
+    /// `longest` is the guider's longest time without a locked star, once
+    /// guiding is established.
+    fn stars(&mut self, frames: u64, longest: Option<Duration>, now: Instant, limit: Duration) {
+        let none = || {
+            format!(
+                "no guide frame had a locked star for {} s",
+                limit.as_secs_f64()
+            )
+        };
+        if longest.is_some_and(|longest| longest >= limit) {
+            self.lose(none());
+        }
         if frames != self.frames {
             self.frames = frames;
             self.locked = Some(now);
-            self.star_gone = false;
         } else if self
             .locked
             .is_some_and(|seen| now.saturating_duration_since(seen) >= limit)
         {
-            self.lose(format!(
-                "no guide frame had a locked star for {} s",
-                limit.as_secs_f64()
-            ));
+            self.lose(none());
         }
     }
 
@@ -284,12 +293,13 @@ struct Held {
 }
 
 /// The operator's approval of a target for a side, and the mount's
-/// interruptions when it was given.
+/// interruptions and the gate's moves when it was given.
 #[derive(Clone, Debug)]
 struct Approval {
     target: String,
     side: PierSide,
     interruptions: u64,
+    moves: u64,
 }
 
 /// The gate with PHD2 attached, which the sequence points through.
@@ -384,6 +394,7 @@ where
             target: target.clone(),
             side,
             interruptions: self.gate.interruptions(),
+            moves: self.gate.moves(),
         });
         self.asked = None;
         Ok(())
@@ -464,6 +475,18 @@ where
         ))
     }
 
+    /// Takes in the events that have arrived.
+    fn take_events(&self) {
+        while let Some(event) = now(&self.guider) {
+            self.take_event(event);
+        }
+    }
+
+    fn take_event(&self, event: GuiderEvent) {
+        let frames = self.guider.locked_frames();
+        self.health().event(event, frames);
+    }
+
     /// Takes in what has arrived, and looks at the age of the star and, with
     /// `state`, at PHD2's app state.
     async fn look(&self, timer: &impl Timer, state: bool) {
@@ -472,15 +495,13 @@ where
         } else {
             None
         };
-        while let Some(event) = now(&self.guider) {
-            self.health().event(event);
-        }
+        self.take_events();
+        // Read before the health is locked: the guider's lock is taken first
+        // where both are held.
+        let frames = self.guider.locked_frames();
+        let longest = state.then(|| self.guider.longest_without_star());
         let mut health = self.health();
-        health.stars(
-            self.guider.locked_frames(),
-            timer.now(),
-            self.settings.star_loss,
-        );
+        health.stars(frames, longest, timer.now(), self.settings.star_loss);
         if let Some(read) = read {
             health.state(read);
         }
@@ -510,17 +531,15 @@ where
                     .await
                 };
                 if let Some(event) = event {
-                    self.health().event(event);
+                    self.take_event(event);
                 }
                 if timer.now() >= next {
                     next = timer.now() + self.poll;
                     let mount = exposure.and_then(|_| self.off_target());
+                    let frames = self.guider.locked_frames();
+                    let longest = state.then(|| self.guider.longest_without_star());
                     let mut health = self.health();
-                    health.stars(
-                        self.guider.locked_frames(),
-                        timer.now(),
-                        self.settings.star_loss,
-                    );
+                    health.stars(frames, longest, timer.now(), self.settings.star_loss);
                     if let Some(why) = mount {
                         health.mount_off(why);
                     }
@@ -594,6 +613,9 @@ where
         what: &str,
         ended: Result<postvorta_motion::Executed, Refusal>,
     ) -> Result<(), (Pause, bool)> {
+        // One that arrived with the command's end, which the monitor has not
+        // read yet, must not be dropped with the next `guide`.
+        self.take_events();
         let lost = self.health().lost.clone();
         let mut result = match ended {
             Ok(executed) => match executed.outcome {
@@ -688,6 +710,7 @@ where
         let approval = self.approval.take().filter(|approval| {
             approval.target == target.name
                 && approval.interruptions == self.gate.interruptions()
+                && approval.moves == self.gate.moves()
                 && prediction
                     .expected
                     .is_none_or(|expected| expected == approval.side)
@@ -719,13 +742,14 @@ where
             .await;
         while now(&self.guider).is_some() {}
         *self.health() = Health::default();
-        centered.map_err(|stopped| Pause::NotCentered(stopped.to_string()))?;
+        let centered = centered.map_err(|stopped| Pause::NotCentered(stopped.to_string()))?;
         self.sides.insert(target.name.to_owned(), approval.side);
         self.held = Some(Held {
             target: target.name.to_owned(),
             position: target.position,
             interruptions: self.gate.interruptions(),
-            moves: self.gate.moves(),
+            // Not the count now: a command since the last solve is not ours.
+            moves: centered.moves,
         });
         Ok(())
     }
@@ -748,12 +772,14 @@ where
         let gate = self.gate.clone();
         if !self.guiding {
             while now(&self.guider).is_some() {}
+            let frames = self.guider.locked_frames();
             *self.health() = Health {
-                frames: self.guider.locked_frames(),
+                frames,
                 ..Health::default()
             };
             let recalibrate = self.recalibrate;
-            let command = gate.guide(self.settings.settle, recalibrate, None);
+            let still = || self.health().lost.is_none();
+            let command = gate.guide_while(self.settings.settle, recalibrate, None, &still);
             let ended = Self::beside(self.monitor(None, false, timer), command).await;
             let ended = self.settled("guiding", ended);
             // The confirmation for a calibration is used up by an attempt.
@@ -764,9 +790,16 @@ where
             self.guiding = true;
             self.dither_due = false;
             // From here the star has to stay.
+            self.guider.restart_star_watch();
             self.health().locked.get_or_insert(timer.now());
         } else if self.dither_due {
-            let command = gate.dither(self.settings.dither_pixels, self.settings.settle, None);
+            let still = || self.health().lost.is_none();
+            let command = gate.dither_while(
+                self.settings.dither_pixels,
+                self.settings.settle,
+                None,
+                &still,
+            );
             let ended = Self::beside(self.monitor(None, true, timer), command).await;
             let ended = self.settled("dithering", ended);
             // A dither that may have moved the mount is not sent again.
@@ -830,7 +863,7 @@ where
             let mut health = self.health();
             health.sent = false;
             health.marks.clear();
-            health.star_gone = false;
+            health.star_gone = None;
         }
         let monitor = self.monitor(Some((journal, exposure)), true, timer);
         Self::beside(monitor, work).await

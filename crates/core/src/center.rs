@@ -145,6 +145,10 @@ pub struct Centered {
     pub attempts: Vec<Attempt>,
     /// From the target to the position the mount now tracks.
     pub offset: Offset,
+    /// The gate's count of go-tos and tracking commands ([`MotionGate::moves`])
+    /// as of the last solve: a higher one means something moved the mount
+    /// since.
+    pub moves: u64,
 }
 
 /// The centering stopped and asks the operator.
@@ -340,6 +344,9 @@ impl<A: Aside, T: Time> Centering<A, T> {
         // A new target starts from scratch, whatever happens next.
         self.held = None;
         let began = gate.interruptions();
+        // The go-tos and tracking commands the gate should have begun: only
+        // this run's own are added.
+        let mut moves = gate.moves();
         let mut attempts = Vec::new();
         let mut sent = false;
         let result = self
@@ -353,6 +360,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
                 &mut attempts,
                 &mut sent,
                 began,
+                &mut moves,
             )
             .await;
         match result {
@@ -364,7 +372,11 @@ impl<A: Aside, T: Time> Centering<A, T> {
                     interruptions: began,
                 });
                 self.forget_if_unknown(gate);
-                Ok(Centered { attempts, offset })
+                Ok(Centered {
+                    attempts,
+                    offset,
+                    moves,
+                })
             }
             Err(why) => {
                 self.held = None;
@@ -389,6 +401,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         attempts: &mut Vec<Attempt>,
         sent: &mut bool,
         began: u64,
+        moves: &mut u64,
     ) -> Result<(J2000, Offset), String>
     where
         M: MountControl,
@@ -416,13 +429,14 @@ impl<A: Aside, T: Time> Centering<A, T> {
             self.slew(gate, commanded, approved_side)
                 .await
                 .map_err(|why| format!("round {round}: {why}"))?;
-            steady(gate, began)?;
+            *moves += 1;
+            steady(gate, began, *moves)?;
             let image = self.take_image(camera, settings.exposure).await?;
-            steady(gate, began)?;
+            steady(gate, began, *moves)?;
             let (solved, wider_search) = self.solve(solver, &image, commanded, settings).await?;
             // A Stop or a loss during the solve ends the run, whatever the
             // solve said: nothing is sent after it, and no offset is held.
-            steady(gate, began)?;
+            steady(gate, began, *moves)?;
             let error = separation(solved, target);
             attempts.push(Attempt {
                 commanded,
@@ -590,8 +604,13 @@ impl<A: Aside, T: Time> Centering<A, T> {
 }
 
 /// The mount has not been stopped or become unknown since `began`, and is
-/// tracking.
-fn steady<M, J, S, C, G>(gate: &MotionGate<M, J, S, C, G>, began: u64) -> Result<(), String>
+/// tracking, and nothing but this run has moved it: `moves` is the gate's count
+/// with this run's go-tos.
+fn steady<M, J, S, C, G>(
+    gate: &MotionGate<M, J, S, C, G>,
+    began: u64,
+    moves: u64,
+) -> Result<(), String>
 where
     M: MountControl,
     J: IntentJournal,
@@ -601,6 +620,9 @@ where
 {
     if gate.interruptions() != began {
         return Err("the mount was stopped, or its state became unknown, during centering".into());
+    }
+    if gate.moves() != moves {
+        return Err("the mount was commanded from outside centering during it".into());
     }
     match gate.state() {
         State::Known(Phase::Tracking) => Ok(()),

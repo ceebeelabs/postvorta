@@ -1454,6 +1454,21 @@ where
         recalibrate: bool,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.guide_while(settle, recalibrate, command_id, &|| true)
+            .await
+    }
+
+    /// [`MotionGate::guide`], withdrawn with nothing sent unless `still` holds
+    /// right before the request is queued, after the client's own reads. It is
+    /// called with locks held, so it must not wait or call the gate or the
+    /// guider.
+    pub async fn guide_while(
+        &self,
+        settle: Settle,
+        recalibrate: bool,
+        command_id: Option<&str>,
+        still: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Executed, Refusal> {
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed_to_guide()?;
         self.guider_readable()?;
@@ -1462,7 +1477,7 @@ where
             settle,
             recalibrate,
         };
-        let authorize = self.authorizer(epoch);
+        let authorize = self.authorizer(epoch, still);
         let send = self
             .guider
             .control
@@ -1494,6 +1509,19 @@ where
         settle: Settle,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.dither_while(amount_pixels, settle, command_id, &|| true)
+            .await
+    }
+
+    /// [`MotionGate::dither`] with the condition of
+    /// [`MotionGate::guide_while`].
+    pub async fn dither_while(
+        &self,
+        amount_pixels: f64,
+        settle: Settle,
+        command_id: Option<&str>,
+        still: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Executed, Refusal> {
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed_to_guide()?;
         self.guider_readable()?;
@@ -1501,7 +1529,7 @@ where
             amount_pixels,
             settle,
         };
-        let authorize = self.authorizer(epoch);
+        let authorize = self.authorizer(epoch, still);
         let send = self
             .guider
             .control
@@ -1514,7 +1542,11 @@ where
     /// change of the mount's phase or of the guider's readings withdraws the
     /// command. The gate's lock is held through the queueing, which does not
     /// wait.
-    fn authorizer(&self, epoch: u64) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + '_ {
+    fn authorizer<'a>(
+        &'a self,
+        epoch: u64,
+        still: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'a {
         move |queue: &mut dyn FnMut()| {
             self.observe();
             let mut inner = self.lock();
@@ -1523,7 +1555,8 @@ where
             // information at that moment (its token), which any loss changes.
             let ok = inner.epoch == epoch
                 && !inner.cutoff
-                && matches!(inner.state.state(), State::Known(Phase::Tracking));
+                && matches!(inner.state.state(), State::Known(Phase::Tracking))
+                && still();
             if ok {
                 queue();
             }

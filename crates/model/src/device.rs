@@ -482,6 +482,14 @@ pub trait GuiderStatus: Send + Sync {
     /// How many frames with a locked star the guider has reported since this
     /// was made. It only grows.
     fn locked_frames(&self) -> u64;
+    /// Starts measuring afresh the time without a locked star, as if one were
+    /// locked now.
+    fn restart_star_watch(&self);
+    /// The longest time between two frames with a locked star since
+    /// [`GuiderStatus::restart_star_watch`], the time since the last one
+    /// included. It is measured as the frames arrive, so a loss that ended
+    /// while nobody was looking still shows.
+    fn longest_without_star(&self) -> std::time::Duration;
 }
 
 /// Commands that can move the mount through the guider. Only the motion gate

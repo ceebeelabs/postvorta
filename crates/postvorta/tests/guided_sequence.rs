@@ -12,6 +12,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use postvorta::wiring::{
 use postvorta_astap::Astap;
 use postvorta_astro::Utc;
 use postvorta_core::center::{self, Time};
-use postvorta_core::plan::{Block, Plan};
+use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::pointing::{Pointed, Settings};
 use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
 use postvorta_indi::{
@@ -31,17 +32,19 @@ use postvorta_indi::{
     MountDeadlines,
 };
 use postvorta_model::{
-    Degrees, DeviceEvent, DeviceEvents, ExposureRequest, FrameSize, FrameType, GuiderStatus, Hours,
-    J2000, Outcome, PierSide, Settle, Tracking,
+    Availability, Degrees, DeviceEvent, DeviceEvents, ExposureRequest, FrameSize, FrameType,
+    GuiderStatus, Hours, J2000, OfDate, Outcome, PierSide, Settle, SolveHint, SolveOutcome, Solver,
+    Tracking,
 };
 use postvorta_motion::{Guided, Limits, Phase, State};
 use postvorta_phd2::{Client as Phd2Client, Control, Deadlines as Phd2Deadlines, Expected};
 use postvorta_store::journal::SessionStart;
-use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
+use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
 use postvorta_testkit::phd2::FakePhd2Server;
 use postvorta_testkit::solver::{FakeSolver, Run};
 use rig::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 
 /// The fake's sidereal time: the targets below are about an hour before the
@@ -66,12 +69,40 @@ type Points = Pointed<
     postvorta::wiring::MonotonicClock,
     Control,
     Phd2Client,
-    Astap,
+    Slow,
     BlockingThreads,
     Fixed,
 >;
 
 type Seq = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, TokioTimer, Points>;
+
+/// Says a solve has started, and waits to be let go on with it.
+type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+/// The ASTAP adapter, whose next solve a test can hold.
+struct Slow {
+    astap: Astap,
+    hold: Arc<Mutex<Option<Hold>>>,
+}
+
+impl Solver for Slow {
+    fn availability(&self) -> Availability {
+        self.astap.availability()
+    }
+
+    async fn solve(&self, file: &Path, hint: SolveHint) -> SolveOutcome {
+        let held = self.hold.lock().unwrap().take();
+        if let Some((started, release)) = held {
+            let _ = started.send(());
+            let _ = release.await;
+        }
+        self.astap.solve(file, hint).await
+    }
+
+    fn cancel(&self) -> impl Future<Output = ()> + Send {
+        self.astap.cancel()
+    }
+}
 
 struct Fixed;
 
@@ -198,6 +229,14 @@ struct Options {
     sync_data: bool,
 }
 
+/// A star loss limit short enough to wait out.
+fn short_star_loss() -> Options {
+    Options {
+        star_loss: Duration::from_millis(700),
+        ..Options::default()
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -215,6 +254,7 @@ struct Bench {
     gate: Arc<Gate>,
     client: Client,
     root: TempRoot,
+    solving: Arc<Mutex<Option<Hold>>>,
     _mount: RunningMount<Guided<Control, Phd2Client>>,
     _solver: FakeSolver,
     _databases: Dir,
@@ -378,10 +418,14 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
         exposure_margin: None,
     };
     let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
+    let solving: Arc<Mutex<Option<Hold>>> = Arc::default();
     let points = Pointed::new(
         gate.clone(),
         phd2_client.clone(),
-        astap,
+        Slow {
+            astap,
+            hold: solving.clone(),
+        },
         centering,
         Settings {
             meridian: proposal.approve(proposal.h_max()).unwrap(),
@@ -416,6 +460,7 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
             gate,
             client: camera_client,
             root,
+            solving,
             _mount: mount,
             _solver: fake_solver,
             _databases: databases,
@@ -929,7 +974,193 @@ fn a_marked_frame_survives_a_stop_on_either_side_of_its_commit() {
     }
 }
 
+#[test]
+fn a_loss_while_a_dither_is_being_prepared_withdraws_it() {
+    // An event right before the reply of the last read, the same with time to
+    // be read first, and a star lost in silence, which only the watch sees.
+    for (event, pause, star) in [
+        (true, Duration::ZERO, false),
+        (true, Duration::from_millis(300), false),
+        (false, Duration::from_millis(1500), true),
+    ] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(3, 1), short_star_loss()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+                bench.exposing(2).await;
+                let events: &[&str] = if event { &["Paused"] } else { &[] };
+                // Only the preparation of a `dither` asks this now.
+                bench.phd2.before_reply("get_settling", events, pause);
+                if star {
+                    bench.phd2_receives("get_settling", 2).await;
+                    bench.phd2.lose_star(None);
+                }
+            });
+            let why = paused(ended);
+            assert!(matches!(why, Pause::GuiderLost(_)), "{why}");
+            assert_eq!(bench.phd2_commands(), [1, 0, 1, 0], "{why}");
+            let again = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(again, Pause::GuiderLost(_)), "{again}");
+            assert_eq!(bench.phd2_commands(), [1, 0, 1, 0]);
+            assert_eq!(exposures(&bench.indi), 2);
+        });
+    }
+}
+
+#[test]
+fn a_loss_while_the_first_guide_is_being_prepared_withdraws_it() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        bench
+            .phd2
+            .before_reply("get_settling", &["GuidingStopped"], Duration::ZERO);
+        let why = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(why, Pause::GuiderLost(_)), "{why}");
+        let again = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(again, Pause::GuiderLost(_)), "{again}");
+        assert_eq!(bench.phd2_sent("guide"), 0);
+        assert_eq!(exposures(&bench.indi), 1);
+    });
+}
+
+#[test]
+fn a_star_loss_past_the_limit_that_ends_during_a_cooling_wait_still_pauses() {
+    runtime(async {
+        let mut plan = one_target(2, 0);
+        plan.cooling = Some(Cooling {
+            target_celsius: -10.0,
+            tolerance_celsius: 1.0,
+        });
+        let (mut seq, bench) = bench(&plan, short_star_loss()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        // Another client, to warm the camera so that the next light waits.
+        let (other, mut claims) = Client::new(bench.indi.address());
+        other.connect(LONG).await.unwrap();
+        until(&other, |s| {
+            s.switch(CAMERA, "CONNECTION", "CONNECT")
+                .settled()
+                .is_some()
+        })
+        .await;
+        let camera = claims.take(CAMERA).unwrap();
+        let set = |celsius: f64| {
+            let command = Command::Number(vec![("CCD_TEMPERATURE_VALUE".to_string(), celsius)]);
+            camera.send("CCD_TEMPERATURE", command, LONG)
+        };
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            let _ = set(5.0).await;
+            let deadline = Instant::now() + LONG;
+            while bench.saved() < 1 {
+                assert!(Instant::now() < deadline);
+                sleep(Duration::from_millis(10)).await;
+            }
+            // At least 1.2 s without a star, and the star back well before
+            // the wait ends.
+            sleep(Duration::from_millis(100)).await;
+            bench.phd2.set_frame_time(Duration::from_millis(40));
+            bench.phd2.lose_star(Some(30));
+            sleep(Duration::from_secs(4)).await;
+            let _ = set(-10.0).await;
+        });
+        let why = paused(ended);
+        assert!(
+            matches!(&why, Pause::GuiderLost(why) if why.contains("locked star")),
+            "{why}"
+        );
+        assert_eq!(exposures(&bench.indi), 2);
+    });
+}
+
+#[test]
+fn a_star_loss_past_the_limit_that_ends_while_the_sequence_is_paused_still_pauses() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(2, 0), short_star_loss()).await;
+        let (send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            send.send(DeviceEvent::Appeared {
+                device: "another".into(),
+            })
+            .unwrap();
+        });
+        assert!(matches!(paused(ended), Pause::DevicesChanged(_)));
+        bench.phd2.set_frame_time(Duration::from_millis(40));
+        bench.phd2.lose_star(Some(30));
+        sleep(Duration::from_secs(4)).await;
+        seq.acknowledge_device_change();
+        let why = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(why, Pause::GuiderLost(_)), "{why}");
+        assert_eq!(exposures(&bench.indi), 2);
+    });
+}
+
 // The mount.
+
+/// The operator's own go-to, to somewhere else, until the mount tracks there.
+async fn go_elsewhere(bench: &Bench) {
+    let there = OfDate::new(Hours::new(6.4).unwrap(), degrees(30.0)).unwrap();
+    let sent = bench
+        .gate
+        .goto(there, Some(PierSide::West), None)
+        .await
+        .unwrap();
+    assert_eq!(sent.outcome, Outcome::Done, "{sent:?}");
+    wait_for_phase(&bench.gate, Phase::Tracking).await;
+}
+
+#[test]
+fn a_go_to_from_outside_during_a_solve_is_not_taken_for_the_target() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(2, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let (started, solving) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *bench.solving.lock().unwrap() = Some((started, released));
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            solving.await.unwrap();
+            go_elsewhere(&bench).await;
+            release.send(()).unwrap();
+        });
+        let why = paused(ended);
+        assert!(
+            matches!(&why, Pause::NotCentered(why) if why.contains("outside")),
+            "{why}"
+        );
+        assert_eq!(bench.go_tos(), 2);
+        assert_eq!(bench.phd2_sent("guide"), 0);
+        assert_eq!(exposures(&bench.indi), 1);
+        assert_eq!(bench.saved(), 0);
+    });
+}
+
+#[test]
+fn a_command_from_outside_after_the_approval_asks_for_it_again() {
+    for go_to in [true, false] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            if go_to {
+                go_elsewhere(&bench).await;
+            } else {
+                let _ = bench.gate.set_tracking(Tracking::On, None).await.unwrap();
+                wait_for_phase(&bench.gate, Phase::Tracking).await;
+            }
+            let moved = bench.mount_commands();
+            let why = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(why, Pause::NeedsApproval { .. }), "{why}");
+            assert_eq!(bench.mount_commands(), moved);
+            assert_eq!(exposures(&bench.indi), 0);
+        });
+    }
+}
 
 #[test]
 fn guiding_with_tracking_off_pauses_and_nothing_moves_until_approved_again() {
