@@ -1,7 +1,7 @@
 # 0041. Step deadlines come from the configuration, and a rig may have no filter wheel
 
-- Status: Proposed
-- Date: 2026-12-06
+- Status: Accepted
+- Date: 2026-12-07
 
 ## Context
 
