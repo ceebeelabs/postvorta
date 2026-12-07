@@ -367,6 +367,95 @@ fn stop_is_sent_in_any_state_with_a_journal_that_fails_and_the_state_stays_unkno
     });
 }
 
+/// ADR 0042. The driver neither acts on nor answers the tracking on. The
+/// definition repeated below stands for whatever report of the property a real
+/// driver or server makes after the Stop, which is not checked on hardware.
+#[test]
+fn after_an_unanswered_tracking_on_and_a_stop_tracking_off_is_sent_once_the_operator_confirms() {
+    const TRACK: &str = "TELESCOPE_TRACK_STATE";
+    runtime(async {
+        let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+        let session = create(&root, &spy).await;
+        driver_connected(&server).await;
+        let wired = wired(&server, started(&session)).await;
+        let gate = wired.gate.clone();
+        let keeping = keep_current(gate.clone(), &wired.client, Duration::from_millis(50));
+        confirm(&gate).await;
+        let before = sent(&server).len();
+
+        server.ignore_next(MOUNT, TRACK);
+        let on = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.set_tracking(Tracking::On, None).await }
+        });
+        let deadline = Instant::now() + LONG;
+        while sent(&server).len() == before {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        let _ = gate.stop(None).await;
+        let executed = on.await.unwrap().unwrap();
+        assert!(matches!(executed.outcome, Outcome::Unknown(_)));
+        assert!(matches!(gate.state(), State::Unknown(_)));
+
+        // Unknown: refused, and the mount is sent nothing.
+        let refused = gate.set_tracking(Tracking::Off, None).await.unwrap_err();
+        assert!(matches!(refused, Refusal::Mount(_)), "{refused:?}");
+        assert_eq!(
+            sent(&server)[before..],
+            [
+                "TELESCOPE_TRACK_STATE TRACK_ON=On",
+                "TELESCOPE_ABORT_MOTION ABORT=On"
+            ]
+        );
+        // Nor can the operator confirm: the tracking switch has not been
+        // reported since the command.
+        let report = postvorta_indi::IndiMountStatus::new(wired.client.clone(), MOUNT).report();
+        assert!(matches!(report.tracking, Reading::Unknown(_)));
+        assert!(gate.ask_state().is_err());
+
+        server.define(server.property(MOUNT, TRACK).unwrap());
+        confirm(&gate).await;
+        assert_eq!(gate.state(), State::Known(Phase::Stopped));
+
+        let executed = gate.set_tracking(Tracking::Off, None).await.unwrap();
+        // Sent, though its answer cannot be told from the earlier command's.
+        assert!(
+            matches!(&executed.outcome, Outcome::Unknown(why) if why.contains("unanswered")),
+            "{:?}",
+            executed.outcome
+        );
+        let deadline = Instant::now() + LONG;
+        while sent(&server).len() < before + 3 {
+            assert!(Instant::now() < deadline, "{:?}", sent(&server));
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            sent(&server)[before + 2..],
+            ["TELESCOPE_TRACK_STATE TRACK_OFF=On"]
+        );
+        // The reports end it.
+        state_is(&gate, State::Known(Phase::Stopped)).await;
+        sleep(Duration::from_millis(300)).await;
+        keeping.abort();
+        let _ = keeping.await;
+        drop(gate);
+        drop(wired);
+        drop(session);
+        assert_eq!(
+            kinds_of(&root),
+            [
+                "TrackingOn",
+                "Stop",
+                "done",
+                "unknown",
+                "TrackingOff",
+                "done"
+            ]
+        );
+    });
+}
+
 #[test]
 fn a_failed_intent_write_refuses_connect_and_tracking_and_the_mount_is_sent_nothing() {
     runtime(async {
