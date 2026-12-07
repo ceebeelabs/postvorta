@@ -305,14 +305,6 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             )));
         }
         let mut sequence = Self::new(capture, plan, session, timer)?;
-        // Calibration frames were tried before this run, and where the cover
-        // is now is not known: lights wait for the operator's word.
-        let history = sequence.capture.history();
-        if sequence.shots.iter().any(|(block, shot)| {
-            sequence.plan.blocks[*block].needs_cover() && history.attempts(shot.frame) > 0
-        }) {
-            sequence.cover = Cover::On;
-        }
         // An attempt behind a finding has no report of its own, and its
         // number is not used again.
         let findings = report
@@ -321,6 +313,14 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             .chain(report.accepted.iter().map(|done| &done.problem));
         for (frame, attempt, ..) in findings.filter_map(|problem| problem.answer()) {
             sequence.capture.note_attempt(frame, attempt);
+        }
+        // Calibration frames were tried before this run, and where the cover
+        // is now is not known: lights wait for the operator's word.
+        let history = sequence.capture.history();
+        if sequence.shots.iter().any(|(block, shot)| {
+            sequence.plan.blocks[*block].needs_cover() && history.attempts(shot.frame) > 0
+        }) {
+            sequence.cover = Cover::On;
         }
         for (frame, state) in frame_states(sequence.shots.iter().map(|(_, s)| s.frame), report) {
             if let FrameState::NeedsAttention(why) = state {

@@ -999,3 +999,58 @@ fn a_retaken_light_after_darks_asks_whether_the_cover_is_off() {
         assert_eq!(exposures(&server), before + 1);
     });
 }
+
+#[test]
+fn a_dark_accepted_as_gone_still_means_the_cover_may_be_on_after_a_restart() {
+    runtime(async {
+        let plan = plan_of(vec![dark_block(1), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ids = ids(&plan);
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(0).unwrap();
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsUncover { block: 1, .. }
+        ));
+        drop(sequence);
+        let Bench {
+            server, spy, root, ..
+        } = bench;
+        let lost = format!("dark_0.05s_g139_o21_t-10/darks/{}.fits", ids[0]);
+        fs::remove_file(root.directory().join(&lost)).unwrap();
+        drop(root.released());
+        let opened = Journal::open(
+            root.released(),
+            Environment::default(),
+            session_id(),
+            "run-2".into(),
+        )
+        .unwrap();
+        let (journal, mut found) = reconcile(opened, &Disk).unwrap();
+        accept(&journal, &mut found, acceptance(ids[0])).unwrap();
+        drop(journal);
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        // Reconcile lists no attempt of the dark, which has a finding only.
+        assert!(report.frames.iter().all(|one| one.frame != ids[0]));
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let mut sequence = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            &report,
+        )
+        .unwrap()
+        .with_poll(Duration::from_millis(20));
+        let before = exposures(&server);
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsUncover { block: 1, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&server), before);
+    });
+}
