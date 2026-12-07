@@ -416,7 +416,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     pub async fn take_checked(
         &mut self,
         shot: &Shot,
-        mut ready: impl FnMut(&CameraReport) -> Result<(), String>,
+        mut ready: impl FnMut(&CameraReport) -> Result<(), String> + Send,
     ) -> Result<Saved, CaptureError> {
         use CaptureError::Refused;
         if let Some(why) = &self.parts.stopped {
@@ -491,23 +491,39 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
             return Err(self.stop(error.to_string()));
         }
         // Everything awaited so far took time: the camera is looked at once
-        // more, right before the command.
-        if let Err(why) = ready(&self.parts.camera.report()) {
-            let reported = format!("not sent: {why}");
-            let recorded = self
-                .parts
-                .journal
-                .step_outcome(step, StepResult::Failed, &reported)
-                .await;
-            return match recorded {
-                Ok(()) => {
-                    self.parts.stopped = None;
-                    Err(Refused(why))
-                }
-                Err(error) => Err(self.stop(error.to_string())),
-            };
+        // more, right before the command, and the adapter looks again at the
+        // last point before it sends, after its own settings.
+        let mut late: Option<String> = None;
+        let mut early = ready(&self.parts.camera.report()).err();
+        let outcome = if early.is_some() {
+            None
+        } else {
+            let look =
+                |report: &CameraReport| ready(report).inspect_err(|why| late = Some(why.clone()));
+            Some(self.parts.camera.expose_when(request, sink, look).await)
+        };
+        if let Some(why) = early.take().or(late)
+            && outcome.as_ref().is_none_or(|o| *o != Outcome::Done)
+        {
+            {
+                let reported = format!("not sent: {why}");
+                let recorded = self
+                    .parts
+                    .journal
+                    .step_outcome(step, StepResult::Failed, &reported)
+                    .await;
+                return match recorded {
+                    Ok(()) => {
+                        self.parts.stopped = None;
+                        Err(Refused(why))
+                    }
+                    Err(error) => Err(self.stop(error.to_string())),
+                };
+            }
         }
-        let outcome = self.parts.camera.expose(request, sink).await;
+        let Some(outcome) = outcome else {
+            return Err(self.stop("the exposure was not started"));
+        };
         // Whatever the camera said, the commit says what is on disk.
         let committed = commit.await;
         let reported = match &outcome {

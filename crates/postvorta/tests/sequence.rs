@@ -764,11 +764,11 @@ impl Camera for Stub {
         Outcome::Refused("stub".into())
     }
 
-    async fn expose<S: postvorta_model::FrameSink + 'static>(
-        &self,
-        _: postvorta_model::ExposureRequest,
-        _: S,
-    ) -> Outcome {
+    async fn expose_when<S, R>(&self, _: postvorta_model::ExposureRequest, _: S, _: R) -> Outcome
+    where
+        S: postvorta_model::FrameSink + 'static,
+        R: FnMut(&CameraReport) -> Result<(), String> + Send,
+    {
         Outcome::Refused("stub".into())
     }
 
@@ -935,5 +935,67 @@ fn cooling_lost_while_the_exposure_is_prepared_sends_no_exposure() {
         drift_to(&bench, -10.0).await;
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         assert_eq!(exposures(&bench.server), 1);
+    });
+}
+
+#[test]
+fn a_retaken_light_after_darks_asks_whether_the_cover_is_off() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(2), dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ids = ids(&plan);
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { .. }
+        ));
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1).unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        drop(sequence);
+        let Bench {
+            server, spy, root, ..
+        } = bench;
+        let lost = format!("Test-Target/Green/lights/{}.fits", ids[0]);
+        fs::remove_file(root.directory().join(&lost)).unwrap();
+        let opened = {
+            drop(root.released());
+            Journal::open(
+                root.released(),
+                Environment::default(),
+                session_id(),
+                "run-2".into(),
+            )
+            .unwrap()
+        };
+        let (journal, mut found) = reconcile(opened, &Disk).unwrap();
+        accept(&journal, &mut found, acceptance(ids[0])).unwrap();
+        drop(journal);
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let mut sequence = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            &report,
+        )
+        .unwrap()
+        .with_poll(Duration::from_millis(20));
+        let before = exposures(&server);
+        // The missing light is asked for, with the darks taken behind it.
+        sequence.retake(ids[0]).unwrap();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsUncover { block: 0, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&server), before);
+        sequence.confirm_uncovered(0).unwrap();
+        server.set_image(delivery());
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&server), before + 1);
     });
 }

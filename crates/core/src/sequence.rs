@@ -207,6 +207,16 @@ impl From<PlanError> for StartError {
     }
 }
 
+/// Whether the telescope or camera is covered, as the operator last said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cover {
+    /// Lights may be taken.
+    Off,
+    /// Calibration frames were confirmed or taken, and nobody has said the
+    /// cover is off since: no light is taken.
+    On,
+}
+
 /// The blocks of a plan, taken in order.
 pub struct Sequence<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> {
     capture: Capture<C, W, A>,
@@ -215,9 +225,9 @@ pub struct Sequence<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: 
     timer: T,
     poll: Duration,
     covered: BTreeSet<usize>,
-    /// Light blocks after calibration blocks, for which the operator said
-    /// the cover is off.
-    uncovered: BTreeSet<usize>,
+    /// What the operator last said about the cover, across what was
+    /// actually taken.
+    cover: Cover,
     /// Frames the operator must ask for: the reason, until they do.
     attention: BTreeMap<FrameId, String>,
     /// The cooler's target was sent in this run.
@@ -256,7 +266,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             timer,
             poll: DEFAULT_POLL,
             covered: BTreeSet::new(),
-            uncovered: BTreeSet::new(),
+            cover: Cover::Off,
             attention: BTreeMap::new(),
             cooler_sent: false,
             changed: None,
@@ -295,6 +305,14 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             )));
         }
         let mut sequence = Self::new(capture, plan, session, timer)?;
+        // Calibration frames were tried before this run, and where the cover
+        // is now is not known: lights wait for the operator's word.
+        let history = sequence.capture.history();
+        if sequence.shots.iter().any(|(block, shot)| {
+            sequence.plan.blocks[*block].needs_cover() && history.attempts(shot.frame) > 0
+        }) {
+            sequence.cover = Cover::On;
+        }
         // An attempt behind a finding has no report of its own, and its
         // number is not used again.
         let findings = report
@@ -350,6 +368,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         match self.plan.blocks.get(block) {
             Some(one) if one.needs_cover() => {
                 self.covered.insert(block);
+                self.cover = Cover::On;
                 Ok(())
             }
             Some(_) => Err(format!("block {} is not a dark or bias block", block + 1)),
@@ -357,18 +376,20 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         }
     }
 
-    /// The operator says the cover is off, for a light block that follows a
-    /// dark or bias block. Without it the lights would be taken covered.
+    /// The operator says the cover is off, for a light block. It is needed
+    /// whenever calibration frames were confirmed or taken since the cover
+    /// was last off, in any order of the blocks and for a retake. It voids
+    /// the confirmations of the calibration blocks: a dark block taken
+    /// afterwards asks again.
     pub fn confirm_uncovered(&mut self, block: usize) -> Result<(), String> {
         match self.plan.blocks.get(block) {
-            Some(Block::Light { .. }) if block > 0 && self.plan.blocks[block - 1].needs_cover() => {
-                self.uncovered.insert(block);
+            Some(Block::Light { .. }) if self.cover == Cover::On => {
+                self.cover = Cover::Off;
+                self.covered.clear();
                 Ok(())
             }
-            Some(_) => Err(format!(
-                "block {} does not follow a dark or bias block",
-                block + 1
-            )),
+            Some(Block::Light { .. }) => Err("the cover is not recorded as on".to_owned()),
+            Some(_) => Err(format!("block {} is not a light block", block + 1)),
             None => Err(format!("there is no block {}", block + 1)),
         }
     }
@@ -410,17 +431,16 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             if self.capture.history().is_saved(frame) || self.attention.contains_key(&frame) {
                 continue;
             }
-            if self.plan.blocks[block].needs_cover() && !self.covered.contains(&block) {
+            let calibration = self.plan.blocks[block].needs_cover();
+            if calibration && !self.covered.contains(&block) {
                 return Err(Pause::NeedsCover {
                     block,
                     what: self.plan.blocks[block].describe(),
                 });
             }
-            if matches!(self.plan.blocks[block], Block::Light { .. })
-                && block > 0
-                && self.plan.blocks[block - 1].needs_cover()
-                && !self.uncovered.contains(&block)
-            {
+            // Whatever the order of the blocks, and for a retake or a
+            // skipped frame too: a light is taken only with the cover off.
+            if !calibration && self.cover == Cover::On {
                 return Err(Pause::NeedsUncover {
                     block,
                     what: self.plan.blocks[block].describe(),
