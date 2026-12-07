@@ -3006,3 +3006,34 @@ fn a_stop_during_the_tracking_off_intent_wait_closes_the_intent() {
     });
     assert_eq!(ended, [StepResult::Failed]);
 }
+
+#[test]
+fn a_connection_lost_before_the_window_with_no_guider_is_alerted_when_it_opens_and_at_h_max() {
+    let rig = Rig::known(true);
+    rig.gate.connection_lost();
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 70);
+    assert!(
+        alerts.iter().any(|a| matches!(
+            a,
+            Alert::MountUnknown {
+                past_h_max: false,
+                ..
+            }
+        )),
+        "{alerts:?}"
+    );
+    let alerts = run(&|| rig.poll(), &mut cutoff, 60);
+    assert!(
+        alerts.iter().any(|a| matches!(
+            a,
+            Alert::MountUnknown {
+                past_h_max: true,
+                ..
+            }
+        )),
+        "{alerts:?}"
+    );
+    assert!(rig.mount.received().is_empty());
+    assert!(rig.log.steps().is_empty());
+}

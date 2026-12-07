@@ -599,6 +599,20 @@ where
         for _ in 0..8 {
             let state = self.gate.state();
             let before = std::mem::discriminant(&self.stage);
+            // An unknown mount is said once the window has opened, and again
+            // at H_max, whatever the guider or the pulses are doing.
+            if let State::Unknown(cause) = &state
+                && matches!(
+                    self.stage,
+                    Stage::Guider { .. } | Stage::Drain | Stage::TrackingOff { .. }
+                )
+            {
+                let alert = Alert::MountUnknown {
+                    cause: cause.clone(),
+                    past_h_max: past,
+                };
+                self.raise(alert, &mut new);
+            }
             match &mut self.stage {
                 Stage::Waiting => {
                     if begun {
