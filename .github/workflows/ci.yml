@@ -146,8 +146,13 @@ jobs:
   # The frame commit rests on file system calls that differ on macOS, so the
   # tests of the crates that touch the file system run there too. This shows
   # nothing about safety against a loss of power.
+  #
+  # Off unless the repository variable CI_MACOS is 'true', and not a required
+  # check: GitHub's hosted macOS runners stopped picking this job up. While it
+  # is off, CONTRIBUTING.md says how to run these tests on a Mac.
   macos:
     name: macos
+    if: ${{ vars.CI_MACOS == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:

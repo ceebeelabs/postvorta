@@ -48,8 +48,7 @@ cargo install --locked cargo-deny --version 0.22.3
 ```
 
 Then run what the `rust` job in CI runs (it also checks that a release build
-refuses the store's test-only `crash-points` feature, and a `macos` job runs
-the store and binary tests on macOS):
+refuses the store's test-only `crash-points` feature):
 
 ```sh
 cargo fmt --all --check
@@ -77,9 +76,15 @@ table, changes the test too.
 
 - Every change has an issue and a pull request. Say "Fixes #N" when the PR
   completes the issue and "Part of #N" when it is one piece of it.
-- The required checks are `issue link`, `adr lint`, `repo`, `rust` and
-  `macos`. The `siril` job is not required. `.daedalus/policy.toml` names the
-  same five as the branch ruleset; change the two together.
+- The required checks are `issue link`, `adr lint`, `repo` and `rust`. The
+  `siril` job is not required. `.daedalus/policy.toml` names the same four as
+  the branch ruleset; change the two together.
+- The `macos` job is off unless the repository variable `CI_MACOS` is `true`,
+  and is not required: GitHub's hosted macOS runners stopped picking it up. So
+  CI does not show that the store, binary and testkit tests pass on macOS,
+  where the frame commit's file system calls differ. For a change to the
+  store or the frame commit, run them on a Mac and say so in the pull request:
+  `cargo test --locked -p postvorta-store -p postvorta -p postvorta-testkit`.
 - The `issue link` check fails unless the description references an open
   issue of this repository with `Fixes #N`, `Closes #N`, `Resolves #N` or
   `Part of #N`. A number that is a pull request, is closed, does not exist or
