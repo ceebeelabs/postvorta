@@ -35,7 +35,7 @@ use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
 use postvorta_store::reconcile::{Report, Resolution, ResolveError, reconcile, resolve};
 
-use crate::config::{Config, Device, Solver as SolverConfig};
+use crate::config::{Config, Device, Solver as SolverConfig, StepDeadlines};
 
 /// Tokio's blocking threads.
 pub struct BlockingThreads;
@@ -276,6 +276,30 @@ pub struct Deadlines {
     pub wheel: WheelDeadlines,
 }
 
+impl StepDeadlines {
+    /// The camera's deadlines.
+    pub fn camera(&self) -> CameraDeadlines {
+        CameraDeadlines {
+            connect: self.camera_connect,
+            command: self.camera_command,
+            cooler: self.cooler_command,
+            image: self.exposure_overrun,
+        }
+    }
+
+    /// The camera's and the wheel's, `None` on a rig with no wheel.
+    pub fn devices(&self) -> Option<Deadlines> {
+        let wheel = self.wheel?;
+        Some(Deadlines {
+            camera: self.camera(),
+            wheel: WheelDeadlines {
+                connect: wheel.connect,
+                select: wheel.filter_change,
+            },
+        })
+    }
+}
+
 /// The camera and the filter wheel, past their role checks.
 pub struct Devices {
     /// The reading side of the control connection, for what shows status. It
@@ -292,6 +316,13 @@ pub struct Devices {
 pub enum DeviceError {
     /// The configuration assigns no device to this role.
     NotAssigned(&'static str),
+    /// The configuration says the rig has no wheel, so there is none to
+    /// connect: see [`connect_camera`].
+    NoWheelByConfiguration,
+    /// [`connect_camera`] is for a rig whose configuration says it has no
+    /// wheel; this one is not, and a wheel that is not configured is not the
+    /// same as none.
+    WheelNotDeclaredAbsent,
     /// Both roles name one device.
     SameDevice,
     Server(ConnectError),
@@ -302,6 +333,13 @@ impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAssigned(role) => write!(f, "no {role} is configured"),
+            Self::NoWheelByConfiguration => {
+                f.write_str("the configuration says there is no filter wheel")
+            }
+            Self::WheelNotDeclaredAbsent => f.write_str(
+                "the configuration does not say that the rig has no filter wheel \
+                 (`filter_wheel.none = true`)",
+            ),
             Self::SameDevice => f.write_str("the camera and the filter wheel name one device"),
             Self::Server(error) => error.fmt(f),
             Self::Role(stop) => stop.fmt(f),
@@ -322,6 +360,9 @@ pub async fn connect_devices(
     let assigned = |role: &'static str, device: &Option<Device>| {
         device.clone().ok_or(DeviceError::NotAssigned(role))
     };
+    if config.no_filter_wheel {
+        return Err(DeviceError::NoWheelByConfiguration);
+    }
     let camera_role = assigned("camera", &config.camera)?;
     let wheel_role = assigned("filter wheel", &config.filter_wheel)?;
 
@@ -373,12 +414,58 @@ pub fn capture(
     )
 }
 
-/// The core's capture path for a rig with no filter wheel: the wheel the
-/// devices hold is let go, and nothing is ever asked of one. Lights then have
-/// no filter slot (`Subject::Light { filter_slot: None, .. }`).
+/// The camera of a rig that has no filter wheel, past its role check.
+pub struct CameraOnly {
+    /// The reading side of the control connection.
+    pub client: Client,
+    camera: IndiCamera,
+    pub warnings: Vec<String>,
+}
+
+/// Connects to the INDI server and checks the camera's role, for a rig whose
+/// configuration says outright that it has no wheel (`filter_wheel.none =
+/// true`). A rig that merely names no wheel is refused: a wheel that is not
+/// configured is not the same as none, and a configured wheel that is missing
+/// stops [`connect_devices`].
+pub async fn connect_camera(
+    config: &Config,
+    deadlines: CameraDeadlines,
+    session: &Session,
+) -> Result<CameraOnly, DeviceError> {
+    if !config.no_filter_wheel {
+        return Err(DeviceError::WheelNotDeclaredAbsent);
+    }
+    let camera_role = config
+        .camera
+        .clone()
+        .ok_or(DeviceError::NotAssigned("camera"))?;
+    let (client, mut claims) = Client::new(config.indi_address);
+    client
+        .connect(deadlines.connect)
+        .await
+        .map_err(DeviceError::Server)?;
+    let camera = claims
+        .take(&camera_role.device)
+        .ok_or(DeviceError::SameDevice)?;
+    let camera = IndiCamera::new(camera, deadlines);
+    camera.keep_unclaimed(Arc::new(session.unclaimed.clone()));
+    let checked = camera
+        .verify(camera_role.serial.as_ref(), None, &*session.journal)
+        .await
+        .map_err(DeviceError::Role)?;
+    Ok(CameraOnly {
+        client,
+        camera,
+        warnings: checked.warning.into_iter().collect(),
+    })
+}
+
+/// The core's capture path for a rig with no filter wheel. Nothing is ever
+/// asked of a wheel, and a plan that names a filter is refused when the
+/// sequence is made.
 pub fn capture_without_wheel(
     session: Session,
-    devices: Devices,
+    devices: CameraOnly,
 ) -> Capture<IndiCamera, NoWheel, BlockingThreads> {
     Capture::new(
         session.journal,

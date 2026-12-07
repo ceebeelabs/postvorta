@@ -16,7 +16,7 @@ use toml::{Table, Value};
 const KEYS: &[(&str, &[&str])] = &[
     ("", &["data_root", "listen"]),
     ("camera", &["device", "serial"]),
-    ("filter_wheel", &["device", "serial"]),
+    ("filter_wheel", &["device", "serial", "none"]),
     ("mount", &["device", "serial"]),
     ("indi", &["address"]),
     (
@@ -46,6 +46,18 @@ const KEYS: &[(&str, &[&str])] = &[
         "meridian",
         &["h_min_seconds", "h_max_seconds", "cutoff_lead_seconds"],
     ),
+    (
+        "deadlines",
+        &[
+            "camera_connect_seconds",
+            "camera_command_seconds",
+            "cooler_command_seconds",
+            "cooling_wait_seconds",
+            "exposure_overrun_seconds",
+            "wheel_connect_seconds",
+            "filter_change_seconds",
+        ],
+    ),
 ];
 
 /// INDI's default port (docs/01-indi.md).
@@ -62,6 +74,8 @@ const SETTLE: Settle = Settle {
     timeout_seconds: 60.0,
 };
 const DITHER_PIXELS: f64 = 3.0;
+/// ADR 0040: the wait for the camera's temperature is at most this.
+const LONGEST_COOLING_WAIT: Duration = Duration::from_secs(15 * 60);
 /// ADR 0011.
 const H_MIN: Duration = Duration::from_secs(5 * 60);
 /// Hour angles are under 12 hours (ADR 0011).
@@ -104,6 +118,46 @@ pub struct Meridian {
     pub cutoff_lead: Option<Duration>,
 }
 
+/// How long each step of the sequence may take. Nothing here has a default:
+/// no figure is measured on hardware. See [`Config::step_deadlines`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepDeadlines {
+    /// Connecting the camera, disconnecting it and opening its image
+    /// connection.
+    pub camera_connect: Duration,
+    /// A camera setting, an abort, or switching the cooler off.
+    pub camera_command: Duration,
+    /// The cooler's target command.
+    pub cooler_command: Duration,
+    /// The wait for the camera to reach its temperature before an exposure.
+    pub cooling_wait: Duration,
+    /// What an exposure may take beyond its own time to start and to
+    /// deliver, and how long its image may stand still.
+    pub exposure_overrun: Duration,
+    /// `None` on a rig with no filter wheel.
+    pub wheel: Option<WheelStepDeadlines>,
+}
+
+/// The filter wheel's steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WheelStepDeadlines {
+    pub connect: Duration,
+    pub filter_change: Duration,
+}
+
+/// The `[deadlines]` as the file has them; a missing one is refused by
+/// [`Config::step_deadlines`], when a sequence is about to start.
+#[derive(Clone, Copy, Debug, Default)]
+struct Deadlines {
+    camera_connect: Option<Duration>,
+    camera_command: Option<Duration>,
+    cooler_command: Option<Duration>,
+    cooling_wait: Option<Duration>,
+    exposure_overrun: Option<Duration>,
+    wheel_connect: Option<Duration>,
+    filter_change: Option<Duration>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// No default. The folder existed when the file was read.
@@ -112,11 +166,15 @@ pub struct Config {
     pub listen: Option<SocketAddr>,
     pub camera: Option<Device>,
     pub filter_wheel: Option<Device>,
+    /// `[filter_wheel] none = true`: the rig has no wheel, said outright. No
+    /// wheel configured is not the same: a sequence refuses to start on it.
+    pub no_filter_wheel: bool,
     pub mount: Option<Device>,
     pub indi_address: SocketAddr,
     pub phd2: Phd2,
     pub solver: Solver,
     pub meridian: Meridian,
+    deadlines: Deadlines,
 }
 
 /// Why the configuration is refused. It holds no value from the file.
@@ -207,6 +265,7 @@ impl Config {
         let listen = top.address("listen")?;
 
         let camera = device(&mut file, "camera")?;
+        let no_filter_wheel = no_wheel(&mut file)?;
         let filter_wheel = device(&mut file, "filter_wheel")?;
         let mount = device(&mut file, "mount")?;
 
@@ -270,16 +329,78 @@ impl Config {
             },
         };
 
+        let mut deadlines = Section::take(&mut file, "deadlines")?;
+        let deadlines = Deadlines {
+            camera_connect: deadlines.seconds("camera_connect_seconds")?,
+            camera_command: deadlines.seconds("camera_command_seconds")?,
+            cooler_command: deadlines.seconds("cooler_command_seconds")?,
+            cooling_wait: match deadlines.seconds("cooling_wait_seconds")? {
+                // ADR 0040: at most 15 minutes.
+                Some(wait) if wait > LONGEST_COOLING_WAIT => {
+                    return Err(
+                        deadlines.refuse("cooling_wait_seconds", "must be at most 15 minutes")
+                    );
+                }
+                wait => wait,
+            },
+            exposure_overrun: deadlines.seconds("exposure_overrun_seconds")?,
+            wheel_connect: deadlines.seconds("wheel_connect_seconds")?,
+            filter_change: deadlines.seconds("filter_change_seconds")?,
+        };
+
         Ok(Self {
             data_root,
             listen,
             camera,
             filter_wheel,
+            no_filter_wheel,
             mount,
             indi_address,
             phd2,
             solver,
             meridian,
+            deadlines,
+        })
+    }
+
+    /// The deadline of every step of the sequence, or the first one that
+    /// is missing, by key. A sequence is not started without them: no figure
+    /// is measured, so none is assumed. The wheel's are needed only when a
+    /// wheel is configured; with neither a wheel nor `none = true`, the
+    /// wheel is the missing key.
+    pub fn step_deadlines(&self) -> Result<StepDeadlines, ConfigError> {
+        let need = |table, key, found: Option<Duration>| {
+            found.ok_or_else(|| refused(table, key, "is required and has no default"))
+        };
+        let d = &self.deadlines;
+        let (camera_connect, camera_command, cooler_command, cooling_wait, exposure_overrun) = (
+            need("deadlines", "camera_connect_seconds", d.camera_connect)?,
+            need("deadlines", "camera_command_seconds", d.camera_command)?,
+            need("deadlines", "cooler_command_seconds", d.cooler_command)?,
+            need("deadlines", "cooling_wait_seconds", d.cooling_wait)?,
+            need("deadlines", "exposure_overrun_seconds", d.exposure_overrun)?,
+        );
+        let wheel = match (&self.filter_wheel, self.no_filter_wheel) {
+            (Some(_), _) => Some(WheelStepDeadlines {
+                connect: need("deadlines", "wheel_connect_seconds", d.wheel_connect)?,
+                filter_change: need("deadlines", "filter_change_seconds", d.filter_change)?,
+            }),
+            (None, true) => None,
+            (None, false) => {
+                return Err(refused(
+                    "filter_wheel",
+                    "device",
+                    "is required, or set `none = true` if the rig has no filter wheel",
+                ));
+            }
+        };
+        Ok(StepDeadlines {
+            camera_connect,
+            camera_command,
+            cooler_command,
+            cooling_wait,
+            exposure_overrun,
+            wheel,
         })
     }
 }
@@ -369,6 +490,33 @@ fn unquoted(part: &str) -> &str {
         .iter()
         .find_map(|&quote| part.strip_prefix(quote)?.strip_suffix(quote))
         .unwrap_or(part)
+}
+
+/// `[filter_wheel] none = true`. It is taken out of the table, and refused
+/// beside a device: the rig has a wheel or it has none.
+fn no_wheel(file: &mut Table) -> Result<bool, ConfigError> {
+    let Some(Value::Table(wheel)) = file.get_mut("filter_wheel") else {
+        return Ok(false);
+    };
+    let Some(none) = wheel.remove("none") else {
+        return Ok(false);
+    };
+    let none = match none {
+        Value::Boolean(none) => none,
+        _ => return Err(refused("filter_wheel", "none", "must be true or false")),
+    };
+    if none && (wheel.contains_key("device") || wheel.contains_key("serial")) {
+        return Err(refused(
+            "filter_wheel",
+            "none",
+            "cannot be set beside a device or a serial",
+        ));
+    }
+    if none {
+        // Nothing else of the table is read.
+        file.remove("filter_wheel");
+    }
+    Ok(none)
 }
 
 fn device(file: &mut Table, role: &'static str) -> Result<Option<Device>, ConfigError> {
@@ -493,6 +641,16 @@ impl Section {
                 Err(self.refuse(key, "must be under 12 hours"))
             }
             seconds => Ok(seconds.map(Duration::from_secs_f64)),
+        }
+    }
+
+    /// A time in seconds above 0.
+    fn seconds(&mut self, key: &'static str) -> Result<Option<Duration>, ConfigError> {
+        match self.positive(key)? {
+            Some(seconds) => Duration::try_from_secs_f64(seconds)
+                .map(Some)
+                .map_err(|_| self.refuse(key, "is not a time")),
+            None => Ok(None),
         }
     }
 

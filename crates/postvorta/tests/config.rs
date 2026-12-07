@@ -328,3 +328,138 @@ fn a_refusal_never_repeats_a_value() {
         assert!(!message.contains("9.18"), "{rest}: {message}");
     }
 }
+
+const STEP_KEYS: [&str; 7] = [
+    "camera_connect_seconds",
+    "camera_command_seconds",
+    "cooler_command_seconds",
+    "cooling_wait_seconds",
+    "exposure_overrun_seconds",
+    "wheel_connect_seconds",
+    "filter_change_seconds",
+];
+
+/// A `[deadlines]` table with every key but `left_out`.
+fn deadlines_without(left_out: &str) -> String {
+    let mut text = String::from("[deadlines]\n");
+    for (at, key) in STEP_KEYS.iter().enumerate() {
+        if *key != left_out {
+            text += &format!("{key} = {}\n", at + 1);
+        }
+    }
+    text
+}
+
+const WHEEL: &str = "[filter_wheel]\ndevice = 'Example Wheel'\n";
+const NO_WHEEL: &str = "[filter_wheel]\nnone = true\n";
+
+#[test]
+fn a_file_with_no_deadlines_reads_and_the_first_one_needed_is_named_when_a_sequence_starts() {
+    let home = TempHome::new();
+    let config = parse(&home, WHEEL).unwrap();
+    let error = config.step_deadlines().unwrap_err().to_string();
+    assert!(
+        error.contains("deadlines.camera_connect_seconds"),
+        "{error}"
+    );
+    assert!(error.contains("no default"), "{error}");
+}
+
+#[test]
+fn every_deadline_is_read_from_its_key_and_a_missing_one_is_named() {
+    let home = TempHome::new();
+    let all = parse(&home, &format!("{WHEEL}{}", deadlines_without("")))
+        .unwrap()
+        .step_deadlines()
+        .unwrap();
+    let seconds = |n| Duration::from_secs(n);
+    assert_eq!(
+        (
+            all.camera_connect,
+            all.camera_command,
+            all.cooler_command,
+            all.cooling_wait,
+            all.exposure_overrun
+        ),
+        (seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))
+    );
+    let wheel = all.wheel.unwrap();
+    assert_eq!(
+        (wheel.connect, wheel.filter_change),
+        (seconds(6), seconds(7))
+    );
+    for key in STEP_KEYS {
+        let text = format!("{WHEEL}{}", deadlines_without(key));
+        let error = parse(&home, &text).unwrap().step_deadlines().unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("deadlines.{key}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_rig_with_no_wheel_needs_no_wheel_deadline_but_the_others() {
+    let home = TempHome::new();
+    for key in ["wheel_connect_seconds", "filter_change_seconds"] {
+        let text = format!("{NO_WHEEL}{}", deadlines_without(key));
+        let config = parse(&home, &text).unwrap();
+        assert!(config.no_filter_wheel && config.filter_wheel.is_none());
+        assert!(config.step_deadlines().unwrap().wheel.is_none());
+    }
+    let text = format!("{NO_WHEEL}{}", deadlines_without("cooling_wait_seconds"));
+    let error = parse(&home, &text).unwrap().step_deadlines().unwrap_err();
+    assert!(error.to_string().contains("deadlines.cooling_wait_seconds"));
+}
+
+#[test]
+fn no_wheel_named_is_not_the_same_as_none() {
+    let home = TempHome::new();
+    let config = parse(&home, &deadlines_without("")).unwrap();
+    assert!(!config.no_filter_wheel && config.filter_wheel.is_none());
+    let error = config.step_deadlines().unwrap_err().to_string();
+    assert!(
+        error.contains("filter_wheel.device") && error.contains("none = true"),
+        "{error}"
+    );
+}
+
+#[test]
+fn none_is_refused_beside_a_device_or_a_serial_and_must_be_a_boolean() {
+    for (rest, key) in [
+        (
+            "[filter_wheel]\nnone = true\ndevice = 'W'",
+            "filter_wheel.none",
+        ),
+        (
+            "[filter_wheel]\nnone = true\nserial = 'W'",
+            "filter_wheel.none",
+        ),
+        ("[filter_wheel]\nnone = 'yes'", "filter_wheel.none"),
+    ] {
+        let error = refusal(rest);
+        assert!(error.contains(key), "{rest}: {error}");
+        assert!(!error.contains("'W'") && !error.contains("yes"), "{error}");
+    }
+    // `none = false` leaves a device required, as before.
+    assert!(refusal("[filter_wheel]\nnone = false").contains("filter_wheel.device"));
+    let home = TempHome::new();
+    let config = parse(&home, "[filter_wheel]\nnone = false\ndevice = 'W'").unwrap();
+    assert!(!config.no_filter_wheel && config.filter_wheel.is_some());
+}
+
+#[test]
+fn a_deadline_must_be_a_time_above_zero() {
+    for value in ["0", "-1", "'ten'", "1e300", "nan"] {
+        let error = refusal(&format!("[deadlines]\ncooling_wait_seconds = {value}"));
+        assert!(
+            error.contains("deadlines.cooling_wait_seconds"),
+            "{value}: {error}"
+        );
+    }
+    assert!(refusal("[deadlines]\nfilter_wait = 3").contains("unknown key"));
+    // ADR 0040: the wait for the temperature is at most 15 minutes.
+    let home = TempHome::new();
+    assert!(parse(&home, "[deadlines]\ncooling_wait_seconds = 900").is_ok());
+    assert!(refusal("[deadlines]\ncooling_wait_seconds = 901").contains("15 minutes"));
+}

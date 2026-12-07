@@ -12,8 +12,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use postvorta::wiring::{
-    BlockingThreads, Devices, ResolutionError, SessionError, TokioTimer, capture,
-    capture_without_wheel, new_session, resolve_step,
+    BlockingThreads, ResolutionError, SessionError, TokioTimer, capture, new_session, resolve_step,
 };
 use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
@@ -81,11 +80,12 @@ fn bias_block(count: u32) -> Block {
 }
 
 /// The fake reaches its target in 100 ms. The wait may be short.
+const COOLING_WAIT: Duration = Duration::from_millis(600);
+
 fn cooling() -> Cooling {
     Cooling {
         target_celsius: -10.0,
         tolerance_celsius: 1.0,
-        timeout: Duration::from_millis(600),
     }
 }
 
@@ -147,6 +147,7 @@ fn sequence_of(
         plan.clone(),
         session_id(),
         TokioTimer,
+        COOLING_WAIT,
     )
     .unwrap()
     .with_poll(Duration::from_millis(20))
@@ -400,6 +401,7 @@ fn after_a_restart_each_frame_shows_and_resuming_takes_only_unsaved_ones() {
             plan.clone(),
             session_id(),
             TokioTimer,
+            COOLING_WAIT,
             &report,
         )
         .unwrap()
@@ -496,6 +498,7 @@ fn a_lost_saved_frame_needs_attention_and_is_not_retaken_unasked() {
             plan.clone(),
             session_id(),
             TokioTimer,
+            COOLING_WAIT,
             &report,
         )
         .unwrap()
@@ -571,6 +574,7 @@ fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
             plan.clone(),
             session_id(),
             TokioTimer,
+            COOLING_WAIT,
             &report,
         );
         assert!(refused.is_err());
@@ -657,7 +661,13 @@ fn a_plan_with_a_target_named_like_a_session_folder_starts_nothing() {
         let session = create_for(&root, &spy, &plan).await;
         let devices = devices(&root, &server, &session).await.unwrap();
         let before = commanded(&server, CAMERA).len();
-        let refused = Sequence::new(capture(session, devices), plan, session_id(), TokioTimer);
+        let refused = Sequence::new(
+            capture(session, devices),
+            plan,
+            session_id(),
+            TokioTimer,
+            COOLING_WAIT,
+        );
         let error = refused.err().unwrap().to_string();
         assert!(error.contains("Quarantine"), "{error}");
         assert_eq!(commanded(&server, CAMERA).len(), before);
@@ -675,38 +685,14 @@ fn a_filter_slot_the_wheel_does_not_name_is_refused_before_a_start() {
         let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
         let session = create_for(&root, &spy, &plan).await;
         let devices = devices(&root, &server, &session).await.unwrap();
-        let refused = Sequence::new(capture(session, devices), plan, session_id(), TokioTimer);
-        assert!(refused.err().unwrap().to_string().contains("slot 99"));
-    });
-}
-
-#[test]
-fn a_rig_with_no_wheel_takes_lights_without_a_filter() {
-    runtime(async {
-        let plan = plan_of(vec![Block::Light {
-            target: "Test Target".to_owned(),
-            filter_slot: None,
-            seconds: 0.05,
-            count: 1,
-            gain: 139,
-            offset: 21,
-        }]);
-        let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
-        let session = create_for(&root, &spy, &plan).await;
-        let devices: Devices = devices(&root, &server, &session).await.unwrap();
-        let before = commanded(&server, FILTER_WHEEL).len();
-        let path: Capture<IndiCamera, NoWheel, BlockingThreads> =
-            capture_without_wheel(session, devices);
-        let mut sequence = Sequence::new(path, plan.clone(), session_id(), TokioTimer).unwrap();
-        let (_keep, mut events) = events();
-        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
-        assert_eq!(commanded(&server, FILTER_WHEEL).len(), before);
-        drop(sequence);
-        let id = ids(&plan)[0];
-        assert_eq!(
-            saved_files(&root),
-            [format!("Test-Target/nofilter/lights/{id}.fits")]
+        let refused = Sequence::new(
+            capture(session, devices),
+            plan,
+            session_id(),
+            TokioTimer,
+            COOLING_WAIT,
         );
+        assert!(refused.err().unwrap().to_string().contains("slot 99"));
     });
 }
 
@@ -980,6 +966,7 @@ fn a_retaken_light_after_darks_asks_whether_the_cover_is_off() {
             plan.clone(),
             session_id(),
             TokioTimer,
+            COOLING_WAIT,
             &report,
         )
         .unwrap()
@@ -1041,6 +1028,7 @@ fn a_dark_accepted_as_gone_still_means_the_cover_may_be_on_after_a_restart() {
             plan.clone(),
             session_id(),
             TokioTimer,
+            COOLING_WAIT,
             &report,
         )
         .unwrap()
