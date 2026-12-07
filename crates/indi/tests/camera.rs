@@ -32,18 +32,20 @@ const PATIENT: CameraDeadlines = CameraDeadlines {
     connect: LONG,
     command: LONG,
     cooler: LONG,
-    image: LONG,
+    start: LONG,
+    download: LONG,
 };
 /// For a test that waits for an image that does not come.
 const IMAGE_SOON: CameraDeadlines = CameraDeadlines {
-    image: SHORT,
+    download: SHORT,
     ..PATIENT
 };
 /// For a test that waits for an answer that does not come.
 const ANSWER_SOON: CameraDeadlines = CameraDeadlines {
     command: SHORT,
     cooler: SHORT,
-    image: SHORT,
+    start: SHORT,
+    download: SHORT,
     ..PATIENT
 };
 
@@ -397,6 +399,82 @@ fn a_running_exposure_reads_busy_and_takes_no_second_one() {
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(ended(&delivered), End::Saved(5760));
         assert_eq!(exposures(&rig.server), 1);
+    });
+}
+
+#[test]
+fn a_start_that_is_not_acknowledged_ends_unknown_at_its_own_deadline() {
+    runtime(async {
+        // The download's deadline and the exposure's time are both long.
+        let rig = ready_with(CameraDeadlines {
+            start: SHORT,
+            ..PATIENT
+        })
+        .await;
+        rig.server.ignore_next(CAMERA, "CCD_EXPOSURE");
+        let (first, delivered) = sink();
+        let exposure = rig.camera.expose(seconds(30.0), first);
+        let outcome = timeout(LONG / 2, exposure).await.expect("still waiting");
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        assert!(why(&outcome).contains("start"), "{outcome:?}");
+        assert!(matches!(ended(&delivered), End::Failed(_)));
+        let (second, _) = sink();
+        assert!(refused(rig.camera.expose(light(), second).await).contains("on its way"));
+        assert_eq!(exposures(&rig.server), 1);
+    });
+}
+
+#[test]
+fn an_acknowledged_exposure_may_outlast_the_start_deadline() {
+    runtime(async {
+        let rig = ready_with(CameraDeadlines {
+            start: SHORT,
+            ..PATIENT
+        })
+        .await;
+        let (first, delivered) = sink();
+        let outcome = rig.camera.expose(seconds(1.5), first).await;
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(delivered.try_recv(), Ok(End::Saved(5760)));
+    });
+}
+
+/// The camera acknowledges, and then neither answers nor sends an image. The
+/// start's deadline, which is long, is not added to the download's.
+#[test]
+fn an_acknowledged_exposure_with_no_image_and_no_answer_ends_at_the_download_deadline() {
+    runtime(async {
+        let rig = ready_with(IMAGE_SOON).await;
+        rig.server.ignore_next(CAMERA, "CCD_EXPOSURE");
+        let (first, delivered) = sink();
+        let during = async {
+            while exposures(&rig.server) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            rig.server.update(CAMERA, "CCD_EXPOSURE", State::Busy, &[]);
+        };
+        let exposure = timeout(LONG / 2, rig.camera.expose(light(), first));
+        let (outcome, ()) = tokio::join!(exposure, during);
+        let outcome = outcome.expect("still waiting");
+        assert_eq!(outcome, Outcome::Unknown("no image arrived in time".into()));
+        assert!(matches!(ended(&delivered), End::Failed(_)));
+        let (second, _) = sink();
+        refused(rig.camera.expose(light(), second).await);
+        assert_eq!(exposures(&rig.server), 1);
+    });
+}
+
+/// The camera answers Ok and the image never comes.
+#[test]
+fn an_image_that_does_not_arrive_ends_unknown_at_the_download_deadline() {
+    runtime(async {
+        let rig = ready_with(IMAGE_SOON).await;
+        rig.server.ok_before_image(LONG * 3);
+        let (first, delivered) = sink();
+        let exposure = rig.camera.expose(light(), first);
+        let outcome = timeout(LONG / 2, exposure).await.expect("still waiting");
+        assert_eq!(outcome, Outcome::Unknown("no image arrived in time".into()));
+        assert!(matches!(ended(&delivered), End::Failed(_)));
     });
 }
 

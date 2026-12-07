@@ -1,14 +1,19 @@
-//! Waiting for an image, which the image connection gives no deadline.
+//! Waiting for an exposure to start and for its image, which the image
+//! connection gives no deadline.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use postvorta_model::{FrameSink, Outcome, SinkError};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until};
 
-use super::{IndiCamera, lock};
+use super::{EXPOSURE, IndiCamera, lock};
+use crate::connection::wait_for;
+
+const NO_IMAGE: &str = "no image arrived in time";
 
 /// How far a delivery has got.
 #[derive(Clone, Copy)]
@@ -106,6 +111,32 @@ impl IndiCamera {
         }
     }
 
+    /// Ends when an exposure sent at `sent` is overdue, saying which wait
+    /// ran out. The camera acknowledges its start by reporting it Busy, or
+    /// by its image beginning to arrive; an answer ends the wait too, and is
+    /// the caller's to watch. From the acknowledgment the exposure has its
+    /// own time and the download's deadline to be answered or delivered.
+    pub(super) async fn overdue(
+        &self,
+        sent: Instant,
+        exposure: Duration,
+        progress: &Progress,
+    ) -> &'static str {
+        let start_by = sent + self.deadlines.start;
+        let device = self.handle.device();
+        let busy = wait_for(&self.handle, start_by, |s| {
+            s.acknowledged(device, EXPOSURE.0)
+        });
+        if busy.await.is_none() {
+            sleep_until(start_by).await;
+            if !lock(&progress.0).started {
+                return "the camera did not acknowledge the exposure's start in time";
+            }
+        }
+        sleep(exposure + self.deadlines.download).await;
+        NO_IMAGE
+    }
+
     /// Waits for the image for as long as it keeps coming: the deadline for
     /// each step runs from `from` or from the sink's last call. The wait for
     /// an image not yet started also ends when an abort numbered above
@@ -123,7 +154,7 @@ impl IndiCamera {
         let mut taken = false;
         loop {
             let moved = lock(&progress.0).moved;
-            let limit = from.max(moved) + self.deadlines.image;
+            let limit = from.max(moved) + self.deadlines.download;
             tokio::select! {
                 biased;
                 delivered = &mut finished => return self.delivered(delivered, progress),
@@ -142,13 +173,12 @@ impl IndiCamera {
                 () = sleep_until(limit) => {}
             }
             let state = *lock(&progress.0);
-            if from.max(state.moved) + self.deadlines.image > Instant::now() {
+            if from.max(state.moved) + self.deadlines.download > Instant::now() {
                 continue;
             }
             if !state.started {
-                let why = "no image arrived in time";
-                if !state.failing && self.withdraw(why) {
-                    return Outcome::Unknown(why.to_string());
+                if !state.failing && self.withdraw(NO_IMAGE) {
+                    return Outcome::Unknown(NO_IMAGE.to_string());
                 }
                 // The stream has the sink: it gets one more deadline to call
                 // it, unless it has already failed it.

@@ -109,12 +109,15 @@ data_root = "/Volumes/Astro/Postvorta"
 # bounds the cooler command inside the wait. Bench check: cool the real camera
 # from ambient to the target on a warm night and take the longest time.
 #cooling_wait_seconds = 900
-# What an exposure may take beyond its own time, from the command to the image
-# being delivered, and how long an image may stand still while it arrives. It
-# bounds the start of the exposure and its download together. Bench check:
-# take short and long exposures on the real camera and time what each takes
-# beyond its exposure time.
-#exposure_overrun_seconds = 60
+# The start of an exposure: from the command until the camera reports it is
+# exposing. Bench check: send short and long exposures to the real camera and
+# time that report.
+#exposure_start_seconds = 10
+# The download: what the image may take to arrive once the exposure time is
+# over, and how long it may stand still while it arrives. Bench check: take
+# short and long full frame exposures on the real camera and time each from
+# the end of its exposure time to the whole image.
+#exposure_download_seconds = 60
 # Needed only on a rig with a filter wheel.
 # Connecting the wheel and disconnecting it. Bench check: as for the camera.
 #wheel_connect_seconds = 30

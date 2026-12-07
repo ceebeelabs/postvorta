@@ -23,12 +23,13 @@ use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, State};
 use rig::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-const STEP_KEYS: [&str; 7] = [
+const STEP_KEYS: [&str; 8] = [
     "camera_connect_seconds",
     "camera_command_seconds",
     "cooler_command_seconds",
     "cooling_wait_seconds",
-    "exposure_overrun_seconds",
+    "exposure_start_seconds",
+    "exposure_download_seconds",
     "wheel_connect_seconds",
     "filter_change_seconds",
 ];
@@ -528,10 +529,10 @@ fn the_wait_for_the_temperature_pauses_at_its_deadline_and_says_what_the_camera_
 }
 
 #[test]
-fn an_exposure_that_does_not_start_by_its_deadline_ends_unknown() {
+fn a_start_that_is_not_acknowledged_by_its_deadline_ends_unknown() {
     runtime(async {
         let plan = plan_of(vec![light_block(Some(2))]);
-        let (mut sequence, bench) = with_wheel(&plan, &[("exposure_overrun_seconds", "0.3")]).await;
+        let (mut sequence, bench) = with_wheel(&plan, &[("exposure_start_seconds", "0.3")]).await;
         bench.server.ignore_next(CAMERA, "CCD_EXPOSURE");
         let (_keep, mut events) = events();
         let started = Instant::now();
@@ -550,6 +551,34 @@ fn an_exposure_that_does_not_start_by_its_deadline_ends_unknown() {
             outcome.contains("Unknown") && !reported.is_empty(),
             "{outcome} {reported}"
         );
+        assert!(
+            reported.contains("did not acknowledge the exposure's start"),
+            "{reported}"
+        );
+        assert!(saved_files(&bench.root).is_empty());
+    });
+}
+
+#[test]
+fn an_image_that_does_not_arrive_by_the_download_deadline_ends_unknown() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(Some(2))]);
+        let (mut sequence, bench) =
+            with_wheel(&plan, &[("exposure_download_seconds", "0.3")]).await;
+        // Answered Ok, with the image long after.
+        bench.server.ok_before_image(Duration::from_secs(60));
+        let (_keep, mut events) = events();
+        let started = Instant::now();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(matches!(pause, Pause::PathStopped(_)), "{pause}");
+        let (outcome, reported) = last_outcome(&bench.root, sequence);
+        assert!(outcome.contains("Unknown"), "{outcome}");
+        assert!(reported.contains("no image arrived in time"), "{reported}");
         assert!(saved_files(&bench.root).is_empty());
     });
 }
@@ -558,7 +587,8 @@ fn an_exposure_that_does_not_start_by_its_deadline_ends_unknown() {
 fn an_image_that_stops_arriving_for_its_deadline_stops_the_path_and_saves_nothing() {
     runtime(async {
         let plan = plan_of(vec![light_block(Some(2))]);
-        let (mut sequence, bench) = with_wheel(&plan, &[("exposure_overrun_seconds", "0.5")]).await;
+        let (mut sequence, bench) =
+            with_wheel(&plan, &[("exposure_download_seconds", "0.5")]).await;
         bench.server.stall_next_blob(3000);
         let (_keep, mut events) = events();
         let started = Instant::now();

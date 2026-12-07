@@ -284,7 +284,8 @@ impl StepDeadlines {
             connect: self.camera_connect,
             command: self.camera_command,
             cooler: self.cooler_command,
-            image: self.exposure_overrun,
+            start: self.exposure_start,
+            download: self.exposure_download,
         }
     }
 
