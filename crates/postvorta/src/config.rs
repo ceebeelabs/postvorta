@@ -59,7 +59,8 @@ const KEYS: &[(&str, &[&str])] = &[
             "camera_command_seconds",
             "cooler_command_seconds",
             "cooling_wait_seconds",
-            "exposure_overrun_seconds",
+            "exposure_start_seconds",
+            "exposure_download_seconds",
             "wheel_connect_seconds",
             "filter_change_seconds",
         ],
@@ -144,9 +145,11 @@ pub struct StepDeadlines {
     pub cooler_command: Duration,
     /// The wait for the camera to reach its temperature before an exposure.
     pub cooling_wait: Duration,
-    /// What an exposure may take beyond its own time to start and to
-    /// deliver, and how long its image may stand still.
-    pub exposure_overrun: Duration,
+    /// The camera acknowledging an exposure.
+    pub exposure_start: Duration,
+    /// What the image may take to arrive once the exposure's time is over,
+    /// and how long it may stand still.
+    pub exposure_download: Duration,
     /// `None` on a rig with no filter wheel.
     pub wheel: Option<WheelStepDeadlines>,
 }
@@ -166,7 +169,8 @@ struct Deadlines {
     camera_command: Option<Duration>,
     cooler_command: Option<Duration>,
     cooling_wait: Option<Duration>,
-    exposure_overrun: Option<Duration>,
+    exposure_start: Option<Duration>,
+    exposure_download: Option<Duration>,
     wheel_connect: Option<Duration>,
     filter_change: Option<Duration>,
 }
@@ -358,7 +362,8 @@ impl Config {
                 }
                 wait => wait,
             },
-            exposure_overrun: deadlines.seconds("exposure_overrun_seconds")?,
+            exposure_start: deadlines.seconds("exposure_start_seconds")?,
+            exposure_download: deadlines.seconds("exposure_download_seconds")?,
             wheel_connect: deadlines.seconds("wheel_connect_seconds")?,
             filter_change: deadlines.seconds("filter_change_seconds")?,
         };
@@ -401,13 +406,16 @@ impl Config {
             found.ok_or_else(|| refused(table, key, "is required and has no default"))
         };
         let d = &self.deadlines;
-        let (camera_connect, camera_command, cooler_command, cooling_wait, exposure_overrun) = (
-            need("deadlines", "camera_connect_seconds", d.camera_connect)?,
-            need("deadlines", "camera_command_seconds", d.camera_command)?,
-            need("deadlines", "cooler_command_seconds", d.cooler_command)?,
-            need("deadlines", "cooling_wait_seconds", d.cooling_wait)?,
-            need("deadlines", "exposure_overrun_seconds", d.exposure_overrun)?,
-        );
+        let camera_connect = need("deadlines", "camera_connect_seconds", d.camera_connect)?;
+        let camera_command = need("deadlines", "camera_command_seconds", d.camera_command)?;
+        let cooler_command = need("deadlines", "cooler_command_seconds", d.cooler_command)?;
+        let cooling_wait = need("deadlines", "cooling_wait_seconds", d.cooling_wait)?;
+        let exposure_start = need("deadlines", "exposure_start_seconds", d.exposure_start)?;
+        let exposure_download = need(
+            "deadlines",
+            "exposure_download_seconds",
+            d.exposure_download,
+        )?;
         let wheel = match (&self.filter_wheel, self.no_filter_wheel) {
             (Some(_), _) => Some(WheelStepDeadlines {
                 connect: need("deadlines", "wheel_connect_seconds", d.wheel_connect)?,
@@ -427,7 +435,8 @@ impl Config {
             camera_command,
             cooler_command,
             cooling_wait,
-            exposure_overrun,
+            exposure_start,
+            exposure_download,
             wheel,
         })
     }
