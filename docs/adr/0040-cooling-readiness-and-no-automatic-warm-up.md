@@ -1,7 +1,7 @@
 # 0040. Cooling readiness, and no automatic warm-up
 
-- Status: Proposed
-- Date: 2026-12-06
+- Status: Accepted
+- Date: 2026-12-07
 
 ## Context
 
