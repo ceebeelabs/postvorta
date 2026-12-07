@@ -23,6 +23,13 @@ data_root = "/Volumes/Astro/Postvorta"
 
 #[filter_wheel]
 #device = "Example Wheel"
+# A rig with no filter wheel says so outright, in place of the table above:
+#   [filter_wheel]
+#   none = true
+# Naming no wheel at all is not the same: a sequence does not start on it. A
+# wheel that is named and missing stops the sequence. On a rig with none, a
+# plan that names a filter is refused, and frames are written without FILTER,
+# in the `nofilter` folder (docs/05-fits.md, section 6).
 
 #[mount]
 #device = "Example Mount"
@@ -67,3 +74,41 @@ data_root = "/Volumes/Astro/Postvorta"
 # h_max_seconds when the session starts. The numbers here only show the form.
 #h_max_seconds = 600
 #cutoff_lead_seconds = 60
+
+[deadlines]
+# How long each step of the sequence may take, in seconds. None has a default,
+# because none is measured: a sequence does not start while one is missing, and
+# the refusal names the key. A step that is still unanswered at its deadline
+# ends unknown or paused with a reason, and the operator decides what next.
+# The numbers here only show the form. Each key says what it bounds and which
+# bench check will give a figure. No bench check has been done yet, so every
+# figure is the operator's own choice for the rig.
+#
+# Connecting the camera, disconnecting it, opening its image connection.
+# Bench check: connect and disconnect the real camera a number of times, and
+# take the longest time.
+#camera_connect_seconds = 30
+# A camera setting (gain, offset), an abort, or switching the cooler off.
+# Bench check: time each command on the real camera until it reports it.
+#camera_command_seconds = 10
+# The cooler's target command: until the camera acknowledges it, not until it
+# reaches the temperature. Bench check: send the target to the real camera and
+# time the acknowledgment.
+#cooler_command_seconds = 10
+# The wait for the camera to reach its temperature before an exposure, at most
+# 900 (ADR 0040). It also
+# bounds the cooler command inside the wait. Bench check: cool the real camera
+# from ambient to the target on a warm night and take the longest time.
+#cooling_wait_seconds = 900
+# What an exposure may take beyond its own time, from the command to the image
+# being delivered, and how long an image may stand still while it arrives. It
+# bounds the start of the exposure and its download together. Bench check:
+# take short and long exposures on the real camera and time what each takes
+# beyond its exposure time.
+#exposure_overrun_seconds = 60
+# Needed only on a rig with a filter wheel.
+# Connecting the wheel and disconnecting it. Bench check: as for the camera.
+#wheel_connect_seconds = 30
+# A filter change, to the wheel reporting the slot. Bench check: time changes
+# between every pair of slots, the longest included, on the real wheel.
+#filter_change_seconds = 30

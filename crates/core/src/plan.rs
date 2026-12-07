@@ -11,7 +11,6 @@
 //! order of the blocks (docs/06-session-journal.md, "Form").
 
 use std::fmt;
-use std::time::Duration;
 
 use postvorta_model::{FrameId, SessionId};
 use postvorta_store::folders::{self, NameError};
@@ -19,30 +18,25 @@ use serde_json::{Map, Value, json};
 
 use crate::capture::{Shot, Subject};
 
-/// The longest the sequence waits for the camera to reach its temperature.
-pub const LONGEST_COOLING_WAIT: Duration = Duration::from_secs(15 * 60);
-
 /// The tolerance used when the operator gives none: 1 degree Celsius. A
 /// choice, not a measurement.
 pub const DEFAULT_TOLERANCE_CELSIUS: f64 = 1.0;
 
 /// The operator's cooling target. Exposures wait for a settled temperature
-/// within `tolerance_celsius` of `target_celsius`.
+/// within `tolerance_celsius` of `target_celsius`. How long the wait may take
+/// is a deadline from the configuration, not part of the plan.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cooling {
     pub target_celsius: f64,
     pub tolerance_celsius: f64,
-    /// How long one wait may take; at most [`LONGEST_COOLING_WAIT`].
-    pub timeout: Duration,
 }
 
 impl Cooling {
-    /// The default tolerance and the longest wait.
+    /// The default tolerance.
     pub fn to(target_celsius: f64) -> Self {
         Self {
             target_celsius,
             tolerance_celsius: DEFAULT_TOLERANCE_CELSIUS,
-            timeout: LONGEST_COOLING_WAIT,
         }
     }
 }
@@ -148,9 +142,6 @@ impl Plan {
             if !(cooling.tolerance_celsius.is_finite() && cooling.tolerance_celsius > 0.0) {
                 return refuse("the cooling tolerance must be a number above zero");
             }
-            if cooling.timeout.is_zero() || cooling.timeout > LONGEST_COOLING_WAIT {
-                return refuse("the cooling wait must be above zero and at most 15 minutes");
-            }
         }
         let mut frames: u64 = 0;
         for (index, block) in self.blocks.iter().enumerate() {
@@ -185,6 +176,24 @@ impl Plan {
         }
         if frames > u64::from(u32::MAX) {
             return refuse("it has too many frames");
+        }
+        Ok(())
+    }
+
+    /// Refuses a plan that names a filter, for a rig that has no wheel: a
+    /// filter cannot be selected, and the frames would be filed under none.
+    pub fn check_without_wheel(&self) -> Result<(), PlanError> {
+        for (index, block) in self.blocks.iter().enumerate() {
+            if let Block::Light {
+                filter_slot: Some(slot),
+                ..
+            } = block
+            {
+                return refuse(format!(
+                    "block {} names filter slot {slot}, and this rig has no filter wheel",
+                    index + 1
+                ));
+            }
         }
         Ok(())
     }
@@ -340,7 +349,6 @@ impl Plan {
             json!({
                 "target_celsius": cooling.target_celsius,
                 "tolerance_celsius": cooling.tolerance_celsius,
-                "timeout_seconds": cooling.timeout.as_secs_f64(),
             })
         });
         json!({ "cooling": cooling, "blocks": blocks })
@@ -356,14 +364,11 @@ impl Plan {
                 let cooling = object(
                     value,
                     "the cooling",
-                    &["target_celsius", "tolerance_celsius", "timeout_seconds"],
+                    &["target_celsius", "tolerance_celsius"],
                 )?;
-                let seconds = number(cooling, "timeout_seconds")?;
                 Some(Cooling {
                     target_celsius: number(cooling, "target_celsius")?,
                     tolerance_celsius: number(cooling, "tolerance_celsius")?,
-                    timeout: Duration::try_from_secs_f64(seconds)
-                        .map_err(|_| PlanError("the cooling wait is not a time".to_owned()))?,
                 })
             }
         };
@@ -571,6 +576,21 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_naming_a_filter_is_refused_for_a_rig_with_no_wheel() {
+        let mut plan = full();
+        plan.blocks = vec![light("M31")];
+        let error = plan.check_without_wheel().unwrap_err().to_string();
+        assert!(
+            error.contains("block 1") && error.contains("no filter wheel"),
+            "{error}"
+        );
+        if let Block::Light { filter_slot, .. } = &mut plan.blocks[0] {
+            *filter_slot = None;
+        }
+        assert!(plan.check_without_wheel().is_ok());
+    }
+
+    #[test]
     fn a_plan_that_cannot_run_is_refused() {
         assert!(refused(&plan(vec![])).contains("no block"));
         assert!(refused(&plan(vec![light("")])).contains("empty target"));
@@ -597,15 +617,11 @@ mod tests {
     }
 
     #[test]
-    fn the_cooling_wait_is_at_most_fifteen_minutes_and_the_tolerance_defaults_to_one() {
+    fn the_tolerance_defaults_to_one_and_the_plan_carries_no_wait() {
         let mut plan = full();
         assert_eq!(plan.cooling.unwrap().tolerance_celsius, 1.0);
-        assert_eq!(plan.cooling.unwrap().timeout, Duration::from_secs(900));
+        assert!(!plan.to_json().to_string().contains("timeout"));
         let cooling = plan.cooling.as_mut().unwrap();
-        cooling.timeout = Duration::from_secs(901);
-        assert!(refused(&plan).contains("15 minutes"));
-        let cooling = plan.cooling.as_mut().unwrap();
-        cooling.timeout = Duration::from_secs(900);
         cooling.tolerance_celsius = 0.0;
         assert!(refused(&plan).contains("tolerance"));
         let cooling = plan.cooling.as_mut().unwrap();

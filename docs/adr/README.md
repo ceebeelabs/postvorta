@@ -73,3 +73,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0038](0038-failed-guiding-keeps-mount-known.md) | A failed guide or dither pauses the sequence and does not by itself make the mount unknown | Accepted |
 | [0039](0039-operator-named-install-prefix.md) | Install INDI under a prefix the operator names | Accepted |
 | [0040](0040-cooling-readiness-and-no-automatic-warm-up.md) | Cooling readiness, and no automatic warm-up | Accepted |
+| [0041](0041-step-deadlines-come-from-the-configuration.md) | Step deadlines come from the configuration, and a rig may have no filter wheel | Accepted |
