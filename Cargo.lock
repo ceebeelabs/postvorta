@@ -170,6 +170,7 @@ dependencies = [
  "postvorta-model",
  "postvorta-motion",
  "postvorta-store",
+ "serde_json",
 ]
 
 [[package]]
