@@ -78,6 +78,15 @@ pub enum Change {
     Goto,
 }
 
+/// How a go-to's end differs from what was expected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// The mount tracks on another side of the pier.
+    Side,
+    /// The mount tracks beyond the arrival limit of the target.
+    Position,
+}
+
 /// Why the mount is unknown (ADR 0010).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cause {
@@ -96,6 +105,8 @@ pub enum Cause {
     Command(Motion, Ending),
     Contradiction(Contradiction),
     Unexplained(Change),
+    /// A go-to's reports show the mount tracking, but not as expected.
+    WrongArrival(Miss),
 }
 
 impl fmt::Display for Cause {
@@ -140,6 +151,10 @@ impl fmt::Display for Cause {
                     "tracking is on and the RA axis is stopped"
                 }
                 Contradiction::TrackingWhileParked => "tracking is on and the mount is parked",
+            }),
+            Self::WrongArrival(miss) => f.write_str(match miss {
+                Miss::Side => "the go-to ended tracking on the other side of the pier",
+                Miss::Position => "the go-to ended tracking away from its target",
             }),
             Self::Unexplained(change) => f.write_str(match change {
                 Change::Park => "the park state changed with no command",

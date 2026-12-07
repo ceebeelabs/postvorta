@@ -182,25 +182,41 @@ jobs:
           set -euo pipefail
           python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install astropy==8.0.3
+          "$RUNNER_TEMP/venv/bin/pip" install -r .github/scripts/requirements-astropy.txt
           # What was installed, and under which licenses.
           "$RUNNER_TEMP/venv/bin/pip" list
           "$RUNNER_TEMP/venv/bin/pip" show astropy numpy
       - name: Verify the files with astropy
         run: '"$RUNNER_TEMP/venv/bin/python" -I .github/scripts/check-fits.py "$RUNNER_TEMP/frames"'
+      - name: Cache the Siril AppImage
+        id: siril-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/siril-download
+          key: siril-appimage-99b371b5edae28db8e66862acbcf483606d77e4fbbdf89613f6f02ffce0d5ecb
       - name: Install Siril
         if: ${{ !cancelled() }}
         env:
           URL: https://free-astro.org/download/Siril-1.4.5-x86_64.AppImage
           # Computed from one download: the publisher lists no checksum.
-          # Change it with URL.
+          # Change it with URL and the cache key above.
           SHA256: 99b371b5edae28db8e66862acbcf483606d77e4fbbdf89613f6f02ffce0d5ecb
         run: |
           set -euo pipefail
           dir=$(mktemp -d "$RUNNER_TEMP/siril.XXXXXX")
           image="$dir/Siril.AppImage"
-          curl -fsSL --retry 3 -o "$image" "$URL"
+          cached="$RUNNER_TEMP/siril-download/Siril.AppImage"
+          if [ -f "$cached" ]; then
+            cp "$cached" "$image"
+          else
+            curl -fsSL --retry 3 -o "$image" "$URL"
+          fi
+          # Verified on every run, cached or not.
           echo "$SHA256  $image" | sha256sum -c -
+          if [ ! -f "$cached" ]; then
+            mkdir -p "$RUNNER_TEMP/siril-download"
+            cp "$image" "$cached"
+          fi
           chmod +x "$image"
           # The runner has no FUSE, so unpack the image.
           (cd "$dir" && ./Siril.AppImage --appimage-extract >/dev/null)

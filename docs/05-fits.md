@@ -281,14 +281,21 @@ None of these has been run. A simulator cannot settle them. The checks are filed
 4. **Start time.** Equipment: a camera and the Mac with synchronized time. Image a screen showing UTC to the millisecond and record the difference from `DATE-OBS`.
 5. **Siril on a real dataset (milestone M5).** Equipment: the reference rig. Process lights, darks and bias written by Postvorta in Siril 1.4.5 with the stock script and one path-parsing pattern. Record any warning, the values `dumpheader` shows and whether calibration used the intended masters.
 
+## Verified by the `siril` job
+
+From the job's log with Siril 1.4.5 (x86_64 AppImage) and astropy 8.0.3:
+
+- `GAIN = 0`: `dumpheader` shows `0`, and Siril's saved copy holds `GAIN` `'0'`, so it is not treated as unset. The job asserts both. (`OFFSET` 8, `FILTER` `Ha` and `DATE-OBS` also read back unchanged; `OFFSET` 0 was not tried.)
+- `DATE-OBS` with milliseconds: `2000-01-02T03:04:05.678` is shown unchanged by `dumpheader`. The saved copy holds `2000-01-02T03:04:05.678000` (six decimals).
+- `siril-cli` with `convert -debayer` on the generated mosaics: all sixteen `bayer/*` cases (four patterns, offsets 0 and 1 in x and y) give the intended R, G, B (60000, 30000, 10000). The log lines given for this change do not show the negative control (a wrong `BAYERPAT`) or a comparison with the interactive path, so those stay unverified. A pinned Siril is installed in CI from its AppImage with a checksum.
+
 ## Not verified
 
 - Any official WBPP list of keywords, accepted `IMAGETYP` values, temperature matching or `XBAYROFF` handling.
 - Accepted `IMAGETYP` values in Siril features other than the stock script (only the keyword parser and that one mono script were read; the color script was not).
-- Whether Siril keeps `GAIN = 0` or `OFFSET = 0`, or treats them as unset.
-- That Siril parses `DATE-OBS` with milliseconds (INDI writes them; the parser function was not read).
-- Contents, license and expected output of the Siril Bayer test images.
-- That `siril-cli` with `convert -debayer` applies `ROWORDER`, `BAYERPAT` and offsets as the interactive path does; how to install a pinned Siril in CI.
+- Whether Siril keeps `OFFSET = 0` or treats it as unset (the job writes `OFFSET` 8, not 0).
+- That `convert -debayer` applies the keywords as the interactive path does, and the negative control's result (not shown in the log lines read for this change).
+- Contents, license and expected output of Siril's own Bayer test images (the maintainer check below).
 - The default values INDI writes for `XBAYROFF` and `YBAYROFF` with the ZWO driver.
 - The INDI property names and message sequence for choosing format, compression, upload mode and flip (belongs to part B).
 - Whether the ZWO driver adds an index to the names of identical cameras.

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use postvorta_model::{
     Calibration, FrameSize, GuiderControl, GuiderEvent, GuiderReport, GuiderState, GuiderStatus,
-    IdleOrOk, Link, Outcome, Reading, Settle, Why,
+    IdleOrOk, Link, Outcome, PierSide, Reading, Settle, Why,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,6 +42,17 @@ pub struct Deadlines {
     pub read: Duration,
     /// For `set_connected`, which is answered after the attempt.
     pub connect: Duration,
+    /// For a stop: from `stop_capture` until the app state reads `Stopped`.
+    pub stop: Duration,
+    /// Between two reads of the app state while a stop waits for `Stopped`.
+    pub poll: Duration,
+    /// Added to a settle's own `timeout` for the client's deadline, which
+    /// covers the guide exposure: PHD2 checks its timeout once per frame.
+    pub settle_margin: Duration,
+    /// The overall deadline of a `guide` that calibrates, from the request
+    /// until the calibration ends, before the settle's own deadline. PHD2
+    /// has no calibration timeout. The figure waits for the bench.
+    pub calibration: Duration,
 }
 
 /// Why there is no connection.
@@ -107,6 +118,35 @@ impl Observed {
     }
 }
 
+/// How a `guide` or `dither` that the client waits on ended, as the events
+/// show.
+enum Ended {
+    Settled,
+    Failed(String),
+    /// Nothing says how it ended: information was lost.
+    Lost(String),
+}
+
+/// A calibration that Postvorta started and saw complete, which the operator
+/// has not yet checked in PHD2.
+struct Pending {
+    /// The profile PHD2 reported when the calibration ended.
+    profile: String,
+    generation: u64,
+    side: PierSide,
+    data: String,
+    /// The mount reported the same known side after the calibration.
+    same_side_after: bool,
+}
+
+/// A calibration whose saved pier side is established (ADR 0016).
+struct Record {
+    profile: String,
+    side: PierSide,
+    /// `get_calibration_data`'s reply when it was made.
+    data: String,
+}
+
 struct Inner {
     generations: u64,
     connection: Option<Connection>,
@@ -116,6 +156,21 @@ struct Inner {
     /// The connection the operator confirmed `set_connected` for. Unset by
     /// use, so that one confirmation is one attempt.
     confirmed: Option<u64>,
+    /// The connection the operator confirmed that `guide` and `dither` may be
+    /// sent on. Not used up by a command, but unset by any whose end is not
+    /// known, and by a loss.
+    guiding_confirmed: Option<u64>,
+    /// The connection the operator confirmed a Dither Scale of 1 for.
+    scale_confirmed: Option<u64>,
+    /// The connection the operator confirmed that PHD2 may calibrate for.
+    /// Used up by one `guide` that recalibrates.
+    recalibration_confirmed: Option<u64>,
+    /// `CalibrationComplete` came while the current `guide` was waited on.
+    calibration_seen: bool,
+    unchecked: Option<Pending>,
+    record: Option<Record>,
+    /// Where the end of the one `guide` or `dither` being waited on goes.
+    settle: Option<oneshot::Sender<Ended>>,
     /// Counts each loss of information: a lost connection, or a line that
     /// could not be read. What was read before one is not published after it.
     epoch: u64,
@@ -136,9 +191,29 @@ impl Inner {
         self.epoch += 1;
         self.state_rev += 1;
         // Unreadable input is guider loss: the operator confirms again.
-        self.confirmed = None;
+        self.forget_confirmations();
+        self.end_settle(Ended::Lost(format!(
+            "information from PHD2 was lost: {reason}"
+        )));
         self.observed = Observed::all(Why::Stale);
         self.tell(GuiderEvent::Lost { reason });
+    }
+
+    /// Every confirmation of the operator's lapses.
+    fn forget_confirmations(&mut self) {
+        self.confirmed = None;
+        self.guiding_confirmed = None;
+        self.scale_confirmed = None;
+        self.recalibration_confirmed = None;
+        // The operator's check belongs to the connection it was made on.
+        self.unchecked = None;
+    }
+
+    /// Hands the end of the `guide` or `dither` being waited on to its waiter.
+    fn end_settle(&mut self, ended: Ended) {
+        if let Some(waiter) = self.settle.take() {
+            let _ = waiter.send(ended);
+        }
     }
 
     /// The connection and information this is read on, if there is one.
@@ -183,24 +258,38 @@ impl Inner {
             "LockPositionLost" => GuiderEvent::LockPositionLost,
             "GuidingStopped" => GuiderEvent::GuidingStopped,
             "LoopingExposuresStopped" => GuiderEvent::LoopingExposuresStopped,
-            "CalibrationComplete" => GuiderEvent::CalibrationComplete,
-            "CalibrationFailed" => GuiderEvent::CalibrationFailed {
-                reason: text("Reason").unwrap_or_else(|| "no reason given".to_string()),
-            },
+            "CalibrationComplete" => {
+                // Only a calibration of a `guide` that is waited on counts.
+                if self.settle.is_some() {
+                    self.calibration_seen = true;
+                }
+                GuiderEvent::CalibrationComplete
+            }
+            "CalibrationFailed" => {
+                let reason = text("Reason").unwrap_or_else(|| "no reason given".to_string());
+                // The calibration of a `guide` that is waited on ended.
+                self.end_settle(Ended::Failed(format!("calibration failed: {reason}")));
+                GuiderEvent::CalibrationFailed { reason }
+            }
             "Paused" => GuiderEvent::Paused,
             "Resumed" => GuiderEvent::Resumed,
             "Alert" => GuiderEvent::Alert {
                 kind: text("Type").unwrap_or_default(),
                 message: text("Msg").unwrap_or_default(),
             },
-            "SettleDone" => GuiderEvent::SettleDone {
-                error: match body.get("Status").and_then(Value::as_i64) {
+            "SettleDone" => {
+                let error = match body.get("Status").and_then(Value::as_i64) {
                     Some(0) => None,
                     Some(_) => Some(text("Error").unwrap_or_else(|| "no reason given".into())),
                     // Not read as a success.
                     None => Some("the settle result could not be read".to_string()),
-                },
-            },
+                };
+                self.end_settle(match &error {
+                    None => Ended::Settled,
+                    Some(error) => Ended::Failed(error.clone()),
+                });
+                GuiderEvent::SettleDone { error }
+            }
             // Events this client does not use, and ones it does not know.
             _ => return,
         };
@@ -252,7 +341,8 @@ impl Shared {
             return;
         }
         inner.connection = None;
-        inner.confirmed = None;
+        inner.forget_confirmations();
+        inner.end_settle(Ended::Lost(format!("the connection was lost: {why}")));
         inner.epoch += 1;
         inner.state_rev += 1;
         inner.observed = Observed::all(Why::ConnectionLost);
@@ -272,7 +362,11 @@ enum CallError {
     Refused(String),
     /// Nothing says whether it was carried out.
     NoAnswer(String),
+    /// The gate's authorization ended before the request was queued.
+    Withdrawn,
 }
+
+type Authorize<'a> = &'a (dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync);
 
 /// The reading side of the connection to PHD2. Clones share it.
 #[derive(Clone)]
@@ -297,6 +391,13 @@ impl Client {
                     next_id: 0,
                     observed: Observed::all(Why::NeverReported),
                     confirmed: None,
+                    guiding_confirmed: None,
+                    scale_confirmed: None,
+                    recalibration_confirmed: None,
+                    calibration_seen: false,
+                    unchecked: None,
+                    record: None,
+                    settle: None,
                     epoch: 0,
                     state_rev: 0,
                     events,
@@ -308,6 +409,12 @@ impl Client {
             client: client.clone(),
         };
         (client, control)
+    }
+
+    /// The pier side of the calibration that is recorded for reuse, if one
+    /// is: Postvorta made it, and the operator checked it in PHD2.
+    pub fn recorded_pier_side(&self) -> Option<PierSide> {
+        self.shared.lock().record.as_ref().map(|r| r.side)
     }
 
     /// Connects within `within`. There is no automatic reconnect: after a
@@ -342,7 +449,7 @@ impl Client {
         inner.generations += 1;
         let generation = inner.generations;
         inner.observed = Observed::all(Why::NeverReported);
-        inner.confirmed = None;
+        inner.forget_confirmations();
         inner.epoch += 1;
         inner.state_rev += 1;
         // The tasks cannot act before the lock is released.
@@ -449,15 +556,27 @@ impl Client {
         self.call_guarded(method, params, within, None).await
     }
 
-    /// As [`Client::call`]. With a token the request is sent only while that
-    /// connection and stretch of information still hold, checked when it is
-    /// queued and again when it is about to be written.
     async fn call_guarded(
         &self,
         method: &str,
         params: Option<Value>,
         within: Duration,
         token: Option<Token>,
+    ) -> Result<Value, CallError> {
+        self.call_authorized(method, params, within, token, None)
+            .await
+    }
+
+    /// As [`Client::call`]. With a token the request is sent only while that
+    /// connection and stretch of information still hold, checked when it is
+    /// queued and again when it is about to be written.
+    async fn call_authorized(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        within: Duration,
+        token: Option<Token>,
+        authorize: Option<Authorize<'_>>,
     ) -> Result<Value, CallError> {
         let (id, answer, deadline) = {
             let mut inner = self.shared.lock();
@@ -484,16 +603,33 @@ impl Client {
             let Some(deadline) = Instant::now().checked_add(within) else {
                 return Err(CallError::NoAnswer("the deadline is out of range".into()));
             };
-            if connection
-                .queue
-                .send(Outgoing {
-                    id,
-                    token,
-                    bytes,
-                    deadline,
-                })
-                .is_err()
-            {
+            // The gate's authorization holds, with its lock, until the
+            // request is queued; the client's lock is held too.
+            let mut out = Some(Outgoing {
+                id,
+                token,
+                bytes,
+                deadline,
+            });
+            let mut queued = None;
+            let allowed = {
+                let mut queue = || {
+                    if let Some(out) = out.take() {
+                        queued = Some(connection.queue.send(out).is_ok());
+                    }
+                };
+                match authorize {
+                    Some(authorize) => authorize(&mut queue),
+                    None => {
+                        queue();
+                        true
+                    }
+                }
+            };
+            if !allowed {
+                return Err(CallError::Withdrawn);
+            }
+            if queued != Some(true) {
                 return Err(CallError::NotConnected);
             }
             inner.next_id = id;
@@ -643,6 +779,12 @@ pub struct Control {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotConnected;
 
+impl fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not connected to PHD2; the confirmation was not recorded")
+    }
+}
+
 impl Control {
     /// Records the operator's confirmation that `set_connected` may be sent
     /// on the current connection. It is used up by one attempt and lapses
@@ -672,6 +814,7 @@ impl Control {
             return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
         };
         let unanswered = |what: &str, why: CallError| match why {
+            CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
             CallError::NotConnected => Outcome::Failed(format!("{what}: not connected to PHD2")),
             CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
             CallError::NoAnswer(m) => Outcome::Failed(format!("{what}: no answer ({m})")),
@@ -718,6 +861,7 @@ impl Control {
                 );
             }
             let uncertain = |what: &str, why: CallError| match why {
+                CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
                 CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
                 CallError::NotConnected => {
                     Outcome::Failed(format!("{what}: not connected to PHD2"))
@@ -766,6 +910,7 @@ impl Control {
         let read = client.shared.deadlines.read;
         let stop = |why: String| Outcome::Failed(why);
         let unread = |what: &str, why: CallError| match why {
+            CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
             CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
             CallError::NotConnected => Outcome::Failed(format!("{what}: not connected to PHD2")),
             CallError::NoAnswer(m) => Outcome::Failed(format!("{what}: no answer ({m})")),
@@ -844,8 +989,428 @@ fn unique_profile(profiles: &Value, name: &str) -> Option<u64> {
     found.next().is_none().then_some(id)
 }
 
-const LATER: &str = "guiding commands arrive with the guide, dither and stop piece (P27); \
-                     nothing was sent";
+/// Ends the wait of one `guide` or `dither` when it is dropped. If its end was
+/// not seen, the operator's confirmation lapses: the guider's history is not
+/// known again.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    generation: u64,
+    seen: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.shared.lock();
+        inner.settle = None;
+        if !self.seen && inner.guiding_confirmed == Some(self.generation) {
+            inner.guiding_confirmed = None;
+        }
+    }
+}
+
+/// Which of the two commands that settle.
+#[derive(Clone, Copy, PartialEq)]
+enum Settling {
+    Guide { recalibrate: bool, side: PierSide },
+    Dither { amount: f64 },
+}
+
+impl Control {
+    /// The connection and information that a command is sent on, if the
+    /// operator's confirmations for it are there. Nothing is sent here.
+    fn allowed_to_settle(&self, what: Settling) -> Result<Token, Outcome> {
+        let refuse = |why: &str| Outcome::Refused(format!("{why}; nothing was sent"));
+        let inner = self.client.shared.lock();
+        let Some(token) = inner.token() else {
+            return Err(refuse("not connected to PHD2"));
+        };
+        if inner.guiding_confirmed != Some(token.generation) {
+            return Err(refuse(
+                "guiding commands need the operator's confirmation on this connection: \
+                 after a start or a loss, what PHD2 has been doing is not known",
+            ));
+        }
+        if matches!(
+            what,
+            Settling::Guide {
+                recalibrate: true,
+                ..
+            }
+        ) && inner.recalibration_confirmed != Some(token.generation)
+        {
+            return Err(refuse(
+                "calibrating moves the mount and needs the operator's confirmation on this \
+                 connection",
+            ));
+        }
+        if matches!(what, Settling::Dither { .. })
+            && inner.scale_confirmed != Some(token.generation)
+        {
+            return Err(refuse(
+                "dithering needs the operator's confirmation that the profile's Dither Scale is 1",
+            ));
+        }
+        if inner.settle.is_some() {
+            return Err(refuse("a guide or dither of this client has not ended"));
+        }
+        Ok(token)
+    }
+
+    /// Reads what must hold before `what` is sent. Read-only requests.
+    async fn check_before(&self, what: Settling, token: Token) -> Result<(), Outcome> {
+        let client = &self.client;
+        let read = client.shared.deadlines.read;
+        let refuse = |why: String| Outcome::Refused(format!("{why}; nothing was sent"));
+        let unread = |what: &str, why: CallError| match why {
+            CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
+            CallError::NotConnected => refuse(format!("{what}: not connected to PHD2")),
+            CallError::Refused(m) => refuse(format!("{what}: PHD2 refused: {m}")),
+            CallError::NoAnswer(m) => refuse(format!("{what}: no answer ({m})")),
+        };
+        let state = match client.call("get_app_state", None, read).await {
+            Ok(state) => state,
+            Err(why) => return Err(unread("reading the app state", why)),
+        };
+        let state = state.as_str().and_then(app_state);
+        let fits = match what {
+            Settling::Guide { .. } => matches!(
+                state,
+                Some(
+                    GuiderState::Stopped
+                        | GuiderState::Selected
+                        | GuiderState::Looping
+                        | GuiderState::Guiding
+                )
+            ),
+            Settling::Dither { .. } => state == Some(GuiderState::Guiding),
+        };
+        if !fits {
+            return Err(refuse(format!(
+                "PHD2's app state is {}",
+                state.map_or_else(|| "not readable".to_string(), |s| format!("{s:?}"))
+            )));
+        }
+        match client.call("get_settling", None, read).await {
+            Ok(Value::Bool(false)) => {}
+            Ok(Value::Bool(true)) => return Err(refuse("PHD2 is settling".to_string())),
+            Ok(_) => return Err(refuse("whether PHD2 is settling could not be read".into())),
+            Err(why) => return Err(unread("reading whether PHD2 is settling", why)),
+        }
+        if matches!(what, Settling::Guide { .. }) {
+            // PHD2 must be on the configured profile: a guide, and a
+            // calibration, move the mount with that profile's equipment
+            // (ADR 0014).
+            match self.current_profile(read).await {
+                Ok(name) if name == client.shared.expected.profile => {}
+                Ok(name) => {
+                    return Err(refuse(format!(
+                        "PHD2's profile is {name:?}, not the configured {:?}",
+                        client.shared.expected.profile
+                    )));
+                }
+                Err(why) => return Err(unread("reading the profile", why)),
+            }
+        }
+        if let Settling::Guide {
+            recalibrate: false, ..
+        } = what
+        {
+            // The calibration is reused only if it is the one Postvorta
+            // recorded (ADR 0016). Each condition that is missing sends no
+            // `guide` and offers recalibration, for the operator to confirm.
+            let offer = |why: &str| {
+                refuse(format!(
+                    "{why}; the saved calibration's pier side is not established, so no guide \
+                     was sent: recalibration can be offered to the operator for confirmation"
+                ))
+            };
+            let data = match client.call("get_calibration_data", None, read).await {
+                Ok(data) => data,
+                Err(why) => return Err(unread("reading the calibration", why)),
+            };
+            if data.get("calibrated").and_then(Value::as_bool) != Some(true) {
+                return Err(offer("PHD2 does not report a calibration"));
+            }
+            let profile = match client.call("get_profile", None, read).await {
+                Ok(profile) => profile,
+                Err(why) => return Err(unread("reading the profile", why)),
+            };
+            let profile = profile
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let now = data.to_string();
+            let inner = client.shared.lock();
+            match (&inner.record, profile) {
+                (None, _) => {
+                    return Err(offer(
+                        "Postvorta has no record of a calibration it made and the operator checked",
+                    ));
+                }
+                (Some(record), found) if found.as_deref() != Some(record.profile.as_str()) => {
+                    return Err(offer(
+                        "the record is for another profile than PHD2's current one",
+                    ));
+                }
+                (Some(record), _) if record.data != now => {
+                    return Err(offer("the calibration data differs from the record's"));
+                }
+                (Some(_), _) => {}
+            }
+        }
+        // What was read is for the connection and information it was read on.
+        if client.shared.lock().token() != Some(token) {
+            return Err(refuse("information from PHD2 was lost".to_string()));
+        }
+        Ok(())
+    }
+
+    /// `guide` or `dither`, and the wait for the settle. Nothing is sent
+    /// again, whatever happens: an end that is not known ends the
+    /// operator's confirmation instead.
+    async fn settling(&self, what: Settling, settle: Settle, authorize: Authorize<'_>) -> Outcome {
+        let client = &self.client;
+        let shared = &client.shared;
+        let mut own = match own_deadline(settle, shared.deadlines.settle_margin) {
+            Ok(own) => own,
+            Err(why) => return Outcome::Refused(format!("{why}; nothing was sent")),
+        };
+        let calibrating = matches!(
+            what,
+            Settling::Guide {
+                recalibrate: true,
+                ..
+            }
+        );
+        if calibrating {
+            // The overall deadline covers the calibration and then the settle.
+            own = match own.checked_add(shared.deadlines.calibration) {
+                Some(own) => own,
+                None => {
+                    return Outcome::Refused(
+                        "the calibration deadline is out of range; nothing was sent".into(),
+                    );
+                }
+            };
+        }
+        if let Settling::Dither { amount } = what
+            && !(amount.is_finite() && amount > 0.0)
+        {
+            return Outcome::Refused(
+                "the dither amount must be a positive number of pixels; nothing was sent"
+                    .to_string(),
+            );
+        }
+        let token = match self.allowed_to_settle(what) {
+            Ok(token) => token,
+            Err(refused) => return refused,
+        };
+        if let Err(refused) = self.check_before(what, token).await {
+            return refused;
+        }
+        let (method, params) = match what {
+            Settling::Guide { recalibrate, .. } => (
+                "guide",
+                json!({"settle": settle_json(settle), "recalibrate": recalibrate}),
+            ),
+            Settling::Dither { amount } => (
+                "dither",
+                json!({"amount": amount, "raOnly": false, "settle": settle_json(settle)}),
+            ),
+        };
+        // Registered before the request is written: PHD2 may send the end of
+        // the settle before its reply.
+        let (sender, ended) = oneshot::channel();
+        let (wait, started) = {
+            let mut inner = shared.lock();
+            if inner.token() != Some(token)
+                || inner.guiding_confirmed != Some(token.generation)
+                || inner.settle.is_some()
+            {
+                return Outcome::Refused(
+                    "the confirmation or the information from PHD2 changed; nothing was sent"
+                        .to_string(),
+                );
+            }
+            if calibrating {
+                // Used up by this attempt, whatever comes of it. PHD2 clears
+                // its calibration, so no older record describes it.
+                inner.recalibration_confirmed = None;
+                inner.record = None;
+                inner.unchecked = None;
+            }
+            inner.calibration_seen = false;
+            inner.settle = Some(sender);
+            (
+                Waiting {
+                    shared,
+                    generation: token.generation,
+                    seen: false,
+                },
+                Instant::now(),
+            )
+        };
+        let mut wait = wait;
+        let Some(end) = started.checked_add(own) else {
+            return Outcome::Refused("the deadline is out of range; nothing was sent".into());
+        };
+        let reply = client
+            .call_authorized(
+                method,
+                Some(params),
+                shared.deadlines.read,
+                Some(token),
+                Some(authorize),
+            )
+            .await;
+        match reply {
+            Err(CallError::Withdrawn) => {
+                wait.seen = true;
+                return Outcome::Refused(
+                    "the gate withdrew the command before it was queued; nothing was sent"
+                        .to_string(),
+                );
+            }
+            Err(CallError::NotConnected) => {
+                wait.seen = true;
+                return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
+            }
+            Err(CallError::Refused(message)) => {
+                // A failed step is not repeated under the same confirmation
+                // (ADR 0038): dropping `wait` ends it.
+                return Outcome::Failed(format!("PHD2 refused {method}: {message}"));
+            }
+            Err(CallError::NoAnswer(why)) => {
+                return Outcome::Unknown(format!(
+                    "{method}: no answer ({why}); whether PHD2 carried it out is not known, \
+                     and PHD2 may be moving the mount. The operator's confirmation is used up, \
+                     and nothing is sent again"
+                ));
+            }
+            Ok(_) => {}
+        }
+        match timeout_at(end, ended).await {
+            Ok(Ok(Ended::Settled)) => {
+                wait.seen = true;
+                if let Settling::Guide {
+                    recalibrate: true,
+                    side,
+                } = what
+                {
+                    self.keep_pending(token, side).await;
+                }
+                Outcome::Done
+            }
+            Ok(Ok(Ended::Failed(why))) => {
+                Outcome::Failed(format!("{method} did not settle: {why}"))
+            }
+            Ok(Ok(Ended::Lost(why))) => Outcome::Unknown(format!(
+                "{method}: {why}; how the settle ended is not known, and PHD2 may be moving \
+                 the mount. The operator's confirmation is used up, and nothing is sent again"
+            )),
+            Ok(Err(_)) | Err(_) if calibrating => Outcome::Unknown(format!(
+                "guide: the overall calibration deadline of {:.0} s passed without an end; PHD2 \
+                 may still be calibrating and moving the mount. The sequence stops. Nothing is \
+                 sent by itself: stop_capture is sent only when the operator confirms the \
+                 Stop, and the operator can stop PHD2 directly",
+                own.as_secs_f64()
+            )),
+            Ok(Err(_)) | Err(_) => Outcome::Unknown(format!(
+                "{method}: no end of the settle before this client's deadline of {:.0} s; PHD2 \
+                 may still be settling and moving the mount. The operator's confirmation is \
+                 used up, and nothing is sent again",
+                own.as_secs_f64()
+            )),
+        }
+    }
+
+    /// The name of PHD2's selected profile.
+    async fn current_profile(&self, read: Duration) -> Result<String, CallError> {
+        let profile = self.client.call("get_profile", None, read).await?;
+        profile
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| CallError::NoAnswer("the profile name could not be read".into()))
+    }
+
+    /// After a calibration of this client's ended and settled: keeps what the
+    /// operator is to check in PHD2, if the calibration was seen to complete
+    /// and its data can be read. Read-only.
+    async fn keep_pending(&self, token: Token, side: PierSide) {
+        let client = &self.client;
+        if !client.shared.lock().calibration_seen {
+            return;
+        }
+        let read = client.shared.deadlines.read;
+        let Ok(data) = client.call("get_calibration_data", None, read).await else {
+            return;
+        };
+        if data.get("calibrated").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        // The profile that produced it is read again, and kept with it.
+        let Ok(profile) = self.current_profile(read).await else {
+            return;
+        };
+        if profile != client.shared.expected.profile {
+            return;
+        }
+        let mut inner = client.shared.lock();
+        if inner.token() == Some(token) {
+            inner.unchecked = Some(Pending {
+                profile,
+                generation: token.generation,
+                side,
+                data: data.to_string(),
+                same_side_after: false,
+            });
+        }
+    }
+
+    /// Reads the app state and publishes it, unless an event or a loss has
+    /// come since. The state, if the reply gave one.
+    async fn read_state(&self, within: Duration) -> Option<GuiderState> {
+        let client = &self.client;
+        let (token, state_rev) = {
+            let inner = client.shared.lock();
+            (inner.token(), inner.state_rev)
+        };
+        let reply = client.call("get_app_state", None, within).await.ok()?;
+        let state = reply.as_str().and_then(app_state);
+        let mut inner = client.shared.lock();
+        if inner.token() == token && inner.state_rev == state_rev {
+            inner.observed.state = match state {
+                Some(state) => Reading::reported(state, IdleOrOk::Ok),
+                None => Reading::Unknown(Why::Unreadable),
+            };
+        }
+        state
+    }
+}
+
+fn settle_json(settle: Settle) -> Value {
+    json!({
+        "pixels": settle.pixels,
+        "time": settle.time_seconds,
+        "timeout": settle.timeout_seconds,
+    })
+}
+
+/// The client's own deadline for a settle: its `timeout` and a margin.
+fn own_deadline(settle: Settle, margin: Duration) -> Result<Duration, String> {
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    if !positive(settle.pixels) || !positive(settle.timeout_seconds) {
+        return Err("the settle's pixels and timeout must be positive numbers".to_string());
+    }
+    if !settle.time_seconds.is_finite() || settle.time_seconds < 0.0 {
+        return Err("the settle's time must be a number, not negative".to_string());
+    }
+    Duration::try_from_secs_f64(settle.timeout_seconds)
+        .ok()
+        .and_then(|t| t.checked_add(margin))
+        .ok_or_else(|| "the settle's timeout is out of range".to_string())
+}
 
 impl GuiderControl for Control {
     async fn connect_profile(&self, name: &str) -> Outcome {
@@ -862,16 +1427,162 @@ impl GuiderControl for Control {
         self.select_and_connect(name).await
     }
 
-    async fn guide(&self, _settle: Settle, _recalibrate: bool) -> Outcome {
-        Outcome::Refused(LATER.to_string())
+    async fn guide(
+        &self,
+        settle: Settle,
+        recalibrate: bool,
+        pier_side: PierSide,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        self.settling(
+            Settling::Guide {
+                recalibrate,
+                side: pier_side,
+            },
+            settle,
+            authorize,
+        )
+        .await
     }
 
-    async fn dither(&self, _amount_pixels: f64, _settle: Settle) -> Outcome {
-        Outcome::Refused(LATER.to_string())
+    fn calibration_pier_side_after(&self, pier_side: Option<PierSide>) {
+        let mut inner = self.client.shared.lock();
+        match inner.unchecked.as_mut() {
+            Some(pending) if pier_side == Some(pending.side) => pending.same_side_after = true,
+            // Unknown, or another side: no calibration can be recorded.
+            _ => inner.unchecked = None,
+        }
     }
 
+    fn confirm_recalibration(&self) -> Result<(), String> {
+        let mut inner = self.client.shared.lock();
+        let generation = inner
+            .connection
+            .as_ref()
+            .ok_or_else(|| NotConnected.to_string())?
+            .generation;
+        inner.recalibration_confirmed = Some(generation);
+        Ok(())
+    }
+
+    fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
+        let mut inner = self.client.shared.lock();
+        let current = inner.connection.as_ref().map(|c| c.generation);
+        let Some(pending) = inner.unchecked.take() else {
+            return Err("no calibration of this client's waits for the operator's check".into());
+        };
+        if current != Some(pending.generation) || !pending.same_side_after {
+            return Err(
+                "the calibration cannot be recorded: the connection changed, or the mount was \
+                 not seen on the same known side before and after"
+                    .into(),
+            );
+        }
+        if pending.side != pier_side {
+            return Err(format!(
+                "the operator named {pier_side:?}, but the mount was on {:?} for the \
+                 calibration; it is not recorded",
+                pending.side
+            ));
+        }
+        inner.record = Some(Record {
+            profile: pending.profile,
+            side: pending.side,
+            data: pending.data,
+        });
+        Ok(())
+    }
+
+    async fn dither(
+        &self,
+        amount_pixels: f64,
+        settle: Settle,
+        authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        self.settling(
+            Settling::Dither {
+                amount: amount_pixels,
+            },
+            settle,
+            authorize,
+        )
+        .await
+    }
+
+    /// `stop_capture`, then reads until the app state is `Stopped`. The `0`
+    /// reply is not the end. It needs no confirmation: it only stops motion.
     async fn stop(&self) -> Outcome {
-        Outcome::Refused(LATER.to_string())
+        let client = &self.client;
+        let shared = &client.shared;
+        if shared.lock().connection.is_none() {
+            return Outcome::Refused(
+                "not connected to PHD2; nothing was sent, and PHD2 may still be guiding"
+                    .to_string(),
+            );
+        }
+        let Some(end) = Instant::now().checked_add(shared.deadlines.stop) else {
+            return Outcome::Refused("the deadline is out of range; nothing was sent".into());
+        };
+        let left = |end: Instant| end.saturating_duration_since(Instant::now());
+        match client.call("stop_capture", None, left(end)).await {
+            Ok(_) => {}
+            Err(CallError::Withdrawn) => {
+                return Outcome::Refused("withdrawn; nothing was sent".to_string());
+            }
+            Err(CallError::NotConnected) => {
+                return Outcome::Refused("not connected to PHD2; nothing was sent".to_string());
+            }
+            Err(CallError::Refused(m)) => {
+                return Outcome::Failed(format!("PHD2 refused stop_capture: {m}"));
+            }
+            Err(CallError::NoAnswer(why)) => {
+                return Outcome::Unknown(format!(
+                    "stop_capture: no answer ({why}); whether PHD2 stopped is not known"
+                ));
+            }
+        }
+        loop {
+            if self.read_state(left(end)).await == Some(GuiderState::Stopped) {
+                return Outcome::Done;
+            }
+            if Instant::now() >= end {
+                return Outcome::Unknown(
+                    "PHD2's app state did not read Stopped after stop_capture before the \
+                     deadline"
+                        .to_string(),
+                );
+            }
+            tokio::time::sleep(shared.deadlines.poll.min(left(end))).await;
+        }
+    }
+
+    fn confirm_connect(&self) -> Result<(), String> {
+        Self::confirm_connect(self).map_err(|e| e.to_string())
+    }
+
+    /// Records the operator's confirmation that `guide` and `dither` may be
+    /// sent on the current connection.
+    fn confirm_guiding(&self) -> Result<(), String> {
+        let mut inner = self.client.shared.lock();
+        let generation = inner
+            .connection
+            .as_ref()
+            .ok_or_else(|| NotConnected.to_string())?
+            .generation;
+        inner.guiding_confirmed = Some(generation);
+        Ok(())
+    }
+
+    /// Records the operator's confirmation of a Dither Scale of 1.
+    fn confirm_dither_scale(&self) -> Result<(), String> {
+        let mut inner = self.client.shared.lock();
+        let generation = inner
+            .connection
+            .as_ref()
+            .ok_or_else(|| NotConnected.to_string())?
+            .generation;
+        inner.scale_confirmed = Some(generation);
+        Ok(())
     }
 }
 
@@ -890,6 +1601,10 @@ mod tests {
         Deadlines {
             read: Duration::from_secs(2),
             connect: Duration::from_secs(2),
+            stop: Duration::from_secs(2),
+            poll: Duration::from_millis(20),
+            settle_margin: Duration::from_secs(1),
+            calibration: Duration::from_secs(20),
         }
     }
 

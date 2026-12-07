@@ -8,6 +8,7 @@ use postvorta_model::{
     Tracking,
 };
 
+use crate::cause::Miss;
 use crate::pose::{Pose, between};
 use crate::{Cause, Change, Ending, Item};
 
@@ -532,13 +533,16 @@ impl<C: Clock> MountState<C> {
                     *slewed = true;
                 } else if pose.position_state == Some(IdleOrOk::Idle) {
                     *slewed = false;
-                } else if *slewed
-                    && !pose.on_coord_set_busy
-                    && pose.pier_side == *side
-                    && pose.agrees() == Ok(Tracking::On)
-                    && target.is_none_or(|target| arrived(pose, target, arrival))
-                {
-                    self.inner = Inner::Tracking;
+                } else if *slewed && !pose.on_coord_set_busy && pose.agrees() == Ok(Tracking::On) {
+                    // The slew is over and the mount tracks: it is where it
+                    // was to be, or the go-to is lost. Nothing is retried.
+                    if pose.pier_side != *side {
+                        self.unknown(Cause::WrongArrival(Miss::Side));
+                    } else if target.is_some_and(|target| !arrived(pose, target, arrival)) {
+                        self.unknown(Cause::WrongArrival(Miss::Position));
+                    } else {
+                        self.inner = Inner::Tracking;
+                    }
                 }
             }
             Inner::StartingTracking { .. } => {

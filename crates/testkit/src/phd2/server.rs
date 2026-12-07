@@ -723,6 +723,12 @@ impl FakePhd2Server {
         self.shared.lock().received.clone()
     }
 
+    /// Forgets the requests read so far, so that a test counts only those
+    /// that follow its setup.
+    pub fn forget_received(&self) {
+        self.shared.lock().received.clear();
+    }
+
     /// Lines the fake could not take as requests, by connection, with why.
     pub fn malformed(&self) -> Vec<(u64, &'static str)> {
         self.shared.lock().malformed.clone()
