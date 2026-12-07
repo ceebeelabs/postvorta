@@ -448,7 +448,11 @@ pub trait GuiderControl: Send + Sync {
     /// Selects the profile by name and connects its equipment.
     fn connect_profile(&self, name: &str) -> impl Future<Output = Outcome> + Send;
     /// `Done` once guiding has settled. `recalibrate` clears the calibration
-    /// first.
+    /// first, which moves the mount, and needs the operator's confirmation
+    /// ([`GuiderControl::confirm_recalibration`]) and the overall calibration
+    /// deadline. `pier_side` is the mount's current side, which the gate read
+    /// as known: without a record of a calibration that matches, no `guide`
+    /// with `recalibrate: false` is sent (ADR 0016).
     ///
     /// `authorize` is as for [`MountControl::goto`]: called right before the
     /// request is queued, after every read the command makes, with the gate's
@@ -458,8 +462,13 @@ pub trait GuiderControl: Send + Sync {
         &self,
         settle: Settle,
         recalibrate: bool,
+        pier_side: PierSide,
         authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
     ) -> impl Future<Output = Outcome> + Send;
+    /// Tells the control what side the mount reports after a `guide` that
+    /// recalibrated and ended `Done`. A calibration is recorded only if this
+    /// is the same known side as before.
+    fn calibration_pier_side_after(&self, pier_side: Option<PierSide>);
     /// `Done` once guiding has settled again.
     /// `authorize` is as for [`GuiderControl::guide`].
     fn dither(
@@ -483,6 +492,16 @@ pub trait GuiderControl: Send + Sync {
     /// Records the operator's confirmation that the profile's Dither Scale is
     /// 1, on the current connection. No method reads it from the guider.
     fn confirm_dither_scale(&self) -> Result<(), String>;
+    /// Records the operator's confirmation that PHD2 may calibrate, which
+    /// moves the mount, on the current connection. One `guide` with
+    /// `recalibrate: true` uses it up. It lapses with the connection.
+    fn confirm_recalibration(&self) -> Result<(), String>;
+    /// Records the operator's check in PHD2 that the calibration just made
+    /// is saved with `pier_side`. It takes effect only for a calibration
+    /// that this control started and saw complete, with the mount on the
+    /// same known side before and after. Without it no calibration is
+    /// reused.
+    fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String>;
 }
 
 // Solver
