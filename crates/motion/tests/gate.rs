@@ -2419,6 +2419,57 @@ fn a_lost_mount_state_during_the_guiders_reads_withdraws_the_guide_and_the_dithe
 }
 
 #[test]
+fn an_alert_from_the_mount_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let mount = rig.mount.clone();
+        // The mount's position goes to Alert after the gate's first check and
+        // before the request is queued.
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || {
+                mount.with(|sim| {
+                    sim.report.position = Reading::Alert(postvorta_model::Shown::nothing());
+                });
+            }));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(rig.guider.received().is_empty());
+        assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    }
+}
+
+#[test]
+fn tracking_turned_off_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let mount = rig.mount.clone();
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || mount.with(Sim::halt)));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(rig.guider.received().is_empty());
+    }
+}
+
+#[test]
 fn a_guide_whose_checks_still_hold_is_queued_once() {
     let rig = GRig::tracking();
     let _ = guide(&rig).unwrap();
