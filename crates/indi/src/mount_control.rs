@@ -113,7 +113,11 @@ impl MountControl for IndiMountControl {
             // cancels the go-to; so does the caller's refusal.
             self.aborts.load(Ordering::SeqCst) == aborts
                 && authorize(&mut || {
-                    queued = Some(self.handle.send(POSITION, coordinates.clone(), within));
+                    queued = Some(self.handle.send_busy_first(
+                        POSITION,
+                        coordinates.clone(),
+                        within,
+                    ));
                 })
         };
         match queued {
