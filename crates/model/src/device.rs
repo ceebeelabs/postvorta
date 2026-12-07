@@ -421,6 +421,84 @@ pub enum Calibration {
     },
 }
 
+/// A calibration whose saved pier side is established (ADR 0016): what is
+/// kept of it across restarts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalibrationRecord {
+    /// The guider's equipment profile.
+    pub profile: String,
+    /// The side the mount was on, which the operator checked.
+    pub pier_side: PierSide,
+    /// The calibration data as the guider reported it when it was made.
+    pub data: String,
+}
+
+/// Where the one calibration record is kept. The calls block.
+pub trait CalibrationStore: Send + Sync {
+    /// `None` if none is kept. The error says why what is there cannot be
+    /// read.
+    fn load(&self) -> Result<Option<CalibrationRecord>, String>;
+    /// Replaces the record; it is durable when this returns `Ok`.
+    fn save(&self, record: &CalibrationRecord) -> Result<(), String>;
+    /// Leaves no record, durably. Having none is not an error.
+    fn remove(&self) -> Result<(), String>;
+}
+
+/// Why a saved calibration is not reused: the condition that is missing. No
+/// `guide` was sent, and a recalibration can be offered to the operator, who
+/// confirms it ([`GuiderControl::confirm_recalibration`]). The text is the
+/// form to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecalibrationOffer {
+    /// The guider does not report a calibration.
+    NotCalibrated,
+    /// There is no record of a calibration.
+    NoRecord,
+    /// There is a stored record, but it cannot be read.
+    RecordUnreadable { why: String },
+    /// The record is for another profile than the guider's current one.
+    OtherProfile {
+        recorded: String,
+        /// `None` if the guider's reply gave no name.
+        current: Option<String>,
+    },
+    /// The guider's calibration data differs from the record's.
+    DataDiffers,
+    /// A record read back after a restart is for the other side of the pier.
+    OtherPierSide {
+        recorded: PierSide,
+        current: PierSide,
+    },
+}
+
+impl fmt::Display for RecalibrationOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCalibrated => f.write_str("PHD2 does not report a calibration"),
+            Self::NoRecord => f.write_str(
+                "Postvorta has no record of a calibration it made and the operator checked",
+            ),
+            Self::RecordUnreadable { why } => write!(
+                f,
+                "the stored calibration record cannot be read ({why}), so there is no record"
+            ),
+            Self::OtherProfile { .. } => {
+                f.write_str("the record is for another profile than PHD2's current one")
+            }
+            Self::DataDiffers => f.write_str("the calibration data differs from the record's"),
+            Self::OtherPierSide { recorded, current } => write!(
+                f,
+                "the stored record is for the {recorded:?} side of the pier and the mount \
+                 reports {current:?}"
+            ),
+        }?;
+        f.write_str(
+            "; the saved calibration's pier side is not established, so no guide was sent: \
+             recalibration can be offered to the operator for confirmation; nothing was sent",
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GuiderReport {
     pub state: Reading<GuiderState>,
@@ -492,13 +570,17 @@ pub trait GuiderControl: Send + Sync {
     /// request is queued, after every read the command makes, with the gate's
     /// lock held; the request is queued by calling the closure it passes, and
     /// not at all if `authorize` returns false (then the answer is `Refused`).
+    ///
+    /// The error is the offer of a recalibration: a condition for reusing the
+    /// calibration is missing, and no `guide` was sent. Only a `guide` with
+    /// `recalibrate: false` gives one.
     fn guide(
         &self,
         settle: Settle,
         recalibrate: bool,
         pier_side: PierSide,
         authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
-    ) -> impl Future<Output = Outcome> + Send;
+    ) -> impl Future<Output = Result<Outcome, RecalibrationOffer>> + Send;
     /// Tells the control what side the mount reports after a `guide` that
     /// recalibrated and ended `Done`. A calibration is recorded only if this
     /// is the same known side as before.
