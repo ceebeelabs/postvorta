@@ -337,6 +337,11 @@ pub struct NamedNumber {
     pub value: f64,
 }
 
+/// The value of a guide pulse reading that is not busy: no pulse is being
+/// timed. A pulse in progress reads busy, and has no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoPulse;
+
 /// What the core reads from the mount (docs/02-mount.md, section 5).
 #[derive(Clone, Debug)]
 pub struct MountReport {
@@ -359,6 +364,13 @@ pub struct MountReport {
     pub sync_points: Reading<u32>,
     /// The driver's single sync delta.
     pub sync_delta: Reading<Vec<NamedNumber>>,
+    /// The north and south guide pulse property: busy while a pulse is being
+    /// timed. The tracking cutoff waits for neither guide pulse to be busy,
+    /// because a pending pulse restarts the RA motor when its timer ends
+    /// (docs/02-mount.md, "Tracking cutoff").
+    pub guide_ns: Reading<NoPulse>,
+    /// The west and east guide pulse property, as `guide_ns`.
+    pub guide_we: Reading<NoPulse>,
 }
 
 pub trait MountStatus: Send + Sync {

@@ -256,12 +256,6 @@ async fn bench(known: bool) -> Bench {
         limits(),
     ));
     let keeper = postvorta::wiring::keep_current(gate.clone(), &client, Duration::from_millis(20));
-    if known {
-        confirm(&gate).await;
-        // The mount is stopped, as it is at the start of a night: the driver
-        // sends its drifting position with the state Idle until the go-to.
-    }
-
     let centering = centering_with(&session, Fixed).unwrap();
     let path = capture(session, devices);
 
@@ -280,6 +274,13 @@ async fn bench(known: bool) -> Bench {
     };
     let astap = start_solver(&config, path.camera()).await;
     assert_eq!(astap.availability(), Availability::Available);
+    // Confirmed last: the setup above blocks the test's one thread, which on a
+    // slow machine outlasts the status timeout and makes a known mount unknown.
+    if known {
+        confirm(&gate).await;
+        // The mount is stopped, as it is at the start of a night: the driver
+        // sends its drifting position with the state Idle until the go-to.
+    }
     Bench {
         server: Arc::new(server),
         root,
