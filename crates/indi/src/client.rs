@@ -330,8 +330,9 @@ impl Client {
         property: &str,
         command: &Command,
         within: Duration,
+        busy_first: bool,
     ) -> impl Future<Output = Outcome> + Send + use<> {
-        let queued = self.queue(device, property, command, within);
+        let queued = self.queue(device, property, command, within, busy_first);
         async move {
             let (answer, deadline) = match queued {
                 Ok(queued) => queued,
@@ -351,6 +352,7 @@ impl Client {
         name: &str,
         command: &Command,
         within: Duration,
+        busy_first: bool,
     ) -> Result<(oneshot::Receiver<Outcome>, Instant), Outcome> {
         let refused = |why: String| Outcome::Refused(why);
         let mut inner = self.shared.lock();
@@ -389,6 +391,7 @@ impl Client {
         property.pending = Some(Pending {
             deadline,
             reported: false,
+            busy_first,
         });
         if overlaps {
             let why = "an earlier command to this property was unanswered, so no answer can be told apart";
@@ -539,6 +542,22 @@ impl DeviceHandle {
         command: Command,
         within: Duration,
     ) -> impl Future<Output = Outcome> + Send + use<> {
-        self.client.send(&self.device, property, &command, within)
+        self.client
+            .send(&self.device, property, &command, within, false)
+    }
+
+    /// Like [`send`](Self::send) for a command that the device answers Busy
+    /// and then Ok: an Idle update before the device has reported Busy is not
+    /// the answer, and the wait goes on. An Alert, an Ok or an Idle after
+    /// Busy ends it as in `send`; the deadline ends a wait that no answer
+    /// comes to.
+    pub fn send_busy_first(
+        &self,
+        property: &str,
+        command: Command,
+        within: Duration,
+    ) -> impl Future<Output = Outcome> + Send + use<> {
+        self.client
+            .send(&self.device, property, &command, within, true)
     }
 }

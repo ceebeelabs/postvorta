@@ -109,6 +109,11 @@ pub(crate) struct Pending {
     /// The device has reported the property's state since: Busy in an update,
     /// or a definition that came after the deadline.
     pub reported: bool,
+    /// The command is a go-to's coordinates: an Idle update before the device
+    /// has reported Busy is not its answer. A stopped mount's driver sends
+    /// the position as it drifts, with the state Idle, and only the command
+    /// makes it Busy.
+    pub busy_first: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -442,6 +447,16 @@ impl Snapshot {
             property.state = None;
         }
         let state = if property.kind == kind { state? } else { None };
+        // A drift update is not the answer: the wait goes on until the
+        // deadline. After it, a fresh report settles the property as for any
+        // late answer, and the command's outcome stays Unknown.
+        if state == Some(LightState::Idle)
+            && property.pending.is_some_and(|pending| {
+                pending.busy_first && !pending.reported && Instant::now() < pending.deadline
+            })
+        {
+            return None;
+        }
         // An unreadable answer leaves the command unanswered.
         if state.is_none() && property.pending.is_some() {
             self.unattributable.insert(key.clone());

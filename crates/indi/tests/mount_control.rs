@@ -11,7 +11,7 @@ use postvorta_indi::{Client, IndiMountControl, IndiMountStatus, MountDeadlines};
 use postvorta_model::{
     Degrees, Hours, Link, MountControl, MountStatus, OfDate, Outcome, Reading, Tracking,
 };
-use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
+use postvorta_testkit::indi::{FakeIndiServer, MOUNT, State};
 
 struct Rig {
     server: FakeIndiServer,
@@ -353,5 +353,141 @@ fn a_stop_that_comes_while_the_go_to_is_authorized_is_queued_after_its_coordinat
             ],
             "{names:?}"
         );
+    });
+}
+
+fn drift(server: &FakeIndiServer, ra: f64) {
+    let ra = ra.to_string();
+    server.update(
+        MOUNT,
+        "EQUATORIAL_EOD_COORD",
+        State::Idle,
+        &[("RA", ra.as_str()), ("DEC", "20")],
+    );
+}
+
+fn stopped_target() -> OfDate {
+    OfDate::new(Hours::new(3.5).unwrap(), Degrees::new(20.0).unwrap()).unwrap()
+}
+
+#[test]
+fn drift_updates_around_the_two_messages_of_a_go_to_from_a_stopped_mount_do_not_end_it() {
+    runtime(async {
+        let rig = connected().await;
+        let server = &rig.server;
+        for round in 0..50 {
+            // Stopped: the driver starts with tracking off, and an abort
+            // returns it there. The fake's own drift updates come as well as
+            // these.
+            assert_eq!(rig.control.abort().await, Outcome::Done);
+            drift(server, 1.0);
+            let outcome = rig
+                .control
+                .goto(stopped_target(), &|queue| {
+                    // Between the two messages, and right after the second.
+                    drift(server, 1.1);
+                    queue();
+                    drift(server, 1.2);
+                    drift(server, 1.3);
+                    true
+                })
+                .await;
+            assert_eq!(outcome, Outcome::Done, "round {round}");
+        }
+    });
+}
+
+#[test]
+fn an_idle_update_before_busy_is_not_the_answer_but_alert_and_idle_after_busy_still_are() {
+    runtime(async {
+        let rig = connected().await;
+        let server = &rig.server;
+        // The fake takes the coordinates and does nothing else, so the test
+        // plays the driver.
+        server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
+        let go = rig.control.goto(stopped_target(), &|queue| {
+            queue();
+            true
+        });
+        let mut go = Box::pin(go);
+        let waited = tokio::time::timeout(Duration::from_millis(300), &mut go).await;
+        assert!(waited.is_err(), "ended before any answer: {waited:?}");
+        drift(server, 1.0);
+        drift(server, 1.1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut go)
+                .await
+                .is_err(),
+            "an Idle update before Busy ended the go-to"
+        );
+        server.update(
+            MOUNT,
+            "EQUATORIAL_EOD_COORD",
+            State::Busy,
+            &[("RA", "3.5"), ("DEC", "20")],
+        );
+        // After Busy, Idle is not the slew's end: nothing says it arrived.
+        drift(server, 1.2);
+        let outcome = tokio::time::timeout(LONG, go).await.unwrap();
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    });
+}
+
+#[test]
+fn an_alert_before_busy_ends_the_go_to_failed() {
+    runtime(async {
+        let rig = connected().await;
+        rig.server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
+        let go = rig.control.goto(stopped_target(), &|queue| {
+            queue();
+            true
+        });
+        let mut go = Box::pin(go);
+        // Let the first message be answered and the coordinates be sent.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut go)
+                .await
+                .is_err()
+        );
+        drift(&rig.server, 1.0);
+        rig.server
+            .update(MOUNT, "EQUATORIAL_EOD_COORD", State::Alert, &[]);
+        let outcome = tokio::time::timeout(LONG, &mut go).await.unwrap();
+        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+    });
+}
+
+#[test]
+fn a_go_to_that_only_drift_answers_ends_unknown_and_a_later_idle_report_is_readable_again() {
+    runtime(async {
+        let rig = rig_with(MountDeadlines {
+            connect: LONG,
+            goto: Duration::from_millis(200),
+            slew: Duration::ZERO,
+            tracking: Duration::from_millis(600),
+            abort: LONG,
+        })
+        .await;
+        assert_eq!(rig.control.connect().await, Outcome::Done);
+        until(&rig.client, |s| {
+            s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+                .settled()
+                .is_some()
+        })
+        .await;
+        rig.server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
+        let go = rig.control.goto(stopped_target(), &|queue| {
+            queue();
+            true
+        });
+        drift(&rig.server, 1.0);
+        let outcome = go.await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        // The operator's reconfirmation needs a readable position again.
+        drift(&rig.server, 1.1);
+        until(&rig.client, |s| {
+            s.number(MOUNT, "EQUATORIAL_EOD_COORD", "RA").settled() == Some(&1.1)
+        })
+        .await;
     });
 }
