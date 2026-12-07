@@ -1736,6 +1736,12 @@ struct GSim {
     stop_polls: usize,
     /// How many requests were queued.
     queued: usize,
+    /// What each `guide` was asked: whether to recalibrate, and the side.
+    guides: Vec<(bool, PierSide)>,
+    /// What the gate told the guider about the side after a recalibration.
+    after: Vec<Option<PierSide>>,
+    /// Run as a `guide` is answered, after it was queued.
+    on_guide_answer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -1764,6 +1770,9 @@ impl Guider {
             before_queue: None,
             stop_polls: 0,
             queued: 0,
+            guides: Vec::new(),
+            after: Vec::new(),
+            on_guide_answer: None,
         })))
     }
 
@@ -1809,14 +1818,19 @@ impl GuiderControl for Guider {
     async fn guide(
         &self,
         _settle: Settle,
-        _recalibrate: bool,
+        recalibrate: bool,
+        pier_side: PierSide,
         authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
     ) -> Outcome {
         if !self.queue(authorize) {
             return Outcome::Refused("withdrawn".to_string());
         }
+        if let Some(hook) = self.with(|g| g.on_guide_answer.clone()) {
+            hook();
+        }
         self.with(|g| {
             g.received.push("guide");
+            g.guides.push((recalibrate, pier_side));
             g.guide_answer.clone()
         })
     }
@@ -1871,6 +1885,25 @@ impl GuiderControl for Guider {
     fn confirm_dither_scale(&self) -> Result<(), String> {
         self.with(|g| g.confirmations.push("scale"));
         Ok(())
+    }
+
+    fn confirm_recalibration(&self) -> Result<(), String> {
+        self.with(|g| g.confirmations.push("recalibration"));
+        Ok(())
+    }
+
+    fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
+        self.with(|g| {
+            g.confirmations.push(match pier_side {
+                PierSide::West => "side west",
+                PierSide::East => "side east",
+            });
+        });
+        Ok(())
+    }
+
+    fn calibration_pier_side_after(&self, pier_side: Option<PierSide>) {
+        self.with(|g| g.after.push(pier_side));
     }
 }
 
@@ -1974,6 +2007,84 @@ fn dither_is_sent_with_its_amount_after_its_intent_and_recorded() {
         }]
     );
     assert_eq!(rig.log.results(), [StepResult::Done]);
+}
+
+#[test]
+fn guide_passes_the_known_pier_side_and_asks_nothing_after_a_reuse() {
+    let rig = tracking_guided_at(5.0, 40.0, PierSide::East);
+    assert_eq!(guide(&rig).unwrap().outcome, Outcome::Done);
+    assert_eq!(
+        rig.guider.with(|g| g.guides.clone()),
+        [(false, PierSide::East)]
+    );
+    assert!(rig.guider.with(|g| g.after.is_empty()));
+}
+
+#[test]
+fn guide_with_an_unknown_pier_side_sends_nothing() {
+    for reading in [
+        Reading::Unknown(Why::Stale),
+        Reading::Busy(Shown::nothing()),
+    ] {
+        let rig = GRig::tracking();
+        rig.mount.with(|sim| sim.report.pier_side = reading.clone());
+        for recalibrate in [false, true] {
+            // The mount's own state may already be unknown without it.
+            let refused = block_on(rig.gate.guide(GUIDE_SETTLE, recalibrate, Some("g1")));
+            assert!(
+                matches!(
+                    refused.unwrap_err(),
+                    Refusal::Guider(GuiderRefusal::PierSideUnknown)
+                        | Refusal::Mount(Refused::Unknown(_))
+                ),
+                "not refused for the unknown side"
+            );
+        }
+        rig.nothing_happened();
+    }
+}
+
+#[test]
+fn a_recalibration_tells_the_guider_the_side_after_it_and_the_confirmations_pass_on() {
+    let rig = GRig::tracking();
+    rig.gate.confirm_recalibration().unwrap();
+    let done = block_on(rig.gate.guide(GUIDE_SETTLE, true, Some("g1"))).unwrap();
+    assert_eq!(done.outcome, Outcome::Done);
+    assert_eq!(
+        rig.guider.with(|g| g.guides.clone()),
+        [(true, PierSide::West)]
+    );
+    assert_eq!(rig.guider.with(|g| g.after.clone()), [Some(PierSide::West)]);
+    rig.gate.confirm_calibration_side(PierSide::West).unwrap();
+    assert_eq!(
+        rig.guider.with(|g| g.confirmations.clone()),
+        ["recalibration", "side west"]
+    );
+}
+
+#[test]
+fn a_recalibration_that_did_not_end_done_tells_the_guider_nothing() {
+    let rig = GRig::tracking();
+    rig.guider
+        .with(|g| g.guide_answer = Outcome::Failed("calibration failed".into()));
+    let ended = block_on(rig.gate.guide(GUIDE_SETTLE, true, Some("g1"))).unwrap();
+    assert!(matches!(ended.outcome, Outcome::Failed(_)));
+    assert!(rig.guider.with(|g| g.after.is_empty()));
+}
+
+#[test]
+fn a_recalibration_after_which_the_side_is_unknown_is_reported_as_unknown() {
+    let rig = GRig::tracking();
+    let mount = rig.mount.clone();
+    rig.guider.with(|g| {
+        g.on_guide_answer = Some(Arc::new(move || {
+            // The mount stops reporting its side while the guide runs.
+            mount.with(|sim| sim.report.pier_side = Reading::Unknown(Why::Stale));
+        }));
+    });
+    let done = block_on(rig.gate.guide(GUIDE_SETTLE, true, Some("g1"))).unwrap();
+    assert_eq!(done.outcome, Outcome::Done);
+    assert_eq!(rig.guider.with(|g| g.after.clone()), [None]);
 }
 
 #[test]

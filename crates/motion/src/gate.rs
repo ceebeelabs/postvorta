@@ -102,6 +102,9 @@ pub enum GuiderRefusal {
     NotStopped(String),
     /// The guider is no longer `Stopped` at the moment of the go-to.
     LeftStopped,
+    /// The mount's pier side is not known: a calibration is not reused, and
+    /// none is started, without it (ADR 0016).
+    PierSideUnknown,
 }
 
 impl fmt::Display for GuiderRefusal {
@@ -120,6 +123,9 @@ impl fmt::Display for GuiderRefusal {
                 "PHD2's capture did not reach Stopped, so the go-to was not sent: {why}"
             ),
             Self::LeftStopped => f.write_str("PHD2 is no longer Stopped; the go-to was not sent"),
+            Self::PierSideUnknown => f.write_str(
+                "the mount's pier side is not known, so guiding was not started; nothing was sent",
+            ),
         }
     }
 }
@@ -1140,6 +1146,21 @@ where
         self.guider.control.confirm_dither_scale()
     }
 
+    /// The operator's answer that PHD2 may calibrate, which moves the mount,
+    /// for the one `guide` with `recalibrate: true` that follows
+    /// ([`GuiderControl::confirm_recalibration`]). Only an operator's press
+    /// may call it.
+    pub fn confirm_recalibration(&self) -> Result<(), String> {
+        self.guider.control.confirm_recalibration()
+    }
+
+    /// The operator's check in PHD2 that the calibration just made is saved
+    /// with `pier_side` ([`GuiderControl::confirm_calibration_side`]). Only
+    /// an operator's press may call it.
+    pub fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
+        self.guider.control.confirm_calibration_side(pier_side)
+    }
+
     /// Selects the configured profile and connects PHD2's equipment, which
     /// needs the operator's confirmation ([`Self::confirm_guider_connect`]):
     /// without it nothing is sent. The mount's state is not changed by it.
@@ -1210,13 +1231,33 @@ where
     ) -> Result<Executed, Refusal> {
         let (_busy, epoch) = self.allowed_to_guide()?;
         self.guider_readable()?;
+        let side = self.known_pier_side()?;
         let step = Step::Guide {
             settle,
             recalibrate,
         };
         let authorize = self.authorizer(epoch);
-        let send = self.guider.control.guide(settle, recalibrate, &authorize);
-        self.settling(step, epoch, command_id, send).await
+        let send = self
+            .guider
+            .control
+            .guide(settle, recalibrate, side, &authorize);
+        let executed = self.settling(step, epoch, command_id, send).await?;
+        if recalibrate && executed.outcome == Outcome::Done {
+            // A calibration is recorded only if the mount is still on the
+            // same known side. The gate is held until here.
+            let after = self.observe().pier_side.settled().copied();
+            self.guider.control.calibration_pier_side_after(after);
+        }
+        Ok(executed)
+    }
+
+    /// The mount's pier side, if it reports one that is settled.
+    fn known_pier_side(&self) -> Result<PierSide, Refusal> {
+        self.observe()
+            .pier_side
+            .settled()
+            .copied()
+            .ok_or(Refusal::Guider(GuiderRefusal::PierSideUnknown))
     }
 
     /// A dither and the wait for the settle. As [`MotionGate::guide`], and

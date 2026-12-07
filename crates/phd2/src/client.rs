@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use postvorta_model::{
     Calibration, FrameSize, GuiderControl, GuiderEvent, GuiderReport, GuiderState, GuiderStatus,
-    IdleOrOk, Link, Outcome, Reading, Settle, Why,
+    IdleOrOk, Link, Outcome, PierSide, Reading, Settle, Why,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -49,6 +49,10 @@ pub struct Deadlines {
     /// Added to a settle's own `timeout` for the client's deadline, which
     /// covers the guide exposure: PHD2 checks its timeout once per frame.
     pub settle_margin: Duration,
+    /// The overall deadline of a `guide` that calibrates, from the request
+    /// until the calibration ends, before the settle's own deadline. PHD2
+    /// has no calibration timeout. The figure waits for the bench.
+    pub calibration: Duration,
 }
 
 /// Why there is no connection.
@@ -123,6 +127,26 @@ enum Ended {
     Lost(String),
 }
 
+/// A calibration that Postvorta started and saw complete, which the operator
+/// has not yet checked in PHD2.
+struct Pending {
+    /// The profile PHD2 reported when the calibration ended.
+    profile: String,
+    generation: u64,
+    side: PierSide,
+    data: String,
+    /// The mount reported the same known side after the calibration.
+    same_side_after: bool,
+}
+
+/// A calibration whose saved pier side is established (ADR 0016).
+struct Record {
+    profile: String,
+    side: PierSide,
+    /// `get_calibration_data`'s reply when it was made.
+    data: String,
+}
+
 struct Inner {
     generations: u64,
     connection: Option<Connection>,
@@ -138,6 +162,13 @@ struct Inner {
     guiding_confirmed: Option<u64>,
     /// The connection the operator confirmed a Dither Scale of 1 for.
     scale_confirmed: Option<u64>,
+    /// The connection the operator confirmed that PHD2 may calibrate for.
+    /// Used up by one `guide` that recalibrates.
+    recalibration_confirmed: Option<u64>,
+    /// `CalibrationComplete` came while the current `guide` was waited on.
+    calibration_seen: bool,
+    unchecked: Option<Pending>,
+    record: Option<Record>,
     /// Where the end of the one `guide` or `dither` being waited on goes.
     settle: Option<oneshot::Sender<Ended>>,
     /// Counts each loss of information: a lost connection, or a line that
@@ -173,6 +204,9 @@ impl Inner {
         self.confirmed = None;
         self.guiding_confirmed = None;
         self.scale_confirmed = None;
+        self.recalibration_confirmed = None;
+        // The operator's check belongs to the connection it was made on.
+        self.unchecked = None;
     }
 
     /// Hands the end of the `guide` or `dither` being waited on to its waiter.
@@ -224,7 +258,13 @@ impl Inner {
             "LockPositionLost" => GuiderEvent::LockPositionLost,
             "GuidingStopped" => GuiderEvent::GuidingStopped,
             "LoopingExposuresStopped" => GuiderEvent::LoopingExposuresStopped,
-            "CalibrationComplete" => GuiderEvent::CalibrationComplete,
+            "CalibrationComplete" => {
+                // Only a calibration of a `guide` that is waited on counts.
+                if self.settle.is_some() {
+                    self.calibration_seen = true;
+                }
+                GuiderEvent::CalibrationComplete
+            }
             "CalibrationFailed" => {
                 let reason = text("Reason").unwrap_or_else(|| "no reason given".to_string());
                 // The calibration of a `guide` that is waited on ended.
@@ -353,6 +393,10 @@ impl Client {
                     confirmed: None,
                     guiding_confirmed: None,
                     scale_confirmed: None,
+                    recalibration_confirmed: None,
+                    calibration_seen: false,
+                    unchecked: None,
+                    record: None,
                     settle: None,
                     epoch: 0,
                     state_rev: 0,
@@ -365,6 +409,12 @@ impl Client {
             client: client.clone(),
         };
         (client, control)
+    }
+
+    /// The pier side of the calibration that is recorded for reuse, if one
+    /// is: Postvorta made it, and the operator checked it in PHD2.
+    pub fn recorded_pier_side(&self) -> Option<PierSide> {
+        self.shared.lock().record.as_ref().map(|r| r.side)
     }
 
     /// Connects within `within`. There is no automatic reconnect: after a
@@ -961,7 +1011,7 @@ impl Drop for Waiting<'_> {
 /// Which of the two commands that settle.
 #[derive(Clone, Copy, PartialEq)]
 enum Settling {
-    Guide { recalibrate: bool },
+    Guide { recalibrate: bool, side: PierSide },
     Dither { amount: f64 },
 }
 
@@ -978,6 +1028,19 @@ impl Control {
             return Err(refuse(
                 "guiding commands need the operator's confirmation on this connection: \
                  after a start or a loss, what PHD2 has been doing is not known",
+            ));
+        }
+        if matches!(
+            what,
+            Settling::Guide {
+                recalibrate: true,
+                ..
+            }
+        ) && inner.recalibration_confirmed != Some(token.generation)
+        {
+            return Err(refuse(
+                "calibrating moves the mount and needs the operator's confirmation on this \
+                 connection",
             ));
         }
         if matches!(what, Settling::Dither { .. })
@@ -1033,25 +1096,66 @@ impl Control {
             Ok(_) => return Err(refuse("whether PHD2 is settling could not be read".into())),
             Err(why) => return Err(unread("reading whether PHD2 is settling", why)),
         }
-        if let Settling::Guide { recalibrate } = what {
-            // A calibration needs its own deadline and the operator's
-            // confirmation (ADR 0016), which come with the calibration piece.
-            if recalibrate {
-                return Err(refuse(
-                    "recalibrating is not built yet: a calibration needs its own deadline"
-                        .to_string(),
-                ));
+        if matches!(what, Settling::Guide { .. }) {
+            // PHD2 must be on the configured profile: a guide, and a
+            // calibration, move the mount with that profile's equipment
+            // (ADR 0014).
+            match self.current_profile(read).await {
+                Ok(name) if name == client.shared.expected.profile => {}
+                Ok(name) => {
+                    return Err(refuse(format!(
+                        "PHD2's profile is {name:?}, not the configured {:?}",
+                        client.shared.expected.profile
+                    )));
+                }
+                Err(why) => return Err(unread("reading the profile", why)),
             }
+        }
+        if let Settling::Guide {
+            recalibrate: false, ..
+        } = what
+        {
+            // The calibration is reused only if it is the one Postvorta
+            // recorded (ADR 0016). Each condition that is missing sends no
+            // `guide` and offers recalibration, for the operator to confirm.
+            let offer = |why: &str| {
+                refuse(format!(
+                    "{why}; the saved calibration's pier side is not established, so no guide \
+                     was sent: recalibration can be offered to the operator for confirmation"
+                ))
+            };
             let data = match client.call("get_calibration_data", None, read).await {
                 Ok(data) => data,
                 Err(why) => return Err(unread("reading the calibration", why)),
             };
             if data.get("calibrated").and_then(Value::as_bool) != Some(true) {
-                return Err(refuse(
-                    "PHD2 does not report a calibration, and PHD2 would calibrate, which \
-                     needs its own deadline and the operator's confirmation"
-                        .to_string(),
-                ));
+                return Err(offer("PHD2 does not report a calibration"));
+            }
+            let profile = match client.call("get_profile", None, read).await {
+                Ok(profile) => profile,
+                Err(why) => return Err(unread("reading the profile", why)),
+            };
+            let profile = profile
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let now = data.to_string();
+            let inner = client.shared.lock();
+            match (&inner.record, profile) {
+                (None, _) => {
+                    return Err(offer(
+                        "Postvorta has no record of a calibration it made and the operator checked",
+                    ));
+                }
+                (Some(record), found) if found.as_deref() != Some(record.profile.as_str()) => {
+                    return Err(offer(
+                        "the record is for another profile than PHD2's current one",
+                    ));
+                }
+                (Some(record), _) if record.data != now => {
+                    return Err(offer("the calibration data differs from the record's"));
+                }
+                (Some(_), _) => {}
             }
         }
         // What was read is for the connection and information it was read on.
@@ -1067,10 +1171,28 @@ impl Control {
     async fn settling(&self, what: Settling, settle: Settle, authorize: Authorize<'_>) -> Outcome {
         let client = &self.client;
         let shared = &client.shared;
-        let own = match own_deadline(settle, shared.deadlines.settle_margin) {
+        let mut own = match own_deadline(settle, shared.deadlines.settle_margin) {
             Ok(own) => own,
             Err(why) => return Outcome::Refused(format!("{why}; nothing was sent")),
         };
+        let calibrating = matches!(
+            what,
+            Settling::Guide {
+                recalibrate: true,
+                ..
+            }
+        );
+        if calibrating {
+            // The overall deadline covers the calibration and then the settle.
+            own = match own.checked_add(shared.deadlines.calibration) {
+                Some(own) => own,
+                None => {
+                    return Outcome::Refused(
+                        "the calibration deadline is out of range; nothing was sent".into(),
+                    );
+                }
+            };
+        }
         if let Settling::Dither { amount } = what
             && !(amount.is_finite() && amount > 0.0)
         {
@@ -1087,7 +1209,7 @@ impl Control {
             return refused;
         }
         let (method, params) = match what {
-            Settling::Guide { recalibrate } => (
+            Settling::Guide { recalibrate, .. } => (
                 "guide",
                 json!({"settle": settle_json(settle), "recalibrate": recalibrate}),
             ),
@@ -1110,6 +1232,14 @@ impl Control {
                         .to_string(),
                 );
             }
+            if calibrating {
+                // Used up by this attempt, whatever comes of it. PHD2 clears
+                // its calibration, so no older record describes it.
+                inner.recalibration_confirmed = None;
+                inner.record = None;
+                inner.unchecked = None;
+            }
+            inner.calibration_seen = false;
             inner.settle = Some(sender);
             (
                 Waiting {
@@ -1162,6 +1292,13 @@ impl Control {
         match timeout_at(end, ended).await {
             Ok(Ok(Ended::Settled)) => {
                 wait.seen = true;
+                if let Settling::Guide {
+                    recalibrate: true,
+                    side,
+                } = what
+                {
+                    self.keep_pending(token, side).await;
+                }
                 Outcome::Done
             }
             Ok(Ok(Ended::Failed(why))) => {
@@ -1171,12 +1308,63 @@ impl Control {
                 "{method}: {why}; how the settle ended is not known, and PHD2 may be moving \
                  the mount. The operator's confirmation is used up, and nothing is sent again"
             )),
+            Ok(Err(_)) | Err(_) if calibrating => Outcome::Unknown(format!(
+                "guide: the overall calibration deadline of {:.0} s passed without an end; PHD2 \
+                 may still be calibrating and moving the mount. The sequence stops. Nothing is \
+                 sent by itself: stop_capture is sent only when the operator confirms the \
+                 Stop, and the operator can stop PHD2 directly",
+                own.as_secs_f64()
+            )),
             Ok(Err(_)) | Err(_) => Outcome::Unknown(format!(
                 "{method}: no end of the settle before this client's deadline of {:.0} s; PHD2 \
                  may still be settling and moving the mount. The operator's confirmation is \
                  used up, and nothing is sent again",
                 own.as_secs_f64()
             )),
+        }
+    }
+
+    /// The name of PHD2's selected profile.
+    async fn current_profile(&self, read: Duration) -> Result<String, CallError> {
+        let profile = self.client.call("get_profile", None, read).await?;
+        profile
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| CallError::NoAnswer("the profile name could not be read".into()))
+    }
+
+    /// After a calibration of this client's ended and settled: keeps what the
+    /// operator is to check in PHD2, if the calibration was seen to complete
+    /// and its data can be read. Read-only.
+    async fn keep_pending(&self, token: Token, side: PierSide) {
+        let client = &self.client;
+        if !client.shared.lock().calibration_seen {
+            return;
+        }
+        let read = client.shared.deadlines.read;
+        let Ok(data) = client.call("get_calibration_data", None, read).await else {
+            return;
+        };
+        if data.get("calibrated").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        // The profile that produced it is read again, and kept with it.
+        let Ok(profile) = self.current_profile(read).await else {
+            return;
+        };
+        if profile != client.shared.expected.profile {
+            return;
+        }
+        let mut inner = client.shared.lock();
+        if inner.token() == Some(token) {
+            inner.unchecked = Some(Pending {
+                profile,
+                generation: token.generation,
+                side,
+                data: data.to_string(),
+                same_side_after: false,
+            });
         }
     }
 
@@ -1243,10 +1431,66 @@ impl GuiderControl for Control {
         &self,
         settle: Settle,
         recalibrate: bool,
+        pier_side: PierSide,
         authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
     ) -> Outcome {
-        self.settling(Settling::Guide { recalibrate }, settle, authorize)
-            .await
+        self.settling(
+            Settling::Guide {
+                recalibrate,
+                side: pier_side,
+            },
+            settle,
+            authorize,
+        )
+        .await
+    }
+
+    fn calibration_pier_side_after(&self, pier_side: Option<PierSide>) {
+        let mut inner = self.client.shared.lock();
+        match inner.unchecked.as_mut() {
+            Some(pending) if pier_side == Some(pending.side) => pending.same_side_after = true,
+            // Unknown, or another side: no calibration can be recorded.
+            _ => inner.unchecked = None,
+        }
+    }
+
+    fn confirm_recalibration(&self) -> Result<(), String> {
+        let mut inner = self.client.shared.lock();
+        let generation = inner
+            .connection
+            .as_ref()
+            .ok_or_else(|| NotConnected.to_string())?
+            .generation;
+        inner.recalibration_confirmed = Some(generation);
+        Ok(())
+    }
+
+    fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
+        let mut inner = self.client.shared.lock();
+        let current = inner.connection.as_ref().map(|c| c.generation);
+        let Some(pending) = inner.unchecked.take() else {
+            return Err("no calibration of this client's waits for the operator's check".into());
+        };
+        if current != Some(pending.generation) || !pending.same_side_after {
+            return Err(
+                "the calibration cannot be recorded: the connection changed, or the mount was \
+                 not seen on the same known side before and after"
+                    .into(),
+            );
+        }
+        if pending.side != pier_side {
+            return Err(format!(
+                "the operator named {pier_side:?}, but the mount was on {:?} for the \
+                 calibration; it is not recorded",
+                pending.side
+            ));
+        }
+        inner.record = Some(Record {
+            profile: pending.profile,
+            side: pending.side,
+            data: pending.data,
+        });
+        Ok(())
     }
 
     async fn dither(
@@ -1360,6 +1604,7 @@ mod tests {
             stop: Duration::from_secs(2),
             poll: Duration::from_millis(20),
             settle_margin: Duration::from_secs(1),
+            calibration: Duration::from_secs(20),
         }
     }
 
