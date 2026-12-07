@@ -167,6 +167,12 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         }
     }
 
+    /// The camera, for what else needs it between frames, such as the
+    /// centering exposure ([`crate::center`]).
+    pub fn camera(&self) -> &C {
+        &self.camera
+    }
+
     /// Why the path has stopped, if it has.
     pub fn stopped(&self) -> Option<&str> {
         self.stopped.as_deref()

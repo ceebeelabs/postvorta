@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+postvorta-astap = { path = "../astap" }
 postvorta-astro = { path = "../astro" }
 postvorta-core = { path = "../core" }
 postvorta-indi = { path = "../indi" }

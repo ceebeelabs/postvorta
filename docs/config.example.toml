@@ -52,6 +52,9 @@ data_root = "/Volumes/Astro/Postvorta"
 # Without these, nothing is assumed.
 #database = "d50"
 #field_height_degrees = 1.3
+# Without field_height_degrees, the height of the image is worked out from
+# this and the camera's reported rows and pixel height. If both are set,
+# field_height_degrees is used.
 #focal_length_mm = 500
 
 [meridian]

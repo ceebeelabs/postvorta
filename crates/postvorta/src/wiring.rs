@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use postvorta_astap::Astap;
 use postvorta_astro::Utc;
+use postvorta_core::center::{Centering, Time};
 use postvorta_core::{Aside, Capture, History, goto};
 use postvorta_indi::{
     CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
@@ -32,7 +34,7 @@ use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
 use postvorta_store::reconcile::{Report, Resolution, ResolveError, reconcile, resolve};
 
-use crate::config::{Config, Device};
+use crate::config::{Config, Device, Solver as SolverConfig};
 
 /// Tokio's blocking threads.
 pub struct BlockingThreads;
@@ -368,6 +370,77 @@ pub fn capture(
         devices.wheel,
         BlockingThreads,
     )
+}
+
+/// The clock and pause of the operating system, for centering.
+pub struct SystemTime;
+
+impl Time for SystemTime {
+    fn utc(&self) -> Result<Utc, String> {
+        utc_now().map_err(|error| error.to_string())
+    }
+
+    fn sleep(&self, how_long: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(how_long)
+    }
+}
+
+/// The centering of targets by offset (ADR 0012), with a keeper of its own for
+/// the centering images, so that they are never taken for planned frames. Call
+/// it before [`capture`] takes the session. Nothing is sent.
+pub fn centering(
+    session: &Session,
+) -> Result<Centering<BlockingThreads, SystemTime>, SessionError> {
+    centering_with(session, SystemTime)
+}
+
+/// [`centering`] with another clock and pause.
+pub fn centering_with<T: Time>(
+    session: &Session,
+    time: T,
+) -> Result<Centering<BlockingThreads, T>, SessionError> {
+    Ok(Centering::new(
+        keeper(&session.frames)?,
+        session.journal.directory().to_path_buf(),
+        BlockingThreads,
+        time,
+    ))
+}
+
+/// The height of the image in degrees, from the focal length and the camera's
+/// sensor: `2 * atan(rows * pixel height / (2 * focal length))`. The frame
+/// is unbinned and full, as the alpha takes every frame. `None` when a number
+/// is not usable.
+pub fn field_height_degrees(focal_length_mm: f64, rows: u32, pixel_height_um: f64) -> Option<f64> {
+    let sensor_mm = f64::from(rows) * pixel_height_um / 1000.0;
+    let degrees = 2.0 * (sensor_mm / (2.0 * focal_length_mm)).atan().to_degrees();
+    (degrees.is_finite() && degrees > 0.0 && degrees < 180.0).then_some(degrees)
+}
+
+/// The field height to give the solver: the configured one if there is one,
+/// else computed from the configured focal length and what the camera reports
+/// of its rows and pixel height. `None` if neither is available, and the
+/// solver then reports itself unavailable, saying so.
+pub fn solver_field_height(config: &SolverConfig, camera: &impl Camera) -> Option<f64> {
+    if config.field_height_degrees.is_some() {
+        return config.field_height_degrees;
+    }
+    let report = camera.report();
+    let size = report.size.settled()?;
+    let pixel = report.pixel_size.settled()?;
+    field_height_degrees(config.focal_length_mm?, size.height, pixel.y_um)
+}
+
+/// Starts the plate solver from the configuration: `astap_cli` at the
+/// configured path, with the scratch directory in the system's temporary
+/// directory. It always returns; a solver that fails its startup check says so
+/// through [`postvorta_model::Solver::availability`] and refuses every solve.
+/// The camera must be connected, or the field height cannot be computed.
+pub async fn start_solver(config: &SolverConfig, camera: &impl Camera) -> Astap {
+    let mut astap = postvorta_astap::Config::new(&config.path, &config.database_dir);
+    astap.database.clone_from(&config.database);
+    astap.field_height_degrees = solver_field_height(config, camera);
+    Astap::start(astap).await
 }
 
 /// The monotonic clock of the operating system.
