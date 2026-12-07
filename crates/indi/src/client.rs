@@ -535,7 +535,8 @@ impl DeviceHandle {
     /// future is awaited. Once a command has been sent while an earlier one to
     /// the property was unanswered (a deletion or an unreadable answer leaves
     /// it so), every later command to it is sent but ends Unknown, until the
-    /// next connection.
+    /// next connection. Whether such a command may be sent is for the caller
+    /// (ADR 0042).
     pub fn send(
         &self,
         property: &str,
