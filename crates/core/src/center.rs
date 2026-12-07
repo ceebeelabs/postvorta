@@ -174,6 +174,10 @@ impl std::error::Error for NotCentered {}
 struct Held {
     target: J2000,
     commanded: J2000,
+    /// The gate's interruptions when centering began: a stop, or the mount
+    /// becoming unknown since then, even if it was confirmed again, makes the
+    /// offset void.
+    interruptions: u64,
 }
 
 /// Centers targets. Holds the offset of the last target that was centered,
@@ -260,7 +264,12 @@ impl<A: Aside, T: Time> Centering<A, T> {
         C: Clock,
         G: Attachment,
     {
-        if matches!(gate.state(), State::Unknown(_)) {
+        let unknown = matches!(gate.state(), State::Unknown(_));
+        if unknown
+            || self
+                .held
+                .is_some_and(|held| held.interruptions != gate.interruptions())
+        {
             self.held = None;
         }
     }
@@ -325,6 +334,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
     {
         // A new target starts from scratch, whatever happens next.
         self.held = None;
+        let began = gate.interruptions();
         let mut attempts = Vec::new();
         let mut sent = false;
         let result = self
@@ -337,12 +347,17 @@ impl<A: Aside, T: Time> Centering<A, T> {
                 settings,
                 &mut attempts,
                 &mut sent,
+                began,
             )
             .await;
         match result {
             Ok((commanded, offset)) => {
                 // Held only when the mount is still known.
-                self.held = Some(Held { target, commanded });
+                self.held = Some(Held {
+                    target,
+                    commanded,
+                    interruptions: began,
+                });
                 self.forget_if_unknown(gate);
                 Ok(Centered { attempts, offset })
             }
@@ -368,6 +383,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         settings: &Settings,
         attempts: &mut Vec<Attempt>,
         sent: &mut bool,
+        began: u64,
     ) -> Result<(J2000, Offset), String>
     where
         M: MountControl,
@@ -395,8 +411,13 @@ impl<A: Aside, T: Time> Centering<A, T> {
             self.slew(gate, commanded, approved_side)
                 .await
                 .map_err(|why| format!("round {round}: {why}"))?;
+            steady(gate, began)?;
             let image = self.take_image(camera, settings.exposure).await?;
+            steady(gate, began)?;
             let (solved, wider_search) = self.solve(solver, &image, commanded, settings).await?;
+            // A Stop or a loss during the solve ends the run, whatever the
+            // solve said: nothing is sent after it, and no offset is held.
+            steady(gate, began)?;
             let error = separation(solved, target);
             attempts.push(Attempt {
                 commanded,
@@ -560,6 +581,26 @@ impl<A: Aside, T: Time> Centering<A, T> {
             }
         }
         Err(format!("{image}: {}", tried.join(", then ")))
+    }
+}
+
+/// The mount has not been stopped or become unknown since `began`, and is
+/// tracking.
+fn steady<M, J, S, C, G>(gate: &MotionGate<M, J, S, C, G>, began: u64) -> Result<(), String>
+where
+    M: MountControl,
+    J: IntentJournal,
+    S: MountStatus,
+    C: Clock,
+    G: Attachment,
+{
+    if gate.interruptions() != began {
+        return Err("the mount was stopped, or its state became unknown, during centering".into());
+    }
+    match gate.state() {
+        State::Known(Phase::Tracking) => Ok(()),
+        State::Known(other) => Err(format!("the mount is {other:?}, not tracking")),
+        State::Unknown(cause) => Err(format!("the mount's state is unknown: {cause}")),
     }
 }
 

@@ -176,7 +176,7 @@ impl Drop for Dir {
 /// Everything, wired: a session with a camera and a wheel, a mount gate on its
 /// own connection, the solver and the centering.
 struct Bench {
-    server: FakeIndiServer,
+    server: Arc<FakeIndiServer>,
     root: TempRoot,
     gate: Arc<MountGate>,
     _keeper: Aborting,
@@ -290,7 +290,7 @@ async fn bench(known: bool) -> Bench {
     let astap = start_solver(&config, path.camera()).await;
     assert_eq!(astap.availability(), Availability::Available);
     Bench {
-        server,
+        server: Arc::new(server),
         root,
         gate,
         _keeper: Aborting(keeper),
@@ -415,6 +415,51 @@ impl Bench {
             .into_iter()
             .filter(|f| f.starts_with("unclaimed/"))
             .collect()
+    }
+}
+
+/// What happens while a solve runs: the solver's own answer is returned after.
+enum During {
+    Stop,
+    LoseMount(Arc<FakeIndiServer>),
+}
+
+/// The real solver, with something done to the mount while it solves.
+struct Disturbed {
+    inner: Astap,
+    gate: Arc<MountGate>,
+    during: During,
+}
+
+impl Solver for Disturbed {
+    fn availability(&self) -> Availability {
+        self.inner.availability()
+    }
+
+    async fn solve(
+        &self,
+        file: &Path,
+        hint: postvorta_model::SolveHint,
+    ) -> postvorta_model::SolveOutcome {
+        let answer = self.inner.solve(file, hint).await;
+        match &self.during {
+            During::Stop => {
+                let _ = self.gate.stop(None).await;
+            }
+            During::LoseMount(server) => {
+                server.drop_mount_link();
+                let deadline = Instant::now() + LONG;
+                while !matches!(self.gate.state(), State::Unknown(_)) {
+                    assert!(Instant::now() < deadline);
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        answer
+    }
+
+    async fn cancel(&self) {
+        self.inner.cancel().await;
     }
 }
 
@@ -574,6 +619,114 @@ fn a_growing_error_stops_and_nothing_follows() {
         assert_eq!(bench.solves().len(), 2);
         assert!(bench.centering.offset(&bench.gate).is_none());
         bench.assert_no_sync();
+    });
+}
+
+#[test]
+fn a_stop_during_a_solve_ends_the_run_and_no_go_to_follows() {
+    runtime(async {
+        let mut bench = bench(true).await;
+        // Above tolerance: without the latch the next round would slew.
+        let off = displace(target(), error()).unwrap();
+        bench.fake.script(&runs(&[off]));
+        let solver = Disturbed {
+            inner: bench.astap.clone(),
+            gate: bench.gate.clone(),
+            during: During::Stop,
+        };
+        let stopped = bench
+            .centering
+            .center(
+                &*bench.gate,
+                bench.path.camera(),
+                &solver,
+                target(),
+                None,
+                &settings(),
+            )
+            .await
+            .unwrap_err();
+        assert!(stopped.why.contains("stopped"), "{stopped}");
+        assert_eq!(bench.go_tos().len(), 1);
+        assert_eq!(exposures(&bench.server), 1);
+        assert!(bench.centering.offset(&bench.gate).is_none());
+        bench.assert_no_sync();
+    });
+}
+
+#[test]
+fn a_lost_connection_during_a_solve_of_a_centered_image_is_not_success() {
+    runtime(async {
+        let mut bench = bench(true).await;
+        bench.fake.script(&runs(&[target()]));
+        let server = bench.server.clone();
+        let solver = Disturbed {
+            inner: bench.astap.clone(),
+            gate: bench.gate.clone(),
+            during: During::LoseMount(server),
+        };
+        let stopped = bench
+            .centering
+            .center(
+                &*bench.gate,
+                bench.path.camera(),
+                &solver,
+                target(),
+                None,
+                &settings(),
+            )
+            .await
+            .unwrap_err();
+        assert!(stopped.why.contains("unknown"), "{stopped}");
+        assert!(bench.centering.offset(&bench.gate).is_none());
+    });
+}
+
+#[test]
+fn a_loss_and_a_reconfirmation_between_calls_still_discard_the_offset() {
+    runtime(async {
+        let mut bench = bench(true).await;
+        let (_, at_solve) = script(target(), 2);
+        bench.fake.script(&runs(&at_solve));
+        bench.center(target(), &settings()).await.unwrap();
+
+        bench.server.drop_mount_link();
+        // The core is not asked anything while the mount is unknown: only the
+        // keeper looks. Then the operator confirms the mount again.
+        let deadline = Instant::now() + LONG;
+        while bench.gate.state() == State::Known(Phase::Tracking) {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        // The fake leaves a stopped mount's motors running after a link
+        // error; the operator's other software stops them, which is what the
+        // driver then reports consistently.
+        let (other, mut claims) = Client::new(bench.server.address());
+        other.connect(LONG).await.unwrap();
+        until(&other, |s| {
+            s.switch(MOUNT, "TELESCOPE_ABORT_MOTION", "ABORT")
+                .settled()
+                .is_some()
+        })
+        .await;
+        let handle = claims.take(MOUNT).unwrap();
+        let abort = Command::Switch(vec![("ABORT".to_string(), true)]);
+        assert_eq!(
+            handle.send("TELESCOPE_ABORT_MOTION", abort, LONG).await,
+            Outcome::Done
+        );
+        confirm(&bench.gate).await;
+        assert!(matches!(bench.gate.state(), State::Known(_)));
+        let before = bench.mount_commands().len();
+        assert!(bench.centering.offset(&bench.gate).is_none());
+        assert!(
+            bench
+                .centering
+                .go_to_held(&bench.gate, target(), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(bench.mount_commands().len(), before);
     });
 }
 

@@ -365,8 +365,25 @@ struct Inner<C> {
     queued: Vec<StepId>,
     /// The last report showed the device connected.
     linked: bool,
+    /// How many times the mount has become unknown or been stopped.
+    lapses: u64,
+    /// Whether the state was unknown when `lapses` was last brought up to
+    /// date.
+    was_unknown: bool,
     /// The adapter's count of connection losses at the last report.
     losses: Option<u64>,
+}
+
+impl<C: Clock> Inner<C> {
+    /// Counts a change of the state to unknown, which a later confirmation
+    /// does not undo.
+    fn note_lapse(&mut self) {
+        let unknown = matches!(self.state.state(), State::Unknown(_));
+        if unknown && !self.was_unknown {
+            self.lapses += 1;
+        }
+        self.was_unknown = unknown;
+    }
 }
 
 /// Frees the gate for the next command when a command ends or is dropped.
@@ -421,6 +438,8 @@ where
                 ended: Vec::new(),
                 queued: Vec::new(),
                 linked: false,
+                lapses: 0,
+                was_unknown: true,
                 losses: None,
             }),
         }
@@ -468,6 +487,7 @@ where
         let report: MountReport = self.status.report();
         let mut inner = self.lock();
         inner.state.observe(&report);
+        inner.note_lapse();
         // A loss that the reports show withdraws every earlier confirmation,
         // also when the device is back in the next report.
         let linked = report.connection.settled() == Some(&Link::Connected);
@@ -501,6 +521,16 @@ where
             }
         }
         report
+    }
+
+    /// How many times the mount has become unknown, or the operator has
+    /// stopped it, since the gate was made. It only grows, and a
+    /// confirmation does not undo it: a caller that holds something that is
+    /// valid only while the mount is undisturbed (a centering offset, a run
+    /// of corrections) compares it with the value it saw when it began.
+    pub fn interruptions(&self) -> u64 {
+        self.observe();
+        self.lock().lapses
     }
 
     /// The state now.
@@ -543,6 +573,8 @@ where
         let mut inner = self.lock();
         inner.epoch += 1;
         inner.state.connection_lost();
+        inner.lapses += 1;
+        inner.note_lapse();
     }
 
     /// The question to the operator whether the mount is as reported.
@@ -579,8 +611,11 @@ where
             return Err(NotConfirmable::SyncDataNotAcknowledged);
         }
         let mut inner = self.lock();
+        inner.note_lapse();
         inner.epoch += 1;
-        inner.state.confirm(prompt.prompt)
+        let confirmed = inner.state.confirm(prompt.prompt);
+        inner.note_lapse();
+        confirmed
     }
 
     /// The question whether to connect the mount driver. Only an unknown
@@ -867,6 +902,7 @@ where
         {
             let mut inner = self.lock();
             inner.state.ended(sent, &outcome);
+            inner.note_lapse();
             if !matches!(outcome, Outcome::Done) && !inner.queued.contains(&id) {
                 // Failed, refused or unanswered: the mount is unknown now,
                 // and the answer is the record.
@@ -953,6 +989,7 @@ where
         let (sent, interrupted) = {
             let mut inner = self.lock();
             inner.epoch += 1;
+            inner.lapses += 1;
             // Whatever the reports have shown is latched already. A tracking
             // command still waiting is interrupted: the Stop replaces its
             // deadline, so nothing else would end it. Marked queued, so that
