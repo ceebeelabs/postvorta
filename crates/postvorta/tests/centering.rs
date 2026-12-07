@@ -28,7 +28,6 @@ use postvorta_core::center::{Centering, Settings, Time};
 use postvorta_indi::{Client, Command, MountDeadlines};
 use postvorta_model::{
     Availability, Camera, Degrees, ExposureRequest, FrameType, Hours, J2000, Outcome, Solver,
-    Tracking,
 };
 use postvorta_motion::{Limits, Phase, State};
 use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
@@ -259,16 +258,8 @@ async fn bench(known: bool) -> Bench {
     let keeper = postvorta::wiring::keep_current(gate.clone(), &client, Duration::from_millis(20));
     if known {
         confirm(&gate).await;
-        // Centering starts from a mount that tracks, as an operator leaves it:
-        // a go-to from a stopped one can read a position update that the
-        // driver sends while the mount drifts, with the state Idle, as the
-        // answer to the go-to (see the follow-ups of this change).
-        let _ = gate.set_tracking(Tracking::On, None).await.unwrap();
-        let deadline = Instant::now() + LONG;
-        while gate.state() != State::Known(Phase::Tracking) {
-            assert!(Instant::now() < deadline, "{:?}", gate.state());
-            sleep(Duration::from_millis(20)).await;
-        }
+        // The mount is stopped, as it is at the start of a night: the driver
+        // sends its drifting position with the state Idle until the go-to.
     }
 
     let centering = centering_with(&session, Fixed).unwrap();
@@ -508,7 +499,7 @@ fn a_scripted_pointing_error_converges_within_the_attempts_and_the_tolerance() {
         assert!((held.1.bearing.get() - wanted.bearing.get()).abs() < 1e-9);
         assert_eq!(centered.offset, held.1);
         bench.assert_no_sync();
-        // After tracking was turned on, the mount was told to track and the
+        // The mount was told to track and the
         // coordinates, twice, in that order.
         let names: Vec<_> = bench
             .mount_commands()
