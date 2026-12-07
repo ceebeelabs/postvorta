@@ -7,7 +7,7 @@
 //! [`crate::Capture::light_fitting`] takes. The sequence that calls it comes
 //! with its own issue.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use postvorta_model::{IntentJournal, MountControl, MountStatus, OfDate};
 use postvorta_motion::{Attachment, Clock, MotionGate, NoRoom, Plan, Refusal};
@@ -18,12 +18,20 @@ use postvorta_motion::{Attachment, Clock, MotionGate, NoRoom, Plan, Refusal};
 #[must_use]
 pub struct Fits {
     seconds: f64,
+    /// The latest moment the exposure may be sent. `None`: no limit applies
+    /// (the mount is on the east side).
+    start_by: Option<Instant>,
 }
 
 impl Fits {
     /// The exposure the check was made for.
     pub fn seconds(&self) -> f64 {
         self.seconds
+    }
+
+    /// The latest moment the exposure may be sent.
+    pub fn start_by(&self) -> Option<Instant> {
+        self.start_by
     }
 }
 
@@ -48,6 +56,8 @@ where
 {
     let exposure =
         Duration::try_from_secs_f64(seconds).map_err(|_| Refusal::NoRoom(NoRoom::NotALength))?;
-    gate.exposure_room(plan, target, exposure, margin)?;
-    Ok(Fits { seconds })
+    let start_by = gate
+        .exposure_room(plan, target, exposure, margin)?
+        .map(|left| gate.now() + (left - exposure - margin));
+    Ok(Fits { seconds, start_by })
 }

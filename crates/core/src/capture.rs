@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::budget::Fits;
 use postvorta_fits::{Bayer, BayerPattern, Expected, Kind, Text};
@@ -168,6 +169,12 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         }
     }
 
+    /// The camera, for what else needs it between frames, such as the
+    /// centering exposure ([`crate::center`]).
+    pub fn camera(&self) -> &C {
+        &self.camera
+    }
+
     /// Why the path has stopped, if it has.
     pub fn stopped(&self) -> Option<&str> {
         self.stopped.as_deref()
@@ -176,23 +183,39 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
     /// As [`Capture::light`], for an exposure that [`crate::budget::fits`]
     /// found room for before the cutoff. The proof is for one length: another
     /// exposure is refused, with nothing sent.
+    ///
+    /// The filter move and the journal sync take time, so the proof expires:
+    /// right before the exposure is sent, `now` is read again, and an
+    /// exposure that can no longer end before the cutoff is not sent (the
+    /// path then stops, as for any step that ends before its command).
     pub async fn light_fitting(
         &mut self,
         light: &Light,
         fits: Fits,
+        now: impl Fn() -> Instant,
     ) -> Result<Saved, CaptureError> {
         if fits.seconds() != light.seconds {
             return Err(CaptureError::Refused(
                 "the time budget was checked for an exposure of another length".to_owned(),
             ));
         }
-        self.light(light).await
+        self.take(light, Some((fits.start_by(), &now))).await
     }
 
     /// Takes one planned light frame as a new attempt. `Ok` means the frame is
     /// saved; [`Capture::stopped`] then says whether anything after the commit
     /// stopped the path.
     pub async fn light(&mut self, light: &Light) -> Result<Saved, CaptureError> {
+        self.take(light, None).await
+    }
+
+    /// `limit`: the latest moment the exposure may be sent, if there is one,
+    /// and the clock to compare it with.
+    async fn take(
+        &mut self,
+        light: &Light,
+        limit: Option<(Option<Instant>, &dyn Fn() -> Instant)>,
+    ) -> Result<Saved, CaptureError> {
         use CaptureError::Refused;
         if let Some(why) = &self.stopped {
             return Err(CaptureError::Stopped(why.clone()));
@@ -253,6 +276,16 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         });
         if let Err(error) = written.await {
             return Err(self.stop(error.to_string()));
+        }
+        if let Some((Some(start_by), now)) = limit
+            && now() > start_by
+        {
+            drop(self.journal.step_outcome(
+                step,
+                StepResult::Failed,
+                "not sent: the time before the tracking cutoff ran out",
+            ));
+            return Err(self.stop("the time before the tracking cutoff ran out; nothing was sent"));
         }
         let outcome = self.camera.expose(request, sink).await;
         // Whatever the camera said, the commit says what is on disk.

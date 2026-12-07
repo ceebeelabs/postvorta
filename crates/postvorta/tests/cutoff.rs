@@ -23,6 +23,8 @@ use postvorta_testkit::indi::{FakeIndiServer, MOUNT, State as PropertyState};
 use rig::*;
 use tokio::time::{Instant, sleep};
 
+use std::time::Instant as StdInstant;
+
 const DEADLINES: MountDeadlines = MountDeadlines {
     connect: LONG,
     goto: LONG,
@@ -67,6 +69,7 @@ struct Cut {
     /// The target's right ascension of date, in hours.
     target_ra: f64,
     target: OfDate,
+    _spy: Spy,
     _root: TempRoot,
     _session: postvorta::wiring::Session,
 }
@@ -123,6 +126,7 @@ async fn tracking_cutoff(h_seconds: f64) -> Cut {
         alerts,
         target_ra,
         target,
+        _spy: spy,
         _root: root,
         _session: session,
     }
@@ -397,10 +401,18 @@ fn an_exposure_starts_only_with_a_proof_that_it_and_the_margin_fit_before_the_cu
         let mut capture = rig().await;
         let mut other = light(1);
         other.seconds = 0.06;
-        let error = capture.path.light_fitting(&other, fits).await.unwrap_err();
+        let error = capture
+            .path
+            .light_fitting(&other, fits, StdInstant::now)
+            .await
+            .unwrap_err();
         assert!(matches!(error, CaptureError::Refused(_)), "{error:?}");
         assert_eq!(exposures(&capture.server), 0);
-        let saved = capture.path.light_fitting(&light(1), fits).await.unwrap();
+        let saved = capture
+            .path
+            .light_fitting(&light(1), fits, StdInstant::now)
+            .await
+            .unwrap();
         assert_eq!(saved.frame, frame(1));
         assert_eq!(exposures(&capture.server), 1);
 
@@ -456,4 +468,55 @@ fn a_configuration_without_h_max_or_the_lead_or_with_a_late_h_min_refuses_the_se
         PlanRefusal::LeadTooShort { .. }
     ));
     assert!(cutoff_proposal(&meridian(300, Some(1200), Some(60)), &limits()).is_ok());
+}
+
+#[test]
+fn a_budget_that_ran_out_while_the_exposure_waited_sends_nothing() {
+    runtime(async {
+        let cut = tracking_cutoff(-3000.0).await;
+        cut.track().await;
+        let fits = budget::fits(
+            cut.gate(),
+            &plan(),
+            cut.target,
+            0.05,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let capture = rig().await;
+        let mut path = capture.path;
+        // The filter move and the journal sync took the time that was left.
+        let later = || StdInstant::now() + Duration::from_secs(1_000_000);
+        let error = path
+            .light_fitting(&light(1), fits, later)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CaptureError::Stopped(_)), "{error:?}");
+        assert_eq!(exposures(&capture.server), 0);
+    });
+}
+
+#[test]
+fn a_stalled_outcome_write_does_not_hold_up_the_cutoff() {
+    runtime(async {
+        let cut = tracking_cutoff(7.0).await;
+        cut.confirm().await;
+        // The outcome of tracking on, written when the reports show it, stalls.
+        let held = cut._spy.stall_record("step_outcome");
+        let _ = cut.gate().set_tracking(Tracking::On, None).await.unwrap();
+        held.reached().await;
+        // The window opens a second later and H_max is 13 s away; the stall
+        // lasts 10 s. Tracking off has to go out before it ends.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while cut.tracking_off() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{:?} {:?}",
+                cut.alerts.lock().unwrap(),
+                cut.gate().state()
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+        let _ = held.release.send(());
+    });
 }

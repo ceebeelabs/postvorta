@@ -11,17 +11,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+postvorta-astap = { path = "../astap" }
 postvorta-astro = { path = "../astro" }
 postvorta-core = { path = "../core" }
 postvorta-indi = { path = "../indi" }
 postvorta-model = { path = "../model" }
 postvorta-motion = { path = "../motion" }
+postvorta-phd2 = { path = "../phd2" }
 postvorta-store = { path = "../store" }
 tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-postvorta-phd2 = { path = "../phd2" }
 postvorta-fits = { path = "../fits" }
 # With the crash hook, so that the capture path can be stopped at each side of
 # the commit.

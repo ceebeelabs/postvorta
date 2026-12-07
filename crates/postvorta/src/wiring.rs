@@ -7,11 +7,14 @@
 
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use postvorta_astap::Astap;
 use postvorta_astro::Utc;
+use postvorta_core::center::{Centering, Time};
 use postvorta_core::{Aside, Capture, History, goto};
 use postvorta_indi::{
     CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
@@ -19,8 +22,11 @@ use postvorta_indi::{
 };
 use postvorta_model::{Camera, J2000, OfDate, PierSide, SessionId};
 use postvorta_motion::{
-    Alert, Clock, Deadlines as GateDeadlines, Executed, Limits, MotionGate, Plan, PlanRefusal,
-    Prediction, Proposal, Refusal,
+    Alert, Attachment, Clock, Deadlines as GateDeadlines, Executed, Guided, Limits, MotionGate,
+    NoGuider, Plan, PlanRefusal, Prediction, Proposal, Refusal,
+};
+use postvorta_phd2::{
+    Client as Phd2Client, Control as Phd2Control, Deadlines as Phd2Deadlines, Expected,
 };
 use postvorta_store::DataLock;
 use postvorta_store::commit::{Frames, Unclaimed};
@@ -28,7 +34,7 @@ use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
 use postvorta_store::reconcile::{Report, Resolution, ResolveError, reconcile, resolve};
 
-use crate::config::{Config, Device, Meridian};
+use crate::config::{Config, Device, Meridian, Solver as SolverConfig};
 
 /// Tokio's blocking threads.
 pub struct BlockingThreads;
@@ -366,6 +372,77 @@ pub fn capture(
     )
 }
 
+/// The clock and pause of the operating system, for centering.
+pub struct SystemTime;
+
+impl Time for SystemTime {
+    fn utc(&self) -> Result<Utc, String> {
+        utc_now().map_err(|error| error.to_string())
+    }
+
+    fn sleep(&self, how_long: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(how_long)
+    }
+}
+
+/// The centering of targets by offset (ADR 0012), with a keeper of its own for
+/// the centering images, so that they are never taken for planned frames. Call
+/// it before [`capture`] takes the session. Nothing is sent.
+pub fn centering(
+    session: &Session,
+) -> Result<Centering<BlockingThreads, SystemTime>, SessionError> {
+    centering_with(session, SystemTime)
+}
+
+/// [`centering`] with another clock and pause.
+pub fn centering_with<T: Time>(
+    session: &Session,
+    time: T,
+) -> Result<Centering<BlockingThreads, T>, SessionError> {
+    Ok(Centering::new(
+        keeper(&session.frames)?,
+        session.journal.directory().to_path_buf(),
+        BlockingThreads,
+        time,
+    ))
+}
+
+/// The height of the image in degrees, from the focal length and the camera's
+/// sensor: `2 * atan(rows * pixel height / (2 * focal length))`. The frame
+/// is unbinned and full, as the alpha takes every frame. `None` when a number
+/// is not usable.
+pub fn field_height_degrees(focal_length_mm: f64, rows: u32, pixel_height_um: f64) -> Option<f64> {
+    let sensor_mm = f64::from(rows) * pixel_height_um / 1000.0;
+    let degrees = 2.0 * (sensor_mm / (2.0 * focal_length_mm)).atan().to_degrees();
+    (degrees.is_finite() && degrees > 0.0 && degrees < 180.0).then_some(degrees)
+}
+
+/// The field height to give the solver: the configured one if there is one,
+/// else computed from the configured focal length and what the camera reports
+/// of its rows and pixel height. `None` if neither is available, and the
+/// solver then reports itself unavailable, saying so.
+pub fn solver_field_height(config: &SolverConfig, camera: &impl Camera) -> Option<f64> {
+    if config.field_height_degrees.is_some() {
+        return config.field_height_degrees;
+    }
+    let report = camera.report();
+    let size = report.size.settled()?;
+    let pixel = report.pixel_size.settled()?;
+    field_height_degrees(config.focal_length_mm?, size.height, pixel.y_um)
+}
+
+/// Starts the plate solver from the configuration: `astap_cli` at the
+/// configured path, with the scratch directory in the system's temporary
+/// directory. It always returns; a solver that fails its startup check says so
+/// through [`postvorta_model::Solver::availability`] and refuses every solve.
+/// The camera must be connected, or the field height cannot be computed.
+pub async fn start_solver(config: &SolverConfig, camera: &impl Camera) -> Astap {
+    let mut astap = postvorta_astap::Config::new(&config.path, &config.database_dir);
+    astap.database.clone_from(&config.database);
+    astap.field_height_degrees = solver_field_height(config, camera);
+    Astap::start(astap).await
+}
+
 /// The monotonic clock of the operating system.
 pub struct MonotonicClock;
 
@@ -377,6 +454,27 @@ impl Clock for MonotonicClock {
 
 /// The only holder of the mount's commands (ADR 0029).
 pub type MountGate = MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock>;
+
+/// The mount's gate with PHD2's client attached: a go-to stops PHD2's capture
+/// first, and guide and dither go through the gate (ADR 0016, ADR 0029).
+pub type GuidedMountGate = MotionGate<
+    IndiMountControl,
+    Arc<Journal>,
+    IndiMountStatus,
+    MonotonicClock,
+    Guided<Phd2Control, Phd2Client>,
+>;
+
+/// Where PHD2 is and what the operator expects of its profile. Every
+/// deadline is a required field of [`Phd2Deadlines`]: no figure is measured
+/// on hardware, so there is no default.
+#[derive(Clone, Debug)]
+pub struct GuiderSetup {
+    /// PHD2's event server (loopback; see the configuration).
+    pub address: SocketAddr,
+    pub expected: Expected,
+    pub deadlines: Phd2Deadlines,
+}
 
 /// The motion gate for the mount, with the mount's send handle moved into it.
 /// The mount is unknown until the operator confirms it. Nothing is sent.
@@ -417,26 +515,55 @@ pub fn mount_gate(
 /// Passes every change of the mount's reports to the gate, and looks again at
 /// least every `every`, so that a deadline that passes is noticed without a
 /// change. It sends nothing and waits for nothing but the next change.
-pub fn keep_current(
-    gate: Arc<MountGate>,
+pub fn keep_current<G>(
+    gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
     client: &Client,
     every: Duration,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<()>
+where
+    G: Attachment + 'static,
+{
     keep(gate, client, every, None)
 }
 
 type Alerts = Box<dyn FnMut(Alert) + Send>;
 
-fn keep(
-    gate: Arc<MountGate>,
+fn keep<G>(
+    gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
     client: &Client,
     every: Duration,
     cutoff: Option<(Plan, OfDate, Alerts)>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<()>
+where
+    G: Attachment + 'static,
+{
     let mut changes = client.changes();
+    let mut watch = changes.clone();
     tokio::spawn(async move {
+        // The cutoff has a task of its own: a journal write that stalls in
+        // the refreshing below must never hold it up. It is stopped with
+        // this task.
+        let _cutoff = cutoff.map(|(plan, target, mut alerts)| {
+            let gate = gate.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                let mut run = gate.cutoff(plan, target);
+                let mut tick = tokio::time::interval(every);
+                loop {
+                    tokio::select! {
+                        changed = watch.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tick.tick() => {}
+                    }
+                    for alert in run.tick().await {
+                        alerts(alert);
+                    }
+                }
+            }))
+        });
         let mut tick = tokio::time::interval(every);
-        let mut cutoff = cutoff.map(|(plan, target, alerts)| (gate.cutoff(plan, target), alerts));
         loop {
             tokio::select! {
                 changed = changes.changed() => {
@@ -448,15 +575,18 @@ fn keep(
             }
             // A journal that cannot be written shows at the next command.
             let _ = gate.refresh().await;
-            if let Some((run, alerts)) = &mut cutoff {
-                for alert in run.tick().await {
-                    alerts(alert);
-                }
-            }
         }
     })
 }
 
+/// Stops its task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 /// The settings of the tracking cutoff from the configuration, checked
 /// (ADR 0011): `H_max` and the lead have no default, so a configuration that
 /// lacks either, or has an `H_min` that is not earlier than `H_max − L`, is
@@ -512,12 +642,12 @@ pub fn start_mount_with_cutoff(
 /// The mount's gate with the task that keeps it current, which stops when
 /// this is dropped. The gate is not made without the task: a deadline that
 /// passes is noticed only when the gate is given the reports again.
-pub struct RunningMount {
-    pub gate: Arc<MountGate>,
+pub struct RunningMount<G = NoGuider> {
+    pub gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
     keeper: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for RunningMount {
+impl<G> Drop for RunningMount<G> {
     fn drop(&mut self) {
         self.keeper.abort();
     }
@@ -579,15 +709,18 @@ fn utc_now() -> Result<Utc, GoToError> {
 }
 
 /// What a go-to to the J2000 `target` would do now, to show the operator.
-pub fn predict_go_to(gate: &MountGate, target: J2000) -> Result<Prediction, GoToError> {
+pub fn predict_go_to<G: Attachment>(
+    gate: &MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>,
+    target: J2000,
+) -> Result<Prediction, GoToError> {
     let at = utc_now()?;
     goto::predict(gate, target, at).map_err(GoToError::Refused)
 }
 
 /// A go-to to the J2000 `target`, converted to the epoch of date at the time
 /// of the system clock now and sent through the gate ([`goto::goto`]).
-pub async fn go_to(
-    gate: &MountGate,
+pub async fn go_to<G: Attachment>(
+    gate: &MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>,
     target: J2000,
     approved_side: Option<PierSide>,
     command_id: Option<&str>,
@@ -596,4 +729,49 @@ pub async fn go_to(
     goto::goto(gate, target, at, approved_side, command_id)
         .await
         .map_err(GoToError::Refused)
+}
+
+/// [`mount_gate`] with PHD2's client attached. The client is not connected:
+/// connect it with [`Phd2Client::connect`], and the operator's confirmations
+/// reach it through the gate. Nothing is sent to the mount or to PHD2.
+pub fn guided_mount_gate(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    limits: Limits,
+    guider: GuiderSetup,
+) -> (GuidedMountGate, Phd2Client) {
+    let (phd2, control) = Phd2Client::new(guider.address, guider.expected, guider.deadlines);
+    let gate = mount_gate(client, handle, journal, deadlines, settle, limits)
+        .with_guider(control, phd2.clone());
+    (gate, phd2)
+}
+
+/// [`guided_mount_gate`], started with [`keep_current`] as [`start_mount`]
+/// is. It has to run on a Tokio runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn start_guided_mount(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    limits: Limits,
+    every: Duration,
+    guider: GuiderSetup,
+) -> (RunningMount<Guided<Phd2Control, Phd2Client>>, Phd2Client) {
+    let (gate, phd2) = guided_mount_gate(
+        client.clone(),
+        handle,
+        journal,
+        deadlines,
+        settle,
+        limits,
+        guider,
+    );
+    let gate = Arc::new(gate);
+    let keeper = keep_current(gate.clone(), &client, every);
+    (RunningMount { gate, keeper }, phd2)
 }

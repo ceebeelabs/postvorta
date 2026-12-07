@@ -3,7 +3,7 @@
 //! these tests shows how a real mount or driver behaves.
 
 use std::future::{Future, poll_fn};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -2427,6 +2427,57 @@ fn a_lost_mount_state_during_the_guiders_reads_withdraws_the_guide_and_the_dithe
 }
 
 #[test]
+fn an_alert_from_the_mount_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let mount = rig.mount.clone();
+        // The mount's position goes to Alert after the gate's first check and
+        // before the request is queued.
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || {
+                mount.with(|sim| {
+                    sim.report.position = Reading::Alert(postvorta_model::Shown::nothing());
+                });
+            }));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(rig.guider.received().is_empty());
+        assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    }
+}
+
+#[test]
+fn tracking_turned_off_during_the_guiders_reads_withdraws_the_guide_and_the_dither() {
+    for dithering in [false, true] {
+        let rig = Arc::new(GRig::tracking());
+        let mount = rig.mount.clone();
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || mount.with(Sim::halt)));
+        });
+        let executed = if dithering {
+            dither(&rig).unwrap()
+        } else {
+            guide(&rig).unwrap()
+        };
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+        assert_eq!(rig.guider.with(|g| g.queued), 0);
+        assert!(rig.guider.received().is_empty());
+    }
+}
+
+#[test]
 fn a_guide_whose_checks_still_hold_is_queued_once() {
     let rig = GRig::tracking();
     let _ = guide(&rig).unwrap();
@@ -2846,4 +2897,68 @@ fn a_sidereal_time_that_never_comes_is_an_alert_after_one_lead_and_nothing_is_se
     assert_eq!(alerts, [Alert::CannotBeTimed]);
     assert!(rig.mount.received().is_empty());
     assert!(rig.log.steps().is_empty());
+}
+
+#[test]
+fn a_stop_that_was_given_up_on_at_h_max_gets_an_outcome() {
+    let rig = GRig::tracking();
+    rig.guider.with(|g| g.stop_polls = usize::MAX);
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 80);
+    // PHD2 publishes Stopped while the submitted stop is still pending: the
+    // stop is carried on, not dropped.
+    rig.guider.set_state(ok(GuiderState::Stopped));
+    let _ = run(&|| rig.poll(), &mut cutoff, 60);
+    let ends: Vec<_> = rig.log.with(|w| {
+        w.outcomes
+            .iter()
+            .filter(|o| o.0 == StepId(0))
+            .map(|o| o.1)
+            .collect()
+    });
+    assert_eq!(rig.log.steps()[0], Step::GuideStop);
+    assert_eq!(ends, [StepResult::Unknown]);
+}
+
+/// A guide that waits for its intent, then the cutoff window and a release.
+#[test]
+fn a_command_waiting_for_its_journal_is_withdrawn_when_the_cutoff_begins() {
+    for what in ["guide", "dither", "goto", "tracking on"] {
+        let rig = GRig::of(tracking_at(4.7, 40.0, PierSide::West));
+        let hold = Arc::new(AtomicBool::new(false));
+        rig.log.with(|w| w.hold_intents = Some(hold.clone()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pending: Pin<Box<dyn Future<Output = Result<Executed, Refusal>> + '_>> = match what
+        {
+            "guide" => Box::pin(rig.gate.guide(GUIDE_SETTLE, false, None)),
+            "dither" => Box::pin(rig.gate.dither(3.0, GUIDE_SETTLE, None)),
+            "goto" => Box::pin(rig.gate.goto(of_date(6.0, 20.0), None, None)),
+            _ => Box::pin(rig.gate.set_tracking(Tracking::On, None)),
+        };
+        // `goto` first stops PHD2, which needs its own intent: let it pass.
+        let _ = pending.as_mut().poll(&mut cx);
+        // Only the intent of the command is held; the cutoff's are not.
+        rig.log.with(|w| w.hold_intents = None);
+        let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+        let _ = run(&|| rig.poll(), &mut cutoff, 70);
+        // The cutoff was not held up by the command that waits.
+        if what == "guide" || what == "dither" || what == "tracking on" {
+            assert_eq!(rig.mount.received(), ["tracking off"], "{what}");
+        }
+        // The outcome of a refusal must not wait for the journal either.
+        if what != "goto" {
+            // (A go-to's own stop of PHD2 still records its end in line.)
+            rig.log
+                .with(|w| w.hold_outcomes = Some(Arc::new(AtomicBool::new(false))));
+        }
+        hold.store(true, Ordering::SeqCst);
+        match pending.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(_)) => {}
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(rig.guider.with(|g| g.queued), 0, "{what}");
+        assert_eq!(rig.mount.with(|s| s.coordinates), 0, "{what}");
+        assert!(!rig.mount.received().contains(&"goto"), "{what}");
+        assert!(!rig.mount.received().contains(&"tracking on"), "{what}");
+    }
 }

@@ -669,7 +669,10 @@ where
         let Stage::Guider { intent, sending } = &mut self.stage else {
             return;
         };
-        if !gate.guider_present() || gate.guider_stopped() == Some(true) {
+        // Skipped only while nothing was submitted: a stop that was submitted
+        // is carried to its end, so that its step gets an outcome.
+        let unstarted = sending.is_none() && intent.is_none();
+        if unstarted && (!gate.guider_present() || gate.guider_stopped() == Some(true)) {
             self.stage = Stage::Drain;
             return;
         }
@@ -718,6 +721,11 @@ where
                 self.stage = Stage::Drain;
             }
             None if past => {
+                // Given up on: the future is dropped, so the step ends here.
+                gate.record_cutoff_outcome(
+                    id,
+                    &Outcome::Unknown("not finished by H_max; given up on".to_string()),
+                );
                 self.raise(
                     Alert::GuiderNotStopped("it had not finished by H_max".to_string()),
                     new,

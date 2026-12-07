@@ -375,10 +375,27 @@ struct Inner<C> {
     queued: Vec<StepId>,
     /// The last report showed the device connected.
     linked: bool,
+    /// How many times the mount has become unknown or been stopped.
+    lapses: u64,
+    /// Whether the state was unknown when `lapses` was last brought up to
+    /// date.
+    was_unknown: bool,
     /// The adapter's count of connection losses at the last report.
     losses: Option<u64>,
     /// The tracking cutoff has begun (see [`crate::Cutoff`]).
     cutoff: bool,
+}
+
+impl<C: Clock> Inner<C> {
+    /// Counts a change of the state to unknown, which a later confirmation
+    /// does not undo.
+    fn note_lapse(&mut self) {
+        let unknown = matches!(self.state.state(), State::Unknown(_));
+        if unknown && !self.was_unknown {
+            self.lapses += 1;
+        }
+        self.was_unknown = unknown;
+    }
 }
 
 /// Frees the gate for the next command when a command ends or is dropped.
@@ -433,6 +450,8 @@ where
                 ended: Vec::new(),
                 queued: Vec::new(),
                 linked: false,
+                lapses: 0,
+                was_unknown: true,
                 losses: None,
                 cutoff: false,
             }),
@@ -481,6 +500,7 @@ where
         let report: MountReport = self.status.report();
         let mut inner = self.lock();
         inner.state.observe(&report);
+        inner.note_lapse();
         // A loss that the reports show withdraws every earlier confirmation,
         // also when the device is back in the next report.
         let linked = report.connection.settled() == Some(&Link::Connected);
@@ -514,6 +534,16 @@ where
             }
         }
         report
+    }
+
+    /// How many times the mount has become unknown, or the operator has
+    /// stopped it, since the gate was made. It only grows, and a
+    /// confirmation does not undo it: a caller that holds something that is
+    /// valid only while the mount is undisturbed (a centering offset, a run
+    /// of corrections) compares it with the value it saw when it began.
+    pub fn interruptions(&self) -> u64 {
+        self.observe();
+        self.lock().lapses
     }
 
     /// The state now.
@@ -556,6 +586,8 @@ where
         let mut inner = self.lock();
         inner.epoch += 1;
         inner.state.connection_lost();
+        inner.lapses += 1;
+        inner.note_lapse();
     }
 
     /// The question to the operator whether the mount is as reported.
@@ -592,8 +624,11 @@ where
             return Err(NotConfirmable::SyncDataNotAcknowledged);
         }
         let mut inner = self.lock();
+        inner.note_lapse();
         inner.epoch += 1;
-        inner.state.confirm(prompt.prompt)
+        let confirmed = inner.state.confirm(prompt.prompt);
+        inner.note_lapse();
+        confirmed
     }
 
     /// The question whether to connect the mount driver. Only an unknown
@@ -695,7 +730,9 @@ where
             let mut inner = self.lock();
             // A Stop, a loss or a confirmation while the intent was written
             // cancels this command.
-            if inner.epoch == epoch {
+            // Tracking on is not sent once the cutoff has begun.
+            let allowed = motion != Motion::TrackingOn || !inner.cutoff;
+            if inner.epoch == epoch && allowed {
                 let begun = inner.state.begin(motion, within);
                 if begun.is_ok() {
                     inner.epoch += 1;
@@ -753,7 +790,7 @@ where
     /// right before it is sent, as for any command: an unknown mount gets
     /// nothing, and the step then ends as not sent.
     pub(crate) async fn cutoff_tracking_off(&self, id: StepId) -> Result<Executed, Refusal> {
-        let (busy, epoch) = match self.allowed() {
+        let (busy, epoch) = match self.allowed_for_cutoff() {
             Ok(allowed) => allowed,
             Err(refusal) => {
                 self.not_sent(id, "the mount may not be sent a command now")
@@ -767,8 +804,30 @@ where
 
     /// The cutoff has begun: from now on a go-to, tracking on, guide and
     /// dither are refused.
+    ///
+    /// Whatever awaits its own I/O is withdrawn: the epoch moves, so a
+    /// command that checks it before it is queued is refused, and each
+    /// final authorization checks the flag under the gate's lock.
     pub(crate) fn cutoff_begins(&self) {
-        self.lock().cutoff = true;
+        let mut inner = self.lock();
+        inner.cutoff = true;
+        inner.epoch += 1;
+    }
+
+    /// As [`Self::allowed`], but not held back by a command that is only
+    /// waiting for its journal or its answer: the cutoff supersedes it, and
+    /// the withdrawn command is refused when it next checks.
+    fn allowed_for_cutoff(&self) -> Result<(Busy<'_, C>, u64), Refusal> {
+        self.observe();
+        let mut inner = self.lock();
+        match inner.state.state() {
+            State::Unknown(cause) => Err(Refusal::Mount(Refused::Unknown(cause))),
+            State::Known(Phase::Stopped | Phase::Tracking) => {
+                inner.busy = true;
+                Ok((Busy(&self.inner), inner.epoch))
+            }
+            State::Known(phase) => Err(Refusal::Mount(Refused::InProgress(phase))),
+        }
     }
 
     pub(crate) fn cutoff_ends(&self) {
@@ -787,7 +846,8 @@ where
         self.observe()
     }
 
-    pub(crate) fn now(&self) -> std::time::Instant {
+    /// The gate's clock now.
+    pub fn now(&self) -> std::time::Instant {
         self.lock().state.now()
     }
 
@@ -982,7 +1042,8 @@ where
         let authorize = |queue: &mut dyn FnMut()| {
             let report = self.observe();
             let mut inner = self.lock();
-            let ok = matches!(inner.state.state(), State::Known(Phase::Goto))
+            let ok = !inner.cutoff
+                && matches!(inner.state.state(), State::Known(Phase::Goto))
                 && self.guider.stopped() != Some(false)
                 && self.go_to_side_of(&report, target, approved_side) == Ok(expected);
             if ok {
@@ -995,6 +1056,7 @@ where
         {
             let mut inner = self.lock();
             inner.state.ended(sent, &outcome);
+            inner.note_lapse();
             if !matches!(outcome, Outcome::Done) && !inner.queued.contains(&id) {
                 // Failed, refused or unanswered: the mount is unknown now,
                 // and the answer is the record.
@@ -1081,6 +1143,7 @@ where
         let (sent, interrupted) = {
             let mut inner = self.lock();
             inner.epoch += 1;
+            inner.lapses += 1;
             // Whatever the reports have shown is latched already. A tracking
             // command still waiting is interrupted: the Stop replaces its
             // deadline, so nothing else would end it. Marked queued, so that
@@ -1228,12 +1291,13 @@ where
     /// Ends a step whose intent was written and whose command was not sent.
     async fn not_sent(&self, step: StepId, why: &str) {
         let reported = format!("not sent: {why}");
-        // If this cannot be written either, the step stays dangling, which
-        // only asks the operator more.
-        let _ = self
-            .journal
-            .step_outcome(step, StepResult::Failed, &reported)
-            .await;
+        // Queued, not awaited: a journal that stalls must not hold up what
+        // follows (the cutoff among it). If it cannot be written, the step
+        // stays dangling, which only asks the operator more.
+        drop(
+            self.journal
+                .step_outcome(step, StepResult::Failed, &reported),
+        );
     }
 
     async fn record(&self, step: StepId, outcome: &Outcome) {
@@ -1425,6 +1489,7 @@ where
             // its lock while it queues, and checks its connection and
             // information at that moment (its token), which any loss changes.
             let ok = inner.epoch == epoch
+                && !inner.cutoff
                 && matches!(inner.state.state(), State::Known(Phase::Tracking));
             if ok {
                 queue();
@@ -1448,7 +1513,9 @@ where
         self.observe();
         let still = {
             let mut inner = self.lock();
-            inner.epoch == epoch && matches!(inner.state.state(), State::Known(Phase::Tracking))
+            inner.epoch == epoch
+                && !inner.cutoff
+                && matches!(inner.state.state(), State::Known(Phase::Tracking))
         };
         let why = if !still {
             Some(Refusal::Withdrawn)
