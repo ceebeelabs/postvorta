@@ -224,6 +224,9 @@ pub struct Sequence<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: 
     shots: Vec<(usize, Shot)>,
     timer: T,
     poll: Duration,
+    /// The deadline of the cooler command and of the wait for the
+    /// temperature, from the configuration.
+    cooling_wait: Duration,
     covered: BTreeSet<usize>,
     /// What the operator last said about the cover, across what was
     /// actually taken.
@@ -239,15 +242,28 @@ pub struct Sequence<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: 
 impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence<C, W, A, T> {
     /// A new sequence. The plan is checked, with the store's check of the
     /// folder names, the filter names the wheel reports for its slots among
-    /// them, before anything is sent. `capture` must have been made with
-    /// the plan's frames as its planned frames.
+    /// them, before anything is sent. On a rig with no wheel
+    /// ([`Capture::wheel_absent`]), a plan that names a filter is refused.
+    /// `capture` must have been made with the plan's frames as its planned
+    /// frames. `cooling_wait` is how long the cooler command and the wait for
+    /// the temperature may take: it comes from the configuration and has no
+    /// default.
     pub fn new(
         capture: Capture<C, W, A>,
         plan: Plan,
         session: SessionId,
         timer: T,
+        cooling_wait: Duration,
     ) -> Result<Self, StartError> {
         plan.check()?;
+        if cooling_wait.is_zero() {
+            return Err(StartError(
+                "the deadline of the cooling wait must be above zero".to_owned(),
+            ));
+        }
+        if capture.wheel_absent() {
+            plan.check_without_wheel()?;
+        }
         let shots = plan.shots(session);
         names(&plan, &capture)?;
         if capture.history().planned_count() != shots.len()
@@ -265,6 +281,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             shots,
             timer,
             poll: DEFAULT_POLL,
+            cooling_wait,
             covered: BTreeSet::new(),
             cover: Cover::Off,
             attention: BTreeMap::new(),
@@ -286,6 +303,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         plan: Plan,
         session: SessionId,
         timer: T,
+        cooling_wait: Duration,
         report: &Report,
     ) -> Result<Self, StartError> {
         if report.must_stop() {
@@ -304,7 +322,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
                  it first"
             )));
         }
-        let mut sequence = Self::new(capture, plan, session, timer)?;
+        let mut sequence = Self::new(capture, plan, session, timer, cooling_wait)?;
         // An attempt behind a finding has no report of its own, and its
         // number is not used again.
         let findings = report
@@ -509,7 +527,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         events: &mut impl DeviceEvents,
     ) -> Result<(), Pause> {
         let start = self.timer.now();
-        let deadline = start + cooling.timeout;
+        let deadline = start + self.cooling_wait;
         if !self.cooler_sent {
             // The wait is the operator's: it covers the cooler command too.
             // A command that is still unanswered at the deadline is dropped,
@@ -517,7 +535,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             // outcome, so it is unknown and needs the operator.
             let sent = {
                 let command = self.capture.cool(cooling.target_celsius);
-                let limit = self.timer.sleep(cooling.timeout);
+                let limit = self.timer.sleep(self.cooling_wait);
                 first(command, limit).await
             };
             match sent {

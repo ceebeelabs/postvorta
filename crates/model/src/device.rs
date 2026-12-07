@@ -272,6 +272,12 @@ pub trait FilterWheel: Send + Sync {
     /// Closes the device in its driver (ADR 0004).
     fn disconnect(&self) -> impl Future<Output = Outcome> + Send;
     fn select(&self, slot: u32) -> impl Future<Output = Outcome> + Send;
+    /// Whether the rig has no wheel because the configuration says so. Only a
+    /// stand-in for a wheel that is not there says `true`: a wheel that is
+    /// configured and missing is an error, never this.
+    fn absent_by_configuration(&self) -> bool {
+        false
+    }
 }
 
 // Mount
