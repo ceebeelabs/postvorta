@@ -75,4 +75,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0040](0040-cooling-readiness-and-no-automatic-warm-up.md) | Cooling readiness, and no automatic warm-up | Accepted |
 | [0041](0041-step-deadlines-come-from-the-configuration.md) | Step deadlines come from the configuration, and a rig may have no filter wheel | Accepted |
 | [0042](0042-send-after-an-unanswered-command.md) | A command left unanswered does not stop later ones to the same property | Accepted |
-| [0043](0043-exposure-start-and-download-deadlines.md) | The exposure's start and its download have separate deadlines | Proposed |
+| [0043](0043-exposure-start-and-download-deadlines.md) | The exposure's start and its download have separate deadlines | Accepted |

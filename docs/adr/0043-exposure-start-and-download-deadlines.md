@@ -1,6 +1,6 @@
 # 0043. The exposure's start and its download have separate deadlines
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-07
 
 ## Context
