@@ -13,8 +13,8 @@ use postvorta_model::{
     Axis, Calibration, Degrees, DeviceRole, FrameSize, GuiderControl, GuiderEvent, GuiderReport,
     GuiderState, GuiderStatus, Hours, IdleOrOk, Intent, IntentJournal, JournalError, Link, Motor,
     MountControl, MountReport, MountStatus, NamedNumber, NoPulse, OfDate, OnCoordSet, Outcome,
-    Park, PierSide, Reading, Settle, Shown, SiderealTime, Step, StepId, StepResult, TargetPierSide,
-    Tracking, Why,
+    Park, PierSide, Reading, RecalibrationOffer, Settle, Shown, SiderealTime, Step, StepId,
+    StepResult, TargetPierSide, Tracking, Why,
 };
 use postvorta_motion::{
     Alert, Cause, Clock, Deadlines, Ending, GotoRefusal, Guided, GuiderRefusal, Limits, Miss,
@@ -1748,6 +1748,8 @@ struct GSim {
     guides: Vec<(bool, PierSide)>,
     /// What the gate told the guider about the side after a recalibration.
     after: Vec<Option<PierSide>>,
+    /// A `guide` ends in this offer, and queues nothing.
+    offer: Option<RecalibrationOffer>,
     /// Run as a `guide` is answered, after it was queued.
     on_guide_answer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1781,6 +1783,7 @@ impl Guider {
             guides: Vec::new(),
             after: Vec::new(),
             on_guide_answer: None,
+            offer: None,
         })))
     }
 
@@ -1843,18 +1846,21 @@ impl GuiderControl for Guider {
         recalibrate: bool,
         pier_side: PierSide,
         authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
-    ) -> Outcome {
+    ) -> Result<Outcome, RecalibrationOffer> {
+        if let Some(offer) = self.with(|g| g.offer.clone()) {
+            return Err(offer);
+        }
         if !self.queue(authorize) {
-            return Outcome::Refused("withdrawn".to_string());
+            return Ok(Outcome::Refused("withdrawn".to_string()));
         }
         if let Some(hook) = self.with(|g| g.on_guide_answer.clone()) {
             hook();
         }
-        self.with(|g| {
+        Ok(self.with(|g| {
             g.received.push("guide");
             g.guides.push((recalibrate, pier_side));
             g.guide_answer.clone()
-        })
+        }))
     }
 
     async fn dither(
@@ -2506,6 +2512,92 @@ fn a_stop_polls_the_guider_intent_only_until_it_is_written() {
     let executed = block_on(rig.gate.stop(None));
     assert_eq!(executed.guider, Some(Outcome::Done));
     assert_eq!(rig.log.steps(), [Step::Stop, Step::GuideStop]);
+}
+
+#[test]
+fn an_offer_of_recalibration_is_returned_as_a_value_with_its_text() {
+    let rig = GRig::tracking();
+    rig.guider
+        .with(|g| g.offer = Some(RecalibrationOffer::DataDiffers));
+    let executed = guide(&rig).unwrap();
+    assert_eq!(executed.offer, Some(RecalibrationOffer::DataDiffers));
+    assert_eq!(
+        executed.outcome,
+        Outcome::Refused(RecalibrationOffer::DataDiffers.to_string())
+    );
+    assert!(rig.guider.received().is_empty());
+    assert_eq!(rig.log.results(), [StepResult::Failed]);
+}
+
+#[test]
+fn a_side_lost_or_changed_before_the_queue_withdraws_a_reuse() {
+    for after in [
+        Reading::Unknown(Why::Stale),
+        ok(PierSide::East),
+        Reading::Busy(Shown::nothing()),
+    ] {
+        let rig = GRig::tracking();
+        let mount = rig.mount.clone();
+        let reading = after.clone();
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || {
+                mount.with(|sim| sim.report.pier_side = reading.clone());
+            }));
+        });
+        let executed = guide(&rig).unwrap();
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{after:?}: {executed:?}"
+        );
+        assert!(rig.guider.received().is_empty(), "{after:?}");
+    }
+}
+
+#[test]
+fn a_reuse_is_withdrawn_when_the_callers_condition_stops_holding_before_the_queue() {
+    // `holds` is what the caller's condition says by the time of the queue,
+    // `side` what the mount reports then. Both have to be right.
+    for (holds, side, sent) in [
+        (true, PierSide::West, true),
+        (false, PierSide::West, false),
+        (true, PierSide::East, false),
+        (false, PierSide::East, false),
+    ] {
+        let rig = GRig::tracking();
+        let still = Arc::new(AtomicBool::new(true));
+        let (mount, flag) = (rig.mount.clone(), still.clone());
+        rig.guider.with(|g| {
+            g.before_queue = Some(Arc::new(move || {
+                flag.store(holds, Ordering::SeqCst);
+                mount.with(|sim| sim.report.pier_side = ok(side));
+            }));
+        });
+        let executed = block_on(
+            rig.gate
+                .guide_while(GUIDE_SETTLE, false, None, &|| still.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        assert_eq!(
+            executed.outcome == Outcome::Done,
+            sent,
+            "{holds} {side:?}: {executed:?}"
+        );
+        assert_eq!(!rig.guider.received().is_empty(), sent, "{holds} {side:?}");
+    }
+}
+
+#[test]
+fn a_recalibration_and_a_dither_are_withdrawn_by_the_callers_condition_too() {
+    let rig = GRig::tracking();
+    let recalibration = block_on(rig.gate.guide_while(GUIDE_SETTLE, true, None, &|| false));
+    let dithered = block_on(rig.gate.dither_while(3.0, GUIDE_SETTLE, None, &|| false));
+    for executed in [recalibration.unwrap(), dithered.unwrap()] {
+        assert!(
+            matches!(executed.outcome, Outcome::Refused(_)),
+            "{executed:?}"
+        );
+    }
+    assert!(rig.guider.received().is_empty());
 }
 
 // The tracking cutoff (ADR 0011, ADR 0024)

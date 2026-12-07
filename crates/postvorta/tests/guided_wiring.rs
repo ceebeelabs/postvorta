@@ -34,8 +34,9 @@ fn limits() -> Limits {
     }
 }
 
-fn setup(phd2: &FakePhd2Server) -> GuiderSetup {
+fn setup(phd2: &FakePhd2Server, support: &TempRoot) -> GuiderSetup {
     GuiderSetup {
+        support: support.path().to_owned(),
         address: phd2.address(),
         expected: Expected {
             profile: "Guide".to_string(),
@@ -103,7 +104,7 @@ fn the_wired_gate_connects_guides_dithers_and_stops_capture_before_a_go_to() {
             Duration::from_secs(5),
             limits(),
             Duration::from_millis(50),
-            setup(&phd2),
+            setup(&phd2, &root),
         );
         let gate = running.gate.clone();
 
@@ -217,7 +218,7 @@ fn a_go_to_is_not_sent_when_the_guiders_capture_does_not_stop() {
         // PHD2 is guiding, and does not obey stop_capture.
         phd2.change(|s| s.app_state = "Guiding".to_string());
         phd2.change(|s| s.connected = true);
-        let mut guider = setup(&phd2);
+        let mut guider = setup(&phd2, &root);
         guider.deadlines.stop = Duration::from_millis(300);
         let (running, phd2_client) = start_guided_mount(
             client.clone(),

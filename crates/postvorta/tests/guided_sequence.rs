@@ -319,6 +319,7 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
     let phd2 = FakePhd2Server::start().unwrap();
     phd2.change(|s| s.connected = true);
     let setup = GuiderSetup {
+        support: root.path().to_owned(),
         address: phd2.address(),
         expected: Expected {
             profile: "Guide".to_string(),
@@ -1257,6 +1258,27 @@ fn a_recalibration_the_operator_asks_for_is_made_by_the_next_guide() {
         // The bench's own calibration, then the sequence's.
         assert_eq!(guides.len(), 2, "{guides:#?}");
         assert!(guides[1].contains("\"recalibrate\":true"), "{guides:#?}");
+    });
+}
+
+#[test]
+fn a_calibration_that_cannot_be_reused_pauses_with_the_offer_and_guides_nothing() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        // Not the data the record was made with.
+        bench.phd2.change(|s| s.calibration.x_rate = 9.0);
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(
+            matches!(&pause, Pause::Refused(why) if why.contains("recalibration")),
+            "{pause}"
+        );
+        assert_eq!(bench.phd2_sent("guide"), 0);
+        assert_eq!(exposures(&bench.indi), 1);
+        seq.pointing_mut().approve_recalibration().unwrap();
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert_eq!(bench.phd2_sent("guide"), 1);
     });
 }
 
