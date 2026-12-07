@@ -16,3 +16,4 @@ postvorta-fits = { path = "../fits" }
 postvorta-model = { path = "../model" }
 postvorta-motion = { path = "../motion" }
 postvorta-store = { path = "../store" }
+serde_json.workspace = true

@@ -1,0 +1,1056 @@
+//! The linear sequence against the fake INDI server: lights, darks and bias
+//! through the store's commit, with cooling, pauses and restarts.
+//!
+//! A fake shows that the code and its assumptions agree, not how a camera, a
+//! cooler or a wheel behaves.
+
+mod rig;
+
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use postvorta::wiring::{
+    BlockingThreads, Devices, ResolutionError, SessionError, TokioTimer, capture,
+    capture_without_wheel, new_session, resolve_step,
+};
+use postvorta_core::plan::{Block, Cooling, Plan};
+use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
+use postvorta_core::{Capture, History, NoWheel};
+use postvorta_indi::{IndiCamera, IndiFilterWheel};
+use postvorta_model::{
+    Camera, CameraReport, DeviceEvent, DeviceEvents, FrameId, IntentJournal, Outcome, Reading, Why,
+};
+use postvorta_store::commit::Frames;
+use postvorta_store::fs::Disk;
+use postvorta_store::journal::{
+    Cooler, Entry, Environment, Finding, FindingDecision, Journal, RecordedStep, SessionStart,
+};
+use postvorta_store::reconcile::{Acceptance, Report, Resolution, accept, reconcile};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, State};
+use rig::*;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+type Seq = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, TokioTimer>;
+
+/// The device events the test sends.
+struct Events(tokio::sync::mpsc::UnboundedReceiver<DeviceEvent>);
+
+impl DeviceEvents for Events {
+    async fn next_event(&mut self) -> DeviceEvent {
+        match self.0.recv().await {
+            Some(event) => event,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn events() -> (UnboundedSender<DeviceEvent>, Events) {
+    let (send, receive) = unbounded_channel();
+    (send, Events(receive))
+}
+
+fn light_block(count: u32) -> Block {
+    Block::Light {
+        target: "Test Target".to_owned(),
+        filter_slot: Some(2),
+        seconds: 0.05,
+        count,
+        gain: 139,
+        offset: 21,
+    }
+}
+
+fn dark_block(count: u32) -> Block {
+    Block::Dark {
+        seconds: 0.05,
+        count,
+        gain: 139,
+        offset: 21,
+    }
+}
+
+fn bias_block(count: u32) -> Block {
+    Block::Bias {
+        seconds: 0.05,
+        count,
+        gain: 139,
+        offset: 21,
+    }
+}
+
+/// The fake reaches its target in 100 ms. The wait may be short.
+fn cooling() -> Cooling {
+    Cooling {
+        target_celsius: -10.0,
+        tolerance_celsius: 1.0,
+        timeout: Duration::from_millis(600),
+    }
+}
+
+fn plan_of(blocks: Vec<Block>) -> Plan {
+    Plan {
+        cooling: Some(cooling()),
+        blocks,
+    }
+}
+
+fn ids(plan: &Plan) -> Vec<FrameId> {
+    plan.shots(session_id())
+        .iter()
+        .map(|(_, shot)| shot.frame)
+        .collect()
+}
+
+/// The delivered image of another type: the card has the same length.
+fn image(kind: &str) -> Vec<u8> {
+    let mut bytes = delivery();
+    let at = bytes
+        .windows(11)
+        .position(|window| window == b"Light Frame")
+        .unwrap();
+    bytes[at..at + 11].copy_from_slice(format!("{kind:<11}").as_bytes());
+    bytes
+}
+
+async fn create_for(root: &TempRoot, spy: &Spy, plan: &Plan) -> postvorta::wiring::Session {
+    new_session(
+        root.path().to_owned(),
+        session_id(),
+        "run-1".into(),
+        SessionStart {
+            plan: plan.to_json(),
+            frames: ids(plan),
+        },
+        spy.environment(),
+        Box::new(spy.clone()),
+    )
+    .await
+    .unwrap()
+}
+
+struct Bench {
+    server: FakeIndiServer,
+    spy: Spy,
+    root: TempRoot,
+    client: postvorta_indi::Client,
+}
+
+fn sequence_of(
+    session: postvorta::wiring::Session,
+    devices: postvorta::wiring::Devices,
+    plan: &Plan,
+) -> Seq {
+    Sequence::new(
+        capture(session, devices),
+        plan.clone(),
+        session_id(),
+        TokioTimer,
+    )
+    .unwrap()
+    .with_poll(Duration::from_millis(20))
+}
+
+async fn start(plan: &Plan) -> (Seq, Bench) {
+    let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
+    let session = create_for(&root, &spy, plan).await;
+    let devices = devices(&root, &server, &session).await.unwrap();
+    until(&devices.client, |s| {
+        s.number(CAMERA, "CCD_EXPOSURE", "CCD_EXPOSURE_VALUE")
+            .settled()
+            .is_some()
+    })
+    .await;
+    let client = devices.client.clone();
+    (
+        sequence_of(session, devices, plan),
+        Bench {
+            server,
+            spy,
+            root,
+            client,
+        },
+    )
+}
+
+fn paused(ended: Ended) -> Pause {
+    match ended {
+        Ended::Paused(pause) => {
+            assert!(!pause.to_string().is_empty());
+            pause
+        }
+        Ended::Finished => panic!("finished"),
+    }
+}
+
+fn saved_files(root: &TempRoot) -> Vec<String> {
+    let mut files: Vec<String> = root
+        .files()
+        .into_iter()
+        .filter(|name| name.ends_with(".fits"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn cooler_commands(server: &FakeIndiServer) -> Vec<String> {
+    commanded(server, CAMERA)
+        .into_iter()
+        .filter(|name| name.starts_with("CCD_COOLER") || name == "CCD_TEMPERATURE")
+        .collect()
+}
+
+#[test]
+fn a_plan_of_all_three_types_saves_each_frame_once_in_its_folder() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(2), dark_block(2), bias_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+
+        // Lights first; the darks wait for the cover.
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsCover { block: 1, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.server), 2);
+
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1).unwrap();
+        let pause = paused(sequence.run(&mut events).await);
+        // One word covers one block: the bias block asks for its own.
+        assert!(
+            matches!(pause, Pause::NeedsCover { block: 2, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.server), 4);
+
+        bench.server.set_image(image("Bias Frame"));
+        sequence.confirm_covered(2).unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 5);
+
+        let ids = ids(&plan);
+        let expected: Vec<String> = vec![
+            format!("Test-Target/Green/lights/{}.fits", ids[0]),
+            format!("Test-Target/Green/lights/{}.fits", ids[1]),
+            format!("bias_g139_o21_t-10/biases/{}.fits", ids[4]),
+            format!("dark_0.05s_g139_o21_t-10/darks/{}.fits", ids[2]),
+            format!("dark_0.05s_g139_o21_t-10/darks/{}.fits", ids[3]),
+        ];
+        assert_eq!(saved_files(&bench.root), expected);
+        for (_, state) in sequence.frame_states() {
+            assert_eq!(state, FrameState::Saved);
+        }
+        // The wheel was asked for the lights only.
+        let moves = commanded(&bench.server, FILTER_WHEEL)
+            .into_iter()
+            .filter(|name| name == "FILTER_SLOT")
+            .count();
+        assert_eq!(moves, 2);
+        // The cooler's target was sent once, and no warm-up ever.
+        let cooler = cooler_commands(&bench.server);
+        assert_eq!(cooler, ["CCD_TEMPERATURE"], "{cooler:?}");
+
+        drop(sequence);
+        let entries = bench.root.entries();
+        let saved: Vec<FrameId> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::FrameSaved { frame, .. } => Some(*frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved, ids);
+        assert!(!entries.iter().any(|entry| matches!(
+            entry,
+            Entry::StepIntent {
+                command: RecordedStep::Cooler {
+                    setting: postvorta_store::journal::Cooler::Off
+                },
+                ..
+            }
+        )));
+    });
+}
+
+#[test]
+fn a_dark_block_sends_nothing_before_the_cover_is_confirmed() {
+    runtime(async {
+        let plan = plan_of(vec![dark_block(1), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+
+        let before = commanded(&bench.server, CAMERA);
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsCover { block: 0, .. }),
+            "{pause}"
+        );
+        // Not the cooler either: nothing is sent to the camera at all.
+        assert_eq!(commanded(&bench.server, CAMERA), before);
+        // A light block takes no cover, and an unknown one is refused.
+        assert!(sequence.confirm_covered(1).is_err());
+        assert!(sequence.confirm_covered(7).is_err());
+        paused(sequence.run(&mut events).await);
+        assert_eq!(exposures(&bench.server), 0);
+    });
+}
+
+/// The temperature the camera reports, from the server.
+async fn drift_to(bench: &Bench, celsius: f64) {
+    let text = celsius.to_string();
+    bench.server.update(
+        CAMERA,
+        "CCD_TEMPERATURE",
+        State::Ok,
+        &[("CCD_TEMPERATURE_VALUE", &text)],
+    );
+    until(&bench.client, |s| {
+        s.number(CAMERA, "CCD_TEMPERATURE", "CCD_TEMPERATURE_VALUE")
+            .settled()
+            == Some(&celsius)
+    })
+    .await;
+}
+
+#[test]
+fn exposures_wait_for_the_temperature_then_the_sequence_pauses_and_asks() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1), dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { .. }
+        ));
+        assert_eq!(exposures(&bench.server), 1);
+
+        // The camera warms past the operator's tolerance.
+        drift_to(&bench, -5.0).await;
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1).unwrap();
+        let started = Instant::now();
+        let pause = paused(sequence.run(&mut events).await);
+        match &pause {
+            Pause::CoolingTimedOut { reported, .. } => {
+                assert!(reported.contains("-5"), "{reported}")
+            }
+            other => panic!("{other}"),
+        }
+        // It waited for the operator's time (600 ms here), not longer.
+        assert!(started.elapsed() >= Duration::from_millis(550));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(exposures(&bench.server), 1);
+
+        // Back within the tolerance (the edge of it too): the sequence goes on.
+        drift_to(&bench, -9.0).await;
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 2);
+        // Only the target was ever sent: no warm-up, no cooler off.
+        assert_eq!(cooler_commands(&bench.server), ["CCD_TEMPERATURE"]);
+    });
+}
+
+#[test]
+fn after_a_restart_each_frame_shows_and_resuming_takes_only_unsaved_ones() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1), dark_block(1), dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ids = ids(&plan);
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { .. }
+        ));
+        // The first dark's delivery is cut short.
+        bench.server.set_image(image("Dark Frame"));
+        bench.server.short_next_blob(100);
+        sequence.confirm_covered(1).unwrap();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(matches!(pause, Pause::PathStopped(_)), "{pause}");
+        drop(sequence);
+        let Bench {
+            server, spy, root, ..
+        } = bench;
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        let states = frame_states(ids.clone(), &report);
+        assert_eq!(states[0], (ids[0], FrameState::Saved));
+        match &states[1].1 {
+            FrameState::NotTaken { attempts: 1, last } => {
+                assert!(last.as_deref().unwrap().contains("not saved"), "{last:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            states[2].1,
+            FrameState::NotTaken {
+                attempts: 0,
+                last: None
+            }
+        );
+
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let before = exposures(&server);
+        let mut sequence = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            &report,
+        )
+        .unwrap()
+        .with_poll(Duration::from_millis(20));
+        // The cover is asked for again: nobody said it after the restart.
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { block: 1, .. }
+        ));
+        assert_eq!(exposures(&server), before);
+        server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1).unwrap();
+        sequence.confirm_covered(2).unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        // Two exposures: the light is not taken again.
+        assert_eq!(exposures(&server), before + 2);
+        drop(sequence);
+
+        let attempts: Vec<(FrameId, u32)> = root
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::StepIntent {
+                    command: RecordedStep::Exposure { frame, attempt, .. },
+                    ..
+                } => Some((*frame, *attempt)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            [(ids[0], 1), (ids[1], 1), (ids[1], 2), (ids[2], 1)]
+        );
+        assert_eq!(saved_files(&root).len(), 3);
+    });
+}
+
+fn acceptance(frame: FrameId) -> Acceptance {
+    Acceptance {
+        frame,
+        attempt: 1,
+        finding: Finding::SavedMissingOrChanged,
+        decision: FindingDecision::FrameGone,
+        command_id: "command-1".into(),
+    }
+}
+
+#[test]
+fn a_lost_saved_frame_needs_attention_and_is_not_retaken_unasked() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(2)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ids = ids(&plan);
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        drop(sequence);
+        let Bench {
+            server, spy, root, ..
+        } = bench;
+        let lost = format!("Test-Target/Green/lights/{}.fits", ids[0]);
+        fs::remove_file(root.directory().join(&lost)).unwrap();
+
+        // The session stops, and says which frame needs the operator.
+        let error = reopen(&root, &spy).await.err().unwrap();
+        let SessionError::Stopped { report, .. } = error else {
+            panic!("{error}")
+        };
+        let states = frame_states(ids.clone(), &report);
+        assert!(
+            matches!(states[0].1, FrameState::NeedsAttention(_)),
+            "{states:?}"
+        );
+        assert_eq!(states[1].1, FrameState::Saved);
+
+        // The operator accepts that it is gone.
+        drop(root.released());
+        let opened = Journal::open(
+            root.released(),
+            Environment::default(),
+            session_id(),
+            "run-2".into(),
+        )
+        .unwrap();
+        let (journal, mut found) = reconcile(opened, &Disk).unwrap();
+        accept(&journal, &mut found, acceptance(ids[0])).unwrap();
+        drop(journal);
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let before = exposures(&server);
+        let mut sequence = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            &report,
+        )
+        .unwrap()
+        .with_poll(Duration::from_millis(20));
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsAttention(ref list) if list.len() == 1),
+            "{pause}"
+        );
+        assert_eq!(exposures(&server), before, "not retaken unasked");
+
+        // Asked for, it is a new attempt with a number not used before.
+        sequence.retake(ids[0]).unwrap();
+        assert!(sequence.retake(ids[1]).is_err());
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&server), before + 1);
+        drop(sequence);
+        assert!(root.directory().join(&lost).exists());
+        let second = root.entries().into_iter().any(|entry| {
+            matches!(
+                entry,
+                Entry::StepIntent {
+                    command: RecordedStep::Exposure { frame, attempt: 2, .. },
+                    ..
+                } if frame == ids[0]
+            )
+        });
+        assert!(second);
+    });
+}
+
+#[test]
+fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
+        let session = create_for(&root, &spy, &plan).await;
+        let (_, written) = session.journal.step_intent(postvorta_model::Intent {
+            step: postvorta_model::Step::Cooler(postvorta_model::CoolerSetting::TargetCelsius(
+                -10.0,
+            )),
+            command_id: None,
+            cutoff: false,
+        });
+        written.await.unwrap();
+        drop(session);
+
+        let error = reopen(&root, &spy).await.err().unwrap();
+        let shown = error.to_string();
+        assert!(shown.contains("Cooler"), "{shown}");
+        assert_eq!(server.received().len(), 0);
+
+        // A report with that step open does not make a sequence either.
+        let session = create_for(&TempRoot::new(), &spy, &plan).await;
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let report = Report {
+            frames: vec![],
+            problems: vec![],
+            accepted: vec![],
+            unknown_steps: vec![(
+                1,
+                RecordedStep::Cooler {
+                    setting: Cooler::TargetCelsius(-10.0),
+                },
+            )],
+            set_aside: vec![],
+            unclaimed: vec![],
+            name_disagreements: vec![],
+            torn_journals: vec![],
+        };
+        let refused = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            &report,
+        );
+        assert!(refused.is_err());
+        assert!(cooler_commands(&server).is_empty());
+
+        // Once the operator has decided, the session opens.
+        drop(root.released());
+        resolve_step(
+            root.path().to_owned(),
+            session_id(),
+            "run-2".into(),
+            spy.environment(),
+            Box::new(spy.clone()),
+            Resolution {
+                step: 1,
+                command_id: "command-1".into(),
+                shown_state: Some("the camera reports its temperature".into()),
+            },
+        )
+        .await
+        .map_err(|error: ResolutionError| error.to_string())
+        .unwrap();
+        drop(reopen(&root, &spy).await.unwrap());
+    });
+}
+
+#[test]
+fn a_device_change_pauses_before_the_next_step_and_sends_the_cooler_target_again() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1), dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (send, mut events) = events();
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { .. }
+        ));
+        sequence.confirm_covered(1).unwrap();
+        bench.server.set_image(image("Dark Frame"));
+
+        send.send(DeviceEvent::Appeared {
+            device: "Other".into(),
+        })
+        .unwrap();
+        let before = commanded(&bench.server, CAMERA).len();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(matches!(pause, Pause::DevicesChanged(_)), "{pause}");
+        // Still paused until the operator has looked.
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::DevicesChanged(_)
+        ));
+        assert_eq!(commanded(&bench.server, CAMERA).len(), before);
+
+        sequence.acknowledge_device_change();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(cooler_commands(&bench.server).len(), 2);
+    });
+}
+
+#[test]
+fn a_lost_connection_pauses_too() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (send, mut events) = events();
+        send.send(DeviceEvent::Lost {
+            reason: "closed".into(),
+        })
+        .unwrap();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(pause.to_string().contains("closed"), "{pause}");
+        assert_eq!(exposures(&bench.server), 0);
+    });
+}
+
+#[test]
+fn a_plan_with_a_target_named_like_a_session_folder_starts_nothing() {
+    runtime(async {
+        let mut plan = plan_of(vec![light_block(1)]);
+        if let Block::Light { target, .. } = &mut plan.blocks[0] {
+            *target = "Quarantine".to_owned();
+        }
+        let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
+        let session = create_for(&root, &spy, &plan).await;
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let before = commanded(&server, CAMERA).len();
+        let refused = Sequence::new(capture(session, devices), plan, session_id(), TokioTimer);
+        let error = refused.err().unwrap().to_string();
+        assert!(error.contains("Quarantine"), "{error}");
+        assert_eq!(commanded(&server, CAMERA).len(), before);
+    });
+}
+
+#[test]
+fn a_filter_slot_the_wheel_does_not_name_is_refused_before_a_start() {
+    runtime(async {
+        let mut plan = plan_of(vec![light_block(1)]);
+        if let Block::Light { filter_slot, .. } = &mut plan.blocks[0] {
+            // The fake wheel has no slot 99.
+            *filter_slot = Some(99);
+        }
+        let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
+        let session = create_for(&root, &spy, &plan).await;
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let refused = Sequence::new(capture(session, devices), plan, session_id(), TokioTimer);
+        assert!(refused.err().unwrap().to_string().contains("slot 99"));
+    });
+}
+
+#[test]
+fn a_rig_with_no_wheel_takes_lights_without_a_filter() {
+    runtime(async {
+        let plan = plan_of(vec![Block::Light {
+            target: "Test Target".to_owned(),
+            filter_slot: None,
+            seconds: 0.05,
+            count: 1,
+            gain: 139,
+            offset: 21,
+        }]);
+        let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
+        let session = create_for(&root, &spy, &plan).await;
+        let devices: Devices = devices(&root, &server, &session).await.unwrap();
+        let before = commanded(&server, FILTER_WHEEL).len();
+        let path: Capture<IndiCamera, NoWheel, BlockingThreads> =
+            capture_without_wheel(session, devices);
+        let mut sequence = Sequence::new(path, plan.clone(), session_id(), TokioTimer).unwrap();
+        let (_keep, mut events) = events();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(commanded(&server, FILTER_WHEEL).len(), before);
+        drop(sequence);
+        let id = ids(&plan)[0];
+        assert_eq!(
+            saved_files(&root),
+            [format!("Test-Target/nofilter/lights/{id}.fits")]
+        );
+    });
+}
+
+#[test]
+fn no_serial_or_site_is_in_the_journal_or_a_pause() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1), dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let pause = paused(sequence.run(&mut events).await).to_string();
+        drift_to(&bench, 3.0).await;
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1).unwrap();
+        let timed_out = paused(sequence.run(&mut events).await).to_string();
+        drop(sequence);
+        let mut text = pause + &timed_out;
+        text += &fs::read_to_string(bench.root.directory().join("journal.jsonl")).unwrap();
+        for secret in [CAMERA_SERIAL, WHEEL_SERIAL, "SITELAT", "zz-invented"] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+    });
+}
+
+/// A camera that does nothing, so that the capture path holds the journal and
+/// nothing else does.
+struct Stub;
+
+impl Camera for Stub {
+    fn report(&self) -> CameraReport {
+        let never = || Why::NeverReported;
+        CameraReport {
+            connection: Reading::Unknown(never()),
+            serial: Reading::Unknown(never()),
+            size: Reading::Unknown(never()),
+            pixel_size: Reading::Unknown(never()),
+            bayer: Reading::Unknown(never()),
+            gain: Reading::Unknown(never()),
+            offset: Reading::Unknown(never()),
+            temperature_celsius: Reading::Unknown(never()),
+            cooler: Reading::Unknown(never()),
+            exposure_seconds: Reading::Unknown(never()),
+            unattributed: vec![],
+        }
+    }
+
+    async fn connect(&self) -> Outcome {
+        Outcome::Refused("stub".into())
+    }
+
+    async fn disconnect(&self) -> Outcome {
+        Outcome::Refused("stub".into())
+    }
+
+    async fn set_cooler(&self, _: postvorta_model::CoolerSetting) -> Outcome {
+        Outcome::Refused("stub".into())
+    }
+
+    async fn expose_when<S, R>(&self, _: postvorta_model::ExposureRequest, _: S, _: R) -> Outcome
+    where
+        S: postvorta_model::FrameSink + 'static,
+        R: FnMut(&CameraReport) -> Result<(), String> + Send,
+    {
+        Outcome::Refused("stub".into())
+    }
+
+    async fn abort(&self) -> Outcome {
+        Outcome::Refused("stub".into())
+    }
+
+    fn keep_unclaimed(&self, _: Arc<dyn postvorta_model::UnclaimedImages>) {}
+}
+
+/// `Journal::drop` joins the writer thread, which waits for a stalled append.
+/// The capture path hands the journal to a thread of its own, so a caller
+/// that drops it on an executor thread, as one that stops waiting does, is
+/// not held.
+#[test]
+fn dropping_the_capture_path_does_not_wait_for_a_stalled_journal() {
+    runtime(async {
+        let (spy, root) = (Spy::default(), TempRoot::new());
+        let plan = plan_of(vec![light_block(1)]);
+        let session = create_for(&root, &spy, &plan).await;
+        let held = spy.stall_record("session_ended");
+        let journal = session.journal.clone();
+        let frames = Frames::new(journal.clone(), Box::new(spy.clone()));
+        let path = Capture::new(
+            journal.clone(),
+            frames,
+            History::new(ids(&plan)),
+            Stub,
+            NoWheel,
+            BlockingThreads,
+        );
+        drop(session);
+        let _pending = journal.append(Entry::SessionEnded {
+            reason: "test".into(),
+        });
+        drop(journal);
+        held.reached().await;
+
+        let started = Instant::now();
+        drop(path);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        held.release.send(()).unwrap();
+        drop(root.released());
+    });
+}
+
+#[test]
+fn cancelling_during_a_stalled_exposure_intent_sends_no_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let held = bench.spy.stall_record("\"kind\":\"exposure\"");
+        tokio::select! {
+            _ = sequence.run(&mut events) => panic!("it finished"),
+            () = async {
+                held.reached().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } => {}
+        }
+        // The path is left stopped, and the next run sends nothing.
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(matches!(pause, Pause::PathStopped(_)), "{pause}");
+        let started = Instant::now();
+        drop(sequence);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(exposures(&bench.server), 0);
+        held.release.send(()).unwrap();
+        drop(bench.root.released());
+    });
+}
+
+#[test]
+fn a_light_block_after_calibration_frames_asks_whether_the_cover_is_off() {
+    runtime(async {
+        let plan = plan_of(vec![dark_block(1), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(0).unwrap();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsUncover { block: 1, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.server), 1);
+        // Only a light block after calibration frames takes it.
+        assert!(sequence.confirm_uncovered(0).is_err());
+        bench.server.set_image(delivery());
+        sequence.confirm_uncovered(1).unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 2);
+    });
+}
+
+#[test]
+fn the_cooling_wait_covers_the_cooler_command_too() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        // The camera never answers the target; its own deadline is 10 s.
+        bench.server.ignore_next(CAMERA, "CCD_TEMPERATURE");
+        let started = Instant::now();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(matches!(pause, Pause::CoolingTimedOut { .. }), "{pause}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(exposures(&bench.server), 0);
+        // The command may have been sent: the path stays stopped, unknown.
+        assert!(sequence.capture().stopped().is_some());
+        let again = paused(sequence.run(&mut events).await);
+        assert!(matches!(again, Pause::PathStopped(_)), "{again}");
+        assert_eq!(exposures(&bench.server), 0);
+    });
+}
+
+#[test]
+fn a_device_event_during_the_cooler_command_pauses_before_any_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (send, mut events) = events();
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
+            // The fake takes 100 ms to reach the target.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            send.send(DeviceEvent::Removed {
+                device: "Other".into(),
+            })
+            .unwrap();
+        });
+        assert!(matches!(paused(ended), Pause::DevicesChanged(_)));
+        assert_eq!(exposures(&bench.server), 0);
+    });
+}
+
+#[test]
+fn cooling_lost_while_the_exposure_is_prepared_sends_no_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let held = bench.spy.stall_record("\"kind\":\"exposure\"");
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
+            held.reached().await;
+            drift_to(&bench, -5.0).await;
+            held.release.send(()).unwrap();
+        });
+        let pause = paused(ended);
+        assert!(
+            matches!(&pause, Pause::Refused(why) if why.contains("no longer at its target")),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.server), 0);
+        // Nothing is outstanding: back at the target, it goes on.
+        assert_eq!(sequence.capture().stopped(), None);
+        drift_to(&bench, -10.0).await;
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 1);
+    });
+}
+
+#[test]
+fn a_retaken_light_after_darks_asks_whether_the_cover_is_off() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(2), dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ids = ids(&plan);
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { .. }
+        ));
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1).unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        drop(sequence);
+        let Bench {
+            server, spy, root, ..
+        } = bench;
+        let lost = format!("Test-Target/Green/lights/{}.fits", ids[0]);
+        fs::remove_file(root.directory().join(&lost)).unwrap();
+        let opened = {
+            drop(root.released());
+            Journal::open(
+                root.released(),
+                Environment::default(),
+                session_id(),
+                "run-2".into(),
+            )
+            .unwrap()
+        };
+        let (journal, mut found) = reconcile(opened, &Disk).unwrap();
+        accept(&journal, &mut found, acceptance(ids[0])).unwrap();
+        drop(journal);
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let mut sequence = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            &report,
+        )
+        .unwrap()
+        .with_poll(Duration::from_millis(20));
+        let before = exposures(&server);
+        // The missing light is asked for, with the darks taken behind it.
+        sequence.retake(ids[0]).unwrap();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsUncover { block: 0, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&server), before);
+        sequence.confirm_uncovered(0).unwrap();
+        server.set_image(delivery());
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&server), before + 1);
+    });
+}
+
+#[test]
+fn a_dark_accepted_as_gone_still_means_the_cover_may_be_on_after_a_restart() {
+    runtime(async {
+        let plan = plan_of(vec![dark_block(1), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ids = ids(&plan);
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(0).unwrap();
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsUncover { block: 1, .. }
+        ));
+        drop(sequence);
+        let Bench {
+            server, spy, root, ..
+        } = bench;
+        let lost = format!("dark_0.05s_g139_o21_t-10/darks/{}.fits", ids[0]);
+        fs::remove_file(root.directory().join(&lost)).unwrap();
+        drop(root.released());
+        let opened = Journal::open(
+            root.released(),
+            Environment::default(),
+            session_id(),
+            "run-2".into(),
+        )
+        .unwrap();
+        let (journal, mut found) = reconcile(opened, &Disk).unwrap();
+        accept(&journal, &mut found, acceptance(ids[0])).unwrap();
+        drop(journal);
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        // Reconcile lists no attempt of the dark, which has a finding only.
+        assert!(report.frames.iter().all(|one| one.frame != ids[0]));
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let mut sequence = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            &report,
+        )
+        .unwrap()
+        .with_poll(Duration::from_millis(20));
+        let before = exposures(&server);
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsUncover { block: 1, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&server), before);
+    });
+}

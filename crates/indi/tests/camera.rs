@@ -1147,3 +1147,38 @@ fn a_cooler_command_that_cannot_be_carried_out_is_refused_and_nothing_is_sent() 
         assert!(commanded(&rig.server).is_empty());
     });
 }
+
+/// The caller's last look is made after the camera's own settings, at the
+/// point before the exposure command: a refusal there sends no exposure, and
+/// the type and gain that were already set are not taken back.
+#[test]
+fn the_last_look_comes_after_the_settings_and_before_the_exposure() {
+    runtime(async {
+        let rig = ready().await;
+        let (sink, _delivered) = sink();
+        let request = ExposureRequest {
+            frame_type: FrameType::Dark,
+            ..light()
+        };
+        let looked = Arc::new(AtomicUsize::new(0));
+        let seen = looked.clone();
+        let outcome = rig
+            .camera
+            .expose_when(request, sink, move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err("the cooling target is lost".to_owned())
+            })
+            .await;
+        assert!(
+            why(&outcome).contains("the cooling target is lost"),
+            "{outcome:?}"
+        );
+        assert!(matches!(outcome, Outcome::Failed(_) | Outcome::Refused(_)));
+        assert_eq!(looked.load(Ordering::SeqCst), 1);
+        let sent = commanded(&rig.server);
+        assert!(sent.iter().any(|name| name == "CCD_FRAME_TYPE"), "{sent:?}");
+        assert_eq!(exposures(&rig.server), 0);
+        // Nothing is owed: the next exposure goes through.
+        exposes(&rig).await;
+    });
+}
