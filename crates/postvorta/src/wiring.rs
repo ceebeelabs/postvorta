@@ -654,7 +654,7 @@ fn keep<G>(
     gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
     client: &Client,
     every: Duration,
-    cutoff: Option<(Plan, OfDate, Alerts)>,
+    cutoff: Option<(Plan, Option<OfDate>, Alerts)>,
 ) -> tokio::task::JoinHandle<()>
 where
     G: Attachment + 'static,
@@ -665,10 +665,10 @@ where
         // The cutoff has a task of its own: a journal write that stalls in
         // the refreshing below must never hold it up. It is stopped with
         // this task.
-        let _cutoff = cutoff.map(|(plan, target, mut alerts)| {
+        let _cutoff = cutoff.map(|(plan, given, mut alerts)| {
             let gate = gate.clone();
             AbortOnDrop(tokio::spawn(async move {
-                let mut run = gate.cutoff(plan, target);
+                let mut run = gate.cutoff(plan, given);
                 let mut tick = tokio::time::interval(every);
                 loop {
                     tokio::select! {
@@ -726,10 +726,11 @@ pub fn cutoff_proposal(meridian: &Meridian, limits: &Limits) -> Result<Proposal,
     )
 }
 
-/// [`start_mount`] with the tracking cutoff of the approved `plan` for
-/// `target`, the target that is to be flipped, run beside the gate's
-/// refreshing: it works while the sequence is running, paused or finished,
-/// and needs no client. `on_alert` is given each new alert, once; nothing
+/// [`start_mount`] with the tracking cutoff of the approved `plan`, which goes
+/// by `target` until a go-to of the gate has ended and then follows the
+/// gate's go-tos, run beside the gate's refreshing: it works while the sequence
+/// is running, paused or finished, and needs no client. `on_alert` is given
+/// each new alert, once ([`Alert::NoTarget`] again if it recurs); nothing
 /// shows them yet. It has to run on a Tokio runtime.
 #[allow(clippy::too_many_arguments)]
 pub fn start_mount_with_cutoff(
@@ -756,7 +757,7 @@ pub fn start_mount_with_cutoff(
         gate.clone(),
         &client,
         every,
-        Some((plan, target, Box::new(on_alert))),
+        Some((plan, Some(target), Box::new(on_alert))),
     );
     RunningMount { gate, keeper }
 }
@@ -902,5 +903,43 @@ pub fn start_guided_mount(
     );
     let gate = Arc::new(gate);
     let keeper = keep_current(gate.clone(), &client, every);
+    (RunningMount { gate, keeper }, phd2)
+}
+
+/// [`start_guided_mount`] with the tracking cutoff of the approved `plan`, run
+/// as [`start_mount_with_cutoff`] runs it: what a sequence that points the
+/// mount is started with. The cutoff follows the gate's go-tos and is given no
+/// target: until one has ended it times only a go-to under way, and a mount
+/// that tracks with none is alerted ([`Alert::NoTarget`]). Give the sequence
+/// the same `plan`, which its time budget uses.
+#[allow(clippy::too_many_arguments)]
+pub fn start_guided_mount_with_cutoff(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    limits: Limits,
+    every: Duration,
+    guider: GuiderSetup,
+    plan: Plan,
+    on_alert: impl FnMut(Alert) + Send + 'static,
+) -> (RunningMount<Guided<Phd2Control, Phd2Client>>, Phd2Client) {
+    let (gate, phd2) = guided_mount_gate(
+        client.clone(),
+        handle,
+        journal,
+        deadlines,
+        settle,
+        limits,
+        guider,
+    );
+    let gate = Arc::new(gate);
+    let keeper = keep(
+        gate.clone(),
+        &client,
+        every,
+        Some((plan, None, Box::new(on_alert))),
+    );
     (RunningMount { gate, keeper }, phd2)
 }

@@ -391,9 +391,23 @@ struct Inner<C> {
     cutoff: bool,
     /// How many go-tos and tracking commands have been begun.
     moves: u64,
+    /// The targets of go-tos the mount may be on, with the side each go-to
+    /// was to end on, the latest last. A go-to adds its own when it is
+    /// begun; only reports that show it ended drop the earlier ones.
+    pointed: Vec<(OfDate, PierSide)>,
+    /// Reports have shown a go-to of this gate end.
+    arrived: bool,
 }
 
 impl<C: Clock> Inner<C> {
+    /// The reports show the latest go-to ended: the mount is on its target,
+    /// and on no earlier one.
+    fn go_to_ended(&mut self) {
+        let earlier = self.pointed.len().saturating_sub(1);
+        self.pointed.drain(..earlier);
+        self.arrived = true;
+    }
+
     /// Counts a change of the state to unknown, which a later confirmation
     /// does not undo.
     fn note_lapse(&mut self) {
@@ -462,6 +476,8 @@ where
                 losses: None,
                 cutoff: false,
                 moves: 0,
+                pointed: Vec::new(),
+                arrived: false,
             }),
         }
     }
@@ -536,6 +552,11 @@ where
                 )),
                 _ => None,
             };
+            if matches!(one.motion, Motion::Goto { .. })
+                && matches!(state, State::Known(Phase::Tracking))
+            {
+                inner.go_to_ended();
+            }
             match end {
                 Some((result, reported)) => inner.ended.push((one.step, result, reported)),
                 None => inner.waiting.push(one),
@@ -881,6 +902,26 @@ where
         }
     }
 
+    /// The targets the first-side tracking limit applies to, and whether the
+    /// reports have shown a go-to of this gate end. The targets are those of
+    /// the go-tos the mount may be on that were to end on the west side;
+    /// `given` counts too until one has ended. A target on the east side is
+    /// on the second side of the pier, where `H_max` is not the limit
+    /// (docs/02-mount.md, "Tracking cutoff").
+    pub(crate) fn first_side_targets(&self, given: Option<OfDate>) -> (Vec<OfDate>, bool) {
+        let inner = self.lock();
+        let mut targets: Vec<OfDate> = inner
+            .pointed
+            .iter()
+            .filter(|(_, side)| *side == PierSide::West)
+            .map(|(target, _)| *target)
+            .collect();
+        if !inner.arrived {
+            targets.extend(given);
+        }
+        (targets, inner.arrived)
+    }
+
     pub(crate) fn observe_report(&self) -> MountReport {
         self.observe()
     }
@@ -1035,6 +1076,22 @@ where
         command_id: Option<&str>,
         still: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Executed, Refusal> {
+        self.goto_toward_while(target, target, approved_side, command_id, still)
+            .await
+    }
+
+    /// [`MotionGate::goto_while`] for coordinates that are corrected for the
+    /// pointing error (ADR 0012): the mount is sent `commanded`, and the
+    /// tracking cutoff goes by `intended`, the target itself.
+    pub async fn goto_toward_while(
+        &self,
+        intended: OfDate,
+        commanded: OfDate,
+        approved_side: Option<PierSide>,
+        command_id: Option<&str>,
+        still: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Executed, Refusal> {
+        let target = commanded;
         let within = self.deadlines.goto;
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed()?;
@@ -1063,6 +1120,10 @@ where
                 if begun.is_ok() {
                     inner.epoch += 1;
                     inner.moves += 1;
+                    // Beside the earlier targets, so that the cutoff has them
+                    // all from before anything is queued until the reports
+                    // show where the go-to ended.
+                    inner.pointed.push((intended, expected));
                 }
                 Some(begun)
             } else {

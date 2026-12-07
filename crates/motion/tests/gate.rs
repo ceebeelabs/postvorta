@@ -3143,3 +3143,204 @@ fn a_connection_lost_before_the_window_with_no_guider_is_alerted_when_it_opens_a
     assert!(rig.mount.received().is_empty());
     assert!(rig.log.steps().is_empty());
 }
+
+// The cutoff follows the gate's go-tos
+
+/// A go-to of the gate that ends: expected on the west side for a target east
+/// of the meridian, with the mount's sidereal time near 5 h.
+fn pointed(rig: &Rig, ra: f64, side: PierSide) {
+    let _ = go_to(rig, ra, 20.0, Some(side)).unwrap();
+    slew_and_arrive(rig, ra, 20.0, side);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+/// Moves the mount's sidereal time to where the target at `ra` is `h` seconds
+/// past the meridian, and polls once.
+fn at_hour_angle(rig: &Rig, ra: f64, h: f64) {
+    rig.mount.with(|sim| sim.lst = ra + (h - 1.0) / 3600.0);
+    rig.poll();
+}
+
+type Following<'g> =
+    postvorta_motion::Cutoff<'g, Mount, Log, Mount, TestClock, postvorta_motion::NoGuider>;
+
+fn tick(rig: &Rig, cutoff: &mut Following<'_>) -> Vec<Alert> {
+    let mut alerts = Vec::new();
+    for _ in 0..3 {
+        rig.poll();
+        alerts.extend(block_on(cutoff.tick()));
+    }
+    alerts
+}
+
+fn tracking_offs(rig: &Rig) -> usize {
+    rig.mount
+        .received()
+        .iter()
+        .filter(|sent| **sent == "tracking off")
+        .count()
+}
+
+// With the plan above the cutoff begins at 1140 s past the meridian. The
+// targets at 6 h and 6.5 h of right ascension are half an hour apart.
+
+#[test]
+fn after_each_go_to_the_cutoff_is_timed_for_that_target() {
+    // Both orders: the one not imaged is past its limit, or far from it.
+    for (first, imaged) in [(6.0, 6.5), (6.5, 6.0)] {
+        let rig = tracking_at(8.0, 40.0, PierSide::West);
+        let mut cutoff = rig.gate.cutoff(plan(), None);
+        pointed(&rig, first, PierSide::West);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        pointed(&rig, imaged, PierSide::West);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        at_hour_angle(&rig, imaged, 1000.0);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert_eq!(tracking_offs(&rig), 0, "{first} then {imaged}");
+        assert!(!rig.gate.cutoff_underway());
+        at_hour_angle(&rig, imaged, 1141.0);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert_eq!(tracking_offs(&rig), 1, "{first} then {imaged}");
+        assert!(rig.gate.cutoff_underway());
+    }
+}
+
+#[test]
+fn a_target_given_for_the_cutoff_gives_way_to_the_first_go_to_that_ends() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), of_date(4.0, 40.0));
+    pointed(&rig, 6.0, PierSide::West);
+    // Well past the given target's limit, and before the one pointed at.
+    at_hour_angle(&rig, 6.0, 100.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(tracking_offs(&rig), 0);
+}
+
+#[test]
+fn between_a_go_to_and_its_end_the_limits_of_both_targets_hold() {
+    // 6 h of right ascension is furthest past the meridian of the two: once
+    // as the target being left, once as the one being slewed to.
+    for (from, to) in [(6.0, 6.5), (6.5, 6.0)] {
+        let rig = tracking_at(8.0, 40.0, PierSide::West);
+        let mut cutoff = rig.gate.cutoff(plan(), None);
+        pointed(&rig, from, PierSide::West);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        let _ = go_to(&rig, to, 20.0, None).unwrap();
+        rig.mount.with(Sim::slew);
+        at_hour_angle(&rig, 6.0, 1141.0);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert!(rig.gate.cutoff_underway(), "{from} to {to}");
+        // Nothing is sent over a go-to that is under way.
+        assert_eq!(tracking_offs(&rig), 0);
+        rig.mount.with(|sim| sim.arrive(to, 20.0, PierSide::West));
+        let _ = tick(&rig, &mut cutoff);
+        // The deadline it began with stays, wherever the go-to ended.
+        assert_eq!(tracking_offs(&rig), 1, "{from} to {to}");
+    }
+}
+
+#[test]
+fn a_go_to_that_fails_keeps_both_limits_and_nothing_is_sent_until_the_mount_is_confirmed() {
+    // 6 h of right ascension is furthest past the meridian of the two: once
+    // as the target that was left, once as the one never reached.
+    for (from, to) in [(6.0, 6.5), (6.5, 6.0)] {
+        let rig = tracking_at(8.0, 40.0, PierSide::West);
+        let mut cutoff = rig.gate.cutoff(plan(), None);
+        pointed(&rig, from, PierSide::West);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        rig.mount
+            .with(|sim| sim.goto_answer = Outcome::Failed("alert".into()));
+        let _ = go_to(&rig, to, 20.0, None).unwrap();
+        rig.unknown_cause();
+        at_hour_angle(&rig, 6.0, 1141.0);
+        let alerts = tick(&rig, &mut cutoff);
+        assert!(
+            matches!(alerts[..], [Alert::MountUnknown { .. }]),
+            "{alerts:?}"
+        );
+        assert_eq!(tracking_offs(&rig), 0);
+        // The operator finds the mount tracking and confirms it.
+        rig.mount.with(|sim| sim.arrive(from, 20.0, PierSide::West));
+        rig.confirm();
+        let _ = tick(&rig, &mut cutoff);
+        assert_eq!(tracking_offs(&rig), 1, "{from} to {to}");
+    }
+}
+
+#[test]
+fn a_go_to_that_was_not_sent_leaves_the_limit_where_it_was() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    pointed(&rig, 6.5, PierSide::West);
+    // Refused before it is begun: a side change nobody approved.
+    assert!(go_to(&rig, 4.0, 20.0, None).is_err());
+    at_hour_angle(&rig, 6.5, 1141.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(tracking_offs(&rig), 1);
+}
+
+#[test]
+fn a_target_on_the_second_side_has_no_first_side_limit() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    // 4 h of right ascension is an hour past the meridian: the east side.
+    // While the mount slews there, nothing begins.
+    let _ = go_to(&rig, 4.0, 20.0, Some(PierSide::East)).unwrap();
+    rig.mount.with(Sim::slew);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(!rig.gate.cutoff_underway());
+    rig.mount.with(|sim| sim.arrive(4.0, 20.0, PierSide::East));
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(!rig.gate.cutoff_underway());
+    assert_eq!(tracking_offs(&rig), 0);
+}
+
+#[test]
+fn a_mount_found_on_the_first_side_after_a_second_side_go_to_is_said_to_have_no_limit() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    pointed(&rig, 4.0, PierSide::East);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    rig.gate.connection_lost();
+    rig.mount.with(|sim| sim.arrive(6.0, 20.0, PierSide::West));
+    rig.confirm();
+    assert_eq!(tick(&rig, &mut cutoff), [Alert::NoTarget]);
+    assert_eq!(tracking_offs(&rig), 0);
+}
+
+#[test]
+fn the_cutoff_goes_by_the_target_and_not_the_corrected_coordinates() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    let _ = block_on(rig.gate.goto_toward_while(
+        of_date(6.0, 20.0),
+        of_date(6.1, 20.0),
+        None,
+        None,
+        &|| true,
+    ))
+    .unwrap();
+    slew_and_arrive(&rig, 6.1, 20.0, PierSide::West);
+    at_hour_angle(&rig, 6.0, 1141.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(tracking_offs(&rig), 1);
+}
+
+#[test]
+fn a_mount_that_tracks_with_no_go_to_is_said_to_have_no_limit_and_is_sent_nothing() {
+    let rig = Rig::known(true);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    assert_eq!(tick(&rig, &mut cutoff), [Alert::NoTarget]);
+    // Said once; no position is taken for a target, however long it tracks.
+    at_hour_angle(&rig, 1.0, 1300.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(!rig.gate.cutoff_underway());
+    assert!(rig.mount.received().is_empty());
+
+    // Nothing to say about a mount that does not track, or is not confirmed.
+    for rig in [Rig::known(false), Rig::new()] {
+        let mut cutoff = rig.gate.cutoff(plan(), None);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert!(rig.mount.received().is_empty());
+    }
+}

@@ -227,7 +227,8 @@ Each light target goes: approve, slew, center ([ADR 0012](adr/0012-center-by-off
 - **Calibration.** The sequence guides with the saved calibration. An offer of recalibration pauses it with the offer's text; `approve_recalibration` makes the next `guide` calibrate.
 - **Darks and bias.** The guider is not watched during them, because the cover takes the star away. A loss already seen still pauses before any frame, and the next light starts guiding again.
 - **Devices.** A device that appears or goes, a restarted driver included, pauses the sequence and says to check guiding. It is looked for before each go-to, centering exposure, `guide` and `dither`, and again right before the command is sent, after the guider is stopped, the camera set up or PHD2 read; none starts after it, and one under way is finished. The pause says to check guiding; this is what the pause says even when the change also left the mount unknown.
-- **Not built.** The tracking cutoff watches the one target it is given and does not follow the sequence's current target. The centering settings and the equipment PHD2 is expected to have are arguments that no configuration key feeds.
+- **Tracking cutoff.** It follows the sequence's go-tos; which target it goes by, with and without one, is in [02, "Tracking cutoff"](02-mount.md#tracking-cutoff).
+- **Not built.** The centering settings and the equipment PHD2 is expected to have are arguments that no configuration key feeds.
 
 ## 5. PHD2 on macOS with Apple silicon
 
