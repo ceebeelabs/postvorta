@@ -1148,32 +1148,37 @@ fn a_cooler_command_that_cannot_be_carried_out_is_refused_and_nothing_is_sent() 
     });
 }
 
+/// The caller's last look is made after the camera's own settings, at the
+/// point before the exposure command: a refusal there sends no exposure, and
+/// the type and gain that were already set are not taken back.
 #[test]
-fn an_exposure_whose_deadline_passed_during_setup_is_not_sent() {
+fn the_last_look_comes_after_the_settings_and_before_the_exposure() {
     runtime(async {
         let rig = ready().await;
-        let (first, ended) = sink();
-        let past = std::time::Instant::now();
-        let outcome = rig.camera.expose_by(light(), first, past).await;
+        let (sink, _delivered) = sink();
+        let request = ExposureRequest {
+            frame_type: FrameType::Dark,
+            ..light()
+        };
+        let looked = Arc::new(AtomicUsize::new(0));
+        let seen = looked.clone();
+        let outcome = rig
+            .camera
+            .expose_when(request, sink, move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err("the cooling target is lost".to_owned())
+            })
+            .await;
         assert!(
-            matches!(outcome, Outcome::Refused(_) | Outcome::Failed(_)),
+            why(&outcome).contains("the cooling target is lost"),
             "{outcome:?}"
         );
-        assert!(ended.try_recv().is_err());
-        let sent = rig
-            .server
-            .received()
-            .into_iter()
-            .filter(|r| r.element.attribute("name") == Some("CCD_EXPOSURE"))
-            .count();
-        assert_eq!(sent, 0);
-        // The same exposure with time left is taken.
-        let (second, ended) = sink();
-        let later = std::time::Instant::now() + LONG;
-        assert_eq!(
-            rig.camera.expose_by(light(), second, later).await,
-            Outcome::Done
-        );
-        assert_eq!(ended.try_recv(), Ok(End::Saved(5760)));
+        assert!(matches!(outcome, Outcome::Failed(_) | Outcome::Refused(_)));
+        assert_eq!(looked.load(Ordering::SeqCst), 1);
+        let sent = commanded(&rig.server);
+        assert!(sent.iter().any(|name| name == "CCD_FRAME_TYPE"), "{sent:?}");
+        assert_eq!(exposures(&rig.server), 0);
+        // Nothing is owed: the next exposure goes through.
+        exposes(&rig).await;
     });
 }

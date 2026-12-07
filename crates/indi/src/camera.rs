@@ -181,7 +181,7 @@ impl IndiCamera {
         &self,
         request: ExposureRequest,
         sink: Box<dyn FrameSink>,
-        latest: Option<std::time::Instant>,
+        mut ready: impl FnMut(&CameraReport) -> Result<(), String> + Send,
     ) -> Outcome {
         let Ok(_one) = self.exposing.try_lock() else {
             return refused("an exposure is already being taken");
@@ -236,8 +236,9 @@ impl IndiCamera {
             if let Err(why) = self.confirm(&self.snapshot(), &request) {
                 return not_taken(why);
             }
-            if latest.is_some_and(|latest| std::time::Instant::now() > latest) {
-                return not_taken("the time before the tracking cutoff ran out".to_string());
+            // The last look, after every setting the camera needed.
+            if let Err(why) = ready(&self.report()) {
+                return not_taken(why);
             }
             let armed = match lock(&self.images).as_ref() {
                 Some(images) => images.expect(tracked).map_err(|unarmed| unarmed.reason),
@@ -433,18 +434,12 @@ impl Camera for IndiCamera {
     /// `Failed` and `Unknown` can also mean that a setting was not confirmed
     /// and no exposure was sent. A sink of an exposure that was not sent is
     /// dropped without a call.
-    async fn expose<S: FrameSink + 'static>(&self, request: ExposureRequest, sink: S) -> Outcome {
-        self.take_exposure(request, Box::new(sink), None).await
-    }
-
-    async fn expose_by<S: FrameSink + 'static>(
-        &self,
-        request: ExposureRequest,
-        sink: S,
-        latest: std::time::Instant,
-    ) -> Outcome {
-        self.take_exposure(request, Box::new(sink), Some(latest))
-            .await
+    async fn expose_when<S, R>(&self, request: ExposureRequest, sink: S, ready: R) -> Outcome
+    where
+        S: FrameSink + 'static,
+        R: FnMut(&CameraReport) -> Result<(), String> + Send,
+    {
+        self.take_exposure(request, Box::new(sink), ready).await
     }
 
     /// Sent whatever the camera reads. `Done` once it answered Ok and the

@@ -1,6 +1,7 @@
 //! Session, sequence and centering
 //!
-//! So far there are three paths. [`Capture::light`] takes one light frame
+//! [`sequence::Sequence`] runs a [`plan::Plan`] of light, dark and bias blocks
+//! through [`Capture`]. [`Capture::light`] takes one light frame
 //! through a filter and commits it (docs/06-session-journal.md, "The
 //! protocol"); it commands a camera and a filter wheel through the traits of
 //! `postvorta-model`. [`goto`] converts a J2000 target to the epoch of date
@@ -12,5 +13,7 @@ pub mod budget;
 mod capture;
 pub mod center;
 pub mod goto;
+pub mod plan;
+pub mod sequence;
 
-pub use capture::{Aside, Capture, CaptureError, History, Light};
+pub use capture::{Aside, Capture, CaptureError, History, Light, NoWheel, Shot, Subject};

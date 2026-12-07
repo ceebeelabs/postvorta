@@ -491,7 +491,7 @@ fn a_budget_that_ran_out_while_the_exposure_waited_sends_nothing() {
             .light_fitting(&light(1), fits, later)
             .await
             .unwrap_err();
-        assert!(matches!(error, CaptureError::Stopped(_)), "{error:?}");
+        assert!(matches!(error, CaptureError::Refused(_)), "{error:?}");
         assert_eq!(exposures(&capture.server), 0);
     });
 }
