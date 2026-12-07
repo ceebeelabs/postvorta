@@ -605,17 +605,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     position,
                     imaged: self.imaged(target),
                 };
-                let changed = &mut self.changed;
-                let mut unchanged = || {
-                    if let Some(event) = now(events) {
-                        *changed = Some(describe(event));
-                    }
-                    changed.clone().map_or(Ok(()), Err)
-                };
+                let mut unchanged = unchanged(events, &mut self.changed);
                 let pointed = self
                     .pointing
                     .point(self.capture.camera(), target, &mut unchanged, &self.timer)
                     .await;
+                drop(unchanged);
                 // Slewing and centering took time. A device change outranks
                 // whatever it stopped.
                 self.look(events)?;
@@ -628,8 +623,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             let fits = if calibration {
                 None
             } else {
-                self.pointing.settle(&self.timer).await?;
+                let mut unchanged = unchanged(events, &mut self.changed);
+                let settled = self.pointing.settle(&mut unchanged, &self.timer).await;
+                drop(unchanged);
                 self.look(events)?;
+                settled?;
                 // After dithering and settling, right before the exposure.
                 self.pointing.fits(position, shot.seconds)?
             };
@@ -784,6 +782,20 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             }
             self.timer.sleep(self.poll.min(deadline - at)).await;
         }
+    }
+}
+
+/// Whether no device has come or gone, noted in `changed` if one has. It waits
+/// for nothing.
+fn unchanged<'a>(
+    events: &'a mut impl DeviceEvents,
+    changed: &'a mut Option<String>,
+) -> impl FnMut() -> Result<(), String> + Send + 'a {
+    move || {
+        if let Some(event) = now(events) {
+            *changed = Some(describe(event));
+        }
+        changed.clone().map_or(Ok(()), Err)
     }
 }
 

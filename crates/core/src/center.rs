@@ -35,6 +35,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use postvorta_astro::{Offset, Utc, displace, offset, separation, to_of_date};
@@ -313,7 +314,9 @@ impl<A: Aside, T: Time> Centering<A, T> {
             }
             None => return Err("no offset is held for this target".to_owned()),
         };
-        let sent = self.slew(gate, held.commanded, approved_side).await;
+        let sent = self
+            .slew(gate, held.commanded, approved_side, &mut || Ok(()))
+            .await;
         if sent.is_err() {
             self.held = None;
         }
@@ -356,8 +359,9 @@ impl<A: Aside, T: Time> Centering<A, T> {
         .await
     }
 
-    /// [`Centering::center`], asking `go_on` right before each go-to and each
-    /// exposure. Its refusal ends the run with nothing more sent; an exposure
+    /// [`Centering::center`], asking `go_on` before each go-to and exposure,
+    /// and again right before its command is sent, after whatever the gate or
+    /// the camera did first. It must not wait or call the gate. Its refusal ends the run with nothing more sent; an exposure
     /// or slew already under way is not cut short.
     #[allow(clippy::too_many_arguments)]
     pub async fn center_while<M, J, S, C, G, Cam, Sol>(
@@ -467,7 +471,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         for round in 1..=settings.max_attempts {
             go_on()?;
             *sent = true;
-            self.slew(gate, commanded, approved_side)
+            self.slew(gate, commanded, approved_side, go_on)
                 .await
                 .map_err(|why| format!("round {round}: {why}"))?;
             *moves += 1;
@@ -524,6 +528,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         gate: &MotionGate<M, J, S, C, G>,
         commanded: J2000,
         approved_side: Option<PierSide>,
+        go_on: GoOn<'_>,
     ) -> Result<(), String>
     where
         M: MountControl,
@@ -536,8 +541,10 @@ impl<A: Aside, T: Time> Centering<A, T> {
             .time
             .utc()
             .map_err(|why| format!("the time is not known: {why}"))?;
+        let go_on = Mutex::new(go_on);
+        let still = || (go_on.lock().unwrap_or_else(PoisonError::into_inner))().is_ok();
         let executed = gate
-            .goto(to_of_date(commanded, at), approved_side, None)
+            .goto_while(to_of_date(commanded, at), approved_side, None, &still)
             .await
             .map_err(|refusal| format!("the go-to was not sent: {refusal}"))?;
         if executed.outcome != Outcome::Done {
@@ -580,10 +587,13 @@ impl<A: Aside, T: Time> Centering<A, T> {
             .await
             .ok_or("the centering image could not be prepared")?
             .map_err(|error| format!("the centering image cannot be kept: {}", error.0))?;
-        // Asked last: preparing the file took time. An unused sink leaves
+        // Asked again: preparing the file took time. An unused sink leaves
         // nothing behind.
         go_on()?;
-        let outcome = camera.expose(request, Delivery(sink)).await;
+        // And once more after whatever the camera has to set first.
+        let outcome = camera
+            .expose_when(request, Delivery(sink), |_| go_on())
+            .await;
         let mut kept = None;
         let mut lost = Vec::new();
         for notice in self.images.take_notices() {

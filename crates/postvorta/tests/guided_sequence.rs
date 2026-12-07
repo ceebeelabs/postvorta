@@ -24,6 +24,7 @@ use postvorta::wiring::{
 use postvorta_astap::Astap;
 use postvorta_astro::Utc;
 use postvorta_core::center::{self, Time};
+use postvorta_core::goto;
 use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::pointing::{Pointed, Settings};
 use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
@@ -1223,7 +1224,14 @@ fn a_target_that_would_need_the_meridian_flip_is_not_slewed_to() {
         assert!(matches!(paused(ended), Pause::NotTracking(_)));
         // The target has crossed the meridian with the mount still west.
         bench.indi.set_sidereal_time(6.3);
-        sleep(Duration::from_millis(200)).await;
+        // Until the gate has read the new time.
+        let deadline = Instant::now() + LONG;
+        while goto::predict(&*bench.gate, first_target(), Fixed.utc().unwrap())
+            .is_ok_and(|p| p.hour_angle.hours().get() < 0.0)
+        {
+            assert!(Instant::now() < deadline, "the time did not move on");
+            sleep(Duration::from_millis(20)).await;
+        }
         let moved = bench.mount_commands();
         let pause = paused(run(&mut seq, &mut events).await);
         assert!(matches!(pause, Pause::FlipNeeded(_)), "{pause}");
@@ -1336,6 +1344,68 @@ fn a_camera_appearing_during_the_slew_starts_no_centering_exposure() {
         assert_eq!(bench.go_tos(), 1);
         assert_eq!(bench.phd2_sent("guide"), 0);
     });
+}
+
+#[test]
+fn a_camera_appearing_while_the_camera_is_set_up_starts_no_centering_exposure() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+        let mut watch: DeviceWatch = bench.client.device_events();
+        approve(&mut seq, &mut watch).await;
+        // The gain and offset are not answered until the test says.
+        bench.indi.ignore_next(CAMERA, "CCD_CONTROLS");
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut watch), async {
+            let deadline = Instant::now() + LONG;
+            while !commanded(&bench.indi, CAMERA)
+                .iter()
+                .any(|name| name == "CCD_CONTROLS")
+            {
+                assert!(Instant::now() < deadline, "no setting");
+                sleep(Duration::from_millis(5)).await;
+            }
+            bench.indi.add_camera(&format!("{CAMERA} 2"));
+            bench.indi.update(
+                CAMERA,
+                "CCD_CONTROLS",
+                postvorta_testkit::indi::State::Ok,
+                &[("Gain", "139"), ("Offset", "21")],
+            );
+        });
+        let pause = paused(ended);
+        assert!(matches!(pause, Pause::DevicesChanged(_)), "{pause}");
+        assert_eq!(exposures(&bench.indi), 0);
+        assert_eq!(bench.phd2_sent("guide"), 0);
+    });
+}
+
+#[test]
+fn a_device_change_while_a_command_is_being_prepared_withdraws_it() {
+    // The record each command waits for before it is sent.
+    for (kind, before) in [
+        ("\"kind\":\"goto\"", (0, [0, 0, 1, 0])),
+        ("\"kind\":\"guide\"", (1, [0, 0, 1, 0])),
+        ("\"kind\":\"dither\"", (1, [1, 0, 1, 0])),
+    ] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(2, 1), Options::default()).await;
+            let (send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let held = bench.spy.stall_record(kind);
+            let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+                held.reached().await;
+                send.send(DeviceEvent::Appeared {
+                    device: "another".into(),
+                })
+                .unwrap();
+                held.release.send(()).unwrap();
+            });
+            let pause = paused(ended);
+            assert!(matches!(pause, Pause::DevicesChanged(_)), "{kind}: {pause}");
+            assert_eq!((bench.go_tos(), bench.phd2_commands()), before, "{kind}");
+            // Nothing was sent, so the mount's state is as it was.
+            assert!(matches!(bench.gate.state(), State::Known(_)), "{kind}");
+        });
+    }
 }
 
 #[test]

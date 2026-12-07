@@ -1012,6 +1012,22 @@ where
         approved_side: Option<PierSide>,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
+        self.goto_while(target, approved_side, command_id, &|| true)
+            .await
+    }
+
+    /// [`MotionGate::goto`], withdrawn unless `still` holds once the guider is
+    /// stopped and the intent written, and again right before the coordinates
+    /// are queued. The first refusal sends the mount nothing and leaves its
+    /// state; the second ends as any withdrawal there does. `still` is called
+    /// with the gate's lock held, so it must not wait or call the gate.
+    pub async fn goto_while(
+        &self,
+        target: OfDate,
+        approved_side: Option<PierSide>,
+        command_id: Option<&str>,
+        still: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Executed, Refusal> {
         let within = self.deadlines.goto;
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed()?;
@@ -1030,7 +1046,7 @@ where
                     Ok(_) if self.guider.stopped() == Some(false) => {
                         Err(Refusal::Guider(GuiderRefusal::LeftStopped))
                     }
-                    Ok(side) if side == expected => inner
+                    Ok(side) if side == expected && still() => inner
                         .state
                         .begin_goto(side, target, within)
                         .map_err(Refusal::Mount),
@@ -1078,7 +1094,8 @@ where
             let ok = !inner.cutoff
                 && matches!(inner.state.state(), State::Known(Phase::Goto))
                 && self.guider.stopped() != Some(false)
-                && self.go_to_side_of(&report, target, approved_side) == Ok(expected);
+                && self.go_to_side_of(&report, target, approved_side) == Ok(expected)
+                && still();
             if ok {
                 queue();
             }

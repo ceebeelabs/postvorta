@@ -96,8 +96,13 @@ pub trait Pointing<C: Camera>: Send + Sync {
     /// Before every frame: a lost guider that nobody has answered.
     fn lost(&self) -> Option<Pause>;
 
-    /// Guides or dithers as needed, right before a light.
-    fn settle(&mut self, timer: &impl Timer) -> impl Future<Output = Result<(), Pause>> + Send;
+    /// Guides or dithers as needed, right before a light. `go_on` is asked
+    /// right before either is sent.
+    fn settle(
+        &mut self,
+        go_on: GoOn<'_>,
+        timer: &impl Timer,
+    ) -> impl Future<Output = Result<(), Pause>> + Send;
 
     /// The time budget for a light of `seconds` at `position`, checked right
     /// before it. `None` when none applies.
@@ -152,7 +157,7 @@ impl<C: Camera> Pointing<C> for Unpointed {
         None
     }
 
-    async fn settle(&mut self, _timer: &impl Timer) -> Result<(), Pause> {
+    async fn settle(&mut self, _go_on: GoOn<'_>, _timer: &impl Timer) -> Result<(), Pause> {
         Ok(())
     }
 
@@ -764,7 +769,9 @@ where
         Some(self.lost_pause(&why))
     }
 
-    async fn settle(&mut self, timer: &impl Timer) -> Result<(), Pause> {
+    async fn settle(&mut self, go_on: GoOn<'_>, timer: &impl Timer) -> Result<(), Pause> {
+        let go_on = Mutex::new(go_on);
+        let go_on = || (go_on.lock().unwrap_or_else(PoisonError::into_inner))().is_ok();
         if self.guiding {
             self.look(timer, true).await;
         }
@@ -783,7 +790,7 @@ where
                 ..Health::default()
             };
             let recalibrate = self.recalibrate;
-            let still = || self.health().lost.is_none();
+            let still = || self.health().lost.is_none() && go_on();
             let command = gate.guide_while(self.settings.settle, recalibrate, None, &still);
             let ended = Self::beside(self.monitor(None, false, timer), command).await;
             let ended = self.settled("guiding", ended);
@@ -798,7 +805,7 @@ where
             self.guider.restart_star_watch();
             self.health().locked.get_or_insert(timer.now());
         } else if self.dither_due {
-            let still = || self.health().lost.is_none();
+            let still = || self.health().lost.is_none() && go_on();
             let command = gate.dither_while(
                 self.settings.dither_pixels,
                 self.settings.settle,
