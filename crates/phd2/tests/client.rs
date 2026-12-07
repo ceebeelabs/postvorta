@@ -1,11 +1,13 @@
 //! The client against the fake PHD2 server, each on a free loopback port.
 //! This shows that the client and the fake agree, nothing about PHD2.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use postvorta_model::{
-    Calibration, FrameSize, GuiderControl, GuiderEvent, GuiderState, GuiderStatus, Link, Outcome,
-    PierSide, Reading, Settle, Why,
+    Calibration, CalibrationRecord, CalibrationStore, FrameSize, GuiderControl, GuiderEvent,
+    GuiderState, GuiderStatus, Link, Outcome, PierSide, Reading, RecalibrationOffer, Settle, Why,
 };
 use postvorta_phd2::{Client, Control, Deadlines, Expected};
 use postvorta_testkit::phd2::{FakePhd2Server, Json};
@@ -534,7 +536,7 @@ async fn confirmed(server: &FakePhd2Server) -> (Client, Control) {
     // that a test counts only its own.
     control.confirm_recalibration().unwrap();
     assert_eq!(
-        control.guide(SETTLE, true, SIDE, &ALLOW).await,
+        guide(&control, SETTLE, true, SIDE, &ALLOW).await,
         Outcome::Done
     );
     control.calibration_pier_side_after(Some(SIDE));
@@ -576,7 +578,7 @@ fn guide_settles_and_reports_done() {
         let server = FakePhd2Server::start().unwrap();
         let (client, control) = confirmed(&server).await;
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
         assert_eq!(sent(&server, "guide"), 1);
@@ -598,7 +600,7 @@ fn guide_accepts_the_settle_before_the_reply() {
         server.events_before_reply();
         let (_client, control) = confirmed(&server).await;
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
     });
@@ -611,18 +613,18 @@ fn a_failed_settle_is_failed_says_why_and_needs_the_operator_again() {
         let (_client, control) = confirmed(&server).await;
         server.fail_next_settle("timed-out waiting for guider to settle");
         failed(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             "timed-out",
         );
         // Guide, and dither with its own confirmation, send nothing more.
         control.confirm_dither_scale().unwrap();
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         refused(&control.dither(1.0, SETTLE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 1);
         assert_eq!(sent(&server, "dither"), 0);
         control.confirm_guiding().unwrap();
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
     });
@@ -634,7 +636,7 @@ fn guide_without_the_operators_confirmation_sends_nothing() {
         let server = FakePhd2Server::start().unwrap();
         server.change(|s| s.connected = true);
         let (_client, control) = open(&server, expected()).await;
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert!(server.received().is_empty());
     });
 }
@@ -644,7 +646,7 @@ fn guide_and_dither_without_a_connection_send_nothing() {
     runtime(async {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = Client::new(server.address(), expected(), deadlines());
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         refused(&control.dither(1.0, SETTLE, &ALLOW).await);
         refused(&control.stop().await);
         assert!(control.confirm_guiding().is_err());
@@ -658,30 +660,43 @@ fn a_command_the_gate_withdraws_before_it_is_queued_sends_nothing() {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         let deny: fn(&mut dyn FnMut()) -> bool = |_| false;
-        refused(&control.guide(SETTLE, false, SIDE, &deny).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &deny).await);
         control.confirm_dither_scale().unwrap();
         refused(&control.dither(1.0, SETTLE, &deny).await);
         nothing_sent(&server);
     });
 }
 
+/// `guide`, with an offer of recalibration read as the refusal it displays.
+async fn guide(
+    control: &Control,
+    settle: Settle,
+    recalibrate: bool,
+    side: PierSide,
+    authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+) -> Outcome {
+    control
+        .guide(settle, recalibrate, side, authorize)
+        .await
+        .unwrap_or_else(|offer| Outcome::Refused(offer.to_string()))
+}
+
 /// A calibration of this client's, made on `SIDE` and not yet checked.
 async fn calibrated_by_postvorta(control: &Control) {
     control.confirm_recalibration().unwrap();
     assert_eq!(
-        control.guide(SETTLE, true, SIDE, &ALLOW).await,
+        guide(control, SETTLE, true, SIDE, &ALLOW).await,
         Outcome::Done
     );
 }
 
-/// The offer: nothing was sent, and the refusal says recalibration can be
-/// confirmed.
+/// The offer: nothing was sent, the missing condition is named, and the text
+/// says recalibration can be confirmed.
 #[track_caller]
-fn offers_recalibration(outcome: &Outcome) {
-    match outcome {
-        Outcome::Refused(why) => assert!(why.contains("recalibration can be offered"), "{why}"),
-        other => panic!("{other:?}, not an offer of recalibration"),
-    }
+fn offers_recalibration(ended: Result<Outcome, RecalibrationOffer>, missing: RecalibrationOffer) {
+    assert_eq!(ended, Err(missing.clone()));
+    let text = missing.to_string();
+    assert!(text.contains("recalibration can be offered"), "{text}");
 }
 
 #[test]
@@ -690,7 +705,10 @@ fn reuse_without_a_record_sends_no_guide_and_offers_recalibration() {
         let server = FakePhd2Server::start().unwrap();
         // PHD2 is calibrated (by the operator, in PHD2): not established.
         let (_client, control) = confirmed_without_record(&server).await;
-        offers_recalibration(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        offers_recalibration(
+            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            RecalibrationOffer::NoRecord,
+        );
         assert_eq!(sent(&server, "guide"), 0);
         assert_eq!(sent(&server, "stop_capture"), 0);
     });
@@ -702,7 +720,10 @@ fn reuse_without_a_calibration_sends_no_guide_and_offers_recalibration() {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         server.change(|s| s.calibrated = false);
-        offers_recalibration(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        offers_recalibration(
+            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            RecalibrationOffer::NotCalibrated,
+        );
         assert_eq!(sent(&server, "guide"), 0);
     });
 }
@@ -713,12 +734,15 @@ fn reuse_with_changed_calibration_data_sends_no_guide() {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         server.change(|s| s.calibration.x_angle += 1.0);
-        offers_recalibration(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        offers_recalibration(
+            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            RecalibrationOffer::DataDiffers,
+        );
         assert_eq!(sent(&server, "guide"), 0);
         // Unchanged data again: the record matches.
         server.change(|s| s.calibration.x_angle -= 1.0);
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
         assert_eq!(sent(&server, "guide"), 1);
@@ -739,7 +763,7 @@ fn reuse_after_another_profile_was_selected_sends_no_guide() {
             });
             s.selected = id;
         });
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 0);
     });
 }
@@ -759,7 +783,7 @@ fn another_connected_profile_gets_no_guide_and_leaves_no_record() {
             s.selected = id;
         });
         control.confirm_recalibration().unwrap();
-        refused(&control.guide(SETTLE, true, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, true, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 0);
         control.calibration_pier_side_after(Some(SIDE));
         assert!(control.confirm_calibration_side(SIDE).is_err());
@@ -772,22 +796,22 @@ fn recalibrating_needs_the_operators_confirmation_and_uses_it_up() {
     runtime(async {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed_without_record(&server).await;
-        refused(&control.guide(SETTLE, true, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, true, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 0);
         control.confirm_recalibration().unwrap();
         // Withdrawn by the gate: nothing is sent, and the attempt used it up.
         let deny = |_: &mut dyn FnMut()| false;
-        refused(&control.guide(SETTLE, true, SIDE, &deny).await);
+        refused(&guide(&control, SETTLE, true, SIDE, &deny).await);
         assert_eq!(sent(&server, "guide"), 0);
-        refused(&control.guide(SETTLE, true, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, true, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 0);
         control.confirm_recalibration().unwrap();
         assert_eq!(
-            control.guide(SETTLE, true, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, true, SIDE, &ALLOW).await,
             Outcome::Done
         );
         assert_eq!(sent(&server, "guide"), 1);
-        let again = control.guide(SETTLE, true, SIDE, &ALLOW).await;
+        let again = guide(&control, SETTLE, true, SIDE, &ALLOW).await;
         refused(&again);
         assert_eq!(sent(&server, "guide"), 1);
     });
@@ -810,7 +834,7 @@ fn a_calibration_is_reused_only_after_the_operators_check_of_its_side() {
         server.change(|s| s.calibrated = true);
         control.confirm_recalibration().unwrap();
         assert_eq!(
-            control.guide(SETTLE, true, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, true, SIDE, &ALLOW).await,
             Outcome::Done
         );
         control.calibration_pier_side_after(None);
@@ -818,24 +842,27 @@ fn a_calibration_is_reused_only_after_the_operators_check_of_its_side() {
         // The operator names another side than the one it was made on.
         control.confirm_recalibration().unwrap();
         assert_eq!(
-            control.guide(SETTLE, true, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, true, SIDE, &ALLOW).await,
             Outcome::Done
         );
         control.calibration_pier_side_after(Some(SIDE));
         assert!(control.confirm_calibration_side(PierSide::East).is_err());
         assert_eq!(client.recorded_pier_side(), None);
-        offers_recalibration(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        offers_recalibration(
+            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            RecalibrationOffer::NoRecord,
+        );
         // Seen, same side, checked: recorded and reused, on either side later.
         control.confirm_recalibration().unwrap();
         assert_eq!(
-            control.guide(SETTLE, true, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, true, SIDE, &ALLOW).await,
             Outcome::Done
         );
         control.calibration_pier_side_after(Some(SIDE));
         control.confirm_calibration_side(SIDE).unwrap();
         assert_eq!(client.recorded_pier_side(), Some(SIDE));
         assert_eq!(
-            control.guide(SETTLE, false, PierSide::East, &ALLOW).await,
+            guide(&control, SETTLE, false, PierSide::East, &ALLOW).await,
             Outcome::Done
         );
         // PHD2 is never asked to flip the calibration.
@@ -852,7 +879,7 @@ fn a_recalibration_clears_the_record_and_a_failed_one_makes_none() {
         server.fail_next_calibration("no star");
         control.confirm_recalibration().unwrap();
         failed(
-            control.guide(SETTLE, true, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, true, SIDE, &ALLOW).await,
             "calibration failed",
         );
         control.calibration_pier_side_after(Some(SIDE));
@@ -875,7 +902,7 @@ fn the_calibration_confirmation_and_the_check_lapse_with_the_connection() {
         })
         .await
         .unwrap();
-        refused(&control.guide(SETTLE, true, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, true, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 0);
     });
 }
@@ -900,7 +927,7 @@ fn the_overall_calibration_deadline_stops_without_sending_stop_capture() {
             ..SETTLE
         };
         let started = std::time::Instant::now();
-        let outcome = control.guide(settle, true, SIDE, &ALLOW).await;
+        let outcome = guide(&control, settle, true, SIDE, &ALLOW).await;
         match outcome {
             Outcome::Unknown(why) => {
                 assert!(
@@ -917,7 +944,7 @@ fn the_overall_calibration_deadline_stops_without_sending_stop_capture() {
         assert_eq!(sent(&server, "stop_capture"), 0);
         control.calibration_pier_side_after(Some(SIDE));
         assert!(control.confirm_calibration_side(SIDE).is_err());
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 1);
         // The operator's Stop is the confirmation that sends it.
         assert_eq!(control.stop().await, Outcome::Done);
@@ -933,7 +960,7 @@ fn guide_is_refused_in_a_state_that_is_not_safe_to_start_from() {
             let server = FakePhd2Server::start().unwrap();
             let (_client, control) = confirmed(&server).await;
             server.change(|s| s.app_state = state.to_string());
-            refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+            refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
             assert_eq!(sent(&server, "guide"), 0, "{state}");
         });
     }
@@ -945,7 +972,7 @@ fn a_settle_that_has_not_ended_refuses_the_next_command() {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         server.change(|s| s.settling = true);
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 0);
     });
 }
@@ -960,7 +987,7 @@ fn invalid_settle_values_and_amounts_send_nothing() {
                 timeout_seconds: bad,
                 ..SETTLE
             };
-            refused(&control.guide(settle, false, SIDE, &ALLOW).await);
+            refused(&guide(&control, settle, false, SIDE, &ALLOW).await);
         }
         control.confirm_dither_scale().unwrap();
         for bad in [f64::NAN, 0.0, -1.0] {
@@ -981,7 +1008,7 @@ fn the_client_keeps_its_own_settle_deadline() {
             ..SETTLE
         };
         let started = std::time::Instant::now();
-        let outcome = control.guide(settle, false, SIDE, &ALLOW).await;
+        let outcome = guide(&control, settle, false, SIDE, &ALLOW).await;
         match outcome {
             Outcome::Unknown(why) => assert!(why.contains("may still be"), "{why}"),
             other => panic!("{other:?}"),
@@ -991,7 +1018,7 @@ fn the_client_keeps_its_own_settle_deadline() {
         assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5));
         // Nothing was sent again, and the confirmation is used up.
         assert_eq!(sent(&server, "guide"), 1);
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 1);
     });
 }
@@ -1006,7 +1033,7 @@ fn a_lost_connection_during_a_settle_is_unknown_and_nothing_is_resent() {
             timeout_seconds: 30.0,
             ..SETTLE
         };
-        let guiding = control.guide(settle, false, SIDE, &ALLOW);
+        let guiding = guide(&control, settle, false, SIDE, &ALLOW);
         let cut = async {
             request_arrived(&server, "guide").await;
             server.drop_connections();
@@ -1016,7 +1043,7 @@ fn a_lost_connection_during_a_settle_is_unknown_and_nothing_is_resent() {
         // Reconnecting resends nothing, and guiding needs the operator again.
         client.connect(LONG).await.unwrap();
         caught_up(&client).await;
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 1);
     });
 }
@@ -1028,11 +1055,11 @@ fn a_lost_answer_to_guide_is_unknown_and_not_sent_again() {
             let server = FakePhd2Server::start().unwrap();
             let (client, control) = confirmed(&server).await;
             server.drop_before_reply("guide", carried_out);
-            let outcome = control.guide(SETTLE, false, SIDE, &ALLOW).await;
+            let outcome = guide(&control, SETTLE, false, SIDE, &ALLOW).await;
             assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
             client.connect(LONG).await.unwrap();
             caught_up(&client).await;
-            refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+            refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
             control.confirm_guiding().unwrap();
             assert_eq!(sent(&server, "guide"), 1);
         });
@@ -1046,14 +1073,14 @@ fn a_refused_guide_is_failed_and_needs_the_operator_again() {
         let (_client, control) = confirmed(&server).await;
         server.fail_next("guide", "all equipment must be connected first");
         failed(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             "all equipment",
         );
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 1);
         control.confirm_guiding().unwrap();
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
     });
@@ -1069,11 +1096,11 @@ fn a_dropped_command_ends_the_confirmation() {
             timeout_seconds: 30.0,
             ..SETTLE
         };
-        let waiting = control.guide(settle, false, SIDE, &ALLOW);
+        let waiting = guide(&control, settle, false, SIDE, &ALLOW);
         // Given up on while PHD2 may be moving the mount.
         let _ = timeout(Duration::from_millis(300), waiting).await;
         server.change(|s| s.settling = false);
-        refused(&control.guide(SETTLE, false, SIDE, &ALLOW).await);
+        refused(&guide(&control, SETTLE, false, SIDE, &ALLOW).await);
         assert_eq!(sent(&server, "guide"), 1);
     });
 }
@@ -1084,7 +1111,7 @@ fn dither_needs_the_scale_confirmation_and_sends_nothing_without_it() {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
         refused(&control.dither(3.0, SETTLE, &ALLOW).await);
@@ -1105,7 +1132,7 @@ fn the_scale_confirmation_lapses_with_the_connection() {
         let (client, control) = confirmed(&server).await;
         control.confirm_dither_scale().unwrap();
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
         server.drop_connections();
@@ -1141,7 +1168,7 @@ fn stop_waits_for_stopped_and_needs_no_confirmation() {
         let server = FakePhd2Server::start().unwrap();
         let (client, control) = confirmed(&server).await;
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
         // No confirmation: a fresh connection's stop is sent.
@@ -1159,7 +1186,7 @@ fn stop_that_never_reaches_stopped_is_not_done() {
         let server = FakePhd2Server::start().unwrap();
         let (_client, control) = confirmed(&server).await;
         assert_eq!(
-            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
             Outcome::Done
         );
         server.ignore_stop_capture();
@@ -1181,7 +1208,7 @@ fn stop_ends_a_guide_that_is_waiting() {
             timeout_seconds: 30.0,
             ..SETTLE
         };
-        let guiding = control.guide(settle, false, SIDE, &ALLOW);
+        let guiding = guide(&control, settle, false, SIDE, &ALLOW);
         let stopping = async {
             request_arrived(&server, "guide").await;
             control.stop().await
@@ -1220,7 +1247,6 @@ fn the_crate_starts_no_program() {
 // damaged line in the same write as a reply, so that the client has read both
 // before the request that got the reply continues.
 
-use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -1368,5 +1394,198 @@ fn a_damaged_line_between_the_two_commands_stops_the_attempt() {
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&"set_profile".to_string()));
         assert!(!seen.contains(&"set_connected".to_string()));
+    });
+}
+
+// The record kept across restarts
+
+/// A store in memory, standing in for the file, that can be made to fail.
+#[derive(Default)]
+struct Kept {
+    record: Mutex<Option<CalibrationRecord>>,
+    unreadable: bool,
+    fail_save: AtomicBool,
+    fail_remove: AtomicBool,
+}
+
+impl Kept {
+    fn record(&self) -> Option<CalibrationRecord> {
+        self.record.lock().unwrap().clone()
+    }
+}
+
+impl CalibrationStore for Kept {
+    fn load(&self) -> Result<Option<CalibrationRecord>, String> {
+        if self.unreadable {
+            return Err("damaged".to_string());
+        }
+        Ok(self.record())
+    }
+
+    fn save(&self, record: &CalibrationRecord) -> Result<(), String> {
+        if self.fail_save.load(Ordering::SeqCst) {
+            return Err("disk full".to_string());
+        }
+        *self.record.lock().unwrap() = Some(record.clone());
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<(), String> {
+        if self.fail_remove.load(Ordering::SeqCst) {
+            return Err("read-only".to_string());
+        }
+        *self.record.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+/// A client over `store`, connected, with guiding confirmed.
+async fn run_with(server: &FakePhd2Server, store: &Arc<Kept>) -> (Client, Control) {
+    server.change(|s| s.connected = true);
+    let (client, control) =
+        Client::with_record_store(server.address(), expected(), deadlines(), store.clone());
+    client.connect(LONG).await.unwrap();
+    caught_up(&client).await;
+    control.confirm_guiding().unwrap();
+    (client, control)
+}
+
+async fn calibrate_and_check(control: &Control) -> Result<(), String> {
+    calibrated_by_postvorta(control).await;
+    control.calibration_pier_side_after(Some(SIDE));
+    control.confirm_calibration_side(SIDE)
+}
+
+#[test]
+fn a_stored_record_is_reused_by_the_next_run_only_on_its_own_side() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        let (_client, control) = run_with(&server, &store).await;
+        calibrate_and_check(&control).await.unwrap();
+        assert_eq!(store.record().map(|r| r.pier_side), Some(SIDE));
+        assert_eq!(control.stop().await, Outcome::Done);
+        drop((_client, control));
+        server.forget_received();
+
+        let (client, control) = run_with(&server, &store).await;
+        assert_eq!(client.recorded_pier_side(), Some(SIDE));
+        assert_eq!(client.record_warning(), None);
+        // Reading the record sent nothing.
+        nothing_sent(&server);
+        offers_recalibration(
+            control.guide(SETTLE, false, PierSide::East, &ALLOW).await,
+            RecalibrationOffer::OtherPierSide {
+                recorded: SIDE,
+                current: PierSide::East,
+            },
+        );
+        nothing_sent(&server);
+        assert_eq!(
+            guide(&control, SETTLE, false, SIDE, &ALLOW).await,
+            Outcome::Done
+        );
+        assert_eq!(sent(&server, "guide"), 1);
+    });
+}
+
+#[test]
+fn a_stored_record_for_another_profile_is_not_reused() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        *store.record.lock().unwrap() = Some(CalibrationRecord {
+            profile: "Other".to_string(),
+            pier_side: SIDE,
+            data: "{}".to_string(),
+        });
+        let (_client, control) = run_with(&server, &store).await;
+        offers_recalibration(
+            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            RecalibrationOffer::OtherProfile {
+                recorded: "Other".to_string(),
+                current: Some("Guide".to_string()),
+            },
+        );
+        nothing_sent(&server);
+    });
+}
+
+#[test]
+fn an_unreadable_record_is_no_record_and_is_reported_until_replaced() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept {
+            unreadable: true,
+            ..Kept::default()
+        });
+        let (client, control) = run_with(&server, &store).await;
+        assert_eq!(client.recorded_pier_side(), None);
+        let warning = client.record_warning().expect("the operator is told");
+        assert!(warning.contains("damaged"), "{warning}");
+        offers_recalibration(
+            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            RecalibrationOffer::RecordUnreadable {
+                why: "damaged".to_string(),
+            },
+        );
+        nothing_sent(&server);
+        calibrate_and_check(&control).await.unwrap();
+        assert_eq!(client.record_warning(), None);
+    });
+}
+
+#[test]
+fn the_stored_record_is_removed_before_a_recalibration_is_sent() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        let (client, control) = run_with(&server, &store).await;
+        calibrate_and_check(&control).await.unwrap();
+        server.forget_received();
+
+        // It cannot be removed: nothing is sent, and the record stays.
+        store.fail_remove.store(true, Ordering::SeqCst);
+        control.confirm_recalibration().unwrap();
+        let outcome = guide(&control, SETTLE, true, SIDE, &ALLOW).await;
+        refused(&outcome);
+        assert!(format!("{outcome:?}").contains("read-only"), "{outcome:?}");
+        nothing_sent(&server);
+        assert_eq!(client.recorded_pier_side(), Some(SIDE));
+        assert!(store.record().is_some());
+
+        // Removed by the time the request is queued.
+        store.fail_remove.store(false, Ordering::SeqCst);
+        server.fail_next_calibration("no star");
+        let seen = store.clone();
+        let authorize = move |queue: &mut dyn FnMut()| {
+            assert_eq!(seen.record(), None);
+            queue();
+            true
+        };
+        failed(
+            guide(&control, SETTLE, true, SIDE, &authorize).await,
+            "calibration failed",
+        );
+        assert_eq!(sent(&server, "guide"), 1);
+        assert_eq!(store.record(), None);
+        assert_eq!(client.recorded_pier_side(), None);
+    });
+}
+
+#[test]
+fn a_calibration_that_cannot_be_saved_is_not_recorded_and_can_be_confirmed_again() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        let (client, control) = run_with(&server, &store).await;
+        store.fail_save.store(true, Ordering::SeqCst);
+        let why = calibrate_and_check(&control).await.unwrap_err();
+        assert!(why.contains("disk full"), "{why}");
+        assert_eq!(client.recorded_pier_side(), None);
+        store.fail_save.store(false, Ordering::SeqCst);
+        control.confirm_calibration_side(SIDE).unwrap();
+        assert_eq!(client.recorded_pier_side(), Some(SIDE));
+        assert_eq!(store.record().map(|r| r.pier_side), Some(SIDE));
     });
 }
