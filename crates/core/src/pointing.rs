@@ -1,0 +1,930 @@
+//! Pointing, guiding and dithering of a sequence (ADR 0012, ADR 0015, ADR
+//! 0016, ADR 0038; docs/03-guiding.md, "The sequence").
+//!
+//! For each target [`Pointed`] asks the operator to approve it with the side
+//! of the pier it is expected on, slews and centers through the motion gate,
+//! starts guiding, and between light frames dithers and settles. Every light
+//! is checked against the time budget before the meridian right before it is
+//! sent. It holds no mount or guider command of its own: the gate does.
+//!
+//! The guider is watched while guiding is expected. A loss lets an exposure in
+//! progress finish and be committed, marks it in the journal and pauses; it
+//! stays until the operator confirms the recovery
+//! ([`Pointed::confirm_guiding_recovery`]). Nothing is sent to PHD2 in
+//! response: the only requests the watch makes read the app state.
+//!
+//! The approval of a target lapses with anything that makes the mount's
+//! position doubtful: a Stop, an unknown mount, tracking not on, or a go-to or
+//! tracking command that was not the sequence's. Nothing here is remembered
+//! across a restart.
+//!
+//! How PHD2 and a mount behave rests on documentation and the fakes: not
+//! checked on hardware.
+
+use std::collections::BTreeMap;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use postvorta_astro::to_of_date;
+use postvorta_model::{
+    Camera, FrameId, GuiderControl, GuiderEvent, GuiderState, GuiderStatus, IntentJournal, J2000,
+    MountControl, MountStatus, Outcome, PierSide, Reading, Settle, Solver, Tracking,
+};
+use postvorta_motion::{
+    Clock, GotoRefusal, Guided, MotionGate, Phase, Plan as Meridian, Prediction, Refusal, State,
+    SyncData,
+};
+use postvorta_store::journal::{Entry, Journal};
+
+use crate::Aside;
+use crate::budget::{self, Fits};
+use crate::center::{self, Centering, Time};
+use crate::goto;
+use crate::sequence::{Pause, Timer};
+
+/// What the operator's configuration gives a sequence that points the mount.
+/// Nothing here has a default of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    /// The approved settings of the tracking cutoff (ADR 0011).
+    pub meridian: Meridian,
+    /// What has to be left beyond an exposure before the cutoff begins.
+    pub exposure_margin: Duration,
+    pub centering: center::Settings,
+    pub settle: Settle,
+    pub dither_pixels: f64,
+    /// No frame with a locked star for this long is a lost guider (ADR 0015).
+    pub star_loss: Duration,
+}
+
+/// The light frame a sequence is about to take.
+#[derive(Clone, Copy, Debug)]
+pub struct LightTarget<'a> {
+    pub name: &'a str,
+    pub position: J2000,
+    /// An exposure of this target was attempted in this session.
+    pub imaged: bool,
+}
+
+/// The exposure that is watched, for the mark in the journal.
+#[derive(Clone, Copy, Debug)]
+pub struct Watched {
+    pub frame: FrameId,
+    pub attempt: u32,
+}
+
+/// What a sequence does about the mount and the guider around its frames.
+/// [`Unpointed`] does nothing; [`Pointed`] points and guides.
+pub trait Pointing<C: Camera>: Send + Sync {
+    /// A frame that is not a light is next: guiding is no longer expected.
+    fn rest(&mut self);
+
+    /// Before anything for a light: the mount is on the target, or the
+    /// sequence pauses.
+    fn point(
+        &mut self,
+        camera: &C,
+        target: LightTarget<'_>,
+        timer: &impl Timer,
+    ) -> impl Future<Output = Result<(), Pause>> + Send;
+
+    /// Before every frame: a lost guider that nobody has answered.
+    fn lost(&self) -> Option<Pause>;
+
+    /// Guides or dithers as needed, right before a light.
+    fn settle(&mut self, timer: &impl Timer) -> impl Future<Output = Result<(), Pause>> + Send;
+
+    /// The time budget for a light of `seconds` at `position`, checked right
+    /// before it. `None` when none applies.
+    fn fits(&self, position: Option<J2000>, seconds: f64) -> Result<Option<Fits>, Pause>;
+
+    /// The last look right before the exposure is sent.
+    fn ready(&self) -> Result<(), String>;
+
+    /// Runs the exposure `work`, watching the guider and the mount. A loss
+    /// never cuts `work` short.
+    fn watch<W: Future + Send>(
+        &self,
+        journal: &Arc<Journal>,
+        exposure: Watched,
+        timer: &impl Timer,
+        work: W,
+    ) -> impl Future<Output = W::Output> + Send
+    where
+        W::Output: Send;
+
+    /// After the exposure: whether the sequence pauses. `saved` is whether the
+    /// frame was committed, and `block` and `dither_every` say when to dither.
+    fn after(
+        &mut self,
+        journal: &Arc<Journal>,
+        exposure: Watched,
+        saved: bool,
+        block: usize,
+        dither_every: u32,
+        timer: &impl Timer,
+    ) -> impl Future<Output = Result<(), Pause>> + Send;
+}
+
+/// A sequence that does not command the mount or the guider.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unpointed;
+
+impl<C: Camera> Pointing<C> for Unpointed {
+    fn rest(&mut self) {}
+
+    async fn point(
+        &mut self,
+        _camera: &C,
+        _target: LightTarget<'_>,
+        _timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        Ok(())
+    }
+
+    fn lost(&self) -> Option<Pause> {
+        None
+    }
+
+    async fn settle(&mut self, _timer: &impl Timer) -> Result<(), Pause> {
+        Ok(())
+    }
+
+    fn fits(&self, _position: Option<J2000>, _seconds: f64) -> Result<Option<Fits>, Pause> {
+        Ok(None)
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn watch<W: Future + Send>(
+        &self,
+        _journal: &Arc<Journal>,
+        _exposure: Watched,
+        _timer: &impl Timer,
+        work: W,
+    ) -> W::Output
+    where
+        W::Output: Send,
+    {
+        work.await
+    }
+
+    async fn after(
+        &mut self,
+        _journal: &Arc<Journal>,
+        _exposure: Watched,
+        _saved: bool,
+        _block: usize,
+        _dither_every: u32,
+        _timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        Ok(())
+    }
+}
+
+/// What the watch knows about the guider.
+#[derive(Debug, Default)]
+struct Health {
+    /// Why the guider counts as lost, until the operator confirms recovery.
+    lost: Option<String>,
+    /// Why the mount stopped being on the target while it was watched.
+    mount: Option<String>,
+    /// The guider's count of locked frames when it was last looked at.
+    frames: u64,
+    /// When a locked star was last seen. `None` until the first.
+    locked: Option<Instant>,
+    /// A star loss that has been noted and not ended.
+    star_gone: bool,
+    /// Journal marks that are not yet written: the reason, and whether it
+    /// pauses the sequence.
+    marks: Vec<(String, bool)>,
+    /// The exposure was sent.
+    sent: bool,
+}
+
+impl Health {
+    /// The mount stopped being on the target.
+    fn mount_off(&mut self, why: String) {
+        if self.mount.is_none() {
+            self.marks.push((why.clone(), true));
+            self.mount = Some(why);
+        }
+    }
+
+    fn lose(&mut self, why: impl Into<String>) {
+        if self.lost.is_none() {
+            let why = why.into();
+            self.marks.push((why.clone(), true));
+            self.lost = Some(why);
+        }
+    }
+
+    fn event(&mut self, event: GuiderEvent) {
+        match event {
+            GuiderEvent::Lost { reason } => self.lose(format!(
+                "the connection to PHD2 closed or sent an unreadable line: {reason}"
+            )),
+            GuiderEvent::GuidingStopped => self.lose("PHD2 stopped guiding"),
+            GuiderEvent::LoopingExposuresStopped => self.lose("PHD2 stopped its exposures"),
+            GuiderEvent::LockPositionLost => self.lose("PHD2 lost the lock position"),
+            GuiderEvent::Paused => self.lose("PHD2 is paused"),
+            GuiderEvent::StarLost => {
+                if !self.star_gone {
+                    self.star_gone = true;
+                    self.marks.push(("a guide star was lost".to_owned(), false));
+                }
+            }
+            // The end of a settle or of a calibration is the command's own
+            // outcome.
+            GuiderEvent::SettleDone { .. }
+            | GuiderEvent::CalibrationComplete
+            | GuiderEvent::CalibrationFailed { .. }
+            | GuiderEvent::Resumed
+            | GuiderEvent::Alert { .. } => {}
+        }
+    }
+
+    fn stars(&mut self, frames: u64, now: Instant, limit: Duration) {
+        if frames != self.frames {
+            self.frames = frames;
+            self.locked = Some(now);
+            self.star_gone = false;
+        } else if self
+            .locked
+            .is_some_and(|seen| now.saturating_duration_since(seen) >= limit)
+        {
+            self.lose(format!(
+                "no guide frame had a locked star for {} s",
+                limit.as_secs_f64()
+            ));
+        }
+    }
+
+    fn state(&mut self, state: Option<GuiderState>) {
+        match state {
+            Some(GuiderState::Guiding | GuiderState::LostLock) => {}
+            Some(other) => self.lose(format!("PHD2's app state is {other:?}, not guiding")),
+            None => self.lose("PHD2's app state could not be read"),
+        }
+    }
+}
+
+/// Where the sequence put the mount.
+#[derive(Clone, Debug)]
+struct Held {
+    target: String,
+    position: J2000,
+    interruptions: u64,
+    moves: u64,
+}
+
+/// The operator's approval of a target for a side, and the mount's
+/// interruptions when it was given.
+#[derive(Clone, Debug)]
+struct Approval {
+    target: String,
+    side: PierSide,
+    interruptions: u64,
+}
+
+/// The gate with PHD2 attached, which the sequence points through.
+pub type GuidedGate<M, J, S, K, GC, GS> = MotionGate<M, J, S, K, Guided<GC, GS>>;
+
+/// Points, centers, guides and dithers for a sequence.
+pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm> {
+    gate: Arc<GuidedGate<M, J, S, K, GC, GS>>,
+    guider: GS,
+    solver: Sol,
+    centering: Centering<A, Tm>,
+    settings: Settings,
+    poll: Duration,
+    health: Mutex<Health>,
+    held: Option<Held>,
+    /// Guiding settled and is expected to go on.
+    guiding: bool,
+    /// The target the operator is asked about, and the side expected.
+    asked: Option<(String, Option<PierSide>)>,
+    approval: Option<Approval>,
+    /// The sync data the operator acknowledged.
+    acknowledged: Option<SyncData>,
+    /// The side each target was imaged on in this run.
+    sides: BTreeMap<String, PierSide>,
+    /// Light frames saved in each block of the plan.
+    lights: BTreeMap<usize, u32>,
+    dither_due: bool,
+    /// The next `guide` calibrates, as the operator asked.
+    recalibrate: bool,
+}
+
+impl<M, J, S, K, GC, GS, Sol, A, Tm> Pointed<M, J, S, K, GC, GS, Sol, A, Tm>
+where
+    M: MountControl,
+    J: IntentJournal,
+    S: MountStatus,
+    K: Clock,
+    GC: GuiderControl,
+    GS: GuiderStatus,
+    Sol: Solver,
+    A: Aside,
+    Tm: Time,
+{
+    /// `guider` reads the same PHD2 the gate commands, and this is the one
+    /// consumer of its events. Nothing is sent.
+    pub fn new(
+        gate: Arc<GuidedGate<M, J, S, K, GC, GS>>,
+        guider: GS,
+        solver: Sol,
+        centering: Centering<A, Tm>,
+        settings: Settings,
+    ) -> Self {
+        Self {
+            gate,
+            guider,
+            solver,
+            centering,
+            settings,
+            poll: crate::sequence::DEFAULT_POLL,
+            health: Mutex::default(),
+            held: None,
+            guiding: false,
+            asked: None,
+            approval: None,
+            acknowledged: None,
+            sides: BTreeMap::new(),
+            lights: BTreeMap::new(),
+            dither_due: false,
+            recalibrate: false,
+        }
+    }
+
+    /// How often the app state is read and the star's age looked at.
+    pub fn with_poll(mut self, poll: Duration) -> Self {
+        self.poll = poll;
+        self
+    }
+
+    /// The operator approves the target the sequence asked about, for `side`:
+    /// the side that was shown, or, near the meridian where none could be
+    /// predicted, the one they expect. Only an operator's press may call it.
+    pub fn approve_target(&mut self, side: PierSide) -> Result<(), String> {
+        let Some((target, expected)) = &self.asked else {
+            return Err("no target waits for approval".to_owned());
+        };
+        if expected.is_some_and(|expected| expected != side) {
+            return Err(format!(
+                "the side shown for {target} is {expected:?}, not {side:?}"
+            ));
+        }
+        self.approval = Some(Approval {
+            target: target.clone(),
+            side,
+            interruptions: self.gate.interruptions(),
+        });
+        self.asked = None;
+        Ok(())
+    }
+
+    /// The operator acknowledges exactly the sync data the sequence showed
+    /// (ADR 0012). Postvorta never clears it.
+    pub fn acknowledge_sync(&mut self, sync: &SyncData) -> Result<(), String> {
+        if self.gate.sync_data().as_ref() != Some(sync) {
+            return Err("the driver's sync data is no longer what was shown".to_owned());
+        }
+        self.acknowledged = Some(sync.clone());
+        Ok(())
+    }
+
+    /// The operator has looked at PHD2 after a loss and says guiding may be
+    /// started again (ADR 0015). Connect and read PHD2 again first if the
+    /// connection was lost. Only an operator's press may call it.
+    pub fn confirm_guiding_recovery(&mut self) -> Result<(), String> {
+        self.gate.confirm_guiding()?;
+        // What PHD2 said meanwhile belongs to the loss.
+        while now(&self.guider).is_some() {}
+        *self.health() = Health::default();
+        self.guiding = false;
+        Ok(())
+    }
+
+    /// The operator says PHD2 may calibrate, which moves the mount: the next
+    /// `guide` does. Only an operator's press may call it.
+    pub fn approve_recalibration(&mut self) -> Result<(), String> {
+        self.gate.confirm_recalibration()?;
+        self.recalibrate = true;
+        self.guiding = false;
+        Ok(())
+    }
+
+    fn health(&self) -> MutexGuard<'_, Health> {
+        self.health.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why the mount is not tracking where the sequence put it.
+    fn off_target(&self) -> Option<String> {
+        let held = self.held.as_ref()?;
+        match self.gate.state() {
+            State::Unknown(cause) => {
+                return Some(format!("the mount's state is unknown: {cause}"));
+            }
+            State::Known(Phase::Tracking) => {}
+            State::Known(phase) => {
+                return Some(format!("the mount is {phase:?}, not tracking"));
+            }
+        }
+        if self.gate.interruptions() != held.interruptions {
+            return Some("the mount was stopped, or its state was unknown".to_owned());
+        }
+        (self.gate.moves() != held.moves)
+            .then(|| "the mount was commanded outside the sequence".to_owned())
+    }
+
+    /// The pause for a lost guider, which says what the mount reports (ADR
+    /// 0038).
+    fn lost_pause(&self, why: &str) -> Pause {
+        let reading = self.gate.tracking_reading();
+        let tracking = match (reading.settled(), &reading) {
+            (Some(Tracking::On), _) => "on",
+            (Some(Tracking::Off), _) => "off",
+            (None, Reading::Busy(_)) => "busy",
+            (None, Reading::Alert(_)) => "in alert",
+            (None, _) => "unknown",
+        };
+        let state = match self.gate.state() {
+            State::Known(_) => "known".to_owned(),
+            State::Unknown(cause) => format!("unknown ({cause})"),
+        };
+        Pause::GuiderLost(format!(
+            "{why}. PHD2 may still be moving the mount. The mount reports tracking {tracking}, \
+             and its state is {state}"
+        ))
+    }
+
+    /// Takes in what has arrived, and looks at the age of the star and, with
+    /// `state`, at PHD2's app state.
+    async fn look(&self, timer: &impl Timer, state: bool) {
+        let read = if state {
+            Some(self.guider.read_state().await)
+        } else {
+            None
+        };
+        while let Some(event) = now(&self.guider) {
+            self.health().event(event);
+        }
+        let mut health = self.health();
+        health.stars(
+            self.guider.locked_frames(),
+            timer.now(),
+            self.settings.star_loss,
+        );
+        if let Some(read) = read {
+            health.state(read);
+        }
+    }
+
+    /// Watches until dropped. With `state`, guiding is established and the
+    /// app state has to say so; without, it is being started. During an
+    /// `exposure` the mount is watched too and the journal marked.
+    async fn monitor(
+        &self,
+        exposure: Option<(&Journal, Watched)>,
+        state: bool,
+        timer: &impl Timer,
+    ) {
+        let events = async {
+            let mut next = timer.now();
+            loop {
+                let event = {
+                    let mut event = pin!(self.guider.next_event());
+                    let mut tick = pin!(timer.sleep(self.poll));
+                    poll_fn(|cx| {
+                        if let Poll::Ready(event) = event.as_mut().poll(cx) {
+                            return Poll::Ready(Some(event));
+                        }
+                        tick.as_mut().poll(cx).map(|()| None)
+                    })
+                    .await
+                };
+                if let Some(event) = event {
+                    self.health().event(event);
+                }
+                if timer.now() >= next {
+                    next = timer.now() + self.poll;
+                    let mount = exposure.and_then(|_| self.off_target());
+                    let mut health = self.health();
+                    health.stars(
+                        self.guider.locked_frames(),
+                        timer.now(),
+                        self.settings.star_loss,
+                    );
+                    if let Some(why) = mount {
+                        health.mount_off(why);
+                    }
+                }
+                if let Some((journal, exposure)) = exposure {
+                    self.mark(journal, exposure).await;
+                }
+            }
+        };
+        // Beside the events, not between them: a reply that never comes must
+        // not keep what PHD2 says from being heard.
+        let states = async {
+            if !state {
+                std::future::pending::<()>().await;
+            }
+            loop {
+                let read = self.guider.read_state().await;
+                self.health().state(read);
+                timer.sleep(self.poll).await;
+            }
+        };
+        Self::beside(events, states).await
+    }
+
+    /// Runs `work` with the monitor beside it, and drops the monitor when the
+    /// work ends.
+    async fn beside<W: Future>(monitor: impl Future, work: W) -> W::Output {
+        let mut monitor = pin!(monitor);
+        let mut work = pin!(work);
+        // The monitor first, so that what has arrived is taken in before the
+        // work looks.
+        poll_fn(|cx| {
+            // It never ends.
+            let _ = monitor.as_mut().poll(cx);
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// Writes the marks of an exposure that was sent.
+    async fn mark(&self, journal: &Journal, exposure: Watched) {
+        let marks = {
+            let mut health = self.health();
+            if !health.sent {
+                return;
+            }
+            std::mem::take(&mut health.marks)
+        };
+        // All are submitted before the first is awaited. A journal that
+        // cannot be written stops the frames on its own.
+        let written: Vec<_> = marks
+            .into_iter()
+            .map(|(reason, pauses)| {
+                journal.append(Entry::GuidingInterrupted {
+                    frame: exposure.frame,
+                    attempt: exposure.attempt,
+                    reason,
+                    pauses,
+                })
+            })
+            .collect();
+        for one in written {
+            let _ = one.await;
+        }
+    }
+
+    /// What follows from how a `guide` or `dither` ended. `sent` is false for
+    /// one of which nothing was sent.
+    fn settled(
+        &mut self,
+        what: &str,
+        ended: Result<postvorta_motion::Executed, Refusal>,
+    ) -> Result<(), (Pause, bool)> {
+        let lost = self.health().lost.clone();
+        let mut result = match ended {
+            Ok(executed) => match executed.outcome {
+                Outcome::Done => Ok(()),
+                Outcome::Refused(why) => Err((Pause::Refused(format!("{what}: {why}")), false)),
+                Outcome::Failed(why) | Outcome::Unknown(why) => {
+                    self.health().lose(format!("{what}: {why}"));
+                    Err((self.lost_pause(&format!("{what}: {why}")), true))
+                }
+            },
+            Err(refusal) => Err((Pause::Refused(format!("{what}: {refusal}")), false)),
+        };
+        // A loss during the settle outranks how the command itself ended.
+        if let Some(why) = lost {
+            let sent = result.map_or_else(|(_, sent)| sent, |()| true);
+            result = Err((self.lost_pause(&why), sent));
+        }
+        result
+    }
+}
+
+impl<C, M, J, S, K, GC, GS, Sol, A, Tm> Pointing<C> for Pointed<M, J, S, K, GC, GS, Sol, A, Tm>
+where
+    C: Camera,
+    M: MountControl,
+    J: IntentJournal,
+    S: MountStatus,
+    K: Clock,
+    GC: GuiderControl,
+    GS: GuiderStatus,
+    Sol: Solver,
+    A: Aside,
+    Tm: Time,
+{
+    fn rest(&mut self) {
+        // The cover goes on for what follows, so the star is expected to go.
+        self.guiding = false;
+        self.dither_due = false;
+    }
+
+    async fn point(
+        &mut self,
+        camera: &C,
+        target: LightTarget<'_>,
+        timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        if self.gate.cutoff_underway() {
+            return Err(Pause::Refused(
+                "the tracking cutoff has begun, and nothing more is sent".to_owned(),
+            ));
+        }
+        if self.held.is_some()
+            && let Some(why) = self.off_target()
+        {
+            self.held = None;
+            self.approval = None;
+            self.guiding = false;
+            return Err(Pause::NotTracking(why));
+        }
+        // What arrived since the last step, if guiding is expected.
+        if self.guiding {
+            self.look(timer, true).await;
+        }
+        if let Some(pause) = <Self as Pointing<C>>::lost(self) {
+            return Err(pause);
+        }
+        if let State::Unknown(cause) = self.gate.state() {
+            self.approval = None;
+            return Err(Pause::NotTracking(format!(
+                "the mount's state is unknown: {cause}"
+            )));
+        }
+        match self.gate.sync_data() {
+            None => {
+                return Err(Pause::Refused(
+                    "the driver's sync data is not known".to_owned(),
+                ));
+            }
+            Some(sync) if !sync.is_clear() && self.acknowledged.as_ref() != Some(&sync) => {
+                return Err(Pause::SyncData(sync));
+            }
+            Some(_) => {}
+        }
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.target == target.name && held.position == target.position)
+        {
+            return Ok(());
+        }
+        let prediction = self.predict(target)?;
+        let approval = self.approval.take().filter(|approval| {
+            approval.target == target.name
+                && approval.interruptions == self.gate.interruptions()
+                && prediction
+                    .expected
+                    .is_none_or(|expected| expected == approval.side)
+        });
+        let Some(approval) = approval else {
+            self.asked = Some((target.name.to_owned(), prediction.expected));
+            return Err(Pause::NeedsApproval {
+                target: target.name.to_owned(),
+                now: prediction.now,
+                expected: prediction.expected,
+                hour_angle_hours: prediction.hour_angle.hours().get(),
+            });
+        };
+        // The go-to stops PHD2's capture first: what PHD2 says about that is
+        // not a loss.
+        self.held = None;
+        self.guiding = false;
+        self.dither_due = false;
+        let centered = self
+            .centering
+            .center(
+                &*self.gate,
+                camera,
+                &self.solver,
+                target.position,
+                Some(approval.side),
+                &self.settings.centering,
+            )
+            .await;
+        while now(&self.guider).is_some() {}
+        *self.health() = Health::default();
+        centered.map_err(|stopped| Pause::NotCentered(stopped.to_string()))?;
+        self.sides.insert(target.name.to_owned(), approval.side);
+        self.held = Some(Held {
+            target: target.name.to_owned(),
+            position: target.position,
+            interruptions: self.gate.interruptions(),
+            moves: self.gate.moves(),
+        });
+        Ok(())
+    }
+
+    fn lost(&self) -> Option<Pause> {
+        let why = self.health().lost.clone()?;
+        Some(self.lost_pause(&why))
+    }
+
+    async fn settle(&mut self, timer: &impl Timer) -> Result<(), Pause> {
+        if self.guiding {
+            self.look(timer, true).await;
+        }
+        if let Some(pause) = <Self as Pointing<C>>::lost(self) {
+            return Err(pause);
+        }
+        if let Some(why) = self.off_target() {
+            return Err(Pause::NotTracking(why));
+        }
+        let gate = self.gate.clone();
+        if !self.guiding {
+            while now(&self.guider).is_some() {}
+            *self.health() = Health {
+                frames: self.guider.locked_frames(),
+                ..Health::default()
+            };
+            let recalibrate = self.recalibrate;
+            let command = gate.guide(self.settings.settle, recalibrate, None);
+            let ended = Self::beside(self.monitor(None, false, timer), command).await;
+            let ended = self.settled("guiding", ended);
+            // The confirmation for a calibration is used up by an attempt.
+            if ended.as_ref().err().is_none_or(|(_, sent)| *sent) {
+                self.recalibrate = false;
+            }
+            ended.map_err(|(pause, _)| pause)?;
+            self.guiding = true;
+            self.dither_due = false;
+            // From here the star has to stay.
+            self.health().locked.get_or_insert(timer.now());
+        } else if self.dither_due {
+            let command = gate.dither(self.settings.dither_pixels, self.settings.settle, None);
+            let ended = Self::beside(self.monitor(None, true, timer), command).await;
+            let ended = self.settled("dithering", ended);
+            // A dither that may have moved the mount is not sent again.
+            if ended.as_ref().err().is_none_or(|(_, sent)| *sent) {
+                self.dither_due = false;
+            }
+            ended.map_err(|(pause, _)| pause)?;
+        }
+        self.look(timer, true).await;
+        match <Self as Pointing<C>>::lost(self) {
+            Some(pause) => Err(pause),
+            None => Ok(()),
+        }
+    }
+
+    fn fits(&self, position: Option<J2000>, seconds: f64) -> Result<Option<Fits>, Pause> {
+        let Some(position) = position else {
+            return Err(Pause::Refused("the target has no position".to_owned()));
+        };
+        let at = self
+            .centering
+            .time()
+            .utc()
+            .map_err(|why| Pause::Refused(format!("the time is not known: {why}")))?;
+        budget::fits(
+            &*self.gate,
+            &self.settings.meridian,
+            to_of_date(position, at),
+            seconds,
+            self.settings.exposure_margin,
+        )
+        .map(Some)
+        .map_err(|refusal| Pause::Refused(refusal.to_string()))
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        if let Some(why) = &self.health().lost {
+            return Err(format!("the guider is lost: {why}"));
+        }
+        if self.gate.cutoff_underway() {
+            return Err("the tracking cutoff has begun".to_owned());
+        }
+        if let Some(why) = self.off_target() {
+            return Err(why);
+        }
+        self.health().sent = true;
+        Ok(())
+    }
+
+    async fn watch<W: Future + Send>(
+        &self,
+        journal: &Arc<Journal>,
+        exposure: Watched,
+        timer: &impl Timer,
+        work: W,
+    ) -> W::Output
+    where
+        W::Output: Send,
+    {
+        {
+            let mut health = self.health();
+            health.sent = false;
+            health.marks.clear();
+            health.star_gone = false;
+        }
+        let monitor = self.monitor(Some((journal, exposure)), true, timer);
+        Self::beside(monitor, work).await
+    }
+
+    async fn after(
+        &mut self,
+        journal: &Arc<Journal>,
+        exposure: Watched,
+        saved: bool,
+        block: usize,
+        dither_every: u32,
+        timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        self.look(timer, true).await;
+        let off = self.off_target();
+        if let Some(why) = off {
+            self.health().mount_off(why);
+        }
+        self.mark(journal, exposure).await;
+        if saved {
+            let count = self.lights.entry(block).or_default();
+            *count = count.saturating_add(1);
+            if dither_every > 0 && count.is_multiple_of(dither_every) {
+                self.dither_due = true;
+            }
+        }
+        let mount = self.health().mount.take();
+        if let Some(pause) = <Self as Pointing<C>>::lost(self) {
+            return Err(pause);
+        }
+        match mount {
+            Some(why) => {
+                self.held = None;
+                self.approval = None;
+                self.guiding = false;
+                Err(Pause::NotTracking(why))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl<M, J, S, K, GC, GS, Sol, A, Tm> Pointed<M, J, S, K, GC, GS, Sol, A, Tm>
+where
+    M: MountControl,
+    J: IntentJournal,
+    S: MountStatus,
+    K: Clock,
+    GC: GuiderControl,
+    GS: GuiderStatus,
+    Sol: Solver,
+    A: Aside,
+    Tm: Time,
+{
+    /// What a go-to to the target would do, or why the sequence does not make
+    /// one. A go-to that would be the meridian flip of a target being imaged
+    /// is the flip step's (ADR 0011).
+    fn predict(&self, target: LightTarget<'_>) -> Result<Prediction, Pause> {
+        let at = self
+            .centering
+            .time()
+            .utc()
+            .map_err(|why| Pause::Refused(format!("the time is not known: {why}")))?;
+        let flip = || {
+            Pause::FlipNeeded(format!(
+                "{} is at or past the meridian with the mount on the west side: only the \
+                 meridian flip step moves to it",
+                target.name
+            ))
+        };
+        let prediction = match goto::predict(&*self.gate, target.position, at) {
+            Ok(prediction) => prediction,
+            Err(Refusal::Goto(GotoRefusal::WouldFlip { .. })) => return Err(flip()),
+            Err(refusal) => return Err(Pause::Refused(refusal.to_string())),
+        };
+        let imaged_west = match self.sides.get(target.name) {
+            Some(side) => *side == PierSide::West,
+            // Imaged before this run, on a side that is not recorded.
+            None => target.imaged,
+        };
+        let past = prediction.hour_angle.hours().get() >= -prediction.margin.get();
+        if imaged_west && past && prediction.now == PierSide::West {
+            return Err(flip());
+        }
+        Ok(prediction)
+    }
+}
+
+/// The next event, if one has already arrived. It waits for nothing.
+fn now(guider: &impl GuiderStatus) -> Option<GuiderEvent> {
+    let mut next = pin!(guider.next_event());
+    match next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(event) => Some(event),
+        Poll::Pending => None,
+    }
+}

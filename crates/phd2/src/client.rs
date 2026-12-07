@@ -177,6 +177,8 @@ struct Inner {
     /// Counts each change of the app state that an event or a loss made, so
     /// that an older reply does not overwrite it.
     state_rev: u64,
+    /// Guide and settle frames that reported a locked star.
+    locked_frames: u64,
     events: mpsc::UnboundedSender<GuiderEvent>,
 }
 
@@ -255,6 +257,18 @@ impl Inner {
                 return;
             }
             "StarLost" => GuiderEvent::StarLost,
+            // A guide step is a frame with a star to correct on; a settle's
+            // frame says so itself (docs/03-guiding.md, section 2).
+            "GuideStep" => {
+                self.locked_frames += 1;
+                return;
+            }
+            "Settling" => {
+                if body.get("StarLocked").and_then(Value::as_bool) == Some(true) {
+                    self.locked_frames += 1;
+                }
+                return;
+            }
             "LockPositionLost" => GuiderEvent::LockPositionLost,
             "GuidingStopped" => GuiderEvent::GuidingStopped,
             "LoopingExposuresStopped" => GuiderEvent::LoopingExposuresStopped,
@@ -355,6 +369,28 @@ impl Shared {
     }
 }
 
+impl Client {
+    /// Reads the app state and publishes it, unless an event or a loss has
+    /// come since. The state, if the reply gave one.
+    async fn fetch_state(&self, within: Duration) -> Option<GuiderState> {
+        let client = self;
+        let (token, state_rev) = {
+            let inner = client.shared.lock();
+            (inner.token(), inner.state_rev)
+        };
+        let reply = client.call("get_app_state", None, within).await.ok()?;
+        let state = reply.as_str().and_then(app_state);
+        let mut inner = client.shared.lock();
+        if inner.token() == token && inner.state_rev == state_rev {
+            inner.observed.state = match state {
+                Some(state) => Reading::reported(state, IdleOrOk::Ok),
+                None => Reading::Unknown(Why::Unreadable),
+            };
+        }
+        state
+    }
+}
+
 /// Why a request got no usable answer.
 enum CallError {
     NotConnected,
@@ -400,6 +436,7 @@ impl Client {
                     settle: None,
                     epoch: 0,
                     state_rev: 0,
+                    locked_frames: 0,
                     events,
                 }),
                 events: tokio::sync::Mutex::new(receiver),
@@ -680,6 +717,15 @@ impl GuiderStatus for Client {
         events.recv().await.unwrap_or(GuiderEvent::Lost {
             reason: "the event queue closed".to_string(),
         })
+    }
+
+    async fn read_state(&self) -> Option<GuiderState> {
+        let within = self.shared.deadlines.read;
+        self.fetch_state(within).await
+    }
+
+    fn locked_frames(&self) -> u64 {
+        self.shared.lock().locked_frames
     }
 }
 
@@ -1367,26 +1413,6 @@ impl Control {
             });
         }
     }
-
-    /// Reads the app state and publishes it, unless an event or a loss has
-    /// come since. The state, if the reply gave one.
-    async fn read_state(&self, within: Duration) -> Option<GuiderState> {
-        let client = &self.client;
-        let (token, state_rev) = {
-            let inner = client.shared.lock();
-            (inner.token(), inner.state_rev)
-        };
-        let reply = client.call("get_app_state", None, within).await.ok()?;
-        let state = reply.as_str().and_then(app_state);
-        let mut inner = client.shared.lock();
-        if inner.token() == token && inner.state_rev == state_rev {
-            inner.observed.state = match state {
-                Some(state) => Reading::reported(state, IdleOrOk::Ok),
-                None => Reading::Unknown(Why::Unreadable),
-            };
-        }
-        state
-    }
 }
 
 fn settle_json(settle: Settle) -> Value {
@@ -1542,7 +1568,7 @@ impl GuiderControl for Control {
             }
         }
         loop {
-            if self.read_state(left(end)).await == Some(GuiderState::Stopped) {
+            if client.fetch_state(left(end)).await == Some(GuiderState::Stopped) {
                 return Outcome::Done;
             }
             if Instant::now() >= end {

@@ -474,6 +474,14 @@ pub trait GuiderStatus: Send + Sync {
     fn report(&self) -> GuiderReport;
     /// Waits for the next event. One consumer reads them, in order.
     fn next_event(&self) -> impl Future<Output = GuiderEvent> + Send;
+    /// Asks the guider for its app state now. It only reads. `None` if no
+    /// answer says it: not connected, no answer, or a state that is not
+    /// known. Events the guider sent before its answer are queued for
+    /// [`GuiderStatus::next_event`] by the time this returns.
+    fn read_state(&self) -> impl Future<Output = Option<GuiderState>> + Send;
+    /// How many frames with a locked star the guider has reported since this
+    /// was made. It only grows.
+    fn locked_frames(&self) -> u64;
 }
 
 /// Commands that can move the mount through the guider. Only the motion gate

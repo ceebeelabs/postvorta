@@ -230,6 +230,11 @@ impl<A: Aside, T: Time> Centering<A, T> {
         }
     }
 
+    /// The clock the targets are converted with.
+    pub(crate) fn time(&self) -> &T {
+        &self.time
+    }
+
     /// The target that was centered and the offset held for it, from the
     /// target to the position the mount was sent to. `None`, and the offset
     /// discarded, when the mount is unknown.

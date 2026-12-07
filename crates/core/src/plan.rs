@@ -2,8 +2,9 @@
 //! cooling the operator wants.
 //!
 //! The plan is written to the journal's `session_started` record as JSON, so
-//! it holds only what the sequence needs: target names, filter slots,
-//! exposure settings, counts and the cooling target. It has no field for a
+//! it holds only what the sequence needs: target names and their J2000
+//! positions, filter slots, exposure settings, counts, how often to dither
+//! and the cooling target. It has no field for a
 //! site's coordinates or a device's serial number, and [`Plan::from_json`]
 //! refuses a field it does not know, so none can be carried in.
 //!
@@ -12,7 +13,7 @@
 
 use std::fmt;
 
-use postvorta_model::{FrameId, SessionId};
+use postvorta_model::{Degrees, FrameId, Hours, J2000, SessionId};
 use postvorta_store::folders::{self, NameError};
 use serde_json::{Map, Value, json};
 
@@ -21,6 +22,9 @@ use crate::capture::{Shot, Subject};
 /// The tolerance used when the operator gives none: 1 degree Celsius. A
 /// choice, not a measurement.
 pub const DEFAULT_TOLERANCE_CELSIUS: f64 = 1.0;
+
+/// How many light frames pass between dithers when the plan does not say.
+pub const DEFAULT_DITHER_EVERY: u32 = 1;
 
 /// The operator's cooling target. Exposures wait for a settled temperature
 /// within `tolerance_celsius` of `target_celsius`. How long the wait may take
@@ -46,6 +50,12 @@ impl Cooling {
 pub enum Block {
     Light {
         target: String,
+        /// Where the target is, J2000 (ADR 0013). `None` for a sequence that
+        /// does not point the mount; one that does needs it.
+        position: Option<J2000>,
+        /// A dither follows every this many light frames of the block, before
+        /// the next light of the same target; 0 sends none.
+        dither_every: u32,
         /// `None` on a rig with no filter wheel.
         filter_slot: Option<u32>,
         seconds: f64,
@@ -173,6 +183,23 @@ impl Plan {
                 return refuse(format!("block {at} has no frames"));
             }
             frames += u64::from(count);
+        }
+        for (index, block) in self.blocks.iter().enumerate() {
+            let Block::Light {
+                target, position, ..
+            } = block
+            else {
+                continue;
+            };
+            if self.blocks[..index].iter().any(|earlier| {
+                matches!(earlier, Block::Light { target: name, position: other, .. }
+                    if name == target && other != position)
+            }) {
+                return refuse(format!(
+                    "block {} gives {target} another position than an earlier block",
+                    index + 1
+                ));
+            }
         }
         if frames > u64::from(u32::MAX) {
             return refuse("it has too many frames");
@@ -316,15 +343,27 @@ impl Plan {
             .map(|block| match block {
                 Block::Light {
                     target,
+                    position,
+                    dither_every,
                     filter_slot,
                     seconds,
                     count,
                     gain,
                     offset,
-                } => json!({
-                    "type": "light", "target": target, "filter_slot": filter_slot,
-                    "seconds": seconds, "count": count, "gain": gain, "offset": offset,
-                }),
+                } => {
+                    let mut block = json!({
+                        "type": "light", "target": target, "filter_slot": filter_slot,
+                        "seconds": seconds, "count": count, "gain": gain, "offset": offset,
+                        "dither_every": dither_every,
+                    });
+                    if let Some(position) = position {
+                        block["position"] = json!({
+                            "ra_hours": position.ra().get(),
+                            "dec_degrees": position.dec().get(),
+                        });
+                    }
+                    block
+                }
                 Block::Dark {
                     seconds,
                     count,
@@ -388,6 +427,8 @@ impl Plan {
                     "count",
                     "gain",
                     "offset",
+                    "position",
+                    "dither_every",
                 ],
             )?;
             let (seconds, count) = (number(block, "seconds")?, whole(block, "count")?);
@@ -407,14 +448,28 @@ impl Plan {
                                 .map_err(|_| PlanError("filter_slot is too big".into()))?,
                         ),
                     },
+                    position: match block.get("position") {
+                        None | Some(Value::Null) => None,
+                        Some(value) => Some(position(value)?),
+                    },
+                    dither_every: match block.get("dither_every") {
+                        None => DEFAULT_DITHER_EVERY,
+                        Some(_) => u32::try_from(whole(block, "dither_every")?)
+                            .map_err(|_| PlanError("dither_every is not a count".into()))?,
+                    },
                     seconds,
                     count,
                     gain,
                     offset,
                 },
                 Some(kind @ ("dark" | "bias")) => {
-                    if block.contains_key("target") || block.contains_key("filter_slot") {
-                        return refuse(format!("a {kind} block has no target or filter"));
+                    if ["target", "filter_slot", "position", "dither_every"]
+                        .iter()
+                        .any(|key| block.contains_key(*key))
+                    {
+                        return refuse(format!(
+                            "a {kind} block has no target, position, filter or dither"
+                        ));
                     }
                     if kind == "dark" {
                         Block::Dark {
@@ -453,6 +508,15 @@ fn object<'a>(
     }
 }
 
+fn position(value: &Value) -> Result<J2000, PlanError> {
+    let map = object(value, "a position", &["ra_hours", "dec_degrees"])?;
+    let (ra, dec) = (number(map, "ra_hours")?, number(map, "dec_degrees")?);
+    Hours::new(ra)
+        .zip(Degrees::new(dec))
+        .and_then(|(ra, dec)| J2000::new(ra, dec))
+        .ok_or_else(|| PlanError("a position is not on the sky".to_owned()))
+}
+
 fn number(map: &Map<String, Value>, key: &str) -> Result<f64, PlanError> {
     map.get(key)
         .and_then(Value::as_f64)
@@ -478,6 +542,8 @@ mod tests {
     fn light(target: &str) -> Block {
         Block::Light {
             target: target.to_owned(),
+            position: None,
+            dither_every: DEFAULT_DITHER_EVERY,
             filter_slot: Some(1),
             seconds: 60.0,
             count: 2,
@@ -546,6 +612,10 @@ mod tests {
             "count",
             "gain",
             "offset",
+            "dither_every",
+            "position",
+            "ra_hours",
+            "dec_degrees",
         ];
         assert!(
             keys.iter().all(|key| allowed.contains(&key.as_str())),
@@ -646,6 +716,62 @@ mod tests {
         let two = plan(vec![light("M 31"), light("M-31")]);
         assert!(two.check_names(&["Ha"]).is_err());
         assert!(named("M31").check_names(&["Ha", "OIII"]).is_ok());
+    }
+
+    fn at(ra: f64, dec: f64) -> Option<J2000> {
+        J2000::new(Hours::new(ra).unwrap(), Degrees::new(dec).unwrap())
+    }
+
+    #[test]
+    fn dithering_defaults_to_every_frame_and_zero_is_kept() {
+        let mut json = full().to_json();
+        let block = json["blocks"][0].as_object_mut().unwrap();
+        block.remove("dither_every");
+        let read = Plan::from_json(&json).unwrap();
+        assert!(matches!(
+            read.blocks[0],
+            Block::Light {
+                dither_every: 1,
+                ..
+            }
+        ));
+        for every in [0, 3] {
+            let mut json = full().to_json();
+            json["blocks"][0]["dither_every"] = Value::from(every);
+            let read = Plan::from_json(&json).unwrap();
+            assert!(matches!(read.blocks[0], Block::Light { dither_every, .. }
+                if dither_every == every));
+        }
+        for bad in [Value::from(-1), Value::from(1.5), Value::Null] {
+            let mut json = full().to_json();
+            json["blocks"][0]["dither_every"] = bad.clone();
+            assert!(Plan::from_json(&json).is_err(), "{bad}");
+        }
+        let mut json = full().to_json();
+        json["blocks"][1]["dither_every"] = Value::from(1);
+        assert!(Plan::from_json(&json).is_err(), "a dark does not dither");
+    }
+
+    #[test]
+    fn a_position_reads_back_and_a_target_has_one() {
+        let mut plan = plan(vec![light("M31"), light("M31")]);
+        for block in &mut plan.blocks {
+            if let Block::Light { position, .. } = block {
+                *position = at(0.712, 41.27);
+            }
+        }
+        assert!(plan.check().is_ok());
+        assert_eq!(Plan::from_json(&plan.to_json()).unwrap(), plan);
+        let mut json = plan.to_json();
+        json["blocks"][0]["position"]["latitude"] = Value::from(1);
+        assert!(Plan::from_json(&json).is_err());
+        let mut json = plan.to_json();
+        json["blocks"][0]["position"]["dec_degrees"] = Value::from(91);
+        assert!(Plan::from_json(&json).is_err());
+        if let Block::Light { position, .. } = &mut plan.blocks[1] {
+            *position = at(1.0, 41.27);
+        }
+        assert!(refused(&plan).contains("another position"));
     }
 
     #[test]

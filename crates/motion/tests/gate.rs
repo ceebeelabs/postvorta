@@ -1808,6 +1808,14 @@ impl Guider {
 }
 
 impl GuiderStatus for Guider {
+    async fn read_state(&self) -> Option<GuiderState> {
+        self.report().state.settled().copied()
+    }
+
+    fn locked_frames(&self) -> u64 {
+        0
+    }
+
     fn report(&self) -> GuiderReport {
         self.with(|g| g.report.clone())
     }

@@ -27,7 +27,7 @@ use std::time::Duration;
 use postvorta_model::{
     DeviceRole, GuiderControl, GuiderState, GuiderStatus, HourAngle, Hours, Intent, IntentJournal,
     JournalError, Link, MountControl, MountReport, MountStatus, NamedNumber, OfDate, Outcome, Park,
-    PierSide, Settle, Step, StepId, StepResult, TargetPierSide, Tracking,
+    PierSide, Reading, Settle, Step, StepId, StepResult, TargetPierSide, Tracking,
 };
 
 use crate::pose::between;
@@ -384,6 +384,8 @@ struct Inner<C> {
     losses: Option<u64>,
     /// The tracking cutoff has begun (see [`crate::Cutoff`]).
     cutoff: bool,
+    /// How many go-tos and tracking commands have been begun.
+    moves: u64,
 }
 
 impl<C: Clock> Inner<C> {
@@ -454,6 +456,7 @@ where
                 was_unknown: true,
                 losses: None,
                 cutoff: false,
+                moves: 0,
             }),
         }
     }
@@ -544,6 +547,29 @@ where
     pub fn interruptions(&self) -> u64 {
         self.observe();
         self.lock().lapses
+    }
+
+    /// How many go-tos and tracking commands the gate has begun. It only
+    /// grows. A caller that holds where it pointed the mount compares it: if
+    /// it moved, something else has commanded the mount since.
+    pub fn moves(&self) -> u64 {
+        self.lock().moves
+    }
+
+    /// Whether the tracking cutoff has begun and has not been stood down.
+    pub fn cutoff_underway(&self) -> bool {
+        self.lock().cutoff
+    }
+
+    /// The sync data the driver reports now (ADR 0012), `None` if either
+    /// reading is not settled.
+    pub fn sync_data(&self) -> Option<SyncData> {
+        sync_of(&self.observe())
+    }
+
+    /// What the mount reports about tracking now.
+    pub fn tracking_reading(&self) -> Reading<Tracking> {
+        self.observe().tracking
     }
 
     /// The state now.
@@ -737,6 +763,7 @@ where
                 let begun = inner.state.begin(motion, within);
                 if begun.is_ok() {
                     inner.epoch += 1;
+                    inner.moves += 1;
                 }
                 Some(begun)
             } else {
@@ -1012,6 +1039,7 @@ where
                 };
                 if begun.is_ok() {
                     inner.epoch += 1;
+                    inner.moves += 1;
                 }
                 Some(begun)
             } else {

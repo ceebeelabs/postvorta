@@ -1,0 +1,1111 @@
+//! The sequence with pointing, guiding and dithering (ADR 0012, ADR 0015, ADR
+//! 0016, ADR 0038): the real sequence, motion gate, INDI and PHD2 clients and
+//! the ASTAP adapter, against the fake INDI server, the fake PHD2 server and
+//! the fake solver.
+//!
+//! A fake shows that the code and its assumptions agree, not how a mount, a
+//! camera or PHD2 behaves. Every figure here is made up and short.
+
+mod rig;
+
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use postvorta::config::{Meridian, Solver as SolverConfig};
+use postvorta::wiring::{
+    BlockingThreads, GuiderSetup, RunningMount, TokioTimer, capture, centering_with,
+    cutoff_proposal, new_session, start_guided_mount, start_solver,
+};
+use postvorta_astap::Astap;
+use postvorta_astro::Utc;
+use postvorta_core::center::{self, Time};
+use postvorta_core::plan::{Block, Plan};
+use postvorta_core::pointing::{Pointed, Settings};
+use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
+use postvorta_indi::{
+    Client, Command, DeviceWatch, IndiCamera, IndiFilterWheel, IndiMountControl, IndiMountStatus,
+    MountDeadlines,
+};
+use postvorta_model::{
+    Degrees, DeviceEvent, DeviceEvents, ExposureRequest, FrameSize, FrameType, GuiderStatus, Hours,
+    J2000, Outcome, PierSide, Settle, Tracking,
+};
+use postvorta_motion::{Guided, Limits, Phase, State};
+use postvorta_phd2::{Client as Phd2Client, Control, Deadlines as Phd2Deadlines, Expected};
+use postvorta_store::journal::SessionStart;
+use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
+use postvorta_testkit::phd2::FakePhd2Server;
+use postvorta_testkit::solver::{FakeSolver, Run};
+use rig::*;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::time::{Instant, sleep, timeout};
+
+/// The fake's sidereal time: the targets below are about an hour before the
+/// meridian.
+const LST: f64 = 5.0;
+/// Long enough for a fault to arrive while it runs.
+const EXPOSURE: f64 = 0.8;
+const POLL: Duration = Duration::from_millis(50);
+
+type Gate = postvorta_motion::MotionGate<
+    IndiMountControl,
+    Arc<postvorta_store::journal::Journal>,
+    IndiMountStatus,
+    postvorta::wiring::MonotonicClock,
+    Guided<Control, Phd2Client>,
+>;
+
+type Points = Pointed<
+    IndiMountControl,
+    Arc<postvorta_store::journal::Journal>,
+    IndiMountStatus,
+    postvorta::wiring::MonotonicClock,
+    Control,
+    Phd2Client,
+    Astap,
+    BlockingThreads,
+    Fixed,
+>;
+
+type Seq = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, TokioTimer, Points>;
+
+struct Fixed;
+
+impl Time for Fixed {
+    fn utc(&self) -> Result<Utc, String> {
+        Ok(Utc::new(2026, 12, 6, 0, 0, 0.0).unwrap())
+    }
+
+    fn sleep(&self, how_long: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(how_long)
+    }
+}
+
+/// The device events a test sends.
+struct Events(tokio::sync::mpsc::UnboundedReceiver<DeviceEvent>);
+
+impl DeviceEvents for Events {
+    async fn next_event(&mut self) -> DeviceEvent {
+        match self.0.recv().await {
+            Some(event) => event,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn events() -> (UnboundedSender<DeviceEvent>, Events) {
+    let (send, receive) = unbounded_channel();
+    (send, Events(receive))
+}
+
+fn degrees(value: f64) -> Degrees {
+    Degrees::new(value).unwrap()
+}
+
+fn first_target() -> J2000 {
+    J2000::new(Hours::new(6.0).unwrap(), degrees(20.0)).unwrap()
+}
+
+fn second_target() -> J2000 {
+    J2000::new(Hours::new(6.5).unwrap(), degrees(25.0)).unwrap()
+}
+
+fn lights(target: &str, position: J2000, count: u32, dither_every: u32) -> Block {
+    Block::Light {
+        target: target.to_owned(),
+        position: Some(position),
+        dither_every,
+        filter_slot: Some(2),
+        seconds: EXPOSURE,
+        count,
+        gain: 139,
+        offset: 21,
+    }
+}
+
+fn plan_of(blocks: Vec<Block>) -> Plan {
+    Plan {
+        cooling: None,
+        blocks,
+    }
+}
+
+fn one_target(count: u32, dither_every: u32) -> Plan {
+    plan_of(vec![lights("First", first_target(), count, dither_every)])
+}
+
+fn image() -> Vec<u8> {
+    let mut bytes = delivery();
+    let card = b"EXPTIME =                 0.05";
+    let at = bytes.windows(card.len()).position(|w| w == card).unwrap();
+    bytes[at..at + card.len()].copy_from_slice(b"EXPTIME =                  0.8");
+    bytes
+}
+
+/// A solved `.ini` of ASTAP's keys, written by hand, centered here.
+fn solved(center: J2000) -> Vec<u8> {
+    format!(
+        "PLTSOLVD=T\nCRPIX1=2328.5\nCRPIX2=1760.5\nCRVAL1={}\nCRVAL2={}\nCDELT1=-0.00038\n\
+         CDELT2=0.00038\nCROTA1=0.0\nCROTA2=0.0\nCD1_1=-0.00038\nCD1_2=0.0\nCD2_1=0.0\n\
+         CD2_2=0.00038\nCMDLINE=astap_cli -f frame.fits -o scratch/solve\n",
+        center.ra().get() * 15.0,
+        center.dec().get()
+    )
+    .into_bytes()
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "postvorta-guided-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        status_timeout: Duration::from_secs(6),
+        position_jump: degrees(0.5),
+        arrival: degrees(0.05),
+        meridian_margin: Hours::new(0.1).unwrap(),
+    }
+}
+
+struct Options {
+    star_loss: Duration,
+    sync_data: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            star_loss: Duration::from_secs(5),
+            sync_data: false,
+        }
+    }
+}
+
+struct Bench {
+    spy: Spy,
+    indi: FakeIndiServer,
+    phd2: FakePhd2Server,
+    phd2_client: Phd2Client,
+    gate: Arc<Gate>,
+    client: Client,
+    root: TempRoot,
+    _mount: RunningMount<Guided<Control, Phd2Client>>,
+    _solver: FakeSolver,
+    _databases: Dir,
+}
+
+/// Everything connected and confirmed: the mount known and stopped, PHD2
+/// connected with a calibration Postvorta made, and the sequence not yet run.
+async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
+    let (indi, spy, root) = (fake(), Spy::default(), TempRoot::new());
+    indi.set_image(image());
+    indi.set_sidereal_time(LST);
+    if options.sync_data {
+        indi.set_mount_sync_data(2, 0.01, -0.2);
+    }
+    let session = new_session(
+        root.path().to_owned(),
+        session_id(),
+        "run-1".into(),
+        SessionStart {
+            plan: plan.to_json(),
+            frames: plan
+                .shots(session_id())
+                .iter()
+                .map(|(_, shot)| shot.frame)
+                .collect(),
+        },
+        spy.environment(),
+        Box::new(spy.clone()),
+    )
+    .await
+    .unwrap();
+    let devices = devices(&root, &indi, &session).await.unwrap();
+    let camera_client = devices.client.clone();
+
+    // The mount's driver connected, as by an earlier client.
+    let (other, mut claims) = Client::new(indi.address());
+    other.connect(LONG).await.unwrap();
+    until(&other, |s| {
+        s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
+    })
+    .await;
+    let handle = claims.take(MOUNT).unwrap();
+    let connect = Command::Switch(vec![("CONNECT".to_string(), true)]);
+    assert_eq!(
+        handle.send("CONNECTION", connect, LONG).await,
+        Outcome::Done
+    );
+    until(&other, |s| {
+        s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+            .settled()
+            .is_some()
+    })
+    .await;
+
+    let (client, mut claims) = Client::new(indi.address());
+    client.connect(LONG).await.unwrap();
+    until(&client, |s| {
+        s.switch(MOUNT, "CONNECTION", "CONNECT").settled().is_some()
+    })
+    .await;
+    let phd2 = FakePhd2Server::start().unwrap();
+    phd2.change(|s| s.connected = true);
+    let setup = GuiderSetup {
+        address: phd2.address(),
+        expected: Expected {
+            profile: "Guide".to_string(),
+            frame_size: FrameSize {
+                width: 1280,
+                height: 960,
+            },
+            camera: "ZWO ASI Camera".to_string(),
+            mount: "INDI Mount [EQMod Mount]".to_string(),
+        },
+        deadlines: Phd2Deadlines {
+            read: Duration::from_secs(2),
+            connect: Duration::from_secs(5),
+            stop: Duration::from_secs(5),
+            poll: Duration::from_millis(10),
+            settle_margin: Duration::from_millis(500),
+            calibration: Duration::from_secs(10),
+        },
+    };
+    let (mount, phd2_client) = start_guided_mount(
+        client.clone(),
+        claims.take(MOUNT).unwrap(),
+        session.journal.clone(),
+        MountDeadlines {
+            connect: LONG,
+            goto: LONG,
+            slew: Duration::from_secs(20),
+            tracking: Duration::from_secs(1),
+            abort: LONG,
+        },
+        Duration::from_secs(5),
+        limits(),
+        Duration::from_millis(20),
+        setup,
+    );
+    let gate = mount.gate.clone();
+
+    let fake_solver = FakeSolver::new();
+    let databases = Dir::new();
+    for n in 0..1476 {
+        fs::write(databases.path().join(format!("d50_{n:04}.1476")), b"x").unwrap();
+    }
+    // One run for each target of the plan, in order: the mount of this fake
+    // has no pointing error.
+    let runs: Vec<Run> = plan
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Light {
+                position: Some(position),
+                ..
+            } => Some(Run::new(&solved(*position), 0)),
+            _ => None,
+        })
+        .collect();
+    fake_solver.script(&runs);
+    let centering = centering_with(&session, Fixed).unwrap();
+    let path = capture(session, devices);
+    let astap = start_solver(
+        &SolverConfig {
+            path: fake_solver.program(),
+            database_dir: databases.path().to_path_buf(),
+            database: None,
+            field_height_degrees: Some(1.34),
+            focal_length_mm: None,
+        },
+        path.camera(),
+    )
+    .await;
+
+    confirm(&gate, options.sync_data).await;
+    phd2_client.connect(LONG).await.unwrap();
+    refreshed(&phd2_client).await;
+    gate.confirm_guiding().unwrap();
+    gate.confirm_dither_scale().unwrap();
+    // A calibration of Postvorta's, which the operator checked.
+    let _ = gate.set_tracking(Tracking::On, None).await.unwrap();
+    wait_for_phase(&gate, Phase::Tracking).await;
+    gate.confirm_recalibration().unwrap();
+    let settle = Settle {
+        pixels: 1.5,
+        time_seconds: 0.0,
+        timeout_seconds: 2.0,
+    };
+    let made = gate.guide(settle, true, None).await.unwrap();
+    assert_eq!(made.outcome, Outcome::Done, "{made:?}");
+    let side = *postvorta_model::MountStatus::report(&IndiMountStatus::new(client.clone(), MOUNT))
+        .pier_side
+        .settled()
+        .unwrap();
+    gate.confirm_calibration_side(side).unwrap();
+    phd2.forget_received();
+
+    let meridian = Meridian {
+        h_min: Duration::from_secs(300),
+        h_max: Some(Duration::from_secs(900)),
+        cutoff_lead: Some(Duration::from_secs(60)),
+        exposure_margin: None,
+    };
+    let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
+    let points = Pointed::new(
+        gate.clone(),
+        phd2_client.clone(),
+        astap,
+        centering,
+        Settings {
+            meridian: proposal.approve(proposal.h_max()).unwrap(),
+            exposure_margin: Duration::from_millis(500),
+            centering: center::Settings::new(
+                degrees(0.05),
+                2,
+                ExposureRequest {
+                    frame_type: FrameType::Light,
+                    seconds: EXPOSURE,
+                    gain: 139,
+                    offset: 21,
+                },
+            ),
+            settle,
+            dither_pixels: 3.0,
+            star_loss: options.star_loss,
+        },
+    )
+    .with_poll(POLL);
+    let seq = Sequence::new(path, plan.clone(), session_id(), TokioTimer, LONG)
+        .unwrap()
+        .with_pointing(points)
+        .unwrap();
+    (
+        seq,
+        Bench {
+            spy,
+            indi,
+            phd2,
+            phd2_client,
+            gate,
+            client: camera_client,
+            root,
+            _mount: mount,
+            _solver: fake_solver,
+            _databases: databases,
+        },
+    )
+}
+
+async fn confirm(gate: &Gate, sync_data: bool) {
+    let deadline = Instant::now() + LONG;
+    let prompt = loop {
+        match gate.ask_state() {
+            Ok(prompt) => break prompt,
+            Err(why) => {
+                assert!(Instant::now() < deadline, "{why:?}");
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let sync = prompt.sync().clone();
+    assert_eq!(!sync.is_clear(), sync_data);
+    gate.confirm_state(prompt, Some(&sync)).unwrap();
+}
+
+async fn refreshed(phd2: &Phd2Client) {
+    let deadline = Instant::now() + LONG;
+    loop {
+        phd2.refresh().await;
+        let report = phd2.report();
+        if report.state.settled().is_some() && report.equipment.settled().is_some() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{report:?}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_phase(gate: &Gate, phase: Phase) {
+    let deadline = Instant::now() + LONG;
+    while gate.state() != State::Known(phase) {
+        assert!(Instant::now() < deadline, "{:?}", gate.state());
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+impl Bench {
+    fn phd2_sent(&self, method: &str) -> usize {
+        self.phd2
+            .received()
+            .iter()
+            .filter(|r| r.method == method)
+            .count()
+    }
+
+    /// The requests that move the mount or change PHD2's equipment.
+    fn phd2_commands(&self) -> [usize; 4] {
+        ["guide", "dither", "stop_capture", "set_connected"].map(|m| self.phd2_sent(m))
+    }
+
+    fn go_tos(&self) -> usize {
+        self.indi
+            .received()
+            .iter()
+            .filter(|r| r.element.attribute("device") == Some(MOUNT))
+            .filter(|r| r.element.attribute("name") == Some("EQUATORIAL_EOD_COORD"))
+            .count()
+    }
+
+    fn mount_commands(&self) -> usize {
+        commanded(&self.indi, MOUNT).len()
+    }
+
+    /// Frames saved to disk, the centering images aside.
+    fn saved(&self) -> usize {
+        self.root
+            .files()
+            .iter()
+            .filter(|name| name.contains("/lights/") && name.ends_with(".fits"))
+            .count()
+    }
+
+    fn journal(&self) -> Vec<String> {
+        fs::read_to_string(self.root.directory().join("journal.jsonl"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn marks(&self) -> Vec<String> {
+        self.journal()
+            .into_iter()
+            .filter(|line| line.contains("\"guiding_interrupted\""))
+            .collect()
+    }
+
+    /// Waits until the camera has been sent `count` exposures, the centering
+    /// ones included.
+    async fn exposing(&self, count: usize) {
+        let deadline = Instant::now() + LONG;
+        while exposures(&self.indi) < count {
+            assert!(Instant::now() < deadline, "no exposure {count}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn phd2_receives(&self, method: &str, count: usize) {
+        let deadline = Instant::now() + LONG;
+        while self.phd2_sent(method) < count {
+            assert!(Instant::now() < deadline, "no {method} {count}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+async fn run(seq: &mut Seq, events: &mut impl DeviceEvents) -> Ended {
+    timeout(Duration::from_secs(60), seq.run(events))
+        .await
+        .expect("the sequence did not end")
+}
+
+fn paused(ended: Ended) -> Pause {
+    match ended {
+        Ended::Paused(pause) => {
+            assert!(!pause.to_string().is_empty());
+            pause
+        }
+        Ended::Finished => panic!("finished"),
+    }
+}
+
+/// The operator approves the target the sequence asks about.
+async fn approve(seq: &mut Seq, events: &mut impl DeviceEvents) -> PierSide {
+    let pause = paused(run(seq, events).await);
+    let Pause::NeedsApproval { expected, .. } = pause else {
+        panic!("{pause}");
+    };
+    let side = expected.expect("a target an hour from the meridian has a side");
+    seq.pointing_mut().approve_target(side).unwrap();
+    side
+}
+
+// The way through.
+
+#[test]
+fn each_new_target_shows_its_side_and_needs_approval_then_is_centered_and_guided() {
+    runtime(async {
+        let plan = plan_of(vec![
+            lights("First", first_target(), 2, 1),
+            lights("Second", second_target(), 1, 1),
+        ]);
+        let (mut seq, bench) = bench(&plan, Options::default()).await;
+        let (_send, mut events) = events();
+        let before = bench.mount_commands();
+
+        let pause = paused(run(&mut seq, &mut events).await);
+        let Pause::NeedsApproval {
+            ref target,
+            expected: Some(side),
+            ..
+        } = pause
+        else {
+            panic!("{pause}");
+        };
+        assert_eq!(target, "First");
+        assert!(pause.to_string().contains(&format!("{side:?}")), "{pause}");
+        assert_eq!(bench.mount_commands(), before);
+        assert_eq!(bench.phd2_commands(), [0; 4]);
+        assert_eq!(exposures(&bench.indi), 0);
+
+        // The other side is not what was shown.
+        let other = match side {
+            PierSide::East => PierSide::West,
+            PierSide::West => PierSide::East,
+        };
+        assert!(seq.pointing_mut().approve_target(other).is_err());
+        seq.pointing_mut().approve_target(side).unwrap();
+
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(
+            matches!(&pause, Pause::NeedsApproval { target, .. } if target == "Second"),
+            "{pause}"
+        );
+        assert_eq!(bench.saved(), 2);
+        assert_eq!(bench.go_tos(), 1);
+        // One guide after the centering, one dither between the two frames.
+        assert_eq!(bench.phd2_commands(), [1, 1, 1, 0]);
+
+        approve(&mut seq, &mut events).await;
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert_eq!(bench.saved(), 3);
+        assert_eq!(bench.go_tos(), 2);
+        // A new target: capture stopped, guiding again, no dither before it.
+        assert_eq!(bench.phd2_commands(), [2, 1, 2, 0]);
+        assert!(bench.marks().is_empty());
+    });
+}
+
+#[test]
+fn a_plan_step_dithers_every_n_light_frames_and_zero_sends_none() {
+    for (every, dithers) in [(1, 3), (2, 1), (0, 0)] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(4, every), Options::default()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+            assert_eq!(bench.saved(), 4);
+            assert_eq!(bench.phd2_sent("dither"), dithers, "every {every}");
+            assert_eq!(bench.phd2_sent("guide"), 1);
+        });
+    }
+}
+
+// Losses.
+
+/// What makes the guider count as lost, and a word of the pause.
+#[derive(Clone, Copy, Debug)]
+enum Trigger {
+    ConnectionClosed,
+    UnreadableLine,
+    GuidingStopped,
+    LoopingStopped,
+    LockPositionLost,
+    Paused,
+    OtherState,
+    UnknownState,
+    NoLockedStar,
+}
+
+const TRIGGERS: [Trigger; 9] = [
+    Trigger::ConnectionClosed,
+    Trigger::UnreadableLine,
+    Trigger::GuidingStopped,
+    Trigger::LoopingStopped,
+    Trigger::LockPositionLost,
+    Trigger::Paused,
+    Trigger::OtherState,
+    Trigger::UnknownState,
+    Trigger::NoLockedStar,
+];
+
+impl Trigger {
+    fn pull(self, phd2: &FakePhd2Server) {
+        match self {
+            Self::ConnectionClosed => phd2.drop_connections(),
+            Self::UnreadableLine => phd2.truncate_next_line(10),
+            Self::GuidingStopped => phd2.send_event("GuidingStopped", &[]),
+            Self::LoopingStopped => phd2.send_event("LoopingExposuresStopped", &[]),
+            Self::LockPositionLost => phd2.send_event("LockPositionLost", &[]),
+            Self::Paused => phd2.send_event("Paused", &[]),
+            Self::OtherState => phd2.change(|s| s.app_state = "Looping".to_string()),
+            Self::UnknownState => phd2.change(|s| s.app_state = "Dreaming".to_string()),
+            Self::NoLockedStar => phd2.lose_star(None),
+        }
+    }
+
+    fn said(self) -> &'static str {
+        match self {
+            Self::ConnectionClosed | Self::UnreadableLine => "closed or sent an unreadable line",
+            Self::GuidingStopped => "stopped guiding",
+            Self::LoopingStopped => "stopped its exposures",
+            Self::LockPositionLost => "lock position",
+            Self::Paused => "paused",
+            Self::OtherState => "app state is Looping",
+            Self::UnknownState => "app state could not be read",
+            Self::NoLockedStar => "locked star",
+        }
+    }
+
+    fn options(self) -> Options {
+        Options {
+            star_loss: match self {
+                Self::NoLockedStar => Duration::from_millis(400),
+                _ => Duration::from_secs(5),
+            },
+            ..Options::default()
+        }
+    }
+}
+
+#[test]
+fn a_loss_during_an_exposure_commits_and_marks_it_and_nothing_follows() {
+    for trigger in TRIGGERS {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(3, 1), trigger.options()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            // The centering exposure, then the first light.
+            let (ended, at_loss) = tokio::join!(run(&mut seq, &mut events), async {
+                bench.exposing(2).await;
+                sleep(Duration::from_millis(100)).await;
+                let at_loss = bench.phd2_commands();
+                trigger.pull(&bench.phd2);
+                at_loss
+            });
+            let pause = paused(ended);
+            let Pause::GuiderLost(why) = &pause else {
+                panic!("{trigger:?}: {pause}");
+            };
+            assert!(why.contains(trigger.said()), "{trigger:?}: {why}");
+            assert!(why.contains("may still be moving"), "{why}");
+            assert!(why.contains("tracking on"), "{why}");
+
+            // Committed, and marked before it was reported saved.
+            assert_eq!(bench.saved(), 1, "{trigger:?}");
+            let journal = bench.journal();
+            let line = |needle: &str| journal.iter().position(|l| l.contains(needle));
+            let marked = line("\"pauses\":true").expect("marked");
+            assert!(journal[marked].contains(&frame(1).to_string()));
+            assert!(
+                marked < line("\"frame_saved\"").expect("saved"),
+                "{trigger:?}: {journal:#?}"
+            );
+
+            // Nothing starts after it, and asking again changes nothing.
+            let again = paused(run(&mut seq, &mut events).await);
+            assert!(
+                matches!(again, Pause::GuiderLost(_)),
+                "{trigger:?}: {again}"
+            );
+            assert_eq!(exposures(&bench.indi), 2, "{trigger:?}");
+            assert_eq!(bench.phd2_commands(), at_loss, "{trigger:?}");
+        });
+    }
+}
+
+#[test]
+fn a_loss_during_settling_starts_no_exposure_sends_nothing_and_asks() {
+    for trigger in TRIGGERS {
+        runtime(async {
+            let mut options = trigger.options();
+            if matches!(trigger, Trigger::NoLockedStar) {
+                options.star_loss = Duration::from_millis(900);
+            }
+            let (mut seq, bench) = bench(&one_target(3, 1), options).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            // Slow frames, so that the settle is still under way.
+            bench.phd2.set_frame_time(Duration::from_millis(300));
+            let (ended, at_loss) = tokio::join!(run(&mut seq, &mut events), async {
+                bench.phd2_receives("dither", 1).await;
+                sleep(Duration::from_millis(100)).await;
+                let at_loss = bench.phd2_commands();
+                trigger.pull(&bench.phd2);
+                at_loss
+            });
+            let pause = paused(ended);
+            let Pause::GuiderLost(why) = &pause else {
+                panic!("{trigger:?}: {pause}");
+            };
+            assert!(why.contains(trigger.said()), "{trigger:?}: {why}");
+            let again = paused(run(&mut seq, &mut events).await);
+            assert!(
+                matches!(again, Pause::GuiderLost(_)),
+                "{trigger:?}: {again}"
+            );
+            // The first light only.
+            assert_eq!(bench.saved(), 1, "{trigger:?}");
+            assert_eq!(exposures(&bench.indi), 2, "{trigger:?}");
+            assert_eq!(bench.phd2_commands(), at_loss, "{trigger:?}");
+            assert_eq!(at_loss[1], 1);
+        });
+    }
+}
+
+#[test]
+fn a_failed_settle_or_none_at_all_asks_and_nothing_is_sent_again() {
+    for withheld in [false, true] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(3, 1), Options::default()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+                // During the first light, so that the dither's settle fails.
+                bench.exposing(2).await;
+                if withheld {
+                    bench.phd2.withhold_settle_done();
+                } else {
+                    bench.phd2.fail_next_settle("timed-out waiting");
+                }
+            });
+            let pause = paused(ended);
+            assert!(matches!(pause, Pause::GuiderLost(_)), "{pause}");
+            let sent = bench.phd2_commands();
+            assert_eq!(sent, [1, 1, 1, 0]);
+            let again = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(again, Pause::GuiderLost(_)), "{again}");
+            assert_eq!(bench.phd2_commands(), sent);
+            assert_eq!(exposures(&bench.indi), 2);
+        });
+    }
+}
+
+#[test]
+fn a_failed_first_guide_asks_and_no_light_starts() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(2, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        bench.phd2.fail_next_settle("failed to find a star");
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::GuiderLost(_)), "{pause}");
+        assert_eq!(exposures(&bench.indi), 1);
+        assert_eq!(bench.phd2_commands(), [1, 0, 1, 0]);
+    });
+}
+
+#[test]
+fn a_shorter_star_loss_is_recorded_and_does_not_pause() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(2, 0), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            sleep(Duration::from_millis(100)).await;
+            bench.phd2.lose_star(Some(5));
+        });
+        assert_eq!(ended, Ended::Finished);
+        assert_eq!(bench.saved(), 2);
+        let marks = bench.marks();
+        assert_eq!(marks.len(), 1, "{marks:#?}");
+        assert!(marks[0].contains("\"pauses\":false"), "{marks:#?}");
+        assert!(marks[0].contains(&frame(1).to_string()));
+    });
+}
+
+#[test]
+fn after_the_operator_confirms_recovery_the_sequence_guides_again() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(2, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            bench.phd2.stop_guiding();
+        });
+        assert!(matches!(paused(ended), Pause::GuiderLost(_)));
+        seq.pointing_mut().confirm_guiding_recovery().unwrap();
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert_eq!(bench.saved(), 2);
+        assert_eq!(bench.phd2_sent("guide"), 2);
+        // The same target, still tracked: no second go-to.
+        assert_eq!(bench.go_tos(), 1);
+    });
+}
+
+#[test]
+fn recovery_is_not_confirmed_without_a_connection_to_phd2() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(2, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            bench.phd2.drop_connections();
+        });
+        assert!(matches!(paused(ended), Pause::GuiderLost(_)));
+        assert!(seq.pointing_mut().confirm_guiding_recovery().is_err());
+        bench.phd2_client.connect(LONG).await.unwrap();
+        refreshed(&bench.phd2_client).await;
+        seq.pointing_mut().confirm_guiding_recovery().unwrap();
+    });
+}
+
+#[test]
+fn a_marked_frame_survives_a_stop_on_either_side_of_its_commit() {
+    for (stopped_at, saved) in [("commit_intent", false), ("frame_saved", true)] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(2, 1), Options::default()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            bench.spy.0.lock().unwrap().fail_record = Some(stopped_at);
+            let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+                bench.exposing(2).await;
+                sleep(Duration::from_millis(100)).await;
+                bench.phd2.send_event("GuidingStopped", &[]);
+            });
+            let _ = paused(ended);
+            assert_eq!(bench.marks().len(), 1);
+            assert_eq!(exposures(&bench.indi), 2);
+            drop(seq);
+            let Bench {
+                root,
+                spy,
+                _mount: mount,
+                gate,
+                ..
+            } = bench;
+            drop((gate, mount));
+            // An aborted task lets go of the journal once it is run again.
+            sleep(Duration::from_millis(100)).await;
+
+            spy.0.lock().unwrap().fail_record = None;
+            let session = reopen(&root, &spy).await.unwrap();
+            let report = session.report.clone().unwrap();
+            assert!(!report.must_stop(), "{report:?}");
+            let states = frame_states(vec![frame(1), frame(2)], &report);
+            assert_eq!(
+                matches!(states[0].1, FrameState::Saved),
+                saved,
+                "{stopped_at}: {states:?}"
+            );
+            assert!(
+                matches!(states[1].1, FrameState::NotTaken { attempts: 0, .. }),
+                "{states:?}"
+            );
+            // The mark outlives the restart.
+            let journal = fs::read_to_string(root.directory().join("journal.jsonl")).unwrap();
+            assert!(journal.contains("\"guiding_interrupted\""));
+        });
+    }
+}
+
+// The mount.
+
+#[test]
+fn guiding_with_tracking_off_pauses_and_nothing_moves_until_approved_again() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(3, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            let _ = bench.gate.set_tracking(Tracking::Off, None).await.unwrap();
+        });
+        let pause = paused(ended);
+        assert!(matches!(pause, Pause::NotTracking(_)), "{pause}");
+        assert_eq!(bench.saved(), 1);
+        assert!(!bench.marks().is_empty());
+        let (sent, moved) = (bench.phd2_commands(), bench.mount_commands());
+        assert_eq!(sent, [1, 0, 1, 0]);
+
+        let again = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(again, Pause::NeedsApproval { .. }), "{again}");
+        assert_eq!(bench.phd2_commands(), sent);
+        assert_eq!(bench.mount_commands(), moved);
+        assert_eq!(exposures(&bench.indi), 2);
+    });
+}
+
+#[test]
+fn an_unknown_mount_gets_no_go_to_or_guide_even_with_an_approval() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        bench.gate.connection_lost();
+        let (moved, sent) = (bench.mount_commands(), bench.phd2_commands());
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NotTracking(_)), "{pause}");
+        assert_eq!(bench.mount_commands(), moved);
+        assert_eq!(bench.phd2_commands(), sent);
+        assert_eq!(exposures(&bench.indi), 0);
+
+        // Confirmed again, the old approval does not count.
+        confirm(&bench.gate, false).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsApproval { .. }), "{pause}");
+        assert_eq!(bench.go_tos(), 0);
+    });
+}
+
+#[test]
+fn a_target_that_would_need_the_meridian_flip_is_not_slewed_to() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(3, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        let side = approve(&mut seq, &mut events).await;
+        assert_eq!(side, PierSide::West);
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            let _ = bench.gate.set_tracking(Tracking::Off, None).await.unwrap();
+        });
+        assert!(matches!(paused(ended), Pause::NotTracking(_)));
+        // The target has crossed the meridian with the mount still west.
+        bench.indi.set_sidereal_time(6.3);
+        sleep(Duration::from_millis(200)).await;
+        let moved = bench.mount_commands();
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::FlipNeeded(_)), "{pause}");
+        assert!(seq.pointing_mut().approve_target(side).is_err());
+        assert_eq!(bench.mount_commands(), moved);
+        assert_eq!(exposures(&bench.indi), 2);
+    });
+}
+
+#[test]
+fn a_recalibration_the_operator_asks_for_is_made_by_the_next_guide() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        seq.pointing_mut().approve_recalibration().unwrap();
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        let guides: Vec<_> = bench
+            .journal()
+            .into_iter()
+            .filter(|line| line.contains("\"kind\":\"guide\""))
+            .collect();
+        // The bench's own calibration, then the sequence's.
+        assert_eq!(guides.len(), 2, "{guides:#?}");
+        assert!(guides[1].contains("\"recalibrate\":true"), "{guides:#?}");
+    });
+}
+
+#[test]
+fn sync_data_needs_acknowledgment_before_the_sequence_points() {
+    runtime(async {
+        let options = Options {
+            sync_data: true,
+            ..Options::default()
+        };
+        let (mut seq, bench) = bench(&one_target(1, 1), options).await;
+        let (_send, mut events) = events();
+        let moved = bench.mount_commands();
+        let pause = paused(run(&mut seq, &mut events).await);
+        let Pause::SyncData(sync) = pause else {
+            panic!("{pause}");
+        };
+        assert_eq!(sync.points, 2);
+        let mut other = sync.clone();
+        other.points = 1;
+        assert!(seq.pointing_mut().acknowledge_sync(&other).is_err());
+        let again = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(again, Pause::SyncData(_)), "{again}");
+        assert_eq!(bench.mount_commands(), moved);
+        assert_eq!(exposures(&bench.indi), 0);
+
+        seq.pointing_mut().acknowledge_sync(&sync).unwrap();
+        approve(&mut seq, &mut events).await;
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+    });
+}
+
+#[test]
+fn a_cutoff_under_way_starts_no_exposure() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(2, 1), Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        // A cutoff of a target already past its limit.
+        let meridian = Meridian {
+            h_min: Duration::from_secs(1),
+            h_max: Some(Duration::from_secs(30)),
+            cutoff_lead: Some(Duration::from_secs(20)),
+            exposure_margin: None,
+        };
+        let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
+        let plan = proposal.approve(proposal.h_max()).unwrap();
+        let lst = bench.indi.sidereal_time();
+        let past = postvorta_model::OfDate::new(
+            Hours::new((lst - 0.1).rem_euclid(24.0)).unwrap(),
+            degrees(20.0),
+        )
+        .unwrap();
+        let mut cutoff = bench.gate.cutoff(plan, past);
+        let _ = cutoff.tick().await;
+        assert!(bench.gate.cutoff_underway());
+        let moved = bench.mount_commands();
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(pause.to_string().contains("cutoff"), "{pause}");
+        assert_eq!(exposures(&bench.indi), 0);
+        assert_eq!(bench.mount_commands(), moved);
+    });
+}
+
+// Devices.
+
+#[test]
+fn a_driver_restart_or_a_hot_plug_pauses_and_says_to_check_guiding() {
+    for restart in [true, false] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(3, 1), Options::default()).await;
+            // Subscribed after the role checks, as the wiring is to.
+            let mut watch: DeviceWatch = bench.client.device_events();
+            approve(&mut seq, &mut watch).await;
+            let (ended, ()) = tokio::join!(run(&mut seq, &mut watch), async {
+                bench.exposing(2).await;
+                if restart {
+                    bench.indi.restart_mount_driver();
+                } else {
+                    bench.indi.add_camera("ZWO CCD Other");
+                }
+            });
+            let pause = paused(ended);
+            assert!(matches!(pause, Pause::DevicesChanged(_)), "{pause}");
+            assert!(pause.to_string().contains("guiding"), "{pause}");
+            assert_eq!(exposures(&bench.indi), 2);
+            let sent = bench.phd2_commands();
+            assert_eq!(sent, [1, 0, 1, 0]);
+        });
+    }
+}

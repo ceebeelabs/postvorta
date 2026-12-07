@@ -8,12 +8,13 @@
 //! the operator, and when the capture path refuses or stops. It never sends
 //! a warm-up: the only cooler command it sends is the operator's target.
 //!
+//! With [`Sequence::with_pointing`] the sequence also points the mount, guides
+//! and dithers ([`crate::pointing`]), through the motion gate. Without it,
+//! nothing here commands the mount.
+//!
 //! A saved frame is never taken again. A frame that is lost or damaged after
 //! it was saved is listed as needing attention and is taken again only when
 //! the operator asks for that frame ([`Sequence::retake`]).
-//!
-//! Nothing here commands the mount. Pointing and guiding are added to the
-//! sequence by a later issue, through the motion gate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -23,13 +24,15 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
-    Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId, Reading,
-    SessionId,
+    Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId, PierSide,
+    Reading, SessionId,
 };
+use postvorta_motion::SyncData;
 use postvorta_store::reconcile::{Report, Status};
 
-use crate::capture::{Aside, Capture, CaptureError, Shot};
+use crate::capture::{Aside, Capture, CaptureError, Shot, Subject};
 use crate::plan::{Block, Cooling, Plan, PlanError};
+use crate::pointing::{LightTarget, Pointing, Unpointed, Watched};
 
 /// What the sequence waits with. The binary supplies the real one.
 pub trait Timer: Send + Sync {
@@ -66,6 +69,27 @@ pub enum Pause {
     /// Every frame that can be taken is saved, but these are not, and need
     /// the operator.
     NeedsAttention(Vec<(FrameId, String)>),
+    /// A new target, or one to point at again: the side it is expected on,
+    /// `None` near the meridian where none can be predicted. The operator
+    /// answers with [`crate::pointing::Pointed::approve_target`].
+    NeedsApproval {
+        target: String,
+        now: PierSide,
+        expected: Option<PierSide>,
+        hour_angle_hours: f64,
+    },
+    /// The driver holds sync data, which the operator acknowledges before the
+    /// sequence points anywhere (ADR 0012).
+    SyncData(SyncData),
+    /// Slewing and centering stopped.
+    NotCentered(String),
+    /// Only the meridian flip step may move to this target (ADR 0011).
+    FlipNeeded(String),
+    /// The mount is not known to be tracking the target.
+    NotTracking(String),
+    /// The guider counts as lost (ADR 0015). It stays until the operator
+    /// confirms the recovery.
+    GuiderLost(String),
 }
 
 impl fmt::Display for Pause {
@@ -92,7 +116,44 @@ impl fmt::Display for Pause {
             Self::PathStopped(why) => write!(f, "capture stopped: {why}"),
             Self::DevicesChanged(why) => write!(
                 f,
-                "{why}; check the devices and the cooling before continuing"
+                "{why}; check the devices, the cooling and guiding before continuing"
+            ),
+            Self::NeedsApproval {
+                target,
+                now,
+                expected,
+                hour_angle_hours,
+            } => {
+                write!(
+                    f,
+                    "approve the target {target}, at hour angle {hour_angle_hours:.3} h: the \
+                     mount is on the {now:?} side"
+                )?;
+                match expected {
+                    Some(side) => write!(f, " and is expected on the {side:?} side"),
+                    None => f.write_str(
+                        ", and near the meridian no side can be predicted, so name the one you \
+                         expect",
+                    ),
+                }
+            }
+            Self::SyncData(sync) => {
+                write!(
+                    f,
+                    "the driver holds {} sync points and the delta",
+                    sync.points
+                )?;
+                for one in &sync.delta {
+                    write!(f, " {}={}", one.name, one.value)?;
+                }
+                f.write_str("; acknowledge them before the sequence points the mount")
+            }
+            Self::NotCentered(why) => write!(f, "the target is not centered: {why}"),
+            Self::FlipNeeded(why) => write!(f, "a meridian flip is needed: {why}"),
+            Self::NotTracking(why) => write!(f, "the mount is not tracking the target: {why}"),
+            Self::GuiderLost(why) => write!(
+                f,
+                "guiding is lost: {why}. Check PHD2 and confirm before continuing"
             ),
             Self::NeedsAttention(frames) => {
                 f.write_str("frames need the operator:")?;
@@ -218,7 +279,14 @@ enum Cover {
 }
 
 /// The blocks of a plan, taken in order.
-pub struct Sequence<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> {
+pub struct Sequence<
+    C: Camera + 'static,
+    W: FilterWheel + 'static,
+    A: Aside,
+    T: Timer,
+    P: Pointing<C> = Unpointed,
+> {
+    pointing: P,
     capture: Capture<C, W, A>,
     plan: Plan,
     shots: Vec<(usize, Shot)>,
@@ -240,6 +308,39 @@ pub struct Sequence<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: 
 }
 
 impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence<C, W, A, T> {
+    /// The same sequence, which also points, guides and dithers. Every light
+    /// block needs a position. Nothing is sent.
+    pub fn with_pointing<P: Pointing<C>>(
+        self,
+        pointing: P,
+    ) -> Result<Sequence<C, W, A, T, P>, StartError> {
+        if let Some(index) = self
+            .plan
+            .blocks
+            .iter()
+            .position(|block| matches!(block, Block::Light { position: None, .. }))
+        {
+            return Err(StartError(format!(
+                "block {} gives its target no position, so it cannot be pointed at",
+                index + 1
+            )));
+        }
+        Ok(Sequence {
+            pointing,
+            capture: self.capture,
+            plan: self.plan,
+            shots: self.shots,
+            timer: self.timer,
+            poll: self.poll,
+            cooling_wait: self.cooling_wait,
+            covered: self.covered,
+            cover: self.cover,
+            attention: self.attention,
+            cooler_sent: self.cooler_sent,
+            changed: self.changed,
+        })
+    }
+
     /// A new sequence. The plan is checked, with the store's check of the
     /// folder names, the filter names the wheel reports for its slots among
     /// them, before anything is sent. On a rig with no wheel
@@ -276,6 +377,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             ));
         }
         Ok(Self {
+            pointing: Unpointed,
             capture,
             plan,
             shots,
@@ -346,6 +448,15 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             }
         }
         Ok(sequence)
+    }
+}
+
+impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Pointing<C>>
+    Sequence<C, W, A, T, P>
+{
+    /// What the operator answers the pointing's pauses through.
+    pub fn pointing_mut(&mut self) -> &mut P {
+        &mut self.pointing
     }
 
     /// How often the temperature is read while waiting.
@@ -433,10 +544,20 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
     /// Takes the frames that are not saved, in order, until the plan is done
     /// or something pauses it. `events` are the devices' arrivals and
     /// departures; one that arrived pauses the sequence before the next step
-    /// (an exposure in progress is finished and committed first).
+    /// (an exposure in progress is finished and committed first). Subscribe
+    /// after the devices' role checks, so that the devices listed at the
+    /// start are not taken for new ones.
     pub async fn run(&mut self, events: &mut impl DeviceEvents) -> Ended {
         match self.go(events).await {
             Ok(()) => Ended::Finished,
+            // A device that came or went explains a mount that is no longer
+            // where it was put, as a restarted driver does.
+            Err(pause @ (Pause::NotTracking(_) | Pause::NotCentered(_))) => {
+                Ended::Paused(match self.look(events) {
+                    Err(changed @ Pause::DevicesChanged(_)) => changed,
+                    _ => pause,
+                })
+            }
             Err(pause) => Ended::Paused(pause),
         }
     }
@@ -450,6 +571,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
                 continue;
             }
             let calibration = self.plan.blocks[block].needs_cover();
+            if let Some(pause) = self.pointing.lost() {
+                return Err(pause);
+            }
+            if calibration {
+                self.pointing.rest();
+            }
             if calibration && !self.covered.contains(&block) {
                 return Err(Pause::NeedsCover {
                     block,
@@ -464,29 +591,98 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
                     what: self.plan.blocks[block].describe(),
                 });
             }
+            let (position, dither_every) = match self.plan.blocks[block] {
+                Block::Light {
+                    position,
+                    dither_every,
+                    ..
+                } => (position, dither_every),
+                Block::Dark { .. } | Block::Bias { .. } => (None, 0),
+            };
+            if let (Subject::Light { target, .. }, Some(position)) = (&shot.subject, position) {
+                let target = LightTarget {
+                    name: target,
+                    position,
+                    imaged: self.imaged(target),
+                };
+                self.pointing
+                    .point(self.capture.camera(), target, &self.timer)
+                    .await?;
+                // Slewing and centering took time.
+                self.look(events)?;
+            }
             let cooling = self.plan.cooling;
             if let Some(cooling) = cooling {
                 self.cool(cooling, events).await?;
             }
+            let fits = if calibration {
+                None
+            } else {
+                self.pointing.settle(&self.timer).await?;
+                self.look(events)?;
+                // After dithering and settling, right before the exposure.
+                self.pointing.fits(position, shot.seconds)?
+            };
+            let watched = Watched {
+                frame,
+                attempt: self.capture.history().attempts(frame).saturating_add(1),
+            };
+            let journal = self.capture.journal();
             let changed = &mut self.changed;
+            let pointing = &self.pointing;
+            let timer = &self.timer;
             let ready = |report: &CameraReport| {
                 if let Some(event) = now(events) {
                     let why = describe(event);
                     *changed = Some(why.clone());
                     return Err(why);
                 }
-                match cooling {
-                    Some(cooling) => settled(report, cooling)
-                        .map_err(|said| format!("the camera is no longer at its target: {said}")),
-                    None => Ok(()),
+                if let Some(cooling) = cooling {
+                    settled(report, cooling)
+                        .map_err(|said| format!("the camera is no longer at its target: {said}"))?;
+                }
+                if calibration {
+                    Ok(())
+                } else {
+                    pointing.ready()
                 }
             };
-            match self.capture.take_checked(&shot, ready).await {
-                Ok(_) => {}
+            let capture = &mut self.capture;
+            let taken = match fits {
+                Some(fits) => {
+                    let work = capture.take_fitting(&shot, fits, || timer.now(), ready);
+                    pointing.watch(&journal, watched, timer, work).await
+                }
+                None if calibration => capture.take_checked(&shot, ready).await,
+                None => {
+                    let work = capture.take_checked(&shot, ready);
+                    pointing.watch(&journal, watched, timer, work).await
+                }
+            };
+            // Whether an exposure was sent, whatever came of it.
+            let sent = self.capture.history().attempts(frame) >= watched.attempt
+                && !matches!(taken, Err(CaptureError::Refused(_)));
+            let followed = if calibration || !sent {
+                Ok(())
+            } else {
+                self.pointing
+                    .after(
+                        &journal,
+                        watched,
+                        taken.is_ok(),
+                        block,
+                        dither_every,
+                        &self.timer,
+                    )
+                    .await
+            };
+            match taken {
+                Ok(_) => followed?,
                 Err(CaptureError::Refused(why)) => {
-                    return Err(match &self.changed {
-                        Some(changed) => Pause::DevicesChanged(changed.clone()),
-                        None => Pause::Refused(why),
+                    return Err(match (&self.changed, self.pointing.lost()) {
+                        (Some(changed), _) => Pause::DevicesChanged(changed.clone()),
+                        (None, Some(lost)) => lost,
+                        (None, None) => Pause::Refused(why),
                     });
                 }
                 Err(CaptureError::Stopped(why)) => return Err(Pause::PathStopped(why)),
@@ -503,6 +699,15 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
                     .collect(),
             ))
         }
+    }
+
+    /// Whether an exposure of this target was attempted in this session.
+    fn imaged(&self, name: &str) -> bool {
+        let history = self.capture.history();
+        self.shots.iter().any(|(_, shot)| {
+            matches!(&shot.subject, Subject::Light { target, .. } if target == name)
+                && history.attempts(shot.frame) > 0
+        })
     }
 
     /// Pauses for a stopped path or a device change.
