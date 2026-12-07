@@ -317,6 +317,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         }
     }
 
+    /// The camera, for what else needs it between frames, such as the
+    /// centering exposure ([`crate::center`]).
+    pub fn camera(&self) -> &C {
+        &self.parts.camera
+    }
+
     /// Why the path has stopped, if it has.
     pub fn stopped(&self) -> Option<&str> {
         self.parts.stopped.as_deref()
@@ -399,6 +405,19 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// Takes one planned frame, of any type, as a new attempt. `Ok` means the
     /// frame is saved.
     pub async fn take(&mut self, shot: &Shot) -> Result<Saved, CaptureError> {
+        self.take_checked(shot, |_| Ok(())).await
+    }
+
+    /// [`Capture::take`], with a last look before the exposure is sent: after
+    /// the wheel has moved and the exposure's intent is written, `ready` is
+    /// given what the camera reports now. An `Err` sends no exposure: the
+    /// step is recorded as failed, nothing is outstanding, and the call is
+    /// [`CaptureError::Refused`] with that reason, to be asked for again.
+    pub async fn take_checked(
+        &mut self,
+        shot: &Shot,
+        mut ready: impl FnMut(&CameraReport) -> Result<(), String>,
+    ) -> Result<Saved, CaptureError> {
         use CaptureError::Refused;
         if let Some(why) = &self.parts.stopped {
             return Err(CaptureError::Stopped(why.clone()));
@@ -470,6 +489,23 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         });
         if let Err(error) = written.await {
             return Err(self.stop(error.to_string()));
+        }
+        // Everything awaited so far took time: the camera is looked at once
+        // more, right before the command.
+        if let Err(why) = ready(&self.parts.camera.report()) {
+            let reported = format!("not sent: {why}");
+            let recorded = self
+                .parts
+                .journal
+                .step_outcome(step, StepResult::Failed, &reported)
+                .await;
+            return match recorded {
+                Ok(()) => {
+                    self.parts.stopped = None;
+                    Err(Refused(why))
+                }
+                Err(error) => Err(self.stop(error.to_string())),
+            };
         }
         let outcome = self.parts.camera.expose(request, sink).await;
         // Whatever the camera said, the commit says what is on disk.

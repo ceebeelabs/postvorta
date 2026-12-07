@@ -844,3 +844,96 @@ fn cancelling_during_a_stalled_exposure_intent_sends_no_exposure() {
         drop(bench.root.released());
     });
 }
+
+#[test]
+fn a_light_block_after_calibration_frames_asks_whether_the_cover_is_off() {
+    runtime(async {
+        let plan = plan_of(vec![dark_block(1), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(0).unwrap();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(
+            matches!(pause, Pause::NeedsUncover { block: 1, .. }),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.server), 1);
+        // Only a light block after calibration frames takes it.
+        assert!(sequence.confirm_uncovered(0).is_err());
+        bench.server.set_image(delivery());
+        sequence.confirm_uncovered(1).unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 2);
+    });
+}
+
+#[test]
+fn the_cooling_wait_covers_the_cooler_command_too() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        // The camera never answers the target; its own deadline is 10 s.
+        bench.server.ignore_next(CAMERA, "CCD_TEMPERATURE");
+        let started = Instant::now();
+        let pause = paused(sequence.run(&mut events).await);
+        assert!(matches!(pause, Pause::CoolingTimedOut { .. }), "{pause}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(exposures(&bench.server), 0);
+        // The command may have been sent: the path stays stopped, unknown.
+        assert!(sequence.capture().stopped().is_some());
+        let again = paused(sequence.run(&mut events).await);
+        assert!(matches!(again, Pause::PathStopped(_)), "{again}");
+        assert_eq!(exposures(&bench.server), 0);
+    });
+}
+
+#[test]
+fn a_device_event_during_the_cooler_command_pauses_before_any_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (send, mut events) = events();
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
+            // The fake takes 100 ms to reach the target.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            send.send(DeviceEvent::Removed {
+                device: "Other".into(),
+            })
+            .unwrap();
+        });
+        assert!(matches!(paused(ended), Pause::DevicesChanged(_)));
+        assert_eq!(exposures(&bench.server), 0);
+    });
+}
+
+#[test]
+fn cooling_lost_while_the_exposure_is_prepared_sends_no_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let held = bench.spy.stall_record("\"kind\":\"exposure\"");
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
+            held.reached().await;
+            drift_to(&bench, -5.0).await;
+            held.release.send(()).unwrap();
+        });
+        let pause = paused(ended);
+        assert!(
+            matches!(&pause, Pause::Refused(why) if why.contains("no longer at its target")),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.server), 0);
+        // Nothing is outstanding: back at the target, it goes on.
+        assert_eq!(sequence.capture().stopped(), None);
+        drift_to(&bench, -10.0).await;
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 1);
+    });
+}

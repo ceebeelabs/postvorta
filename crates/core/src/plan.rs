@@ -224,6 +224,16 @@ impl Plan {
     /// file), and two names that map to the same folder. `filters` are the
     /// names the wheel reports for the slots the plan uses.
     pub fn check_names(&self, filters: &[&str]) -> Result<(), PlanError> {
+        // A target folder next to the calibration folders (`dark_<exp>s_...`,
+        // `bias_...`) must not be mistaken for one: refused by its prefix.
+        for target in self.targets() {
+            let lower = target.to_ascii_lowercase();
+            if lower.starts_with("dark_") || lower.starts_with("bias_") {
+                return refuse(format!(
+                    "the target \"{target}\" is named like a calibration folder"
+                ));
+            }
+        }
         folders::check_names(&self.targets(), filters).map_err(|error: NameError| {
             PlanError(format!("a name does not make a folder of its own: {error}"))
         })
@@ -609,6 +619,12 @@ mod tests {
         let named = |target: &str| plan(vec![light(target)]);
         for reserved in ["quarantine", "Unclaimed", "journal.jsonl"] {
             assert!(named(reserved).check_names(&["Ha"]).is_err(), "{reserved}");
+        }
+        for calibration in ["dark_60s_g100_o10_t-10", "Bias_g100_o10_t-10"] {
+            assert!(
+                named(calibration).check_names(&["Ha"]).is_err(),
+                "{calibration}"
+            );
         }
         assert!(named("M31").check_names(&["Ha", "ha"]).is_err());
         let two = plan(vec![light("M 31"), light("M-31")]);

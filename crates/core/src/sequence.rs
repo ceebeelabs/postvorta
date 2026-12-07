@@ -29,7 +29,7 @@ use postvorta_model::{
 use postvorta_store::reconcile::{Report, Status};
 
 use crate::capture::{Aside, Capture, CaptureError, Shot};
-use crate::plan::{Cooling, Plan, PlanError};
+use crate::plan::{Block, Cooling, Plan, PlanError};
 
 /// What the sequence waits with. The binary supplies the real one.
 pub trait Timer: Send + Sync {
@@ -51,6 +51,9 @@ pub enum Pause {
     /// last said, which may be that it said nothing usable. Resuming waits
     /// again.
     CoolingTimedOut { waited: Duration, reported: String },
+    /// A light block follows calibration frames: the operator says the
+    /// cover is off ([`Sequence::confirm_uncovered`]).
+    NeedsUncover { block: usize, what: String },
     /// Nothing was sent; asking again may work once the reason is gone.
     Refused(String),
     /// The capture path has stopped and sends nothing more in this run. A new
@@ -72,6 +75,12 @@ impl fmt::Display for Pause {
                 f,
                 "block {} ({what}) needs the operator to confirm that the telescope or camera \
                  is covered",
+                block + 1
+            ),
+            Self::NeedsUncover { block, what } => write!(
+                f,
+                "block {} ({what}) follows calibration frames and needs the operator to \
+                 confirm that the cover is off",
                 block + 1
             ),
             Self::CoolingTimedOut { waited, reported } => write!(
@@ -206,6 +215,9 @@ pub struct Sequence<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: 
     timer: T,
     poll: Duration,
     covered: BTreeSet<usize>,
+    /// Light blocks after calibration blocks, for which the operator said
+    /// the cover is off.
+    uncovered: BTreeSet<usize>,
     /// Frames the operator must ask for: the reason, until they do.
     attention: BTreeMap<FrameId, String>,
     /// The cooler's target was sent in this run.
@@ -244,6 +256,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             timer,
             poll: DEFAULT_POLL,
             covered: BTreeSet::new(),
+            uncovered: BTreeSet::new(),
             attention: BTreeMap::new(),
             cooler_sent: false,
             changed: None,
@@ -344,6 +357,22 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         }
     }
 
+    /// The operator says the cover is off, for a light block that follows a
+    /// dark or bias block. Without it the lights would be taken covered.
+    pub fn confirm_uncovered(&mut self, block: usize) -> Result<(), String> {
+        match self.plan.blocks.get(block) {
+            Some(Block::Light { .. }) if block > 0 && self.plan.blocks[block - 1].needs_cover() => {
+                self.uncovered.insert(block);
+                Ok(())
+            }
+            Some(_) => Err(format!(
+                "block {} does not follow a dark or bias block",
+                block + 1
+            )),
+            None => Err(format!("there is no block {}", block + 1)),
+        }
+    }
+
     /// The operator asks for a frame again that was lost or damaged. Only a
     /// finding the operator has accepted allows it.
     pub fn retake(&mut self, frame: FrameId) -> Result<(), String> {
@@ -387,12 +416,41 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
                     what: self.plan.blocks[block].describe(),
                 });
             }
-            if let Some(cooling) = self.plan.cooling {
+            if matches!(self.plan.blocks[block], Block::Light { .. })
+                && block > 0
+                && self.plan.blocks[block - 1].needs_cover()
+                && !self.uncovered.contains(&block)
+            {
+                return Err(Pause::NeedsUncover {
+                    block,
+                    what: self.plan.blocks[block].describe(),
+                });
+            }
+            let cooling = self.plan.cooling;
+            if let Some(cooling) = cooling {
                 self.cool(cooling, events).await?;
             }
-            match self.capture.take(&shot).await {
+            let changed = &mut self.changed;
+            let ready = |report: &CameraReport| {
+                if let Some(event) = now(events) {
+                    let why = describe(event);
+                    *changed = Some(why.clone());
+                    return Err(why);
+                }
+                match cooling {
+                    Some(cooling) => settled(report, cooling)
+                        .map_err(|said| format!("the camera is no longer at its target: {said}")),
+                    None => Ok(()),
+                }
+            };
+            match self.capture.take_checked(&shot, ready).await {
                 Ok(_) => {}
-                Err(CaptureError::Refused(why)) => return Err(Pause::Refused(why)),
+                Err(CaptureError::Refused(why)) => {
+                    return Err(match &self.changed {
+                        Some(changed) => Pause::DevicesChanged(changed.clone()),
+                        None => Pause::Refused(why),
+                    });
+                }
                 Err(CaptureError::Stopped(why)) => return Err(Pause::PathStopped(why)),
             }
         }
@@ -412,13 +470,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
     /// Pauses for a stopped path or a device change.
     fn look(&mut self, events: &mut impl DeviceEvents) -> Result<(), Pause> {
         if let Some(event) = now(events) {
-            self.changed = Some(match event {
-                DeviceEvent::Removed { device } => format!("the device {device} went away"),
-                DeviceEvent::Appeared { device } => format!("the device {device} appeared"),
-                DeviceEvent::Lost { reason } => {
-                    format!("the connection to the INDI server was lost: {reason}")
-                }
-            });
+            self.changed = Some(describe(event));
         }
         if let Some(why) = &self.changed {
             return Err(Pause::DevicesChanged(why.clone()));
@@ -436,21 +488,40 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         cooling: Cooling,
         events: &mut impl DeviceEvents,
     ) -> Result<(), Pause> {
-        if !self.cooler_sent {
-            match self.capture.cool(cooling.target_celsius).await {
-                Ok(()) => self.cooler_sent = true,
-                Err(CaptureError::Refused(why)) => return Err(Pause::Refused(why)),
-                Err(CaptureError::Stopped(why)) => return Err(Pause::PathStopped(why)),
-            }
-        }
         let start = self.timer.now();
         let deadline = start + cooling.timeout;
+        if !self.cooler_sent {
+            // The wait is the operator's: it covers the cooler command too.
+            // A command that is still unanswered at the deadline is dropped,
+            // which leaves the capture path stopped and the step without an
+            // outcome, so it is unknown and needs the operator.
+            let sent = {
+                let command = self.capture.cool(cooling.target_celsius);
+                let limit = self.timer.sleep(cooling.timeout);
+                first(command, limit).await
+            };
+            match sent {
+                Some(Ok(())) => self.cooler_sent = true,
+                Some(Err(CaptureError::Refused(why))) => return Err(Pause::Refused(why)),
+                Some(Err(CaptureError::Stopped(why))) => return Err(Pause::PathStopped(why)),
+                None => {
+                    return Err(Pause::CoolingTimedOut {
+                        waited: self.timer.now().saturating_duration_since(start),
+                        reported: "the cooler command was not answered in time; what it did is \
+                                   unknown and the capture path is stopped"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
         loop {
+            // Events first: one that arrived while the cooler was commanded
+            // pauses the sequence even if the camera reads settled.
+            self.look(events)?;
             let reported = match settled(&self.capture.camera_report(), cooling) {
                 Ok(()) => return Ok(()),
                 Err(said) => said,
             };
-            self.look(events)?;
             let at = self.timer.now();
             if at >= deadline {
                 return Err(Pause::CoolingTimedOut {
@@ -461,6 +532,33 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             self.timer.sleep(self.poll.min(deadline - at)).await;
         }
     }
+}
+
+fn describe(event: DeviceEvent) -> String {
+    match event {
+        DeviceEvent::Removed { device } => format!("the device {device} went away"),
+        DeviceEvent::Appeared { device } => format!("the device {device} appeared"),
+        DeviceEvent::Lost { reason } => {
+            format!("the connection to the INDI server was lost: {reason}")
+        }
+    }
+}
+
+/// The output of `first` if it finishes before `second`; `None` if `second`
+/// does, which drops `first` unfinished.
+async fn first<T>(first: impl Future<Output = T>, second: impl Future<Output = ()>) -> Option<T> {
+    let mut first = pin!(first);
+    let mut second = pin!(second);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(done) = first.as_mut().poll(cx) {
+            return Poll::Ready(Some(done));
+        }
+        match second.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// The check of the folder names against what the wheel reports.
@@ -555,6 +653,10 @@ mod tests {
             Pause::CoolingTimedOut {
                 waited: Duration::from_secs(900),
                 reported: "the temperature reading is busy".into(),
+            },
+            Pause::NeedsUncover {
+                block: 2,
+                what: "1 lights".into(),
             },
             Pause::Refused("the camera is busy".into()),
             Pause::PathStopped("a step failed".into()),
