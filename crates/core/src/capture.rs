@@ -12,12 +12,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::thread;
 
 use postvorta_fits::{Bayer, BayerPattern, Expected, Kind, Text};
 use postvorta_model::{
-    Camera, CameraReport, ExposureRequest, FilterWheel, FrameId, FrameType, Intent, IntentJournal,
-    Link, Outcome, Reading, Step, StepResult, Why,
+    Camera, CameraReport, CoolerSetting, ExposureRequest, FilterWheel, FilterWheelReport, FrameId,
+    FrameType, Intent, IntentJournal, Link, Outcome, Reading, Step, StepResult, Why,
 };
 use postvorta_store::commit::{Frames, Saved};
 use postvorta_store::journal::Journal;
@@ -25,7 +27,7 @@ use postvorta_store::reconcile::{FrameReport, Status};
 
 /// Runs work that blocks on a thread that may block, never on the async
 /// executor's (ADR 0030). The binary supplies it.
-pub trait Aside: Send + Sync {
+pub trait Aside: Send + Sync + 'static {
     /// `None` if the work did not finish.
     fn run<T: Send + 'static>(
         &self,
@@ -43,6 +45,52 @@ pub struct Light {
     pub seconds: f64,
     pub gain: i32,
     pub offset: i32,
+}
+
+/// What one planned frame is of.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Subject {
+    /// `filter_slot` is `None` on a path with no filter wheel: the wheel is
+    /// then never asked for anything and the file says no filter.
+    Light {
+        target: String,
+        filter_slot: Option<u32>,
+    },
+    /// Taken with whatever the wheel is at: a dark has no filter.
+    Dark,
+    Bias,
+}
+
+/// One planned frame of any type and how to take it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot {
+    pub frame: FrameId,
+    pub subject: Subject,
+    /// For a bias, the camera's shortest time, which the base driver takes
+    /// whatever is asked (the delivered header must say the same).
+    pub seconds: f64,
+    pub gain: i32,
+    pub offset: i32,
+    /// The cooling target the plan sets, written to the file's `SET-TEMP`
+    /// and into the calibration folder's name.
+    pub set_temperature_celsius: Option<f64>,
+}
+
+impl From<&Light> for Shot {
+    fn from(light: &Light) -> Self {
+        Self {
+            frame: light.frame,
+            subject: Subject::Light {
+                target: light.target.clone(),
+                filter_slot: Some(light.filter_slot),
+            },
+            seconds: light.seconds,
+            gain: light.gain,
+            offset: light.offset,
+            // `Capture::light` sets no cooling target.
+            set_temperature_celsius: None,
+        }
+    }
 }
 
 /// What the session's journal already says about its frames.
@@ -74,6 +122,35 @@ impl History {
             }
         }
         history
+    }
+
+    /// Notes that `attempt` was used at `frame` though the frame has no report
+    /// of its own (a finding is open or accepted), so that the next attempt
+    /// gets a number that was not used.
+    pub fn used(mut self, frame: FrameId, attempt: u32) -> Self {
+        let highest = self.attempts.entry(frame).or_default();
+        *highest = attempt.max(*highest);
+        self
+    }
+
+    /// Whether the frame is one of the session's planned frames.
+    pub fn is_planned(&self, frame: FrameId) -> bool {
+        self.planned.contains(&frame)
+    }
+
+    /// How many frames the session plans.
+    pub fn planned_count(&self) -> usize {
+        self.planned.len()
+    }
+
+    /// Whether the frame is saved.
+    pub fn is_saved(&self, frame: FrameId) -> bool {
+        self.saved.contains(&frame)
+    }
+
+    /// How many attempts were used at the frame.
+    pub fn attempts(&self, frame: FrameId) -> u32 {
+        self.attempts.get(&frame).copied().unwrap_or(0)
     }
 }
 
@@ -133,9 +210,45 @@ fn filter_array(report: &CameraReport) -> Result<Option<Bayer>, String> {
     }))
 }
 
-/// Takes the light frames of one session, one at a time. The camera and the
-/// wheel must have passed their role checks.
-pub struct Capture<C, W, A> {
+/// What a [`Capture`] holds. It is dropped on a thread of its own: the
+/// journal's writer thread is joined when the last holder of the journal lets
+/// go, and that blocks while an append is stalled. A holder dropped on an
+/// executor thread, or by a caller that stopped waiting, must not stall it
+/// (ADR 0030).
+struct OffThread<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Deref for OffThread<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match &self.0 {
+            Some(held) => held,
+            None => unreachable!("only dropping takes it"),
+        }
+    }
+}
+
+impl<T: Send + 'static> DerefMut for OffThread<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        match &mut self.0 {
+            Some(held) => held,
+            None => unreachable!("only dropping takes it"),
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for OffThread<T> {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            // If no thread can be made, the closure is dropped here instead.
+            let _ = thread::Builder::new()
+                .name("teardown".into())
+                .spawn(move || drop(held));
+        }
+    }
+}
+
+struct Parts<C, W, A> {
     journal: Arc<Journal>,
     frames: Arc<Frames>,
     camera: C,
@@ -145,7 +258,42 @@ pub struct Capture<C, W, A> {
     stopped: Option<String>,
 }
 
-impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
+/// Takes the frames of one session, one at a time. The camera and the wheel
+/// must have passed their role checks. Dropping it hands the journal, the
+/// commit and the devices to a thread of its own.
+pub struct Capture<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> {
+    parts: OffThread<Parts<C, W, A>>,
+}
+
+/// A filter wheel that is not there, for a path with no wheel: lights then
+/// have no filter slot and nothing is ever asked of it.
+pub struct NoWheel;
+
+impl FilterWheel for NoWheel {
+    fn report(&self) -> FilterWheelReport {
+        let never = Why::NeverReported;
+        FilterWheelReport {
+            connection: Reading::Unknown(never),
+            serial: Reading::Unknown(never),
+            slot: Reading::Unknown(never),
+            slot_names: Reading::Unknown(never),
+        }
+    }
+
+    async fn connect(&self) -> Outcome {
+        Outcome::Refused("there is no filter wheel".to_owned())
+    }
+
+    async fn disconnect(&self) -> Outcome {
+        Outcome::Refused("there is no filter wheel".to_owned())
+    }
+
+    async fn select(&self, _slot: u32) -> Outcome {
+        Outcome::Refused("there is no filter wheel".to_owned())
+    }
+}
+
+impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// `frames` is what the frames are committed through; the session's
     /// unclaimed images are kept through the same one.
     pub fn new(
@@ -157,53 +305,142 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         aside: A,
     ) -> Self {
         Self {
-            frames,
-            journal,
-            camera,
-            wheel,
-            aside,
-            history,
-            stopped: None,
+            parts: OffThread(Some(Parts {
+                frames,
+                journal,
+                camera,
+                wheel,
+                aside,
+                history,
+                stopped: None,
+            })),
         }
     }
 
     /// The camera, for what else needs it between frames, such as the
     /// centering exposure ([`crate::center`]).
     pub fn camera(&self) -> &C {
-        &self.camera
+        &self.parts.camera
     }
 
     /// Why the path has stopped, if it has.
     pub fn stopped(&self) -> Option<&str> {
-        self.stopped.as_deref()
+        self.parts.stopped.as_deref()
+    }
+
+    /// What the camera reports now.
+    pub fn camera_report(&self) -> CameraReport {
+        self.parts.camera.report()
+    }
+
+    /// What the wheel reports now.
+    pub fn wheel_report(&self) -> FilterWheelReport {
+        self.parts.wheel.report()
+    }
+
+    /// Notes that an attempt was used at a frame that has no report of its
+    /// own, so that the next attempt gets a number that was not used.
+    pub fn note_attempt(&mut self, frame: FrameId, attempt: u32) {
+        let history = std::mem::take(&mut self.parts.history);
+        self.parts.history = history.used(frame, attempt);
+    }
+
+    /// What the journal says about the frames, with this run's.
+    pub fn history(&self) -> &History {
+        &self.parts.history
     }
 
     /// Takes one planned light frame as a new attempt. `Ok` means the frame is
     /// saved; [`Capture::stopped`] then says whether anything after the commit
     /// stopped the path.
     pub async fn light(&mut self, light: &Light) -> Result<Saved, CaptureError> {
-        use CaptureError::Refused;
-        if let Some(why) = &self.stopped {
+        self.take(&Shot::from(light)).await
+    }
+
+    /// Sets the cooler's target: intent, command, outcome. Nothing is sent
+    /// while the path has stopped or the camera is not reported connected.
+    /// Anything but `Done` stops the path.
+    pub async fn cool(&mut self, target_celsius: f64) -> Result<(), CaptureError> {
+        if let Some(why) = &self.parts.stopped {
             return Err(CaptureError::Stopped(why.clone()));
         }
-        let frame = light.frame;
-        if !self.history.planned.contains(&frame) {
+        if self.parts.camera.report().connection.settled() != Some(&Link::Connected) {
+            return Err(CaptureError::Refused(
+                "the camera is not reported connected".to_owned(),
+            ));
+        }
+        let setting = CoolerSetting::TargetCelsius(target_celsius);
+        // From here a command may be sent.
+        self.parts.stopped = Some("the cooler command was left unfinished".to_owned());
+        let (step, written) = self.parts.journal.step_intent(Intent {
+            step: Step::Cooler(setting),
+            command_id: None,
+            cutoff: false,
+        });
+        if let Err(error) = written.await {
+            return Err(self.stop(error.to_string()));
+        }
+        let outcome = self.parts.camera.set_cooler(setting).await;
+        let reported = match &outcome {
+            Outcome::Done => "the camera reported the cooler target".to_owned(),
+            other => said(other).to_owned(),
+        };
+        let recorded = self
+            .parts
+            .journal
+            .step_outcome(step, result_of(&outcome), &reported)
+            .await;
+        if outcome != Outcome::Done {
+            return Err(self.stop(format!("setting the cooler: {reported}")));
+        }
+        match recorded {
+            Ok(()) => {
+                self.parts.stopped = None;
+                Ok(())
+            }
+            Err(error) => Err(self.stop(error.to_string())),
+        }
+    }
+
+    /// Takes one planned frame, of any type, as a new attempt. `Ok` means the
+    /// frame is saved.
+    pub async fn take(&mut self, shot: &Shot) -> Result<Saved, CaptureError> {
+        self.take_checked(shot, |_| Ok(())).await
+    }
+
+    /// [`Capture::take`], with a last look before the exposure is sent: after
+    /// the wheel has moved and the exposure's intent is written, `ready` is
+    /// given what the camera reports now. An `Err` sends no exposure: the
+    /// step is recorded as failed, nothing is outstanding, and the call is
+    /// [`CaptureError::Refused`] with that reason, to be asked for again.
+    pub async fn take_checked(
+        &mut self,
+        shot: &Shot,
+        mut ready: impl FnMut(&CameraReport) -> Result<(), String> + Send,
+    ) -> Result<Saved, CaptureError> {
+        use CaptureError::Refused;
+        if let Some(why) = &self.parts.stopped {
+            return Err(CaptureError::Stopped(why.clone()));
+        }
+        let frame = shot.frame;
+        if !self.parts.history.planned.contains(&frame) {
             return Err(Refused(format!("{frame} is not a planned frame")));
         }
-        if self.history.saved.contains(&frame) {
+        if self.parts.history.saved.contains(&frame) {
             return Err(Refused(format!("{frame} is already saved")));
         }
-        let attempt = match self.history.attempts.get(&frame) {
+        let attempt = match self.parts.history.attempts.get(&frame) {
             Some(used) => used
                 .checked_add(1)
                 .ok_or_else(|| Refused(format!("{frame} has no attempt number left")))?,
             None => 1,
         };
-        let expected = self.expected(light).map_err(Refused)?;
+        let expected = self.expected(shot).map_err(Refused)?;
 
         // Before any command: the free-space preflight is part of this.
-        let (frames, wanted) = (self.frames.clone(), expected.clone());
+        let (frames, wanted) = (self.parts.frames.clone(), expected.clone());
         let (sink, commit) = self
+            .parts
             .aside
             .run(move || frames.receive(frame, attempt, wanted))
             .await
@@ -212,26 +449,36 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
 
         // From here a command may be sent. A caller that stops waiting leaves
         // the path stopped.
-        self.stopped = Some(format!("the capture of {frame} was left unfinished"));
-        self.select(light.filter_slot).await?;
-        // The wheel's move took time: everything is looked at again.
-        match self.expected(light) {
-            Ok(now) if now == expected => {}
-            Ok(_) => return Err(self.stop("what the camera or the wheel reports changed")),
-            Err(why) => return Err(self.stop(why)),
-        }
-        if self.wheel.report().slot.settled() != Some(&light.filter_slot) {
-            return Err(self.stop("the filter wheel does not report the selected slot"));
+        self.parts.stopped = Some(format!("the capture of {frame} was left unfinished"));
+        let slot = match &shot.subject {
+            Subject::Light { filter_slot, .. } => *filter_slot,
+            Subject::Dark | Subject::Bias => None,
+        };
+        if let Some(slot) = slot {
+            self.select(slot).await?;
+            // The wheel's move took time: everything is looked at again.
+            match self.expected(shot) {
+                Ok(now) if now == expected => {}
+                Ok(_) => return Err(self.stop("what the camera or the wheel reports changed")),
+                Err(why) => return Err(self.stop(why)),
+            }
+            if self.parts.wheel.report().slot.settled() != Some(&slot) {
+                return Err(self.stop("the filter wheel does not report the selected slot"));
+            }
         }
 
         let request = ExposureRequest {
-            frame_type: FrameType::Light,
-            seconds: light.seconds,
-            gain: light.gain,
-            offset: light.offset,
+            frame_type: match shot.subject {
+                Subject::Light { .. } => FrameType::Light,
+                Subject::Dark => FrameType::Dark,
+                Subject::Bias => FrameType::Bias,
+            },
+            seconds: shot.seconds,
+            gain: shot.gain,
+            offset: shot.offset,
         };
-        self.history.attempts.insert(frame, attempt);
-        let (step, written) = self.journal.step_intent(Intent {
+        self.parts.history.attempts.insert(frame, attempt);
+        let (step, written) = self.parts.journal.step_intent(Intent {
             step: Step::Exposure {
                 frame,
                 attempt,
@@ -243,7 +490,40 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         if let Err(error) = written.await {
             return Err(self.stop(error.to_string()));
         }
-        let outcome = self.camera.expose(request, sink).await;
+        // Everything awaited so far took time: the camera is looked at once
+        // more, right before the command, and the adapter looks again at the
+        // last point before it sends, after its own settings.
+        let mut late: Option<String> = None;
+        let mut early = ready(&self.parts.camera.report()).err();
+        let outcome = if early.is_some() {
+            None
+        } else {
+            let look =
+                |report: &CameraReport| ready(report).inspect_err(|why| late = Some(why.clone()));
+            Some(self.parts.camera.expose_when(request, sink, look).await)
+        };
+        if let Some(why) = early.take().or(late)
+            && outcome.as_ref().is_none_or(|o| *o != Outcome::Done)
+        {
+            {
+                let reported = format!("not sent: {why}");
+                let recorded = self
+                    .parts
+                    .journal
+                    .step_outcome(step, StepResult::Failed, &reported)
+                    .await;
+                return match recorded {
+                    Ok(()) => {
+                        self.parts.stopped = None;
+                        Err(Refused(why))
+                    }
+                    Err(error) => Err(self.stop(error.to_string())),
+                };
+            }
+        }
+        let Some(outcome) = outcome else {
+            return Err(self.stop("the exposure was not started"));
+        };
         // Whatever the camera said, the commit says what is on disk.
         let committed = commit.await;
         let reported = match &outcome {
@@ -251,6 +531,7 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
             other => said(other),
         };
         let recorded = self
+            .parts
             .journal
             .step_outcome(step, result_of(&outcome), reported)
             .await;
@@ -265,10 +546,10 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         if let Err(error) = recorded {
             why.push(error.to_string());
         }
-        self.stopped = (!why.is_empty()).then(|| why.join("; "));
+        self.parts.stopped = (!why.is_empty()).then(|| why.join("; "));
         match committed {
             Ok(saved) => {
-                self.history.saved.insert(frame);
+                self.parts.history.saved.insert(frame);
                 Ok(saved)
             }
             Err(_) => Err(CaptureError::Stopped(why.join("; "))),
@@ -277,14 +558,14 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
 
     fn stop(&mut self, why: impl Into<String>) -> CaptureError {
         let why = why.into();
-        self.stopped = Some(why.clone());
+        self.parts.stopped = Some(why.clone());
         CaptureError::Stopped(why)
     }
 
     /// What the delivered file must say, from the request and what the devices
     /// report now. An error means no exposure may start.
-    fn expected(&self, light: &Light) -> Result<Expected, String> {
-        let camera = self.camera.report();
+    fn expected(&self, shot: &Shot) -> Result<Expected, String> {
+        let camera = self.parts.camera.report();
         if camera.connection.settled() != Some(&Link::Connected) {
             return Err("the camera is not reported connected".to_owned());
         }
@@ -295,7 +576,44 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
             .size
             .settled()
             .ok_or("the sensor's size is unknown")?;
-        let wheel = self.wheel.report();
+        let text = |what: &str, value: &str| {
+            Text::new(value).map_err(|error| format!("the {what} is {error}"))
+        };
+        let kind = match &shot.subject {
+            Subject::Light {
+                target,
+                filter_slot,
+            } => {
+                let filter = match filter_slot {
+                    Some(slot) => Some(text("filter's name", &self.filter_name(*slot)?)?),
+                    None => None,
+                };
+                Kind::Light {
+                    filter,
+                    object: text("target's name", target)?,
+                }
+            }
+            Subject::Dark => Kind::Dark,
+            Subject::Bias => Kind::Bias,
+        };
+        Ok(Expected {
+            kind,
+            exposure_seconds: shot.seconds,
+            gain: shot.gain,
+            offset: shot.offset,
+            width: size.width,
+            height: size.height,
+            bayer: filter_array(&camera)?,
+            set_temperature_celsius: shot.set_temperature_celsius,
+            software_version: text("version", env!("CARGO_PKG_VERSION"))?,
+            frame_id: text("frame ID", &shot.frame.to_string())?,
+            session_id: text("session ID", &shot.frame.session().to_string())?,
+        })
+    }
+
+    /// The name of a wheel slot, if the wheel reports it and is ready.
+    fn filter_name(&self, slot: u32) -> Result<String, String> {
+        let wheel = self.parts.wheel.report();
         if wheel.connection.settled() != Some(&Link::Connected) {
             return Err("the filter wheel is not reported connected".to_owned());
         }
@@ -308,37 +626,17 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
             .slot_names
             .settled()
             .ok_or("the filter wheel's slots are unknown")?;
-        let slot = light.filter_slot;
-        let filter = (slot as usize)
+        (slot as usize)
             .checked_sub(1)
             .and_then(|index| names.get(index))
             .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| format!("the filter wheel has no named slot {slot}"))?;
-        let text = |what: &str, value: &str| {
-            Text::new(value).map_err(|error| format!("the {what} is {error}"))
-        };
-        Ok(Expected {
-            kind: Kind::Light {
-                filter: Some(text("filter's name", filter)?),
-                object: text("target's name", &light.target)?,
-            },
-            exposure_seconds: light.seconds,
-            gain: light.gain,
-            offset: light.offset,
-            width: size.width,
-            height: size.height,
-            bayer: filter_array(&camera)?,
-            // This path sets no cooling target.
-            set_temperature_celsius: None,
-            software_version: text("version", env!("CARGO_PKG_VERSION"))?,
-            frame_id: text("frame ID", &light.frame.to_string())?,
-            session_id: text("session ID", &light.frame.session().to_string())?,
-        })
+            .cloned()
+            .ok_or_else(|| format!("the filter wheel has no named slot {slot}"))
     }
 
     /// The filter step: intent, command, outcome.
     async fn select(&mut self, slot: u32) -> Result<(), CaptureError> {
-        let (step, written) = self.journal.step_intent(Intent {
+        let (step, written) = self.parts.journal.step_intent(Intent {
             step: Step::Filter { slot },
             command_id: None,
             cutoff: false,
@@ -346,12 +644,13 @@ impl<C: Camera, W: FilterWheel, A: Aside> Capture<C, W, A> {
         if let Err(error) = written.await {
             return Err(self.stop(error.to_string()));
         }
-        let outcome = self.wheel.select(slot).await;
+        let outcome = self.parts.wheel.select(slot).await;
         let reported = match &outcome {
             Outcome::Done => format!("the filter wheel reported slot {slot}"),
             other => said(other).to_owned(),
         };
         let recorded = self
+            .parts
             .journal
             .step_outcome(step, result_of(&outcome), &reported)
             .await;
