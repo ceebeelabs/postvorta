@@ -292,7 +292,7 @@ impl Inner {
         };
         // Refused while parked.
         if self.switched_on(PARK, "PARK") {
-            self.answer_position(State::Idle);
+            self.answer_position(State::Alert);
             return;
         }
         // Sync is not modeled.

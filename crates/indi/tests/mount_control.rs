@@ -491,3 +491,56 @@ fn a_go_to_that_only_drift_answers_ends_unknown_and_a_later_idle_report_is_reada
         .await;
     });
 }
+
+#[test]
+fn a_go_to_that_reaches_a_parked_mount_is_answered_alert_and_reported_refused_at_once() {
+    runtime(async {
+        let parked = rig().await;
+        parked.server.set_mount_parked(true);
+        assert_eq!(parked.control.connect().await, Outcome::Done);
+        until(&parked.client, |s| {
+            s.switch(MOUNT, "TELESCOPE_PARK", "PARK").settled() == Some(&true)
+        })
+        .await;
+        // Well before the deadline: the driver's Alert ends it.
+        let go = parked.control.goto(stopped_target(), &|queue| {
+            queue();
+            true
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(3), go)
+            .await
+            .expect("no answer ended the go-to");
+        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+    });
+}
+
+#[test]
+fn an_ok_position_update_before_busy_is_not_the_answer_but_ok_after_busy_is() {
+    runtime(async {
+        let rig = connected().await;
+        let server = &rig.server;
+        // The test plays the driver.
+        server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
+        let go = rig.control.goto(stopped_target(), &|queue| {
+            queue();
+            true
+        });
+        let mut go = Box::pin(go);
+        let waited = tokio::time::timeout(Duration::from_millis(300), &mut go).await;
+        assert!(waited.is_err(), "ended before any answer: {waited:?}");
+        let position = [("RA", "1.0"), ("DEC", "20")];
+        let update = |state| server.update(MOUNT, "EQUATORIAL_EOD_COORD", state, &position);
+        // A tracking mount's position update that crossed the command.
+        update(State::Ok);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut go)
+                .await
+                .is_err(),
+            "an Ok update before Busy ended the go-to"
+        );
+        update(State::Busy);
+        update(State::Ok);
+        let outcome = tokio::time::timeout(LONG, go).await.unwrap();
+        assert_eq!(outcome, Outcome::Done);
+    });
+}
