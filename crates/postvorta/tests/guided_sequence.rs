@@ -1316,6 +1316,63 @@ fn a_cutoff_under_way_starts_no_exposure() {
 // Devices.
 
 #[test]
+fn a_camera_appearing_during_the_slew_starts_no_centering_exposure() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+        let mut watch: DeviceWatch = bench.client.device_events();
+        approve(&mut seq, &mut watch).await;
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut watch), async {
+            let deadline = Instant::now() + LONG;
+            while bench.go_tos() < 1 {
+                assert!(Instant::now() < deadline, "no go-to");
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert_ne!(bench.gate.state(), State::Known(Phase::Tracking));
+            bench.indi.add_camera(&format!("{CAMERA} 2"));
+        });
+        let pause = paused(ended);
+        assert!(matches!(pause, Pause::DevicesChanged(_)), "{pause}");
+        assert_eq!(exposures(&bench.indi), 0);
+        assert_eq!(bench.go_tos(), 1);
+        assert_eq!(bench.phd2_sent("guide"), 0);
+    });
+}
+
+#[test]
+fn a_device_change_during_a_centering_exposure_lets_it_finish_and_corrects_nothing() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 1), Options::default()).await;
+        // A first solution off the target, which asks for a correction.
+        let off = J2000::new(first_target().ra(), degrees(20.2)).unwrap();
+        bench._solver.script(&[
+            Run::new(&solved(off), 0),
+            Run::new(&solved(first_target()), 0),
+        ]);
+        let (send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(1).await;
+            send.send(DeviceEvent::Appeared {
+                device: "another".into(),
+            })
+            .unwrap();
+        });
+        let pause = paused(ended);
+        assert!(matches!(pause, Pause::DevicesChanged(_)), "{pause}");
+        assert_eq!(exposures(&bench.indi), 1);
+        assert_eq!(bench.go_tos(), 1);
+        // The image under way was delivered and kept.
+        assert!(
+            bench
+                .root
+                .files()
+                .iter()
+                .any(|name| name.starts_with("unclaimed/") && name.ends_with(".fits"))
+        );
+    });
+}
+
+#[test]
 fn a_driver_restart_or_a_hot_plug_pauses_and_says_to_check_guiding() {
     for restart in [true, false] {
         runtime(async {

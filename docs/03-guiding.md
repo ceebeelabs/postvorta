@@ -224,7 +224,7 @@ Each light target goes: approve, slew, center ([ADR 0012](adr/0012-center-by-off
 - **Failed `guide` or `dither`** ([ADR 0038](adr/0038-failed-guiding-keeps-mount-known.md)). The same pause, which says what failed, that PHD2 may still be moving the mount, the tracking reading and whether the mount's state is known. A `guide` or `dither` that may have been sent is not sent again by itself; one refused with nothing sent stays due.
 - **Tracking.** Guiding or an exposure with the mount not tracking the target pauses.
 - **Darks and bias.** The guider is not watched during them, because the cover takes the star away. A loss already seen still pauses before any frame, and the next light starts guiding again.
-- **Devices.** A device that appears or goes, a restarted driver included, pauses the sequence and says to check guiding; this is what the pause says even when the change also left the mount unknown.
+- **Devices.** A device that appears or goes, a restarted driver included, pauses the sequence and says to check guiding. While slewing and centering it is looked for before each go-to and each exposure, so none starts after it; one under way is finished. The pause says to check guiding; this is what the pause says even when the change also left the mount unknown.
 - **Not built.** The tracking cutoff watches the one target it is given and does not follow the sequence's current target. The centering settings and the equipment PHD2 is expected to have are arguments that no configuration key feeds.
 
 ## 5. PHD2 on macOS with Apple silicon

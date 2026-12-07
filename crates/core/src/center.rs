@@ -219,6 +219,9 @@ fn said(outcome: &Outcome) -> &str {
     }
 }
 
+/// Asked whether a run may send its next command; the error says why not.
+pub type GoOn<'a> = &'a mut (dyn FnMut() -> Result<(), String> + Send);
+
 impl<A: Aside, T: Time> Centering<A, T> {
     /// `images` is a keeper of its own for the centering images (from
     /// [`Frames::unclaimed`](postvorta_store::commit::Frames::unclaimed)), so
@@ -341,6 +344,41 @@ impl<A: Aside, T: Time> Centering<A, T> {
         Cam: Camera,
         Sol: Solver,
     {
+        self.center_while(
+            gate,
+            camera,
+            solver,
+            target,
+            approved_side,
+            settings,
+            &mut || Ok(()),
+        )
+        .await
+    }
+
+    /// [`Centering::center`], asking `go_on` right before each go-to and each
+    /// exposure. Its refusal ends the run with nothing more sent; an exposure
+    /// or slew already under way is not cut short.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn center_while<M, J, S, C, G, Cam, Sol>(
+        &mut self,
+        gate: &MotionGate<M, J, S, C, G>,
+        camera: &Cam,
+        solver: &Sol,
+        target: J2000,
+        approved_side: Option<PierSide>,
+        settings: &Settings,
+        go_on: GoOn<'_>,
+    ) -> Result<Centered, NotCentered>
+    where
+        M: MountControl,
+        J: IntentJournal,
+        S: MountStatus,
+        C: Clock,
+        G: Attachment,
+        Cam: Camera,
+        Sol: Solver,
+    {
         // A new target starts from scratch, whatever happens next.
         self.held = None;
         let began = gate.interruptions();
@@ -361,6 +399,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
                 &mut sent,
                 began,
                 &mut moves,
+                go_on,
             )
             .await;
         match result {
@@ -402,6 +441,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         sent: &mut bool,
         began: u64,
         moves: &mut u64,
+        go_on: GoOn<'_>,
     ) -> Result<(J2000, Offset), String>
     where
         M: MountControl,
@@ -425,13 +465,14 @@ impl<A: Aside, T: Time> Centering<A, T> {
         let mut commanded = target;
         let mut previous: Option<Degrees> = None;
         for round in 1..=settings.max_attempts {
+            go_on()?;
             *sent = true;
             self.slew(gate, commanded, approved_side)
                 .await
                 .map_err(|why| format!("round {round}: {why}"))?;
             *moves += 1;
             steady(gate, began, *moves)?;
-            let image = self.take_image(camera, settings.exposure).await?;
+            let image = self.take_image(camera, settings.exposure, go_on).await?;
             steady(gate, began, *moves)?;
             let (solved, wider_search) = self.solve(solver, &image, commanded, settings).await?;
             // A Stop or a loss during the solve ends the run, whatever the
@@ -527,6 +568,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         &self,
         camera: &Cam,
         request: ExposureRequest,
+        go_on: GoOn<'_>,
     ) -> Result<String, String> {
         ready(camera)?;
         // Anything left from before is not this image's.
@@ -538,6 +580,9 @@ impl<A: Aside, T: Time> Centering<A, T> {
             .await
             .ok_or("the centering image could not be prepared")?
             .map_err(|error| format!("the centering image cannot be kept: {}", error.0))?;
+        // Asked last: preparing the file took time. An unused sink leaves
+        // nothing behind.
+        go_on()?;
         let outcome = camera.expose(request, Delivery(sink)).await;
         let mut kept = None;
         let mut lost = Vec::new();

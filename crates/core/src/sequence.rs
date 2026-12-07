@@ -605,11 +605,21 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     position,
                     imaged: self.imaged(target),
                 };
-                self.pointing
-                    .point(self.capture.camera(), target, &self.timer)
-                    .await?;
-                // Slewing and centering took time.
+                let changed = &mut self.changed;
+                let mut unchanged = || {
+                    if let Some(event) = now(events) {
+                        *changed = Some(describe(event));
+                    }
+                    changed.clone().map_or(Ok(()), Err)
+                };
+                let pointed = self
+                    .pointing
+                    .point(self.capture.camera(), target, &mut unchanged, &self.timer)
+                    .await;
+                // Slewing and centering took time. A device change outranks
+                // whatever it stopped.
                 self.look(events)?;
+                pointed?;
             }
             let cooling = self.plan.cooling;
             if let Some(cooling) = cooling {

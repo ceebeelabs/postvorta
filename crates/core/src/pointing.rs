@@ -41,7 +41,7 @@ use postvorta_store::journal::{Entry, Journal};
 
 use crate::Aside;
 use crate::budget::{self, Fits};
-use crate::center::{self, Centering, Time};
+use crate::center::{self, Centering, GoOn, Time};
 use crate::goto;
 use crate::sequence::{Pause, Timer};
 
@@ -83,11 +83,13 @@ pub trait Pointing<C: Camera>: Send + Sync {
     fn rest(&mut self);
 
     /// Before anything for a light: the mount is on the target, or the
-    /// sequence pauses.
+    /// sequence pauses. `go_on` is asked before each go-to and exposure it
+    /// takes to get there.
     fn point(
         &mut self,
         camera: &C,
         target: LightTarget<'_>,
+        go_on: GoOn<'_>,
         timer: &impl Timer,
     ) -> impl Future<Output = Result<(), Pause>> + Send;
 
@@ -140,6 +142,7 @@ impl<C: Camera> Pointing<C> for Unpointed {
         &mut self,
         _camera: &C,
         _target: LightTarget<'_>,
+        _go_on: GoOn<'_>,
         _timer: &impl Timer,
     ) -> Result<(), Pause> {
         Ok(())
@@ -660,6 +663,7 @@ where
         &mut self,
         camera: &C,
         target: LightTarget<'_>,
+        go_on: GoOn<'_>,
         timer: &impl Timer,
     ) -> Result<(), Pause> {
         if self.gate.cutoff_underway() {
@@ -731,13 +735,14 @@ where
         self.dither_due = false;
         let centered = self
             .centering
-            .center(
+            .center_while(
                 &*self.gate,
                 camera,
                 &self.solver,
                 target.position,
                 Some(approval.side),
                 &self.settings.centering,
+                go_on,
             )
             .await;
         while now(&self.guider).is_some() {}
