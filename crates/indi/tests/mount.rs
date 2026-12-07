@@ -7,8 +7,8 @@ use std::time::Duration;
 use common::{LONG, runtime, unknown_because, until};
 use postvorta_indi::{Client, Command, DeviceHandle, IndiMountStatus};
 use postvorta_model::{
-    Link, Motor, MountReport, MountStatus, NamedNumber, OnCoordSet, Outcome, Park, PierSide,
-    Reading, TargetPierSide, Tracking, Why,
+    Link, Motor, MountReport, MountStatus, NamedNumber, NoPulse, OnCoordSet, Outcome, Park,
+    PierSide, Reading, TargetPierSide, Tracking, Why,
 };
 use postvorta_testkit::indi::{FakeIndiServer, Kind, MOUNT, Member, Property, State};
 use tokio::time::{Instant, sleep};
@@ -99,9 +99,13 @@ fn all_have_values(r: &MountReport) -> bool {
         && r.on_coord_set.settled().is_some()
         && r.sync_points.settled().is_some()
         && r.sync_delta.settled().is_some()
+        && r.guide_ns.settled().is_some()
+        && r.guide_we.settled().is_some()
 }
 
 fn all_unknown(report: MountReport, why: Why) {
+    unknown_because(report.guide_ns, why);
+    unknown_because(report.guide_we, why);
     unknown_because(report.park, why);
     unknown_because(report.tracking, why);
     unknown_because(report.ra_axis.initialized, why);
@@ -189,6 +193,52 @@ fn the_report_holds_what_the_mount_reports() {
         rig.server.drop_connections();
         let report = reports(&rig, |r| r.connection.settled().is_none()).await;
         all_unknown(report, Why::ConnectionLost);
+    });
+}
+
+#[test]
+fn a_guide_pulse_being_timed_reads_busy_and_no_pulse_reads_settled() {
+    runtime(async {
+        let rig = rig().await;
+        let other = other(&rig.server).await;
+        other.connect().await;
+        let report = reports(&rig, all_have_values).await;
+        assert_eq!(report.guide_ns.settled(), Some(&NoPulse));
+        assert_eq!(report.guide_we.settled(), Some(&NoPulse));
+
+        // The driver answers a pulse it is timing Busy, and Idle when over.
+        for (property, busy) in [
+            ("TELESCOPE_TIMED_GUIDE_WE", "we"),
+            ("TELESCOPE_TIMED_GUIDE_NS", "ns"),
+        ] {
+            rig.server.update(MOUNT, property, State::Busy, &[]);
+            let report = reports(&rig, |r| {
+                let reading = if busy == "we" {
+                    &r.guide_we
+                } else {
+                    &r.guide_ns
+                };
+                matches!(reading, Reading::Busy(_))
+            })
+            .await;
+            // The other axis is not affected.
+            let other_reading = if busy == "we" {
+                &report.guide_ns
+            } else {
+                &report.guide_we
+            };
+            assert_eq!(other_reading.settled(), Some(&NoPulse));
+            rig.server.update(MOUNT, property, State::Idle, &[]);
+            reports(&rig, |r| {
+                r.guide_ns.settled().is_some() && r.guide_we.settled().is_some()
+            })
+            .await;
+        }
+
+        // An alert is no value either.
+        rig.server
+            .update(MOUNT, "TELESCOPE_TIMED_GUIDE_NS", State::Alert, &[]);
+        reports(&rig, |r| matches!(r.guide_ns, Reading::Alert(_))).await;
     });
 }
 

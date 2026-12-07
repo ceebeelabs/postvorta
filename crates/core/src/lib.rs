@@ -7,6 +7,7 @@
 //! and passes it to the motion gate. Nothing here holds a mount command: the
 //! gate does.
 
+pub mod budget;
 mod capture;
 pub mod goto;
 

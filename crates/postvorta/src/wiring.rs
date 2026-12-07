@@ -17,9 +17,10 @@ use postvorta_indi::{
     CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
     IndiMountControl, IndiMountStatus, MountDeadlines, RoleStop, WheelDeadlines,
 };
-use postvorta_model::{Camera, J2000, PierSide, SessionId};
+use postvorta_model::{Camera, J2000, OfDate, PierSide, SessionId};
 use postvorta_motion::{
-    Clock, Deadlines as GateDeadlines, Executed, Limits, MotionGate, Prediction, Refusal,
+    Alert, Clock, Deadlines as GateDeadlines, Executed, Limits, MotionGate, Plan, PlanRefusal,
+    Prediction, Proposal, Refusal,
 };
 use postvorta_store::DataLock;
 use postvorta_store::commit::{Frames, Unclaimed};
@@ -27,7 +28,7 @@ use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
 use postvorta_store::reconcile::{Report, Resolution, ResolveError, reconcile, resolve};
 
-use crate::config::{Config, Device};
+use crate::config::{Config, Device, Meridian};
 
 /// Tokio's blocking threads.
 pub struct BlockingThreads;
@@ -421,9 +422,21 @@ pub fn keep_current(
     client: &Client,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    keep(gate, client, every, None)
+}
+
+type Alerts = Box<dyn FnMut(Alert) + Send>;
+
+fn keep(
+    gate: Arc<MountGate>,
+    client: &Client,
+    every: Duration,
+    cutoff: Option<(Plan, OfDate, Alerts)>,
+) -> tokio::task::JoinHandle<()> {
     let mut changes = client.changes();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
+        let mut cutoff = cutoff.map(|(plan, target, alerts)| (gate.cutoff(plan, target), alerts));
         loop {
             tokio::select! {
                 changed = changes.changed() => {
@@ -435,8 +448,65 @@ pub fn keep_current(
             }
             // A journal that cannot be written shows at the next command.
             let _ = gate.refresh().await;
+            if let Some((run, alerts)) = &mut cutoff {
+                for alert in run.tick().await {
+                    alerts(alert);
+                }
+            }
         }
     })
+}
+
+/// The settings of the tracking cutoff from the configuration, checked
+/// (ADR 0011): `H_max` and the lead have no default, so a configuration that
+/// lacks either, or has an `H_min` that is not earlier than `H_max − L`, is
+/// refused. The operator then approves `H_max` ([`Proposal::approve`]) at the
+/// start of the session, and a sequence does not start without the
+/// [`Plan`] that gives. The time the axes are held stopped is the state
+/// machine's status timeout, which is longer than the longest guide pulse by
+/// its own definition.
+pub fn cutoff_proposal(meridian: &Meridian, limits: &Limits) -> Result<Proposal, PlanRefusal> {
+    Proposal::new(
+        meridian.h_min,
+        meridian.h_max,
+        meridian.cutoff_lead,
+        limits.status_timeout,
+    )
+}
+
+/// [`start_mount`] with the tracking cutoff of the approved `plan` for
+/// `target`, the target that is to be flipped, run beside the gate's
+/// refreshing: it works while the sequence is running, paused or finished,
+/// and needs no client. `on_alert` is given each new alert, once; nothing
+/// shows them yet. It has to run on a Tokio runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn start_mount_with_cutoff(
+    client: Client,
+    handle: DeviceHandle,
+    journal: Arc<Journal>,
+    deadlines: MountDeadlines,
+    settle: Duration,
+    limits: Limits,
+    every: Duration,
+    plan: Plan,
+    target: OfDate,
+    on_alert: impl FnMut(Alert) + Send + 'static,
+) -> RunningMount {
+    let gate = Arc::new(mount_gate(
+        client.clone(),
+        handle,
+        journal,
+        deadlines,
+        settle,
+        limits,
+    ));
+    let keeper = keep(
+        gate.clone(),
+        &client,
+        every,
+        Some((plan, target, Box::new(on_alert))),
+    );
+    RunningMount { gate, keeper }
 }
 
 /// The mount's gate with the task that keeps it current, which stops when

@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 use postvorta_model::{
     Axis, Calibration, Degrees, DeviceRole, FrameSize, GuiderControl, GuiderEvent, GuiderReport,
     GuiderState, GuiderStatus, Hours, IdleOrOk, Intent, IntentJournal, JournalError, Link, Motor,
-    MountControl, MountReport, MountStatus, NamedNumber, OfDate, OnCoordSet, Outcome, Park,
-    PierSide, Reading, Settle, Shown, SiderealTime, Step, StepId, StepResult, TargetPierSide,
+    MountControl, MountReport, MountStatus, NamedNumber, NoPulse, OfDate, OnCoordSet, Outcome,
+    Park, PierSide, Reading, Settle, Shown, SiderealTime, Step, StepId, StepResult, TargetPierSide,
     Tracking, Why,
 };
 use postvorta_motion::{
-    Cause, Clock, Deadlines, Ending, GotoRefusal, Guided, GuiderRefusal, Limits, Miss, Motion,
-    MotionGate, NotConfirmable, Phase, Refusal, Refused, State, SyncData,
+    Alert, Cause, Clock, Deadlines, Ending, GotoRefusal, Guided, GuiderRefusal, Limits, Miss,
+    Motion, MotionGate, NoRoom, NotConfirmable, Phase, Plan, Proposal, Refusal, Refused, State,
+    SyncData,
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -128,6 +129,8 @@ impl Mount {
                 name: "STANDARDSYNC_RA".to_string(),
                 value: 0.0,
             }]),
+            guide_ns: idle(NoPulse),
+            guide_we: idle(NoPulse),
         };
         Self(Arc::new(Mutex::new(Sim {
             clock,
@@ -433,6 +436,11 @@ impl Rig {
             deadlines,
         );
         Self { mount, log, gate }
+    }
+
+    /// A second of the clock with the reports as they are.
+    fn poll_clock_only(&self) {
+        *self.mount.with(|sim| sim.clock.0.clone()).lock().unwrap() += POLL;
     }
 
     fn set_sync(&self, points: u32, delta: f64) {
@@ -2433,4 +2441,409 @@ fn a_stop_polls_the_guider_intent_only_until_it_is_written() {
     let executed = block_on(rig.gate.stop(None));
     assert_eq!(executed.guider, Some(Outcome::Done));
     assert_eq!(rig.log.steps(), [Step::Stop, Step::GuideStop]);
+}
+
+// The tracking cutoff (ADR 0011, ADR 0024)
+
+fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+/// `H_max` 1200 s past the meridian, a 60 s lead, `H_min` at 300 s, and the
+/// axes held stopped for 5 s. The figures are made up.
+fn plan() -> Plan {
+    Proposal::new(secs(300), Some(secs(1200)), Some(secs(60)), secs(5))
+        .unwrap()
+        .approve(secs(1200))
+        .unwrap()
+}
+
+/// With the mount's sidereal time at 5 h, this target is 0.3 h = 1080 s past
+/// the meridian: the cutoff begins in 60 s of polls (at 1140 s) and `H_max`
+/// is 120 s away.
+fn cutoff_target() -> OfDate {
+    of_date(4.7, 40.0)
+}
+
+/// Polls of the mount, one second each, with a tick of the cutoff after each.
+fn run<G>(
+    poll: &dyn Fn(),
+    cutoff: &mut postvorta_motion::Cutoff<'_, Mount, Log, Mount, TestClock, G>,
+    seconds: u32,
+) -> Vec<Alert>
+where
+    G: postvorta_motion::Attachment,
+{
+    let mut alerts = Vec::new();
+    for _ in 0..seconds {
+        poll();
+        alerts.extend(block_on(cutoff.tick()));
+    }
+    alerts
+}
+
+fn busy<T>() -> Reading<T> {
+    Reading::Busy(Shown::nothing())
+}
+
+#[test]
+fn before_the_window_the_cutoff_sends_nothing_and_records_nothing() {
+    let rig = GRig::tracking();
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 50);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    rig.guider.with(|g| assert!(g.received.is_empty()));
+    assert!(rig.mount.received().is_empty());
+    assert!(rig.log.steps().is_empty());
+    // Nothing is refused yet either.
+    assert!(guide(&rig).is_ok());
+}
+
+#[test]
+fn the_cutoff_stops_phd2_waits_for_the_pulses_turns_tracking_off_and_confirms_stopped() {
+    let rig = GRig::tracking();
+    rig.mount.with(|sim| sim.report.guide_we = busy());
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    // Past the start of the window, a pulse still being timed.
+    let alerts = run(&|| rig.poll(), &mut cutoff, 70);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert_eq!(rig.guider.received(), ["stop"]);
+    // PHD2 first, and tracking not yet: a pulse is pending.
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(rig.log.steps(), [Step::GuideStop]);
+
+    rig.mount
+        .with(|sim| sim.report.guide_we = idle(postvorta_model::NoPulse));
+    let alerts = run(&|| rig.poll(), &mut cutoff, 1);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert_eq!(rig.log.steps(), [Step::GuideStop, Step::TrackingOff]);
+    // Both are marked as the cutoff's.
+    assert!(rig.log.with(|w| w.intents.iter().all(|i| i.cutoff)));
+
+    // The axes have to stay stopped for the hold before it counts.
+    assert!(!cutoff.cut_off());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 10);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert!(cutoff.cut_off());
+    assert_eq!(rig.gate.state(), State::Known(Phase::Stopped));
+    // One command each, and the reports ended the tracking step.
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(
+        rig.log.results(),
+        [StepResult::Done, StepResult::Done],
+        "{:?}",
+        rig.log.with(|w| w.outcomes.clone())
+    );
+}
+
+#[test]
+fn tracking_off_is_sent_by_h_max_when_phd2_and_the_pulses_hang() {
+    let rig = GRig::tracking();
+    // PHD2's stop never ends, and a pulse is always being timed.
+    rig.guider.with(|g| g.stop_polls = usize::MAX);
+    rig.mount.with(|sim| sim.report.guide_ns = busy());
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    // The mount was confirmed after three polls, so the window begins at the
+    // 57th and H_max at the 117th.
+    let alerts = run(&|| rig.poll(), &mut cutoff, 110);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert!(
+        rig.mount.received().is_empty(),
+        "{:?}",
+        rig.mount.received()
+    );
+    let alerts = run(&|| rig.poll(), &mut cutoff, 10);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| matches!(a, Alert::GuiderNotStopped(_))),
+        "{alerts:?}"
+    );
+    assert!(alerts.contains(&Alert::PulsesNotFinished), "{alerts:?}");
+    // The state is not made unknown by it.
+    assert!(matches!(
+        rig.gate.state(),
+        State::Known(Phase::Stopped | Phase::Stopping)
+    ));
+}
+
+#[test]
+fn a_motor_that_starts_again_before_the_hold_ends_is_an_alert_and_unknown() {
+    let rig = GRig::tracking();
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 62);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    // A guide pulse's timer ended and put the RA motor back to work.
+    rig.mount
+        .with(|sim| sim.report.ra_axis.motor = ok(Motor::Running));
+    let alerts = run(&|| rig.poll(), &mut cutoff, 2);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| matches!(a, Alert::MayStillBeMoving(_))),
+        "{alerts:?}"
+    );
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    // Tracking off is not repeated: it cannot stop an axis that a pulse
+    // restarted, and an unknown mount is sent nothing.
+    let _ = run(&|| rig.poll(), &mut cutoff, 20);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert!(!cutoff.cut_off());
+}
+
+#[test]
+fn a_motor_that_starts_after_the_cutoff_makes_the_mount_unknown_with_an_alert() {
+    let rig = GRig::tracking();
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 80);
+    assert!(cutoff.cut_off());
+    rig.mount
+        .with(|sim| sim.report.ra_axis.motor = ok(Motor::Running));
+    let alerts = run(&|| rig.poll(), &mut cutoff, 2);
+    assert!(
+        alerts.contains(&Alert::MountUnknownAfterCutoff(Cause::Contradiction(
+            postvorta_motion::Contradiction::RunningWhileTrackingOff
+        ))),
+        "{alerts:?}"
+    );
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+}
+
+#[test]
+fn with_a_failing_journal_both_commands_are_still_sent_and_the_alerts_say_so() {
+    let rig = GRig::tracking();
+    rig.log.with(|w| w.fail_intents = true);
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 70);
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert!(alerts.contains(&Alert::Unrecorded(postvorta_model::StepKind::GuideStop)));
+    assert!(alerts.contains(&Alert::Unrecorded(postvorta_model::StepKind::TrackingOff)));
+}
+
+#[test]
+fn with_a_slow_journal_each_command_waits_two_seconds_and_then_goes() {
+    let rig = GRig::tracking();
+    rig.log
+        .with(|w| w.hold_intents = Some(Arc::new(AtomicBool::new(false))));
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    // The window begins at the 57th poll; PHD2's stop waits for the journal.
+    let _ = run(&|| rig.poll(), &mut cutoff, 58);
+    assert!(rig.guider.received().is_empty());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 2);
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert!(alerts.contains(&Alert::Unrecorded(postvorta_model::StepKind::GuideStop)));
+    // Tracking off is not waiting for the pulses (none), only the journal.
+    assert!(rig.mount.received().is_empty());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 3);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert!(alerts.contains(&Alert::Unrecorded(postvorta_model::StepKind::TrackingOff)));
+}
+
+#[test]
+fn a_stalled_journal_does_not_hold_tracking_off_past_h_max() {
+    let rig = Rig::known(true);
+    rig.log.with(|w| w.stall_intents = true);
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 125);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert!(alerts.contains(&Alert::Unrecorded(postvorta_model::StepKind::TrackingOff)));
+}
+
+#[test]
+fn an_unknown_mount_is_sent_nothing_and_the_alert_is_raised_once_per_kind() {
+    let rig = GRig::tracking();
+    rig.gate.connection_lost();
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 130);
+    assert!(
+        alerts.iter().any(|a| matches!(
+            a,
+            Alert::MountUnknown {
+                past_h_max: false,
+                ..
+            }
+        )),
+        "{alerts:?}"
+    );
+    assert!(
+        alerts.iter().any(|a| matches!(
+            a,
+            Alert::MountUnknown {
+                past_h_max: true,
+                ..
+            }
+        )),
+        "{alerts:?}"
+    );
+    // Once each, not every second.
+    assert!(alerts.len() <= 2, "{alerts:?}");
+    rig.guider.with(|g| assert!(g.received.is_empty()));
+    assert!(rig.mount.received().is_empty());
+    assert!(rig.log.steps().is_empty());
+}
+
+#[test]
+fn a_mount_the_operator_confirms_after_h_max_is_cut_off_at_once() {
+    let rig = GRig::tracking();
+    rig.gate.connection_lost();
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 130);
+    assert!(rig.mount.received().is_empty());
+    // Three polls hold a full one; then the operator confirms.
+    for _ in 0..3 {
+        rig.poll();
+    }
+    let prompt = rig.gate.ask_state().unwrap();
+    rig.gate.confirm_state(prompt, None).unwrap();
+    let _ = run(&|| rig.poll(), &mut cutoff, 3);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+}
+
+#[test]
+fn once_the_cutoff_has_begun_nothing_that_moves_the_mount_is_sent_but_stop_and_tracking_off() {
+    let rig = GRig::tracking();
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    // Hold PHD2's stop, so the window stays open with tracking on.
+    rig.guider.with(|g| g.stop_polls = usize::MAX);
+    let _ = run(&|| rig.poll(), &mut cutoff, 62);
+    assert!(matches!(guide(&rig), Err(Refusal::CutoffUnderway)));
+    assert!(matches!(dither(&rig), Err(Refusal::CutoffUnderway)));
+    assert!(matches!(
+        goto_with_guider(&rig),
+        Err(Refusal::CutoffUnderway)
+    ));
+    assert!(matches!(
+        block_on(rig.gate.set_tracking(Tracking::On, None)),
+        Err(Refusal::CutoffUnderway)
+    ));
+    assert!(rig.mount.received().is_empty());
+    // The operator can still stop the mount, and turn tracking off.
+    assert!(block_on(rig.gate.set_tracking(Tracking::Off, None)).is_ok());
+    // After standing down, motion is allowed again.
+    cutoff.stand_down();
+    assert!(!matches!(
+        block_on(rig.gate.set_tracking(Tracking::On, None)),
+        Err(Refusal::CutoffUnderway)
+    ));
+}
+
+#[test]
+fn a_mount_already_stopped_is_confirmed_without_a_tracking_command() {
+    let rig = Rig::known(false);
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 80);
+    assert!(rig.mount.received().is_empty());
+    assert!(cutoff.cut_off());
+}
+
+#[test]
+fn an_operators_stop_during_the_window_leaves_the_pulse_timer_to_restart_the_motor() {
+    let rig = Rig::known(true);
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 61);
+    // Stop (abort) stops the axes; a pending pulse's timer is left running.
+    let _ = block_on(rig.gate.stop(None));
+    rig.mount.with(|sim| sim.halt());
+    let _ = run(&|| rig.poll(), &mut cutoff, 15);
+    assert!(cutoff.cut_off());
+    rig.mount
+        .with(|sim| sim.report.ra_axis.motor = ok(Motor::Running));
+    let alerts = run(&|| rig.poll(), &mut cutoff, 2);
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    assert!(
+        alerts.iter().any(|a| matches!(
+            a,
+            Alert::MountUnknownAfterCutoff(_) | Alert::MayStillBeMoving(_)
+        )),
+        "{alerts:?}"
+    );
+}
+
+#[test]
+fn an_exposure_is_allowed_only_if_it_and_the_margin_fit_before_the_cutoff() {
+    let rig = Rig::known(true);
+    let plan = plan();
+    // 1083 s past the meridian after the confirming polls, the cutoff at
+    // 1140 s: 57 s of H is a little under 57 s of clock, at 3590 s for each
+    // hour.
+    let target = cutoff_target();
+    let left = rig
+        .gate
+        .exposure_room(&plan, target, secs(10), secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(left > secs(55) && left < secs(58), "{left:?}");
+    assert!(
+        rig.gate
+            .exposure_room(&plan, target, secs(50), secs(5))
+            .is_ok()
+    );
+    let refused = rig
+        .gate
+        .exposure_room(&plan, target, secs(56), secs(5))
+        .unwrap_err();
+    assert!(
+        matches!(refused, Refusal::NoRoom(NoRoom::Short { .. })),
+        "{refused:?}"
+    );
+    // Past the start of the cutoff nothing fits.
+    for _ in 0..70 {
+        rig.poll();
+    }
+    let refused = rig
+        .gate
+        .exposure_room(&plan, target, secs(1), secs(0))
+        .unwrap_err();
+    assert!(
+        matches!(refused, Refusal::NoRoom(NoRoom::None)),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn the_time_budget_asks_nothing_of_the_east_side_and_nothing_of_an_unknown_mount() {
+    let rig = tracking_at(3.0, 40.0, PierSide::East);
+    let target = cutoff_target();
+    assert_eq!(
+        rig.gate
+            .exposure_room(&plan(), target, secs(3600), secs(0))
+            .unwrap(),
+        None
+    );
+    // A pier side that is not settled makes the mount unknown, and is
+    // refused, not guessed.
+    rig.mount.with(|sim| sim.report.pier_side = busy());
+    rig.poll();
+    assert!(
+        rig.gate
+            .exposure_room(&plan(), target, secs(1), secs(0))
+            .is_err()
+    );
+    let unknown = Rig::new();
+    assert!(matches!(
+        unknown
+            .gate
+            .exposure_room(&plan(), target, secs(1), secs(0)),
+        Err(Refusal::Mount(Refused::Unknown(_)))
+    ));
+}
+
+#[test]
+fn a_sidereal_time_that_never_comes_is_an_alert_after_one_lead_and_nothing_is_sent() {
+    let rig = Rig::new();
+    rig.mount
+        .with(|sim| sim.report.sidereal_time = Reading::Unknown(Why::NeverReported));
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    // Not at once: the first reports take a moment.
+    let alerts = run(&|| rig.poll_clock_only(), &mut cutoff, 30);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    let alerts = run(&|| rig.poll_clock_only(), &mut cutoff, 40);
+    assert_eq!(alerts, [Alert::CannotBeTimed]);
+    assert!(rig.mount.received().is_empty());
+    assert!(rig.log.steps().is_empty());
 }

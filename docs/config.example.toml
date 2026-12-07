@@ -58,6 +58,9 @@ data_root = "/Volumes/Astro/Postvorta"
 # Time past the meridian, in seconds. The default of h_min_seconds is 300.
 #h_min_seconds = 300
 # h_max_seconds and cutoff_lead_seconds have no default. Measure them on your
-# rig: the sequence needs both. The numbers here only show the form.
+# rig: the sequence needs both, and refuses to start without them, or if
+# h_min_seconds is not earlier than h_max_seconds minus the lead, or if the
+# lead is not longer than the longest guide pulse plus 4 seconds. You approve
+# h_max_seconds when the session starts. The numbers here only show the form.
 #h_max_seconds = 600
 #cutoff_lead_seconds = 60

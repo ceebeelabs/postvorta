@@ -153,6 +153,18 @@ If step 1 or 2 has not finished when `H` reaches `H_max`, the core still sends t
 
 `L` must cover steps 1 to 4. Its value is not set here: it depends on how PHD2 stops (part D) and on bench check 9. The sequence refuses to start unless `H_min` is earlier than `H_max − L`.
 
+`postvorta-motion` implements the cutoff as a run that the caller ticks (`MotionGate::cutoff`, `Cutoff::tick`), at least once a second. Where the text leaves room, it does this (design; nothing here is checked on hardware):
+
+- **Settings.** `H_min` defaults as above; `H_max` and `L` have none, and a missing one refuses (`Proposal::new`). The operator approves the `H_max` shown (`Proposal::approve`), and only the resulting `Plan` starts a cutoff or a budget check. `L` has to be longer than the hold below plus two journal waits (4 seconds), because the doc requires it to cover steps 1 to 4.
+- **Time.** `H` is taken from the mount's `TIME_LST` and the intended target, and carried forward with the clock between reports at 3590 seconds of clock time for each hour of hour angle, which is slightly fast: the window opens a little early, never late.
+- **Step 1.** PHD2's `stop_capture`, skipped without PHD2 and when it already reads `Stopped`. Once the window has begun, the gate refuses a go-to, tracking on, `guide` and `dither`; an operator's Stop and tracking off stay allowed. Standing the cutoff down lifts this.
+- **Step 2.** Both pulse properties settled. One that is Busy, Alert or unreadable is not.
+- **Step 3.** Sent when step 2 holds, or when `H` reaches `H_max` whatever the earlier steps are doing, with an alert for what had not finished. A mount that already reads stopped is sent nothing.
+- **Step 4.** The state machine has to show tracking off and both axes stopped, for longer than its status timeout (which has to exceed the longest pulse). A report that breaks this makes the mount unknown, with an alert. Tracking off is never repeated: once the switch reads off, the driver sends the motors nothing for it, so it cannot stop an axis that a pulse restarted (source reading, copied by the fake).
+- **Journal.** Per [ADR 0024](adr/0024-cutoff-without-a-journal-record.md), the intent is submitted first, and the command goes out when it is synced, when the write fails, after 2 seconds, or at `H_max`, whichever is first; a command sent with its intent unsynced after 2 seconds is alerted as unrecorded.
+- **Unknown mount.** Nothing is sent, PHD2's stop included; one alert says so when the window opens and one at `H_max`. If the operator then confirms the mount, the cutoff goes on from where it is.
+- **Budget.** `MotionGate::exposure_room` applies the "start only if" rule on the west side from the mount's own sidereal time, after settling; the east side has no limit here. An unknown mount or unsettled reading is a refusal. `postvorta_core::budget::fits` gives the proof that `Capture::light_fitting` needs.
+
 **No go-to between the meridian and the flip.** While on `PIER_WEST` with `H >= 0` (plus a margin before 0), the core refuses centering or any other go-to to that target, because it would flip. Guiding and dithering by pulses are unaffected. The gate reads "that target" as a target within the arrival limit of the position the mount reports, and the margin as a setting without a default (`Limits::meridian_margin`); a go-to to any other target is a new target, and needs the operator's approval of its side if the side changes. A new target within the margin of the meridian, on either side, has no predicted side: the sign of its hour angle does not decide it, because the driver's sync corrections and the pointing error can put the mount on either side. `predict` reports no expected side, and the go-to is refused with nothing sent unless the operator approved a side for it (`approved_side`, either side). The reports are then checked against that side. The refusal for the target the mount already points at is unchanged, and approval does not open it. A go-to whose reports show the mount tracking on another side, or beyond the arrival limit of the target, ends as unknown when that is seen, not at the deadline; nothing is retried. The fake mount's go-to limit is a scripted hour angle (`set_mount_goto_limit`), because how the driver's RA limit maps to the hour angle is not verified.
 
 ### The step
@@ -221,7 +233,7 @@ The core reads any existing sync data (`ALIGNCOUNT`, `STANDARDSYNC`). If it find
 
 ### What the core reads (reads only, no commands)
 
-`CONNECTION`, `TELESCOPE_PARK`, `TELESCOPE_TRACK_STATE`, `RASTATUS`, `DESTATUS`, `TELESCOPE_PIER_SIDE`, `EQUATORIAL_EOD_COORD` and its state, `TIME_LST`, `TARGETPIERSIDE`, `ON_COORD_SET`, sync data.
+`CONNECTION`, `TELESCOPE_PARK`, `TELESCOPE_TRACK_STATE`, `RASTATUS`, `DESTATUS`, `TELESCOPE_PIER_SIDE`, `EQUATORIAL_EOD_COORD` and its state, `TIME_LST`, `TARGETPIERSIDE`, `ON_COORD_SET`, sync data, and the states of `TELESCOPE_TIMED_GUIDE_NS` and `TELESCOPE_TIMED_GUIDE_WE` (Busy while a guide pulse is being timed; the cutoff waits on them, section 3). The state machine does not judge them: pulses are normal while tracking.
 
 `EQUATORIAL_EOD_COORD` is only re-sent when it changes beyond a threshold ([tel.cpp]), so its age is not a liveness test. Use `TIME_LST` or the status lights.
 
