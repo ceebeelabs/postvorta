@@ -456,3 +456,38 @@ fn an_alert_before_busy_ends_the_go_to_failed() {
         assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
     });
 }
+
+#[test]
+fn a_go_to_that_only_drift_answers_ends_unknown_and_a_later_idle_report_is_readable_again() {
+    runtime(async {
+        let rig = rig_with(MountDeadlines {
+            connect: LONG,
+            goto: Duration::from_millis(200),
+            slew: Duration::ZERO,
+            tracking: Duration::from_millis(600),
+            abort: LONG,
+        })
+        .await;
+        assert_eq!(rig.control.connect().await, Outcome::Done);
+        until(&rig.client, |s| {
+            s.switch(MOUNT, "TELESCOPE_TRACK_STATE", "TRACK_ON")
+                .settled()
+                .is_some()
+        })
+        .await;
+        rig.server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
+        let go = rig.control.goto(stopped_target(), &|queue| {
+            queue();
+            true
+        });
+        drift(&rig.server, 1.0);
+        let outcome = go.await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        // The operator's reconfirmation needs a readable position again.
+        drift(&rig.server, 1.1);
+        until(&rig.client, |s| {
+            s.number(MOUNT, "EQUATORIAL_EOD_COORD", "RA").settled() == Some(&1.1)
+        })
+        .await;
+    });
+}

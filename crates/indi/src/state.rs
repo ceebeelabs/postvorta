@@ -447,11 +447,13 @@ impl Snapshot {
             property.state = None;
         }
         let state = if property.kind == kind { state? } else { None };
-        // A drift update is not the answer: the wait goes on.
+        // A drift update is not the answer: the wait goes on until the
+        // deadline. After it, a fresh report settles the property as for any
+        // late answer, and the command's outcome stays Unknown.
         if state == Some(LightState::Idle)
-            && property
-                .pending
-                .is_some_and(|pending| pending.busy_first && !pending.reported)
+            && property.pending.is_some_and(|pending| {
+                pending.busy_first && !pending.reported && Instant::now() < pending.deadline
+            })
         {
             return None;
         }
