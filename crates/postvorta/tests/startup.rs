@@ -4,15 +4,15 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use common::*;
 
 #[test]
 fn it_reads_the_default_file_and_logs_in_the_log_folder() {
     let home = TempHome::new();
-    home.configure(&home.data_root_line());
-    let output = home.run(&[]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    home.configure(&home.serving_lines());
+    home.serve(&[]).stop();
     let log = home.log_text();
     assert!(log.contains(" started, version "), "{log}");
     assert!(log.contains(" configuration read"), "{log}");
@@ -26,9 +26,8 @@ fn config_names_another_file() {
     let home = TempHome::new();
     home.configure("unknown_in_the_default_file = 1");
     let other = home.path().join("other.toml");
-    fs::write(&other, home.data_root_line()).unwrap();
-    let output = home.run(&["--config", other.to_str().unwrap()]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    fs::write(&other, home.serving_lines()).unwrap();
+    home.serve(&["--config", other.to_str().unwrap()]);
 }
 
 #[test]
@@ -63,6 +62,9 @@ fn what_stops_startup_is_named() {
         &["--listen", "x"][..],
         &["--config"],
         &["--config", "a", "--config", "b"],
+        &["--rotate"],
+        &["token", "--rotat"],
+        &["token", "--rotate", "x"],
     ] {
         let output = home.run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -85,7 +87,7 @@ fn logs_hold_no_private_value() {
     let [serial, token, name, coordinate, message] = secrets;
     let good = format!(
         "{}[camera]\ndevice = '{name}'\nserial = '{serial}'\n",
-        home.data_root_line()
+        home.serving_lines()
     );
     let bad = [
         format!("{good}[mount]\ndevice = 'm'\nserial = {serial}"),
@@ -99,11 +101,18 @@ fn logs_hold_no_private_value() {
     ];
     let mut said = String::new();
     home.configure(&good);
-    fs::write(home.support().join("token"), token).unwrap();
+    // A token file that cannot be used stops it; one that can does not.
+    let file = home.support().join("token");
+    fs::write(&file, token).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     let output = home.run(&[]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(1));
     said += &String::from_utf8_lossy(&output.stdout);
     said += &stderr(&output);
+    let usable = "5552".repeat(8);
+    fs::write(&file, &usable).unwrap();
+    said += &home.serve(&[]).stop();
+    assert!(!said.contains(&usable), "{said}");
     for text in bad {
         home.configure(&text);
         let output = home.run(&[]);
@@ -112,7 +121,8 @@ fn logs_hold_no_private_value() {
         said += &stderr(&output);
     }
     let log = home.log_text();
-    assert_eq!(log.matches(" started, version ").count(), 9, "{log}");
+    assert_eq!(log.matches(" started, version ").count(), 10, "{log}");
+    assert!(!log.contains(&usable), "{log}");
     for secret in secrets {
         assert!(!log.contains(secret), "{secret} in the log:\n{log}");
         assert!(!said.contains(secret), "{secret} was printed:\n{said}");

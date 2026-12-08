@@ -11,7 +11,9 @@
 # Required, with no default: a folder you have made, where sessions are kept.
 data_root = "/Volumes/Astro/Postvorta"
 
-# The address the interface listens on. Without it, loopback only.
+# The address the server listens on, as an IP address and a port. This is the
+# default. It must be a loopback address: access from other devices is not
+# built yet, and another address stops startup.
 #listen = "127.0.0.1:8080"
 
 # The devices, by their INDI names, and their serials where they publish one.
