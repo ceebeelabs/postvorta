@@ -397,6 +397,26 @@ fn a_short_pulse_is_done_at_once_and_a_dec_pulse_stops_when_it_ends() {
 }
 
 #[test]
+fn a_held_pulse_outlives_its_length_and_ends_when_told() {
+    let server = FakeIndiServer::start().unwrap();
+    let mut client = connect(&server);
+    client.track();
+    server.hold_mount_pulses();
+    client.pulse(
+        "TELESCOPE_TIMED_GUIDE_WE",
+        "TIMED_GUIDE_W",
+        PULSE_TIMER_LIMIT_MS,
+    );
+    assert_eq!(state(&client.next("TELESCOPE_TIMED_GUIDE_WE")), "Busy");
+    client.gather(Duration::from_millis(100));
+    let during = client.gather(SETTLE);
+    assert!(during.is_empty(), "{during:?}");
+
+    server.end_mount_pulses();
+    assert_eq!(state(&client.next("TELESCOPE_TIMED_GUIDE_WE")), "Idle");
+}
+
+#[test]
 fn coordinates_out_of_range_are_ignored_and_what_is_not_modeled_is_alert() {
     let server = FakeIndiServer::start().unwrap();
     let mut client = connect(&server);
