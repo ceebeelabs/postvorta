@@ -24,7 +24,7 @@ use postvorta::wiring::{
 };
 use postvorta_core::{Capture, Light};
 use postvorta_indi::{CameraDeadlines, Client, IndiCamera, IndiFilterWheel, WheelDeadlines};
-use postvorta_model::{FrameId, IdleOrOk, Reading, SessionId, UtcSecond};
+use postvorta_model::{FrameId, IdleOrOk, J2000, Reading, SessionId, UtcSecond};
 use postvorta_store::DataLock;
 use postvorta_store::fs::{Disk, FileSystem, FrameFile, Listed, StoreFile};
 use postvorta_store::journal::{Entry, Environment, Journal, SessionStart};
@@ -133,6 +133,27 @@ pub fn fake() -> FakeIndiServer {
     server.set_serial(FILTER_WHEEL, Some(WHEEL_SERIAL));
     server.set_image(delivery());
     server
+}
+
+/// A delivery of an exposure of 0.8 s.
+pub fn image_of_800_ms() -> Vec<u8> {
+    let mut bytes = delivery();
+    let card = b"EXPTIME =                 0.05";
+    let at = bytes.windows(card.len()).position(|w| w == card).unwrap();
+    bytes[at..at + card.len()].copy_from_slice(b"EXPTIME =                  0.8");
+    bytes
+}
+
+/// A solved `.ini` of ASTAP's keys, written by hand, centered here.
+pub fn solved(center: J2000) -> Vec<u8> {
+    format!(
+        "PLTSOLVD=T\nCRPIX1=2328.5\nCRPIX2=1760.5\nCRVAL1={}\nCRVAL2={}\nCDELT1=-0.00038\n\
+         CDELT2=0.00038\nCROTA1=0.0\nCROTA2=0.0\nCD1_1=-0.00038\nCD1_2=0.0\nCD2_1=0.0\n\
+         CD2_2=0.00038\nCMDLINE=astap_cli -f frame.fits -o scratch/solve\n",
+        center.ra().get() * 15.0,
+        center.dec().get()
+    )
+    .into_bytes()
 }
 
 pub struct TempRoot(PathBuf, bool);

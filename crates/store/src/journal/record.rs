@@ -71,6 +71,13 @@ pub enum Entry {
         length: u64,
         crc32: u32,
         durations_ms: Durations,
+        /// The operator's Stop was sent to the mount or PHD2 while this light
+        /// frame's exposure was under way (ADR 0045). The frame is committed
+        /// as usual and is for the operator to judge. It is part of this
+        /// record so that no frame is committed without it. Since format
+        /// version 7.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop_during_exposure: bool,
     },
     FrameSaved {
         #[serde(with = "frame_id")]

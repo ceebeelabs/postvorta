@@ -33,8 +33,41 @@ data_root = "/Volumes/Astro/Postvorta"
 # plan that names a filter is refused, and frames are written without FILTER,
 # in the `nofilter` folder (docs/05-fits.md, section 6).
 
+# The mount. With this table, every session, one of darks only too, claims the
+# mount and PHD2 and runs the tracking cutoff, and Stop is sent to both. Then
+# every key below, the [phd2] and [centering] keys and the [meridian] keys
+# marked there are required: none has a default, because none is measured, a
+# sequence does not start while one is missing, and the refusal names it. Every
+# light block of a plan then needs the target's position. Without this table
+# Postvorta sends no mount and no PHD2 anything. The numbers only show the form.
 #[mount]
 #device = "Example Mount"
+# Each of these is how long, in seconds, one thing may take before it counts as
+# unanswered: connecting the driver; each of the two messages of a go-to; how
+# much longer the slew itself may take; a tracking command; an abort. Bench
+# checks: time each on the real mount, the longest slew included.
+#connect_seconds = 30
+#goto_seconds = 10
+#slew_seconds = 180
+#tracking_seconds = 10
+#abort_seconds = 10
+# What a command is given, beyond the time above, to show in the mount's
+# reports. Bench check: time from each answer to the report that shows it.
+#settle_seconds = 5
+# Without a report of the mount for this long, its state is unknown. It is also
+# how long the cutoff holds the axes stopped, so it must be longer than the
+# longest guide pulse. Bench check: the longest gap between reports, tracking.
+#status_timeout_seconds = 10
+# A tracking mount whose reported position moves by more than this between two
+# reports is unknown. Bench check: the largest step the real driver reports
+# while it tracks and guides.
+#position_jump_degrees = 0.5
+# A go-to has arrived when the reported position is within this of its target.
+# Bench check: the error the real driver reports after a go-to.
+#arrival_degrees = 0.05
+# Within this many hours of the meridian no pier side is predicted. Bench
+# check: where the real driver changes the side it chooses.
+#meridian_margin_hours = 0.1
 
 [indi]
 # The default.
@@ -43,10 +76,27 @@ data_root = "/Volumes/Astro/Postvorta"
 [phd2]
 # A loopback address; this is the default.
 #address = "127.0.0.1:4400"
+# With [mount], the profile, the frame size and the equipment it is expected to
+# have are required. Nothing is guided if PHD2 reports otherwise.
 #profile = "Example profile"
 # The guide camera's frame size as that profile reports it; both or neither.
 #frame_width = 1280
 #frame_height = 960
+# The camera's and the mount's names exactly as PHD2 reports them for the
+# profile (docs/03-guiding.md, section 3).
+#camera = "Example guide camera"
+#mount = "INDI Mount [Example Mount]"
+# Required with [mount], in seconds: the wait for the answer to a request that
+# only reads; connecting the equipment; stopping capture; how often the state is
+# read while waiting for it; what a settle may take beyond its own timeout, to
+# cover the guide exposure; and a whole calibration (PHD2 has no timeout of its
+# own; ADR 0016 suggests ten minutes). Bench check: time each on the real rig.
+#read_seconds = 5
+#connect_seconds = 30
+#stop_seconds = 10
+#poll_seconds = 0.5
+#settle_margin_seconds = 10
+#calibration_seconds = 600
 # Settling, and the dither amount, in guide camera pixels and seconds. These
 # are the defaults, not yet tuned on hardware.
 #settle_pixels = 1.5
@@ -57,6 +107,17 @@ data_root = "/Volumes/Astro/Postvorta"
 # guider and pauses the sequence (ADR 0015). The default; make it longer than
 # your guide exposure.
 #star_loss_seconds = 20
+
+# Centering a target by plate solving. Required with [mount].
+#[centering]
+# Centered when the solved center is within this of the target, in degrees.
+#tolerance_degrees = 0.05
+# The most rounds of go-to and solve, at least 1.
+#max_attempts = 3
+# The centering exposure, and the camera's gain and offset for it.
+#exposure_seconds = 5
+#gain = 100
+#offset = 10
 
 [solver]
 # The defaults.
@@ -76,8 +137,8 @@ data_root = "/Volumes/Astro/Postvorta"
 # h_max_seconds, h_end_seconds and cutoff_lead_seconds have no default.
 # h_max_seconds is the latest the rig may track before the flip (on PIER_WEST),
 # h_end_seconds the latest it may track after it (on PIER_EAST). Measure them on
-# your rig: the sequence needs all three, and refuses to start without them, or
-# if h_min_seconds is not earlier than h_max_seconds minus the lead, if
+# your rig: a session with [mount] needs all three, and refuses to start without
+# them, or if h_min_seconds is not earlier than h_max_seconds minus the lead, if
 # h_end_seconds minus the lead is not later than h_max_seconds, or if the lead
 # is not longer than the longest guide pulse plus 4 seconds. Both limits are
 # below 43200 (12 hours). You approve h_max_seconds and h_end_seconds when the
@@ -87,7 +148,7 @@ data_root = "/Volumes/Astro/Postvorta"
 #cutoff_lead_seconds = 60
 # What has to be left, beyond an exposure's own time, before the cutoff begins:
 # it covers the exposure's start latency and clock and poll error. No default:
-# a sequence that points the mount refuses to start without it. The number here
+# a session with [mount] refuses to start without it. The number here
 # only shows the form.
 #exposure_margin_seconds = 10
 

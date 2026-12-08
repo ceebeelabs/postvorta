@@ -456,6 +456,18 @@ enum CallError {
 type Authorize<'a> = &'a (dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync);
 
 /// The reading side of the connection to PHD2. Clones share it.
+/// [`Client::standing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// Which connection this is: another after each reconnect.
+    pub connection: u64,
+    pub guiding_confirmed: bool,
+    pub dither_scale_confirmed: bool,
+    /// The side of a calibration made on this connection that the operator has
+    /// not yet checked in PHD2.
+    pub calibration_to_check: Option<PierSide>,
+}
+
 #[derive(Clone)]
 pub struct Client {
     shared: Arc<Shared>,
@@ -545,6 +557,23 @@ impl Client {
     pub fn recorded_pier_side(&self) -> Option<PierSide> {
         let inner = self.shared.lock();
         inner.record.as_ref().map(|held| held.record.pier_side)
+    }
+
+    /// What the operator has answered on the connection that is up now, and
+    /// what waits for an answer. `None` without a connection.
+    pub fn standing(&self) -> Option<Standing> {
+        let inner = self.shared.lock();
+        let generation = inner.connection.as_ref()?.generation;
+        Some(Standing {
+            connection: generation,
+            guiding_confirmed: inner.guiding_confirmed == Some(generation),
+            dither_scale_confirmed: inner.scale_confirmed == Some(generation),
+            calibration_to_check: inner
+                .unchecked
+                .as_ref()
+                .filter(|p| p.generation == generation && p.same_side_after)
+                .map(|p| p.side),
+        })
     }
 
     /// What the operator is to be told if the stored calibration record could

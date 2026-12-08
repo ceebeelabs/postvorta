@@ -1548,6 +1548,20 @@ where
     /// Only an operator's press may call it: the state machine cannot tell
     /// who asked.
     pub async fn stop(&self, command_id: Option<&str>) -> Executed {
+        self.stop_telling(command_id, |_| {}, |_| {}).await
+    }
+
+    /// [`stop`](Self::stop), which also says how the abort and the guider's
+    /// stop ended, each as soon as it has: a caller can act on one while the
+    /// other is still waited for. `guider_ended` gets `None` without a guider.
+    pub async fn stop_telling(
+        &self,
+        command_id: Option<&str>,
+        mount_ended: impl FnOnce(&Outcome) + Send,
+        guider_ended: impl FnOnce(Option<&Outcome>) + Send,
+    ) -> Executed {
+        let mut mount_ended = Some(mount_ended);
+        let mut guider_ended = Some(guider_ended);
         self.observe();
         let (sent, interrupted) = {
             let mut inner = self.lock();
@@ -1609,11 +1623,17 @@ where
                 if let Some(sent) = sent.take() {
                     self.lock().state.ended(sent, &outcome);
                 }
+                if let Some(tell) = mount_ended.take() {
+                    tell(&outcome);
+                }
                 aborted = Some(outcome);
             }
             if guided.is_none()
                 && let Poll::Ready(outcome) = guide_stop.as_mut().poll(cx)
             {
+                if let Some(tell) = guider_ended.take() {
+                    tell(outcome.as_ref());
+                }
                 guided = Some(outcome);
             }
             if aborted.is_some() && guided.is_some() {

@@ -573,6 +573,7 @@ fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
         let session = create_for(&TempRoot::new(), &spy, &plan).await;
         let devices = devices(&root, &server, &session).await.unwrap();
         let report = Report {
+            stopped_during: Default::default(),
             frames: vec![],
             problems: vec![],
             accepted: vec![],

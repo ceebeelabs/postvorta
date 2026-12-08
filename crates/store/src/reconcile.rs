@@ -68,6 +68,10 @@ pub struct Report {
     pub last_pause: Option<PauseRecord>,
     /// What the records settle about the cover.
     pub cover: Cover,
+    /// The attempts whose light was being exposed when the operator's Stop was
+    /// sent to the mount or PHD2 (ADR 0045). A saved one is for the operator
+    /// to judge. It stops nothing.
+    pub stopped_during: BTreeSet<(FrameId, u32)>,
 }
 
 /// A pause of the sequence, as the journal holds it. `Display` is what the
@@ -562,6 +566,7 @@ struct Intended {
     final_path: String,
     length: u64,
     crc32: u32,
+    after_stop: bool,
 }
 
 /// What the journal says about one attempt.
@@ -632,6 +637,7 @@ impl History {
                     final_path,
                     length,
                     crc32,
+                    stop_during_exposure,
                     ..
                 } => {
                     history.attempt(*frame, *attempt).intended = Some(Intended {
@@ -639,6 +645,7 @@ impl History {
                         final_path: final_path.clone(),
                         length: *length,
                         crc32: *crc32,
+                        after_stop: *stop_during_exposure,
                     });
                 }
                 Entry::FrameSaved {
@@ -1292,8 +1299,20 @@ pub fn reconcile(
         .collect();
     let mut set_aside = found.quarantine;
     set_aside.extend(found.unclaimed);
+    let stopped_during = history
+        .attempts
+        .iter()
+        .filter(|(_, attempt)| {
+            attempt
+                .intended
+                .as_ref()
+                .is_some_and(|intended| intended.after_stop)
+        })
+        .map(|(attempt, _)| *attempt)
+        .collect();
     let report = Report {
         frames,
+        stopped_during,
         problems,
         accepted,
         unknown_steps,

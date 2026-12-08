@@ -79,6 +79,15 @@ pub struct Watched {
 /// What a sequence does about the mount and the guider around its frames.
 /// [`Unpointed`] does nothing; [`Pointed`] points and guides.
 pub trait Pointing<C: Camera>: Send + Sync {
+    /// Whether the sequence commands the mount and the guider: then the
+    /// operator's Stop reaches both while a light is exposed.
+    fn commands_mount(&self) -> bool;
+
+    /// Whether every light block of the plan has to give a position.
+    fn needs_positions(&self) -> bool {
+        true
+    }
+
     /// A frame that is not a light is next: guiding is no longer expected.
     fn rest(&mut self);
 
@@ -151,6 +160,10 @@ pub trait Pointing<C: Camera>: Send + Sync {
 pub struct Unpointed;
 
 impl<C: Camera> Pointing<C> for Unpointed {
+    fn commands_mount(&self) -> bool {
+        false
+    }
+
     fn rest(&mut self) {}
 
     async fn point(
@@ -210,6 +223,108 @@ impl<C: Camera> Pointing<C> for Unpointed {
         _timer: &impl Timer,
     ) -> Result<(), Pause> {
         Ok(())
+    }
+}
+
+/// For a caller that decides at run time whether there is a mount: `None`
+/// does what [`Unpointed`] does.
+impl<C: Camera, P: Pointing<C>> Pointing<C> for Option<P> {
+    fn commands_mount(&self) -> bool {
+        self.as_ref().is_some_and(P::commands_mount)
+    }
+
+    fn needs_positions(&self) -> bool {
+        self.as_ref().is_some_and(P::needs_positions)
+    }
+
+    fn rest(&mut self) {
+        if let Some(pointing) = self {
+            pointing.rest();
+        }
+    }
+
+    async fn point(
+        &mut self,
+        camera: &C,
+        target: LightTarget<'_>,
+        go_on: GoOn<'_>,
+        timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        match self {
+            Some(pointing) => pointing.point(camera, target, go_on, timer).await,
+            None => Ok(()),
+        }
+    }
+
+    fn lost(&self) -> Option<Pause> {
+        self.as_ref().and_then(P::lost)
+    }
+
+    async fn settle(&mut self, go_on: GoOn<'_>, timer: &impl Timer) -> Result<(), Pause> {
+        match self {
+            Some(pointing) => pointing.settle(go_on, timer).await,
+            None => Ok(()),
+        }
+    }
+
+    fn fits(&self, position: Option<J2000>, seconds: f64) -> Result<Option<Fits>, Pause> {
+        match self {
+            Some(pointing) => pointing.fits(position, seconds),
+            None => Ok(None),
+        }
+    }
+
+    fn calibration_fits(&self, seconds: f64) -> Result<Option<Fits>, Pause> {
+        match self {
+            Some(pointing) => pointing.calibration_fits(seconds),
+            None => Ok(None),
+        }
+    }
+
+    async fn limit_reached(&mut self, timer: &impl Timer) -> Option<Pause> {
+        match self {
+            Some(pointing) => pointing.limit_reached(timer).await,
+            None => None,
+        }
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        self.as_ref().map_or(Ok(()), P::ready)
+    }
+
+    async fn watch<W: Future + Send>(
+        &self,
+        journal: &Arc<Journal>,
+        exposure: Watched,
+        timer: &impl Timer,
+        work: W,
+    ) -> W::Output
+    where
+        W::Output: Send,
+    {
+        match self {
+            Some(pointing) => pointing.watch(journal, exposure, timer, work).await,
+            None => work.await,
+        }
+    }
+
+    async fn after(
+        &mut self,
+        journal: &Arc<Journal>,
+        exposure: Watched,
+        saved: bool,
+        block: usize,
+        dither_every: u32,
+        timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        match self {
+            Some(pointing) => {
+                pointing
+                    .after(journal, exposure, saved, block, dither_every, timer)
+                    .await
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -647,6 +762,13 @@ where
         self.take_events();
         let lost = self.health().lost.clone();
         let mut result = match ended {
+            // No `guide` was sent: the operator is offered a recalibration.
+            Ok(executed) if executed.offer.is_some() => Err((
+                Pause::RecalibrationOffered(
+                    executed.offer.map(|o| o.to_string()).unwrap_or_default(),
+                ),
+                false,
+            )),
             Ok(executed) => match executed.outcome {
                 Outcome::Done => Ok(()),
                 Outcome::Refused(why) => Err((Pause::Refused(format!("{what}: {why}")), false)),
@@ -679,6 +801,10 @@ where
     A: Aside,
     Tm: Time,
 {
+    fn commands_mount(&self) -> bool {
+        true
+    }
+
     fn rest(&mut self) {
         // The cover goes on for what follows, so the star is expected to go.
         self.guiding = false;
