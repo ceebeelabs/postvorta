@@ -318,3 +318,94 @@ fn a_port_that_is_taken_stops_startup() {
         stderr(&output)
     );
 }
+
+/// An access control list grants access that the mode does not show. These
+/// run on macOS only, where `chmod +a` sets one.
+#[cfg(target_os = "macos")]
+mod access_control_lists {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::*;
+
+    fn run(program: &str, args: &[&str], path: &Path) -> String {
+        let output = Command::new(program).args(args).arg(path).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn grant(entry: &str, path: &Path) {
+        run("/bin/chmod", &["+a", entry], path);
+    }
+
+    /// The entries of the file's list.
+    fn entries(path: &Path) -> Vec<String> {
+        let listed = run("/bin/ls", &["-le"], path);
+        listed.lines().skip(1).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_token_file_that_a_list_opens_to_others_is_refused_until_rotated() {
+        let home = home();
+        let served = home.serve(&[]);
+        let old = token(&home, &[]);
+        let file = home.support().join("token");
+        let status = |token: &str| served.send(&[PROBE, HOST, &bearer(token)], "").status();
+
+        // An entry that only denies takes nothing from the file's privacy.
+        grant("everyone deny writeextattr", &file);
+        assert_eq!(token(&home, &[]), old);
+        assert_eq!(status(&old), 404);
+
+        grant("everyone allow read", &file);
+        assert_eq!(mode(&home), 0o600);
+        assert_eq!(status(&old), 500);
+        let login = served.send(&[LOGIN, HOST], &login_body(&old));
+        assert_eq!(login.status(), 500);
+        let output = home.run(&["token"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            stderr(&output).contains("postvorta token --rotate"),
+            "{}",
+            stderr(&output)
+        );
+
+        let new = token(&home, &["--rotate"]);
+        assert_eq!(entries(&file), Vec::<String>::new());
+        assert_eq!(status(&new), 404);
+
+        // Through a link, it is the list of the file that is read.
+        let elsewhere = home.path().join("elsewhere");
+        fs::rename(&file, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        assert_eq!(status(&new), 404);
+        grant("everyone allow read", &elsewhere);
+        assert_eq!(status(&new), 500);
+    }
+
+    #[test]
+    fn a_new_token_file_inherits_nothing_from_its_folder() {
+        let home = home();
+        fs::create_dir_all(home.support()).unwrap();
+        grant(
+            "everyone allow read,list,search,file_inherit,directory_inherit",
+            &home.support(),
+        );
+        // The folder does pass the grant on.
+        let other = home.support().join("other");
+        fs::write(&other, "").unwrap();
+        assert_ne!(entries(&other), Vec::<String>::new());
+        fs::remove_file(other).unwrap();
+
+        let file = home.support().join("token");
+        // Made by the command, replaced by it, and made by the core.
+        token(&home, &[]);
+        assert_eq!(entries(&file), Vec::<String>::new());
+        token(&home, &["--rotate"]);
+        assert_eq!(entries(&file), Vec::<String>::new());
+        fs::remove_file(&file).unwrap();
+        home.serve(&[]);
+        assert_eq!(entries(&file), Vec::<String>::new());
+    }
+}

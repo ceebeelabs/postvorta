@@ -1,14 +1,18 @@
 //! The access token (ADR 0032): 128 random bits, as 32 hex digits, in a file
-//! only the user can read.
+//! only the user can read. On macOS an access control list can grant access
+//! that the mode does not show, so both are looked at. `std` reaches neither
+//! the lists nor, without `unsafe`, the system's calls for them, so the
+//! system's `ls` and `chmod` read and remove them.
 //!
 //! The server reads the file for each request, so a rotation takes effect
 //! without restarting the core.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 const NAME: &str = "token";
 const DIGITS: usize = 32;
@@ -85,8 +89,10 @@ pub(crate) fn path(folder: &Path) -> PathBuf {
 
 /// The token in `folder`. A file that cannot be used is left as it is.
 pub(crate) fn read(folder: &Path) -> Result<Token, TokenError> {
-    let file = File::open(path(folder))?;
-    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+    // A link is resolved first: `ls` does not show its target's list.
+    let real = fs::canonicalize(path(folder))?;
+    let file = File::open(&real)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 || granted_by_list(&real)? {
         return Err(TokenError::NotPrivate);
     }
     let mut text = Vec::new();
@@ -99,17 +105,48 @@ pub(crate) fn read(folder: &Path) -> Result<Token, TokenError> {
     Ok(Token(digits.iter().map(|&b| char::from(b)).collect()))
 }
 
+/// Whether the access control list of the file at `path`, which is no link,
+/// allows anyone anything. An entry that denies does not count. Only macOS has these lists:
+/// elsewhere the mode's group bits bound what a POSIX list grants.
+fn granted_by_list(path: &Path) -> io::Result<bool> {
+    if !cfg!(target_os = "macos") {
+        return Ok(false);
+    }
+    let listed = system(Command::new("/bin/ls").arg("-le").arg(path))?;
+    Ok(allows(&String::from_utf8_lossy(&listed.stdout)))
+}
+
+/// What `ls -le` prints for one file: its line, then one for each entry, such
+/// as ` 0: group:everyone inherited allow read`.
+fn allows(listed: &str) -> bool {
+    listed
+        .lines()
+        .skip(1)
+        .any(|entry| entry.split_whitespace().any(|word| word == "allow"))
+}
+
+/// Runs a program of the system. One that fails leaves the answer
+/// unknown, so it is an error.
+fn system(command: &mut Command) -> io::Result<Output> {
+    let output = command.env("LC_ALL", "C").output()?;
+    if !output.status.success() {
+        let program = command.get_program().to_string_lossy();
+        return Err(io::Error::other(format!(
+            "{program} failed on the token file: {}",
+            output.status
+        )));
+    }
+    Ok(output)
+}
+
 /// The token in `folder`, which must exist, made first if there is none.
 pub(crate) fn read_or_create(folder: &Path) -> Result<Token, TokenError> {
     match read(folder) {
         Err(TokenError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
         found => return found,
     }
-    let new = write_new(folder)?;
     // A link does not replace: if a token appeared meanwhile, it stays.
-    let linked = fs::hard_link(&new, path(folder));
-    fs::remove_file(&new)?;
-    match linked {
+    match place(folder, |new| fs::hard_link(new, path(folder))) {
         Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
         _ => {}
     }
@@ -119,11 +156,7 @@ pub(crate) fn read_or_create(folder: &Path) -> Result<Token, TokenError> {
 
 /// Replaces the token in `folder`, which must exist, whatever the file holds.
 pub(crate) fn rotate(folder: &Path) -> Result<Token, TokenError> {
-    let new = write_new(folder)?;
-    if let Err(error) = fs::rename(&new, path(folder)) {
-        let _ = fs::remove_file(&new);
-        return Err(error.into());
-    }
+    place(folder, |new| fs::rename(new, path(folder)))?;
     File::open(folder)?.sync_all()?;
     read(folder)
 }
@@ -135,24 +168,64 @@ fn random() -> io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// A new token, complete and synced, in a file of its own beside the real one.
-fn write_new(folder: &Path) -> io::Result<PathBuf> {
+/// Writes a new token in a staging folder beside the real file, has `put`
+/// move or link it into place, and removes the staging folder.
+///
+/// The folder is there so that the file never has an inherited grant, not even
+/// while it is empty, when someone could open it and read it later: the
+/// folder's own list is removed before the file is made in it.
+fn place(folder: &Path, put: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     // The name is random too, and has nothing of the token in it.
-    let new = folder.join(format!("{NAME}.{}.new", random()?));
+    let name = format!("{NAME}.{}.new", random()?);
+    let staging = folder.join(&name);
+    DirBuilder::new().mode(0o700).create(&staging)?;
+    let new = staging.join(NAME);
+    let placed = fill(&staging, &new).and_then(|()| put(&new));
+    // Gone already if it was renamed.
+    let _ = fs::remove_file(&new);
+    let removed = fs::remove_dir(&staging);
+    placed.and(removed)
+}
+
+/// A new token, complete and synced, at `new` in the folder `staging`.
+fn fill(staging: &Path, new: &Path) -> io::Result<()> {
+    // Whatever the umask took away.
+    fs::set_permissions(staging, Permissions::from_mode(0o700))?;
+    if cfg!(target_os = "macos") {
+        system(Command::new("/bin/chmod").arg("-N").arg(staging))?;
+    }
     let token = random()?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(MODE)
-        .open(&new)?;
-    let written = file
-        // Whatever the umask took away.
-        .set_permissions(Permissions::from_mode(MODE))
-        .and_then(|()| file.write_all(format!("{token}\n").as_bytes()))
-        .and_then(|()| file.sync_all());
-    if let Err(error) = written {
-        let _ = fs::remove_file(&new);
-        return Err(error);
+        .open(new)?;
+    file.set_permissions(Permissions::from_mode(MODE))?;
+    // Before any byte of the token is in it.
+    if granted_by_list(new)? {
+        return Err(io::Error::other(
+            "a new file is given access for others by an access control list",
+        ));
     }
-    Ok(new)
+    file.write_all(format!("{token}\n").as_bytes())?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_entry_that_allows_counts() {
+        let file = "-rw-------@ 1 allow  staff  33 Jan  1 00:00 token\n";
+        assert!(!allows(file));
+        assert!(!allows(&format!("{file} 0: group:everyone deny delete\n")));
+        for entry in [
+            " 0: group:everyone allow read",
+            " 1: group:everyone inherited allow read",
+        ] {
+            let listed = format!("{file} 0: group:everyone deny delete\n{entry}\n");
+            assert!(allows(&listed), "{entry}");
+        }
+    }
 }
