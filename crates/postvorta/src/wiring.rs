@@ -1,6 +1,7 @@
 //! Puts the parts of the capture path together: the session on disk, the
-//! devices on the INDI server and the core's [`Capture`]. Nothing on the
-//! command line or the network reaches it yet.
+//! devices on the INDI server and the core's [`Capture`]. The server's core
+//! task uses it for the camera and the wheel; the mount's and the guider's
+//! wiring is not reached from the command line or the network yet.
 //!
 //! Opening a session and its journal blocks, so it runs on a thread that may
 //! block (ADR 0030).
@@ -21,7 +22,9 @@ use postvorta_indi::{
     CameraDeadlines, Client, ConnectError, DeviceHandle, IndiCamera, IndiFilterWheel,
     IndiMountControl, IndiMountStatus, MountDeadlines, RoleStop, WheelDeadlines,
 };
-use postvorta_model::{Camera, J2000, OfDate, PierSide, SessionId};
+use postvorta_model::{
+    Camera, FilterWheel, FilterWheelReport, FrameId, J2000, OfDate, Outcome, PierSide, SessionId,
+};
 use postvorta_motion::{
     Alert, Attachment, Clock, Deadlines as GateDeadlines, Executed, Guided, Limits, MotionGate,
     NoGuider, Plan, PlanRefusal, Prediction, Proposal, Refusal,
@@ -33,8 +36,12 @@ use postvorta_store::DataLock;
 use postvorta_store::calibration::CalibrationFile;
 use postvorta_store::commit::{Frames, Unclaimed};
 use postvorta_store::fs::FileSystem;
-use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, Repair, SessionStart};
-use postvorta_store::reconcile::{Report, Resolution, ResolveError, reconcile, resolve};
+use postvorta_store::journal::{
+    Entry, Environment, Journal, Record, RecordedStep, Repair, SessionStart,
+};
+use postvorta_store::reconcile::{
+    Acceptance, Report, Resolution, ResolveError, accept, reconcile, resolve,
+};
 
 use crate::config::{Config, Device, Meridian, Solver as SolverConfig, StepDeadlines};
 
@@ -66,6 +73,8 @@ pub struct Session {
     pub repaired: Option<Repair>,
     /// What reconcile found; `None` for a new session.
     pub report: Option<Report>,
+    /// The plan `session_started` recorded.
+    pub plan: serde_json::Value,
 }
 
 /// Why there is no session to capture into.
@@ -77,6 +86,9 @@ pub enum SessionError {
     Stopped {
         report: Box<Report>,
         repaired: Option<Repair>,
+        /// What `session_started` recorded.
+        plan: serde_json::Value,
+        frames: Vec<FrameId>,
     },
 }
 
@@ -84,7 +96,9 @@ impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Failed(why) => f.write_str(why),
-            Self::Stopped { report, repaired } => {
+            Self::Stopped {
+                report, repaired, ..
+            } => {
                 f.write_str("the session stops for the operator")?;
                 for problem in &report.problems {
                     write!(f, "; {problem}")?;
@@ -159,6 +173,7 @@ pub async fn new_session(
 ) -> Result<Session, SessionError> {
     blocking(move || {
         let history = History::new(start.frames.iter().copied());
+        let plan = start.plan.clone();
         let lock = DataLock::acquire(&data_root).map_err(failed)?;
         let journal = Journal::create(lock, environment, id, run, start).map_err(failed)?;
         let journal = Arc::new(journal);
@@ -170,6 +185,7 @@ pub async fn new_session(
             history,
             repaired: None,
             report: None,
+            plan,
         })
     })
     .await
@@ -188,21 +204,15 @@ pub async fn open_session(
     blocking(move || {
         let lock = DataLock::acquire(&data_root).map_err(failed)?;
         let opened = Journal::open(lock, environment, id, run).map_err(failed)?;
-        let planned: Vec<_> = opened
-            .records
-            .iter()
-            .filter_map(|record| match &record.entry {
-                Entry::SessionStarted { frames, .. } => Some(frames.clone()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        let (plan, planned) = started(&opened.records)?;
         let repaired = opened.repaired.clone();
         let (journal, report) = reconcile(opened, files.as_ref()).map_err(failed)?;
         if report.must_stop() || unresolved(&report).next().is_some() {
             return Err(SessionError::Stopped {
                 report: Box::new(report),
                 repaired,
+                plan,
+                frames: planned,
             });
         }
         let journal = Arc::new(journal);
@@ -214,9 +224,46 @@ pub async fn open_session(
             history: History::resumed(planned, &report.frames),
             repaired,
             report: Some(report),
+            plan,
         })
     })
     .await
+}
+
+/// What `session_started` recorded: the plan and its frames.
+fn started(records: &[Record]) -> Result<(serde_json::Value, Vec<FrameId>), SessionError> {
+    records
+        .iter()
+        .find_map(|record| match &record.entry {
+            Entry::SessionStarted { plan, frames } => Some((plan.clone(), frames.clone())),
+            _ => None,
+        })
+        .ok_or_else(|| SessionError::Failed("the journal has no session_started".into()))
+}
+
+/// The operator accepts one finding of an existing session, as
+/// [`resolve_step`] does for a step: reconcile, record, close. No file is
+/// changed. Returns what reconcile found, without the accepted finding.
+pub async fn accept_finding(
+    data_root: PathBuf,
+    id: SessionId,
+    run: String,
+    environment: Environment,
+    files: Box<dyn FileSystem>,
+    acceptance: Acceptance,
+) -> Result<Report, String> {
+    let done = BlockingThreads
+        .run(move || {
+            let lock = DataLock::acquire(&data_root).map_err(|e| e.to_string())?;
+            let opened =
+                Journal::open(lock, environment, id, run).map_err(|error| error.to_string())?;
+            let (journal, mut report) =
+                reconcile(opened, files.as_ref()).map_err(|error| error.to_string())?;
+            accept(&journal, &mut report, acceptance).map_err(|error| error.to_string())?;
+            Ok(report)
+        })
+        .await;
+    done.unwrap_or_else(|| Err("accepting the finding failed".into()))
 }
 
 /// The operator's decision on one unknown step of an existing session: it is
@@ -475,6 +522,88 @@ pub fn capture_without_wheel(
         session.history,
         devices.camera,
         NoWheel,
+        BlockingThreads,
+    )
+}
+
+/// The wheel of a rig, or the lack of one that its configuration states, so
+/// that both make one type of capture path.
+pub enum Wheel {
+    Fitted(IndiFilterWheel),
+    Absent(NoWheel),
+}
+
+impl FilterWheel for Wheel {
+    fn report(&self) -> FilterWheelReport {
+        match self {
+            Self::Fitted(wheel) => wheel.report(),
+            Self::Absent(wheel) => wheel.report(),
+        }
+    }
+
+    async fn connect(&self) -> Outcome {
+        match self {
+            Self::Fitted(wheel) => wheel.connect().await,
+            Self::Absent(wheel) => wheel.connect().await,
+        }
+    }
+
+    async fn disconnect(&self) -> Outcome {
+        match self {
+            Self::Fitted(wheel) => wheel.disconnect().await,
+            Self::Absent(wheel) => wheel.disconnect().await,
+        }
+    }
+
+    async fn select(&self, slot: u32) -> Outcome {
+        match self {
+            Self::Fitted(wheel) => wheel.select(slot).await,
+            Self::Absent(wheel) => wheel.select(slot).await,
+        }
+    }
+
+    fn absent_by_configuration(&self) -> bool {
+        matches!(self, Self::Absent(_))
+    }
+}
+
+/// What [`connect_devices`] or [`connect_camera`] gave.
+pub enum Connected {
+    WithWheel(Devices),
+    CameraOnly(CameraOnly),
+}
+
+impl Connected {
+    pub fn client(&self) -> &Client {
+        match self {
+            Self::WithWheel(devices) => &devices.client,
+            Self::CameraOnly(devices) => &devices.client,
+        }
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        match self {
+            Self::WithWheel(devices) => &devices.warnings,
+            Self::CameraOnly(devices) => &devices.warnings,
+        }
+    }
+}
+
+/// [`capture`] or [`capture_without_wheel`], as one type.
+pub fn capture_either(
+    session: Session,
+    devices: Connected,
+) -> Capture<IndiCamera, Wheel, BlockingThreads> {
+    let (camera, wheel) = match devices {
+        Connected::WithWheel(devices) => (devices.camera, Wheel::Fitted(devices.wheel)),
+        Connected::CameraOnly(devices) => (devices.camera, Wheel::Absent(NoWheel)),
+    };
+    Capture::new(
+        session.journal,
+        session.frames,
+        session.history,
+        camera,
+        wheel,
         BlockingThreads,
     )
 }

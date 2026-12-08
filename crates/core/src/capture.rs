@@ -8,6 +8,11 @@
 //! Once a command may have been sent, anything but a saved frame from a camera
 //! that reports success stops the path: it sends nothing more. The reason is
 //! held in memory, since the journal or the disk may be what failed.
+//!
+//! The operator's Stop ([`Capture::set_stop`]) is looked at again once a
+//! step's `step_intent` is synced, right before its command is sent: the sync
+//! and what came before it take time. A command it holds back is recorded as
+//! failed, and the path goes on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -18,10 +23,12 @@ use std::thread;
 use std::time::Instant;
 
 use crate::budget::Fits;
+use crate::stop::StopSignal;
 use postvorta_fits::{Bayer, BayerPattern, Expected, Kind, Text};
 use postvorta_model::{
     Camera, CameraReport, CoolerSetting, ExposureRequest, FilterWheel, FilterWheelReport, FrameId,
-    FrameType, Intent, IntentJournal, Link, Outcome, Reading, Step, StepResult, Why, for_operator,
+    FrameType, Intent, IntentJournal, Link, Outcome, Reading, Step, StepId, StepResult, Why,
+    for_operator,
 };
 use postvorta_store::commit::{Frames, Saved};
 use postvorta_store::journal::Journal;
@@ -258,6 +265,7 @@ struct Parts<C, W, A> {
     aside: A,
     history: History,
     stopped: Option<String>,
+    stop: StopSignal,
 }
 
 /// Takes the frames of one session, one at a time. The camera and the wheel
@@ -319,6 +327,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
                 aside,
                 history,
                 stopped: None,
+                stop: StopSignal::default(),
             })),
         }
     }
@@ -333,6 +342,13 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// itself.
     pub(crate) fn journal(&self) -> Arc<Journal> {
         self.parts.journal.clone()
+    }
+
+    /// Gives the path the operator's Stop. Once it is pressed, no filter move
+    /// and no cooler command is sent, and the call that would have sent one is
+    /// [`CaptureError::Refused`].
+    pub fn set_stop(&mut self, stop: StopSignal) {
+        self.parts.stop = stop;
     }
 
     /// Why the path has stopped, if it has.
@@ -420,7 +436,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     }
 
     /// Sets the cooler's target: intent, command, outcome. Nothing is sent
-    /// while the path has stopped or the camera is not reported connected.
+    /// while the path has stopped, after a Stop, or while the camera is not
+    /// reported connected.
     /// Anything but `Done` stops the path.
     pub async fn cool(&mut self, target_celsius: f64) -> Result<(), CaptureError> {
         if let Some(why) = &self.parts.stopped {
@@ -442,6 +459,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         if let Err(error) = written.await {
             return Err(self.stop(error.to_string()));
         }
+        self.unless_stop(step).await?;
         let outcome = self.parts.camera.set_cooler(setting).await;
         let reported = match &outcome {
             Outcome::Done => "the camera reported the cooler target".to_owned(),
@@ -567,21 +585,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         if let Some(why) = early.take().or(late)
             && outcome.as_ref().is_none_or(|o| *o != Outcome::Done)
         {
-            {
-                let reported = format!("not sent: {why}");
-                let recorded = self
-                    .parts
-                    .journal
-                    .step_outcome(step, StepResult::Failed, &reported)
-                    .await;
-                return match recorded {
-                    Ok(()) => {
-                        self.parts.stopped = None;
-                        Err(Refused(why))
-                    }
-                    Err(error) => Err(self.stop(error.to_string())),
-                };
-            }
+            return Err(self.not_sent(step, why).await);
         }
         let Some(outcome) = outcome else {
             return Err(self.stop("the exposure was not started"));
@@ -615,6 +619,33 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
                 Ok(saved)
             }
             Err(_) => Err(CaptureError::Stopped(why.join("; "))),
+        }
+    }
+
+    /// Holds back the command of `step` if Stop was pressed.
+    async fn unless_stop(&mut self, step: StepId) -> Result<(), CaptureError> {
+        if self.parts.stop.pressed() {
+            let why = "the operator pressed Stop".to_owned();
+            return Err(self.not_sent(step, why).await);
+        }
+        Ok(())
+    }
+
+    /// Records that the command of `step` was not sent: nothing is
+    /// outstanding, so the path goes on if that could be written.
+    async fn not_sent(&mut self, step: StepId, why: String) -> CaptureError {
+        let reported = format!("not sent: {why}");
+        let recorded = self
+            .parts
+            .journal
+            .step_outcome(step, StepResult::Failed, &reported)
+            .await;
+        match recorded {
+            Ok(()) => {
+                self.parts.stopped = None;
+                CaptureError::Refused(why)
+            }
+            Err(error) => self.stop(error.to_string()),
         }
     }
 
@@ -706,6 +737,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         if let Err(error) = written.await {
             return Err(self.stop(error.to_string()));
         }
+        self.unless_stop(step).await?;
         let outcome = self.parts.wheel.select(slot).await;
         let reported = match &outcome {
             Outcome::Done => format!("the filter wheel reported slot {slot}"),

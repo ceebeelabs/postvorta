@@ -9,8 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use common::*;
 
-/// No endpoint is built yet. A request that passes the checks reaches this
-/// path and finds nothing: 404.
+/// No endpoint has this path: a request that passes the checks finds
+/// nothing there, 404.
 const PROBE: &str = "GET /api/probe HTTP/1.1";
 const LOGIN: &str = "POST /api/login HTTP/1.1";
 const HOST: &str = "Host: localhost";

@@ -9,7 +9,7 @@ use postvorta_model::{
 use crate::connection;
 use crate::roles::{self, Assignment, RoleStop, Verified, serial_reading};
 use crate::state::{Property, Value};
-use crate::{Command, DeviceHandle, Snapshot};
+use crate::{Client, Command, DeviceHandle, Snapshot};
 
 /// The standard filter properties (`indifilterinterface.cpp` at v2.2.6).
 const SLOT: (&str, &str) = ("FILTER_SLOT", "FILTER_SLOT_VALUE");
@@ -54,32 +54,11 @@ impl IndiFilterWheel {
     }
 
     fn slot_names(&self, snapshot: &Snapshot) -> Reading<Vec<String>> {
-        snapshot.whole(self.handle.device(), NAMES, names_in_order)
+        slot_names(snapshot, self.handle.device())
     }
 
-    /// The slot the wheel reports. A number that is no slot is not a value,
-    /// and nor is one in an Idle property: the driver framework starts it at
-    /// Idle with a made-up 1, and answers Ok once the wheel has said where it
-    /// is.
     fn slot(&self, snapshot: &Snapshot) -> Reading<u32> {
-        let slots = self.slot_names(snapshot).settled().map(Vec::len);
-        let reading = snapshot.member(self.handle.device(), SLOT.0, SLOT.1, |value| {
-            let Value::Number(number) = value else {
-                return None;
-            };
-            let whole = number.fract() == 0.0 && *number >= 1.0 && *number <= f64::from(u32::MAX);
-            // Exact: a whole number in the range of the type.
-            let slot = whole.then_some(*number as u32)?;
-            slots
-                .is_none_or(|slots| slot as usize <= slots)
-                .then_some(slot)
-        });
-        match reading {
-            Reading::Settled(settled) if settled.state() == IdleOrOk::Idle => {
-                Reading::Unknown(Why::Unreadable)
-            }
-            other => other,
-        }
+        slot(snapshot, self.handle.device())
     }
 
     /// Why a slot must not be selected, as things are.
@@ -111,6 +90,63 @@ impl IndiFilterWheel {
     }
 }
 
+fn slot_names(snapshot: &Snapshot, device: &str) -> Reading<Vec<String>> {
+    snapshot.whole(device, NAMES, names_in_order)
+}
+
+/// The slot the wheel reports. A number that is no slot is not a value, and
+/// nor is one in an Idle property: the driver framework starts it at Idle with
+/// a made-up 1, and answers Ok once the wheel has said where it is.
+fn slot(snapshot: &Snapshot, device: &str) -> Reading<u32> {
+    let slots = slot_names(snapshot, device).settled().map(Vec::len);
+    let reading = snapshot.member(device, SLOT.0, SLOT.1, |value| {
+        let Value::Number(number) = value else {
+            return None;
+        };
+        let whole = number.fract() == 0.0 && *number >= 1.0 && *number <= f64::from(u32::MAX);
+        // Exact: a whole number in the range of the type.
+        let slot = whole.then_some(*number as u32)?;
+        slots
+            .is_none_or(|slots| slot as usize <= slots)
+            .then_some(slot)
+    });
+    match reading {
+        Reading::Settled(settled) if settled.state() == IdleOrOk::Idle => {
+            Reading::Unknown(Why::Unreadable)
+        }
+        other => other,
+    }
+}
+
+fn report(snapshot: &Snapshot, device: &str) -> FilterWheelReport {
+    FilterWheelReport {
+        connection: snapshot.device_link(device),
+        serial: serial_reading(snapshot, device),
+        slot: slot(snapshot, device),
+        slot_names: slot_names(snapshot, device),
+    }
+}
+
+/// Reads the filter wheel. It holds no send handle, so it cannot command it.
+pub struct IndiFilterWheelStatus {
+    client: Client,
+    device: String,
+}
+
+impl IndiFilterWheelStatus {
+    pub fn new(client: Client, device: &str) -> Self {
+        Self {
+            client,
+            device: device.to_string(),
+        }
+    }
+
+    /// What [`FilterWheel::report`] says.
+    pub fn report(&self) -> FilterWheelReport {
+        report(&self.client.snapshot(), &self.device)
+    }
+}
+
 /// The names of slots 1, 2 and so on, if every member is one of them.
 fn names_in_order(property: &Property) -> Option<Vec<String>> {
     (1..=property.members.len())
@@ -126,14 +162,7 @@ fn names_in_order(property: &Property) -> Option<Vec<String>> {
 
 impl FilterWheel for IndiFilterWheel {
     fn report(&self) -> FilterWheelReport {
-        let snapshot = self.snapshot();
-        let device = self.handle.device();
-        FilterWheelReport {
-            connection: snapshot.device_link(device),
-            serial: serial_reading(&snapshot, device),
-            slot: self.slot(&snapshot),
-            slot_names: self.slot_names(&snapshot),
-        }
+        report(&self.snapshot(), self.handle.device())
     }
 
     async fn connect(&self) -> Outcome {

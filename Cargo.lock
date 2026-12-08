@@ -316,7 +316,10 @@ name = "postvorta"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "futures-core",
  "getrandom",
+ "hyper",
+ "hyper-util",
  "postvorta-astap",
  "postvorta-astro",
  "postvorta-core",
@@ -327,6 +330,7 @@ dependencies = [
  "postvorta-phd2",
  "postvorta-store",
  "postvorta-testkit",
+ "serde_json",
  "tokio",
  "toml",
 ]

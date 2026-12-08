@@ -13,6 +13,11 @@
 //! and dithers ([`crate::pointing`]), through the motion gate. Without it,
 //! nothing here commands the mount.
 //!
+//! The operator's Stop ([`Sequence::set_stop`]) ends the run: nothing more is
+//! started and the wait for the temperature ends. A command already sent is
+//! waited for as usual, and an exposure under way is finished and committed
+//! (ADR 0045).
+//!
 //! A saved frame is never taken again. A frame that is lost or damaged after
 //! it was saved is listed as needing attention and is taken again only when
 //! the operator asks for that frame ([`Sequence::retake`]).
@@ -35,6 +40,7 @@ use postvorta_store::reconcile::{Cover, Report, Status};
 use crate::capture::{Aside, Capture, CaptureError, Shot, Subject};
 use crate::plan::{Block, Cooling, Plan, PlanError};
 use crate::pointing::{LightTarget, Pointing, Unpointed, Watched};
+use crate::stop::StopSignal;
 
 /// What the sequence waits with. The binary supplies the real one.
 pub trait Timer: Send + Sync {
@@ -46,9 +52,19 @@ pub trait Timer: Send + Sync {
 /// choice, not a measurement.
 pub const DEFAULT_POLL: Duration = Duration::from_secs(1);
 
+/// Where a sequence stands, for what shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub frames: Vec<(FrameId, FrameState)>,
+    /// The frame whose capture has begun and has not ended.
+    pub current: Option<FrameId>,
+}
+
 /// Why the sequence is not running.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pause {
+    /// The operator pressed Stop.
+    Stopped,
     /// A block of darks or bias waits for the operator to say that the
     /// telescope or the camera is covered: [`Sequence::confirm_covered`].
     NeedsCover { block: usize, what: String },
@@ -116,6 +132,7 @@ struct Marked<'a>(&'a Pause);
 impl fmt::Display for Marked<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
+            Pause::Stopped => f.write_str("the operator pressed Stop"),
             Pause::NeedsCover { block, what } => write!(
                 f,
                 "block {} ({what}) needs the operator to confirm that the telescope or camera \
@@ -365,6 +382,9 @@ pub struct Sequence<
     /// Each frame's latest attempt before this run, and how reconcile said
     /// it ended.
     earlier: BTreeMap<FrameId, (u32, String)>,
+    stop: StopSignal,
+    /// Told where the sequence stands.
+    observer: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 }
 
 impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence<C, W, A, T> {
@@ -399,6 +419,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             cooler_sent: self.cooler_sent,
             changed: self.changed,
             earlier: self.earlier,
+            stop: self.stop,
+            observer: self.observer,
         })
     }
 
@@ -451,6 +473,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             cooler_sent: false,
             changed: None,
             earlier: BTreeMap::new(),
+            stop: StopSignal::default(),
+            observer: None,
         })
     }
 
@@ -533,6 +557,28 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
 
     pub fn capture(&self) -> &Capture<C, W, A> {
         &self.capture
+    }
+
+    /// The Stop that the runs from now on look at.
+    pub fn set_stop(&mut self, stop: StopSignal) {
+        self.capture.set_stop(stop.clone());
+        self.stop = stop;
+    }
+
+    /// `observer` is told where the frames stand when a run begins, before a
+    /// frame is captured and after it. A frame is shown saved only after its
+    /// commit. It is called on the run itself, so it must not wait.
+    pub fn observe(&mut self, observer: impl Fn(Progress) + Send + Sync + 'static) {
+        self.observer = Some(Box::new(observer));
+    }
+
+    fn report(&self, current: Option<FrameId>) {
+        if let Some(observer) = &self.observer {
+            observer(Progress {
+                frames: self.frame_states(),
+                current,
+            });
+        }
     }
 
     /// Where each planned frame stands now.
@@ -643,8 +689,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// A pause is submitted to the journal and not waited for: one that
     /// cannot be written still pauses.
     pub async fn run(&mut self, events: &mut impl DeviceEvents) -> Ended {
+        self.report(None);
         let pause = match self.go(events).await {
-            Ok(()) => return Ended::Finished,
+            Ok(()) => {
+                self.report(None);
+                return Ended::Finished;
+            }
             // A device that came or went explains a mount that is no longer
             // where it was put, as a restarted driver does.
             Err(pause @ (Pause::NotTracking(_) | Pause::NotCentered(_))) => {
@@ -655,6 +705,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             }
             Err(pause) => pause,
         };
+        self.report(None);
         // The journal writes it whether or not anyone waits, and a disk that
         // stalls must not keep the operator from hearing of the pause.
         drop(self.capture.journal().append(Entry::SequencePaused {
@@ -707,7 +758,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     position,
                     imaged: self.imaged(target),
                 };
-                let mut unchanged = unchanged(events, &mut self.changed);
+                let mut unchanged = unchanged(events, &mut self.changed, &self.stop);
                 let pointed = self
                     .pointing
                     .point(self.capture.camera(), target, &mut unchanged, &self.timer)
@@ -725,7 +776,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             let fits = if calibration {
                 None
             } else {
-                let mut unchanged = unchanged(events, &mut self.changed);
+                let mut unchanged = unchanged(events, &mut self.changed, &self.stop);
                 let settled = self.pointing.settle(&mut unchanged, &self.timer).await;
                 drop(unchanged);
                 self.look(events)?;
@@ -737,11 +788,19 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 frame,
                 attempt: self.capture.history().attempts(frame).saturating_add(1),
             };
+            // A Stop while the mount was pointed or the guider settled.
+            self.look(events)?;
+            self.report(Some(frame));
             let journal = self.capture.journal();
+            let stop = self.stop.clone();
             let changed = &mut self.changed;
             let pointing = &self.pointing;
             let timer = &self.timer;
             let ready = |report: &CameraReport| {
+                // The last look before the exposure is sent.
+                if stop.pressed() {
+                    return Err(Pause::Stopped.to_string());
+                }
                 if let Some(event) = now(events) {
                     // The step's outcome records this.
                     let why = describe_unnamed(&event);
@@ -787,8 +846,10 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     )
                     .await
             };
+            self.report(None);
             match taken {
                 Ok(_) => followed?,
+                Err(CaptureError::Refused(_)) if self.stop.pressed() => return Err(Pause::Stopped),
                 Err(CaptureError::Refused(why)) => {
                     return Err(match (&self.changed, self.pointing.lost()) {
                         (Some(changed), _) => Pause::DevicesChanged(changed.clone()),
@@ -799,7 +860,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 Err(CaptureError::Stopped(why)) => return Err(Pause::PathStopped(why)),
             }
         }
-        self.look(events)?;
+        // A Stop during the last frame leaves nothing to stop.
+        let history = self.capture.history();
+        let all_saved = (self.shots.iter()).all(|(_, shot)| history.is_saved(shot.frame));
+        if !(all_saved && self.stop.pressed()) {
+            self.look(events)?;
+        }
         if self.attention.is_empty() {
             Ok(())
         } else {
@@ -821,10 +887,14 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         })
     }
 
-    /// Pauses for a stopped path or a device change.
+    /// Pauses for a Stop, a stopped path or a device change.
     fn look(&mut self, events: &mut impl DeviceEvents) -> Result<(), Pause> {
         if let Some(event) = now(events) {
             self.changed = Some(event);
+        }
+        // A stopped path first: it says more than the Stop does.
+        if self.stop.pressed() && self.capture.stopped().is_none() {
+            return Err(Pause::Stopped);
         }
         if let Some(event) = &self.changed {
             return Err(Pause::DevicesChanged(event.clone()));
@@ -845,6 +915,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         let start = self.timer.now();
         let deadline = start + self.cooling_wait;
         if !self.cooler_sent {
+            if self.stop.pressed() {
+                return Err(Pause::Stopped);
+            }
             // The wait is the operator's: it covers the cooler command too.
             // A command that is still unanswered at the deadline is dropped,
             // which leaves the capture path stopped and the step without an
@@ -856,6 +929,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             };
             match sent {
                 Some(Ok(())) => self.cooler_sent = true,
+                Some(Err(CaptureError::Refused(_))) if self.stop.pressed() => {
+                    return Err(Pause::Stopped);
+                }
                 Some(Err(CaptureError::Refused(why))) => return Err(Pause::Refused(why)),
                 Some(Err(CaptureError::Stopped(why))) => return Err(Pause::PathStopped(why)),
                 None => {
@@ -888,13 +964,17 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     }
 }
 
-/// Whether no device has come or gone, noted in `changed` if one has. It waits
-/// for nothing.
+/// Whether no Stop was pressed and no device has come or gone, noted in
+/// `changed` if one has. It waits for nothing.
 fn unchanged<'a>(
     events: &'a mut impl DeviceEvents,
     changed: &'a mut Option<DeviceEvent>,
+    stop: &'a StopSignal,
 ) -> impl FnMut() -> Result<(), String> + Send + 'a {
     move || {
+        if stop.pressed() {
+            return Err(Pause::Stopped.to_string());
+        }
         if let Some(event) = now(events) {
             *changed = Some(event);
         }
