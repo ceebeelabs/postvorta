@@ -5,6 +5,7 @@
 //! records were submitted. After an append or a sync fails it writes nothing
 //! more: the session has stopped.
 
+mod attempts;
 mod format;
 mod record;
 pub(crate) mod reply;
@@ -15,7 +16,7 @@ use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -27,6 +28,7 @@ use crate::DataLock;
 use crate::crash::{self, CrashPoint};
 use crate::fs::{Disk, FileSystem, StoreFile};
 use crate::probe::{ProbeError, probe};
+use attempts::Attempts;
 
 pub use format::Damage;
 pub use record::*;
@@ -153,6 +155,8 @@ pub struct Journal {
     next_step: AtomicU64,
     session: SessionId,
     directory: PathBuf,
+    /// What the records this run has written say of the attempts.
+    attempts: Arc<Mutex<Attempts>>,
 }
 
 impl Journal {
@@ -191,6 +195,7 @@ impl Journal {
             run,
             clock,
             failed: None,
+            attempts: Arc::default(),
             _lock: lock,
         };
         writer
@@ -261,6 +266,7 @@ impl Journal {
             run,
             clock,
             failed: None,
+            attempts: Arc::default(),
             _lock: lock,
         };
         let next_step = last_step.map_or(1, |step| step.saturating_add(1));
@@ -278,6 +284,7 @@ impl Journal {
         directory: PathBuf,
     ) -> io::Result<Self> {
         let (requests, received) = mpsc::channel::<Request>();
+        let attempts = writer.attempts.clone();
         let thread = thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
@@ -291,7 +298,20 @@ impl Journal {
             next_step: AtomicU64::new(next_step),
             session,
             directory,
+            attempts,
         })
+    }
+
+    /// The latest attempt at `frame` among the records written and synced
+    /// since this journal was created or opened, and how it ended, in the
+    /// words [`reconcile`](crate::reconcile) uses. `None` if there is no such
+    /// attempt, or it is saved. It reads memory only: no file is looked at, so
+    /// what a restart finds on disk can say more.
+    pub fn last_attempt(&self, frame: FrameId) -> Option<(u32, String)> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last(frame)
     }
 
     /// Submits a record. It is written whether or not the result is awaited.
@@ -413,6 +433,7 @@ struct Writer {
     run: String,
     clock: Box<dyn Fn() -> SystemTime + Send>,
     failed: Option<String>,
+    attempts: Arc<Mutex<Attempts>>,
     _lock: DataLock,
 }
 
@@ -433,13 +454,14 @@ impl Writer {
             Entry::FindingAccepted { .. } => Marked::Acceptance,
             _ => Marked::Other,
         };
-        let line = format::encode(&Record {
+        let record = Record {
             seq: self.next_seq,
             at,
             run: self.run.clone(),
             entry,
-        })
-        .ok_or_else(|| JournalError("the record could not be read back as written".into()))?;
+        };
+        let line = format::encode(&record)
+            .ok_or_else(|| JournalError("the record could not be read back as written".into()))?;
         if marked == Marked::Exposure {
             crash::reached(CrashPoint::BeforeExposureIntent);
         }
@@ -470,6 +492,10 @@ impl Writer {
         }
         self.length += line.len() as u64;
         self.next_seq += 1;
+        self.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(&record.entry);
         Ok(())
     }
 }

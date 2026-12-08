@@ -86,10 +86,30 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | `finding_accepted` | frame ID, attempt, the finding, the operator's decision, command ID ([Accepting a finding](#accepting-a-finding)) |
 | `image_not_kept` | reason, relative path of any file kept; for an image no exposure waited for that could not be kept whole, or at all ([Reconciling on restart](#reconciling-on-restart)). It names no frame. |
 | `guiding_interrupted` | frame ID, attempt, reason, `pauses` flag: the guider was lost or the mount stopped tracking during that exposure (`pauses` true), or a guide star was lost for a short time (false). It says nothing about whether the frame was saved, and reconcile does not read it ([guiding](03-guiding.md#the-sequence)). |
+| `sequence_paused` | reason: why the sequence paused ([The sequence's records](#the-sequences-records)) |
+| `cover_confirmed` | the plan's block, counted from 1, and `on` or `off`: the operator's word on whether the telescope or camera is covered |
 
 The `step_intent` kinds are `connect`, `disconnect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop` and `stop`. A cutoff adds `reason: "cutoff"`. A meridian flip is one `flip` step; its centering go-tos are separate `goto` steps. `connect` names the device's role. `disconnect` names `camera` or `filter_wheel`, never the mount, whose disconnect would stop both axes ([ADR 0004](adr/0004-device-identity-and-roles.md) disconnects a device whose serial does not match).
 
-The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 5 for `guiding_interrupted`, 4 for `image_not_kept`, 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
+The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 6 for `sequence_paused` and `cover_confirmed`, 5 for `guiding_interrupted`, 4 for `image_not_kept`, 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
+
+### The sequence's records
+
+Every pause of the sequence is submitted as `sequence_paused`. The sequence does not wait for it, so a disk that stalls does not hide the pause, and a pause that cannot be written still pauses; a stop of the core right after a pause can lose it. A cover confirmation is different: it counts only once its record is synced.
+
+Reconcile gives the latest `sequence_paused`, with its time, and what the records settle about the cover. Neither stops the session. The time is shown because the record is the last pause, not necessarily how the last run ended: a run that finished or was cut short writes none.
+
+| Records | Cover |
+| --- | --- |
+| the latest `cover_confirmed` is `on` | on |
+| the latest is `off`, with no dark or bias exposure intent after it | off |
+| no `cover_confirmed` (every journal before format version 6), or a dark or bias exposure intent after an `off` | not known |
+
+A resumed sequence takes a light only with the cover off; on or not known, it asks the operator. So the first light after a restart is asked about unless the journal says the cover is off. A dark or bias block asks for the cover again after any restart.
+
+The reason of a pause is what the operator is told, with three things left out, since the journal holds no site coordinates or device serial numbers: the target's hour angle and the time left before the tracking cutoff (either one, beside the record's time, gives the longitude), and the name of a device that appeared or went (it is the driver's own text). A go-to refused during centering and the outcome of an exposure withdrawn for a device change leave the same out. Messages from PHD2 and the plate solver are recorded as they came; that they never name a serial number is not verified.
+
+What a running sequence says of a frame that is not saved comes from the records it has written, in the words reconcile uses. After a restart reconcile also looks at the files, and may say more.
 
 ### Torn and damaged records
 
@@ -188,7 +208,7 @@ A confirmation never replays the old message. The core first reads the current s
 
 ### What stops the capture path
 
-The core's capture of a light frame checks the camera's and the wheel's reports, the wheel's position among them, and the free space before it sends anything; a refusal there sends nothing and may be asked again. Once a command may have been sent, a step that does not end `done`, any frame that is not saved, or a journal that cannot be written stops the path: it sends neither the camera nor the wheel anything more, and keeps the reason in memory.
+The core's capture of a light frame checks the camera's and the wheel's reports, the wheel's position among them, and the free space before it sends anything; a refusal there sends nothing and may be asked again. Once a command may have been sent, a step that does not end `done`, any frame that is not saved, or a journal that cannot be written stops the path: it sends neither the camera nor the wheel anything more, and keeps the reason in memory (a sequence that then pauses [records it](#the-sequences-records), if the journal can still be written).
 
 A session is opened with reconcile. It stays closed on any finding of the second table above, and while a step other than an exposure has an unknown outcome that the operator has not resolved. The message says which step, what was asked and what is not known.
 
