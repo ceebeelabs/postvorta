@@ -334,11 +334,14 @@ fn a_pulse_still_pending_at_h_max_restarts_the_motor_and_tracking_off_is_not_rep
         let meridian = Meridian {
             h_min: secs(1),
             h_max: Some(secs(7200)),
+            h_end: Some(secs(14_400)),
             cutoff_lead: Some(secs(3600)),
             exposure_margin: None,
         };
         let proposal = cutoff_proposal(&meridian, &limits).unwrap();
-        let plan = proposal.approve(proposal.h_max()).unwrap();
+        let plan = proposal
+            .approve(proposal.h_max(), proposal.h_end())
+            .unwrap();
         let cut = tracking_cutoff_with(-3000.0, deadlines, limits, plan).await;
         cut.track().await;
         // A pulse property that stays Busy, as with guiding that goes on: the
