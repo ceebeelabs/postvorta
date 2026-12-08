@@ -1,6 +1,6 @@
 # 0048. What stands a tracking cutoff down
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-08
 
 ## Context
