@@ -14,8 +14,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
-    HourAngle, Hours, Intent, IntentJournal, JournalError, MountControl, MountStatus, OfDate,
-    Outcome, SiderealTime, Step, StepId, StepKind,
+    HourAngle, Intent, IntentJournal, JournalError, MountControl, MountStatus, OfDate, Outcome,
+    SiderealTime, Step, StepId, StepKind,
 };
 
 use crate::gate::{Attachment, Executed, MotionGate, Refusal};
@@ -248,6 +248,9 @@ pub enum Alert {
     /// No sidereal time has been read for longer than the lead, so the cutoff
     /// has not been timed.
     CannotBeTimed,
+    /// The mount is tracking and there is no target to time the cutoff for:
+    /// none was given and no go-to was begun.
+    NoTarget,
     /// The mount's state is unknown: nothing is sent, and the cutoff goes on
     /// when the operator has confirmed the mount.
     MountUnknown { cause: Cause, past_h_max: bool },
@@ -274,6 +277,10 @@ impl fmt::Display for Alert {
             Self::CannotBeTimed => {
                 f.write_str("the sidereal time is not known: the tracking cutoff cannot be timed")
             }
+            Self::NoTarget => f.write_str(
+                "the mount is tracking and the tracking cutoff has no target to time: Postvorta \
+                 will not stop tracking at H_max, so watch the mount",
+            ),
             Self::MountUnknown { cause, past_h_max } => write!(
                 f,
                 "the tracking cutoff {} and the mount's state is unknown, so nothing is sent: \
@@ -427,16 +434,35 @@ enum Stage<'g> {
     Ended,
 }
 
-/// An hour angle followed over time, in hours and not wrapped.
-struct Anchor {
-    /// The sidereal time reading it was taken from.
-    lst: f64,
-    at: Instant,
-    /// `H` at that moment, unwrapped.
-    hours: f64,
+/// A target the cutoff is timed for.
+struct Timed {
+    target: OfDate,
+    /// Its hour angle in hours, not wrapped, when it was last worked out.
+    last: Option<(f64, Instant)>,
 }
 
-/// The cutoff run for one target. [`Cutoff::tick`] takes it a step further;
+impl Timed {
+    /// The hour angle now, in hours, from the last sidereal time reading and
+    /// the clock: the reading is at most one poll old, and a clock that runs
+    /// on makes `H` later, never earlier.
+    fn hours_now(&mut self, (lst, read): (SiderealTime, Instant), now: Instant) -> f64 {
+        let mut h = HourAngle::new(lst, self.target).hours().get() + elapsed_hours(read, now);
+        if let Some((before, at)) = self.last {
+            let projected = before + elapsed_hours(at, now);
+            // Keeps the hour angle continuous across the wrap at 12 h.
+            h += 24.0 * ((projected - h) / 24.0).round();
+        }
+        self.last = Some((h, now));
+        h
+    }
+}
+
+/// The cutoff's run. It follows the targets of the gate's go-tos that the
+/// mount may be on, unless the reports show the second side after a go-to has
+/// ended; of more than one, the one furthest past the meridian counts. Once
+/// it has begun it keeps the targets it began with.
+///
+/// [`Cutoff::tick`] takes it a step further;
 /// call it at least as often as the mount reports, and at least once a second.
 /// Dropping it does not stop anything that was sent, and once it has begun
 /// the gate sends no go-to, tracking on, guide or dither until
@@ -444,10 +470,13 @@ struct Anchor {
 pub struct Cutoff<'g, M, J, S, C, G> {
     gate: &'g MotionGate<M, J, S, C, G>,
     plan: Plan,
-    target: OfDate,
+    /// The target to go by until a go-to of the gate has ended.
+    given: Option<OfDate>,
+    targets: Vec<Timed>,
     hold: Duration,
     stage: Stage<'g>,
-    anchor: Option<Anchor>,
+    /// The last sidereal time reading that differed, and when it was seen.
+    sidereal: Option<(SiderealTime, Instant)>,
     /// The first tick, from which a missing sidereal time is timed.
     first_tick: Option<Instant>,
     /// Commands sent while their intent was still being synced.
@@ -463,16 +492,23 @@ where
     C: Clock,
     G: Attachment,
 {
-    /// The cutoff of the plan, for the target that is to be flipped. Nothing
-    /// is sent until [`Cutoff::tick`] finds the time has come.
-    pub fn cutoff(&self, plan: Plan, target: OfDate) -> Cutoff<'_, M, J, S, C, G> {
+    /// The cutoff of the plan, which follows the targets of this gate's
+    /// go-tos ([`Cutoff`]). `given` is the target of a mount that the gate
+    /// has not pointed itself; it counts until a go-to has ended. Nothing is
+    /// sent until [`Cutoff::tick`] finds the time has come.
+    pub fn cutoff(
+        &self,
+        plan: Plan,
+        given: impl Into<Option<OfDate>>,
+    ) -> Cutoff<'_, M, J, S, C, G> {
         Cutoff {
             gate: self,
             plan,
-            target,
+            given: given.into(),
+            targets: Vec::new(),
             hold: plan.0.hold,
             stage: Stage::Waiting,
-            anchor: None,
+            sidereal: None,
             first_tick: None,
             unsynced: Vec::new(),
             raised: Vec::new(),
@@ -542,32 +578,36 @@ where
         }
     }
 
-    /// The hour angle now, in hours, from the last sidereal time reading and
-    /// the clock: the reading is at most one poll old, and a clock that runs
-    /// on makes `H` later, never earlier.
-    fn hour_angle_now(&mut self, report_lst: Option<f64>, now: Instant) -> Option<f64> {
-        if let Some(lst) = report_lst
-            && self.anchor.as_ref().is_none_or(|anchor| anchor.lst != lst)
+    /// Takes on the targets the gate has now, and says when there is none to
+    /// go by while the mount tracks.
+    fn follow(&mut self, new: &mut Vec<Alert>) {
+        let targets = self.gate.first_side_targets(self.given);
+        if targets.as_ref().is_some_and(Vec::is_empty)
+            && self.gate.state() == State::Known(Phase::Tracking)
         {
-            let h = HourAngle::new(SiderealTime::new(Hours::new(lst)?)?, self.target)
-                .hours()
-                .get();
-            let hours = match &self.anchor {
-                Some(before) => {
-                    let projected = before.hours + elapsed_hours(before.at, now);
-                    // Keeps the hour angle continuous across the wrap at 12 h.
-                    h + 24.0 * ((projected - h) / 24.0).round()
-                }
-                None => h,
-            };
-            self.anchor = Some(Anchor {
-                lst,
-                at: now,
-                hours,
-            });
+            self.raise(Alert::NoTarget, new);
         }
-        let anchor = self.anchor.as_ref()?;
-        Some(anchor.hours + elapsed_hours(anchor.at, now))
+        let mut before = std::mem::take(&mut self.targets);
+        self.targets = targets
+            .unwrap_or_default()
+            .into_iter()
+            .map(
+                |target| match before.iter().position(|timed| timed.target == target) {
+                    Some(at) => before.swap_remove(at),
+                    None => Timed { target, last: None },
+                },
+            )
+            .collect();
+    }
+
+    /// The latest hour angle of the targets, in hours. `None` without a
+    /// target.
+    fn latest_hour_angle(&mut self, now: Instant) -> Option<f64> {
+        let sidereal = self.sidereal?;
+        self.targets
+            .iter_mut()
+            .map(|timed| timed.hours_now(sidereal, now))
+            .reduce(f64::max)
     }
 
     /// Takes the cutoff as far as it can go now. It sends nothing while the
@@ -577,10 +617,18 @@ where
         let mut new = Vec::new();
         let report = self.gate.observe_report();
         let now = self.gate.now();
-        let lst = report.sidereal_time.settled().map(|t| t.hours().get());
+        if let Some(&lst) = report.sidereal_time.settled()
+            && self.sidereal.is_none_or(|(before, _)| before != lst)
+        {
+            self.sidereal = Some((lst, now));
+        }
         let first = *self.first_tick.get_or_insert(now);
         self.watch_unsynced(now, &mut new).await;
-        let Some(h) = self.hour_angle_now(lst, now) else {
+        // Not after it has begun: the deadline it began with stays.
+        if matches!(self.stage, Stage::Waiting) {
+            self.follow(&mut new);
+        }
+        if self.sidereal.is_none() {
             // The first reports take a moment. A sidereal time that has not
             // come within one lead is something to say: the cutoff has not
             // been timed, and could have come unnoticed.
@@ -589,6 +637,9 @@ where
             {
                 self.raise(Alert::CannotBeTimed, &mut new);
             }
+            return new;
+        }
+        let Some(h) = self.latest_hour_angle(now) else {
             return new;
         };
         let begun = h >= self.plan.starts_hours();
