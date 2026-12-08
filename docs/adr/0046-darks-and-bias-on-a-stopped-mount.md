@@ -1,6 +1,6 @@
 # 0046. Take darks and bias on the second side while the mount is stopped
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-08
 
 ## Context
