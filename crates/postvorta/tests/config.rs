@@ -82,6 +82,7 @@ fn the_example_file_is_read_and_sets_no_limit_and_no_lead() {
     assert!(config.meridian.h_max.is_some());
     assert!(config.meridian.h_end.is_some());
     assert!(config.meridian.cutoff_lead.is_some());
+    assert!(config.mount_setup().unwrap().is_some());
     assert!(config.camera.unwrap().serial.is_some());
 }
 
@@ -508,4 +509,137 @@ fn a_deadline_must_be_a_time_above_zero() {
     let home = TempHome::new();
     assert!(parse(&home, "[deadlines]\ncooling_wait_seconds = 900").is_ok());
     assert!(refusal("[deadlines]\ncooling_wait_seconds = 901").contains("15 minutes"));
+}
+
+/// Every key a session with a mount needs, as a table and its lines.
+const MOUNT_KEYS: &[(&str, &[&str])] = &[
+    (
+        "mount",
+        &[
+            "device = 'Test Mount'",
+            "connect_seconds = 1",
+            "goto_seconds = 2",
+            "slew_seconds = 3",
+            "tracking_seconds = 4",
+            "abort_seconds = 5",
+            "settle_seconds = 6",
+            "status_timeout_seconds = 7",
+            "position_jump_degrees = 0.5",
+            "arrival_degrees = 0.05",
+            "meridian_margin_hours = 0.1",
+        ],
+    ),
+    (
+        "phd2",
+        &[
+            "profile = 'Guide'",
+            "frame_width = 1280",
+            "frame_height = 960",
+            "camera = 'Test Guide Camera'",
+            "mount = 'Test Guide Mount'",
+            "read_seconds = 1",
+            "connect_seconds = 2",
+            "stop_seconds = 3",
+            "poll_seconds = 4",
+            "settle_margin_seconds = 5",
+            "calibration_seconds = 6",
+        ],
+    ),
+    (
+        "centering",
+        &[
+            "tolerance_degrees = 0.05",
+            "max_attempts = 3",
+            "exposure_seconds = 5",
+            "gain = 100",
+            "offset = 10",
+        ],
+    ),
+    (
+        "meridian",
+        &[
+            "h_max_seconds = 900",
+            "h_end_seconds = 3600",
+            "cutoff_lead_seconds = 60",
+            "exposure_margin_seconds = 10",
+        ],
+    ),
+];
+
+fn mount_keys_without(left_out: (&str, &str)) -> String {
+    let mut text = String::new();
+    for (table, lines) in MOUNT_KEYS {
+        text.push_str(&format!("[{table}]\n"));
+        for line in *lines {
+            let key = line.split(' ').next().unwrap();
+            // The frame's two sizes are set together or not at all.
+            let both = left_out.1 == "frame_width" && key == "frame_height";
+            if *table != left_out.0 || (key != left_out.1 && !both) {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    text
+}
+
+#[test]
+fn every_key_of_a_mount_is_required_and_named_when_missing() {
+    let home = TempHome::new();
+    let whole = parse(&home, &mount_keys_without(("", ""))).unwrap();
+    let setup = whole.mount_setup().unwrap().unwrap();
+    assert_eq!(setup.device, "Test Mount");
+    assert_eq!(setup.deadlines.slew, Duration::from_secs(3));
+    assert_eq!(setup.settle, Duration::from_secs(6));
+    assert_eq!(setup.expected.camera, "Test Guide Camera");
+    assert_eq!(setup.expected.mount, "Test Guide Mount");
+    assert_eq!(setup.guider.calibration, Duration::from_secs(6));
+    assert_eq!(setup.centering.max_attempts, 3);
+    assert_eq!(setup.centering.exposure.gain, 100);
+
+    for (table, lines) in MOUNT_KEYS {
+        for line in *lines {
+            let key = line.split(' ').next().unwrap();
+            // Without its device the table is refused at startup, and the
+            // frame's height has the width's refusal.
+            if key == "device" || key == "frame_height" {
+                continue;
+            }
+            let config = parse(&home, &mount_keys_without((table, key))).unwrap();
+            let error = config.mount_setup().unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("`{table}.{key}`: is required and has no default")
+            );
+        }
+    }
+}
+
+#[test]
+fn without_a_mount_none_of_its_keys_is_asked_for() {
+    let home = TempHome::new();
+    assert!(parse(&home, "").unwrap().mount_setup().unwrap().is_none());
+}
+
+#[test]
+fn a_figure_of_the_mount_that_cannot_be_used_is_refused_by_name() {
+    for (rest, name) in [
+        (
+            "[mount]\ndevice = 'm'\nslew_seconds = 0",
+            "mount.slew_seconds",
+        ),
+        (
+            "[mount]\ndevice = 'm'\narrival_degrees = 181",
+            "mount.arrival_degrees",
+        ),
+        (
+            "[mount]\ndevice = 'm'\nmeridian_margin_hours = 12",
+            "mount.meridian_margin_hours",
+        ),
+        ("[centering]\nmax_attempts = 0", "centering.max_attempts"),
+        ("[centering]\ngain = 1.5", "centering.gain"),
+        ("[phd2]\ncamera = ''", "phd2.camera"),
+    ] {
+        assert!(refusal(rest).starts_with(&format!("`{name}`: ")), "{rest}");
+    }
 }

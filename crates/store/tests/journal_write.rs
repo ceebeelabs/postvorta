@@ -100,6 +100,7 @@ fn every_other_record_reads_back() {
             final_path: "lights/a.fits".into(),
             length: 5760,
             crc32: 0xdead_beef,
+            stop_during_exposure: false,
             durations_ms: durations.clone(),
         },
         Entry::FrameSaved {

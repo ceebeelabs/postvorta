@@ -1,0 +1,705 @@
+//! A session with a mount, started through the API (issue #274; ADR 0012, ADR
+//! 0015, ADR 0016, ADR 0045; docs/07-architecture.md, sections 3 and 5): the
+//! binary against the fake INDI server, the fake PHD2 server and the fake
+//! solver, each on a free port.
+//!
+//! A fake shows that the code and its assumptions agree, not how a mount, a
+//! camera or PHD2 behaves. Every figure here is made up and short.
+
+mod common;
+mod core_client;
+mod rig;
+
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use core_client::*;
+use postvorta_indi::{Client, Command};
+use postvorta_model::{Degrees, Hours, J2000, Outcome};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT};
+use postvorta_testkit::phd2::{FakePhd2Server, app_state};
+use postvorta_testkit::solver::{FakeSolver, Run};
+use rig::{CAMERA_SERIAL, WHEEL_SERIAL, commanded, exposures, fake, image_of_800_ms, solved};
+use serde_json::{Value, json};
+
+/// The fake's sidereal time: the target is about an hour before the meridian.
+const LST: f64 = 5.0;
+const ABORT: &str = "TELESCOPE_ABORT_MOTION";
+const GOTO: &str = "EQUATORIAL_EOD_COORD";
+const TRACK: &str = "TELESCOPE_TRACK_STATE";
+
+struct Rig {
+    core: Core,
+    phd2: FakePhd2Server,
+    _solver: FakeSolver,
+}
+
+/// The configuration without the lines whose key is in `without`.
+fn configuration(
+    home: &common::TempHome,
+    indi: &FakeIndiServer,
+    phd2: &FakePhd2Server,
+    solver: &FakeSolver,
+    without: &[&str],
+) -> String {
+    let databases = home.path().join("databases");
+    fs::create_dir_all(&databases).unwrap();
+    for n in 0..1476 {
+        fs::write(databases.join(format!("d50_{n:04}.1476")), b"x").unwrap();
+    }
+    let text = format!(
+        "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
+         [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
+         [indi]\naddress = '{}'\n\
+         [mount]\ndevice = '{MOUNT}'\nconnect_seconds = 10\ngoto_seconds = 10\n\
+         slew_seconds = 20\ntracking_seconds = 1\nabort_seconds = 10\nsettle_seconds = 5\n\
+         status_timeout_seconds = 6\nposition_jump_degrees = 0.5\narrival_degrees = 0.05\n\
+         meridian_margin_hours = 0.1\n\
+         [phd2]\naddress = '{}'\nprofile = 'Guide'\nframe_width = 1280\nframe_height = 960\n\
+         camera = 'ZWO ASI Camera'\nmount = 'INDI Mount [EQMod Mount]'\nread_seconds = 2\n\
+         connect_seconds = 5\nstop_seconds = 5\npoll_seconds = 0.01\n\
+         settle_margin_seconds = 0.5\ncalibration_seconds = 10\nsettle_time_seconds = 0\n\
+         settle_timeout_seconds = 2\n\
+         [centering]\ntolerance_degrees = 0.05\nmax_attempts = 2\nexposure_seconds = 0.8\n\
+         gain = 139\noffset = 21\n\
+         [solver]\npath = '{}'\ndatabase_dir = '{}'\nfield_height_degrees = 1.34\n\
+         [meridian]\nh_max_seconds = 900\nh_end_seconds = 3600\ncutoff_lead_seconds = 60\n\
+         exposure_margin_seconds = 0.5\n\
+         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
+         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+        home.serving_lines(),
+        indi.address(),
+        phd2.address(),
+        solver.program().display(),
+        databases.display(),
+    );
+    text.lines()
+        .filter(|line| !without.iter().any(|key| line.starts_with(key)))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+fn target() -> J2000 {
+    J2000::new(Hours::new(6.0).unwrap(), Degrees::new(20.0).unwrap()).unwrap()
+}
+
+impl Rig {
+    fn start() -> Self {
+        Self::without(&[])
+    }
+
+    fn without(keys: &[&str]) -> Self {
+        Self::configured(keys, str::to_owned)
+    }
+
+    fn configured(keys: &[&str], change: impl Fn(&str) -> String) -> Self {
+        let indi = fake();
+        indi.set_image(image_of_800_ms());
+        indi.set_sidereal_time(LST);
+        let phd2 = FakePhd2Server::start().unwrap();
+        let solver = FakeSolver::new();
+        solver.script(&vec![Run::new(&solved(target()), 0); 8]);
+        let core = Core::start_with(indi, |home, indi| {
+            change(&configuration(home, indi, &phd2, &solver, keys))
+        });
+        Self {
+            core,
+            phd2,
+            _solver: solver,
+        }
+    }
+
+    /// Kills the core, as a crash would, and starts it again.
+    fn restart(self) -> Self {
+        Self {
+            core: self.core.restart_after_kill(),
+            phd2: self.phd2,
+            _solver: self._solver,
+        }
+    }
+
+    /// The planned frames on disk, without the centering exposures.
+    fn frame_files(&self, session: &str) -> usize {
+        let files = self.core.files(session);
+        files
+            .iter()
+            .filter(|file| file.starts_with(session))
+            .count()
+    }
+
+    fn mount_sent(&self, property: &str) -> usize {
+        commanded(&self.core.server, MOUNT)
+            .iter()
+            .filter(|name| *name == property)
+            .count()
+    }
+
+    fn phd2_sent(&self, method: &str) -> usize {
+        self.phd2
+            .received()
+            .iter()
+            .filter(|request| request.method == method)
+            .count()
+    }
+
+    fn prompt(&self, kind: &str) -> Value {
+        let state = self
+            .core
+            .until(kind, |state| state["prompt"]["kind"] == kind);
+        state["prompt"].clone()
+    }
+
+    /// Answers the prompt of `kind` once, and checks that it cannot be
+    /// answered again.
+    fn confirm(&self, kind: &str) -> Value {
+        let id = self.prompt(kind)["id"].clone();
+        let said = self.core.done("confirm", json!({"prompt_id": id}));
+        let (status, again) = self.core.command("confirm", json!({"prompt_id": id}));
+        assert_eq!(status, 409, "{kind}: {again}");
+        said
+    }
+
+    /// Starts `blocks` and approves the cutoff: the session's ID.
+    fn open(&self, blocks: Value) -> String {
+        let said = self.core.done(
+            "start",
+            json!({"plan": {"cooling": null, "blocks": blocks}}),
+        );
+        assert_eq!(said["outcome"], "needs_confirmation", "{said}");
+        let text = self.prompt("cutoff_limit")["text"].clone();
+        let text = text.as_str().unwrap();
+        assert!(text.contains("900 s") && text.contains("3600 s"), "{text}");
+        let said = self.confirm("cutoff_limit");
+        said["session"].as_str().unwrap().to_owned()
+    }
+
+    /// The questions before the first go-to, up to the target's approval.
+    fn to_the_target(&self) {
+        for kind in [
+            "mount_connect",
+            "mount_state",
+            "guider_connect",
+            "guiding",
+            "dither_scale",
+        ] {
+            self.confirm(kind);
+        }
+        self.prompt("target");
+    }
+
+    /// Through the first calibration, which the empty record offers.
+    fn to_calibration(&self) {
+        self.to_the_target();
+        self.confirm("target");
+    }
+
+    /// The mount's driver connected by another client, as before a restart of
+    /// the core, and tracking if `track`.
+    fn connect_mount_elsewhere(&self, track: bool) {
+        let address = self.core.server.address();
+        rig::runtime(async {
+            let (client, mut claims) = Client::new(address);
+            client.connect(LONG).await.unwrap();
+            let handle = claims.take(MOUNT).unwrap();
+            let connect = Command::Switch(vec![("CONNECT".to_string(), true)]);
+            let deadline = Instant::now() + LONG;
+            loop {
+                let outcome = handle.send("CONNECTION", connect.clone(), LONG).await;
+                if outcome == Outcome::Done {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{outcome:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            loop {
+                if !track {
+                    break;
+                }
+                let on = Command::Switch(vec![("TRACK_ON".to_string(), true)]);
+                // The driver's answer is left to the reports: only a refusal
+                // means that nothing was sent.
+                let outcome = handle.send(TRACK, on, Duration::from_secs(1)).await;
+                if !matches!(outcome, Outcome::Refused(_)) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{outcome:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+}
+
+fn lights(count: u32) -> Value {
+    json!({"type": "light", "target": "First", "filter_slot": 2, "seconds": 0.8,
+        "count": count, "gain": 139, "offset": 21,
+        "position": {"ra_hours": 6.0, "dec_degrees": 20.0}})
+}
+
+fn darks(count: u32) -> Value {
+    json!({"type": "dark", "seconds": 0.05, "count": count, "gain": 139, "offset": 21})
+}
+
+#[test]
+fn a_session_points_centers_guides_and_dithers_and_asks_each_question_once() {
+    let rig = Rig::start();
+    let said = rig.core.done(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": [lights(2)]}}),
+    );
+    assert_eq!(said["outcome"], "needs_confirmation");
+    // Before the cutoff is approved there is no session and nothing is sent.
+    assert_eq!(rig.core.sessions(), 0);
+    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+    let said = rig.confirm("cutoff_limit");
+    let session = said["session"].as_str().unwrap().to_owned();
+
+    // The driver is not connected: nothing is sent until the answer.
+    rig.prompt("mount_connect");
+    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+    let state = rig.core.state();
+    assert_eq!(state["mount"]["connected"], false, "{state:#}");
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    rig.confirm("mount_connect");
+    assert_eq!(rig.mount_sent("CONNECTION"), 1);
+
+    // Unknown until the operator confirms it: no go-to, no tracking.
+    rig.prompt("mount_state");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.mount_sent(GOTO) + rig.mount_sent(TRACK), 0);
+    assert_eq!(rig.phd2_sent("set_connected"), 0);
+    rig.confirm("mount_state");
+
+    rig.prompt("guider_connect");
+    assert_eq!(rig.phd2_sent("set_connected"), 0);
+    rig.confirm("guider_connect");
+    assert_eq!(rig.phd2_sent("set_connected"), 1);
+    rig.confirm("guiding");
+    rig.confirm("dither_scale");
+
+    // A target is approved before anything slews.
+    let prompt = rig.prompt("target");
+    assert!(prompt["pier_side"].is_string(), "{prompt}");
+    assert_eq!(rig.mount_sent(GOTO), 0);
+    rig.confirm("target");
+
+    // No calibration is recorded: it is offered, and nothing is guided.
+    let prompt = rig.prompt("recalibration");
+    assert!(prompt["text"].as_str().unwrap().contains("moves the mount"));
+    assert_eq!(rig.mount_sent(GOTO), 1);
+    assert_eq!(rig.phd2_sent("guide"), 0);
+    rig.confirm("recalibration");
+
+    let state = rig.core.until_status("finished");
+    assert_eq!(saved(&state), 2, "{state:#}");
+    assert_eq!(rig.phd2_sent("guide"), 1);
+    assert_eq!(rig.phd2_sent("dither"), 1);
+    assert_eq!(rig.frame_files(&session), 2);
+    // The calibration just made is to be checked in PHD2.
+    rig.confirm("calibration_side");
+    assert!(rig.core.home.support().join("calibration.json").is_file());
+    let journal = rig.core.journal(&session);
+    for step in ["\"goto\"", "\"guide\"", "\"dither\""] {
+        assert!(journal.contains(step), "{step}: {journal}");
+    }
+    // No Stop was pressed.
+    assert_eq!(rig.mount_sent(ABORT), 0);
+}
+
+#[test]
+fn stop_reaches_the_mount_and_phd2_and_marks_the_light_under_way() {
+    let rig = Rig::start();
+    rig.core.server.ok_before_image(Duration::from_millis(500));
+    let session = rig.open(json!([lights(4)]));
+    rig.to_calibration();
+    rig.confirm("recalibration");
+    // The centering exposure, the first light and the second.
+    rig.core.until("the second light's exposure", |_| {
+        exposures(&rig.core.server) >= 3
+    });
+    rig.core.stop();
+    let state = rig.core.until("the stop", |state| {
+        state["status"] == "stopped" && state["stop"]["mount"]["state"] != "sending"
+    });
+    assert_eq!(state["stop"]["mount"]["state"], "done", "{state:#}");
+    assert_eq!(state["stop"]["guider"]["state"], "done", "{state:#}");
+    assert_eq!(rig.mount_sent(ABORT), 1);
+    assert!(rig.phd2_sent("stop_capture") >= 2);
+    let frames = frame_states(&state);
+    assert_eq!(frames[0], "saved", "{state:#}");
+    let marked = frames
+        .iter()
+        .position(|one| *one == "saved_needs_attention")
+        .unwrap_or_else(|| panic!("{state:#}"));
+    // Saved: its file is there.
+    assert_eq!(rig.frame_files(&session), marked + 1);
+
+    // After a restart the mark is still there, the mount is unknown again,
+    // and nothing is sent to it before the operator confirms it.
+    let rig = rig.restart();
+    let gotos = rig.mount_sent(GOTO);
+    let tracking = rig.mount_sent(TRACK);
+    rig.core.done("resume", json!({"session": session}));
+    rig.confirm("cutoff_limit");
+    rig.prompt("mount_state");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.mount_sent(GOTO), gotos);
+    assert_eq!(rig.mount_sent(TRACK), tracking);
+    let state = rig.core.state();
+    assert_eq!(frame_states(&state)[marked], "saved_needs_attention");
+}
+
+#[test]
+fn a_stop_in_a_pause_withdraws_the_question_and_is_still_sent() {
+    let rig = Rig::start();
+    rig.open(json!([lights(1)]));
+    rig.confirm("mount_connect");
+    let id = rig.prompt("mount_state")["id"].clone();
+    // The mount is unknown: the Stop is sent all the same.
+    rig.core.stop();
+    let state = rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert_eq!(rig.mount_sent(ABORT), 1);
+    assert!(rig.phd2_sent("stop_capture") >= 1);
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": id}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(rig.mount_sent(GOTO) + rig.mount_sent(TRACK), 0);
+}
+
+#[test]
+fn a_stalled_phd2_does_not_hold_the_mounts_second_abort() {
+    // Far longer than the bound below.
+    let rig = Rig::configured(&[], |text| {
+        text.replace("\nstop_seconds = 5\n", "\nstop_seconds = 60\n")
+    });
+    rig.phd2.change(|phd2| {
+        phd2.connected = true;
+        phd2.app_state = app_state::GUIDING.to_string();
+    });
+    rig.open(json!([lights(1)]));
+    rig.confirm("mount_connect");
+    rig.prompt("mount_state");
+    // The session's INDI connection is lost, so its abort cannot be sent, and
+    // PHD2 does not stop.
+    rig.core.server.drop_connections();
+    rig.phd2.ignore_stop_capture();
+    let pressed = Instant::now();
+    rig.core.stop();
+    rig.core
+        .until("the mount's abort", |_| rig.mount_sent(ABORT) == 1);
+    assert!(
+        pressed.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        pressed.elapsed()
+    );
+    assert!(rig.phd2_sent("stop_capture") >= 1);
+}
+
+#[test]
+fn stop_with_no_session_is_sent_and_claims_nothing_it_cannot_reach() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(false);
+    rig.core.stop();
+    let state = rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] != "sending"
+    });
+    assert_eq!(state["stop"]["mount"]["state"], "done", "{state:#}");
+    assert_eq!(state["stop"]["guider"]["state"], "done", "{state:#}");
+    assert_eq!(rig.mount_sent(ABORT), 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), 1);
+    // No session, so no journal.
+    assert_eq!(rig.core.sessions(), 0);
+
+    let mut rig = rig;
+    rig.phd2.go_away();
+    rig.core.server.drop_connections();
+    rig.core.server.ignore_next(MOUNT, ABORT);
+    rig.core.stop();
+    let state = rig.core.until("the second stop", |state| {
+        state["stop"]["mount"]["state"] != "sending"
+    });
+    for one in ["mount", "guider"] {
+        assert_eq!(state["stop"][one]["state"], "not_confirmed", "{state:#}");
+        let text = state["stop"][one]["text"].as_str().unwrap();
+        assert!(text.contains("NOT known to have stopped"), "{text}");
+    }
+}
+
+#[test]
+fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(true);
+    // PHD2 is guiding already, started by hand.
+    rig.phd2.change(|phd2| {
+        phd2.connected = true;
+        phd2.app_state = app_state::GUIDING.to_string();
+    });
+    let session = rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    let state = rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+            && state["mount"]["readings"]["position"]["state"] == "settled"
+    });
+    let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+        .as_f64()
+        .unwrap();
+    let sent = rig.mount_sent(TRACK);
+    // 850 s past the meridian: the cutoff is due, 50 s before
+    // `h_max_seconds`, but nothing is sent to a mount whose state is unknown.
+    rig.core
+        .server
+        .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(rig.mount_sent(TRACK), sent);
+
+    // Confirmed: the cutoff acts. No sequence step does it.
+    rig.confirm("mount_state");
+    rig.core
+        .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    // PHD2's capture was stopped, and it was done before tracking off was
+    // begun.
+    assert_eq!(rig.phd2_sent("stop_capture"), 1);
+    let journal = rig.core.journal(&session);
+    let at = |text: &str| {
+        let found = journal.lines().position(|line| line.contains(text));
+        found.unwrap_or_else(|| panic!("{text}: {journal}"))
+    };
+    let guide_stop = at("\"kind\":\"guide_stop\"");
+    let line = journal.lines().nth(guide_stop).unwrap();
+    let step = line.split("\"step\":").nth(1).unwrap();
+    let step = step.split(',').next().unwrap();
+    let ended = at(&format!(
+        "\"step_outcome\",\"step\":{step},\"outcome\":\"done\""
+    ));
+    assert!(ended < at("\"kind\":\"tracking_off\""), "{journal}");
+    // PHD2 was asked for nothing but what stops it.
+    assert_eq!(rig.phd2_sent("guide") + rig.phd2_sent("set_connected"), 0);
+}
+
+/// Puts a FIFO at `name` in the support folder: opening it blocks until the
+/// other end is opened, as a disk that stalls would.
+fn stall(rig: &Rig, name: &str) -> PathBuf {
+    let path = rig.core.home.support().join(name);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    path
+}
+
+#[test]
+fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
+    let rig = Rig::start();
+    rig.open(json!([lights(1)]));
+    rig.to_calibration();
+    rig.confirm("recalibration");
+    let id = rig.prompt("calibration_side")["id"].clone();
+    let part = stall(&rig, "calibration.json.part");
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    thread::scope(|scope| {
+        let confirm = scope.spawn(|| rig.core.send(&body));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!confirm.is_finished(), "the save did not stall");
+
+        // The cutoff is due, and acts.
+        let state = rig.core.state();
+        let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+            .as_f64()
+            .unwrap();
+        let sent = rig.mount_sent(TRACK);
+        rig.core
+            .server
+            .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+        rig.core
+            .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
+        rig.core.stop();
+        rig.core.until("the stop", |state| {
+            state["stop"]["mount"]["state"] == "done"
+        });
+        assert_eq!(rig.mount_sent(ABORT), 1);
+        assert!(!confirm.is_finished());
+
+        // Lets the save end.
+        fs::read(&part).unwrap();
+        confirm.join().unwrap();
+    });
+}
+
+#[test]
+fn a_stalled_read_of_the_calibration_record_does_not_hold_stop() {
+    let rig = Rig::start();
+    // So that the Stop's abort is answered at once.
+    rig.connect_mount_elsewhere(false);
+    let record = stall(&rig, "calibration.json");
+    rig.core.done(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": [darks(1)]}}),
+    );
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    thread::scope(|scope| {
+        let confirm = scope.spawn(|| rig.core.send(&body));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!confirm.is_finished(), "the read did not stall");
+        rig.core.stop();
+        rig.core.until("what became of the stop", |state| {
+            state["stop"]["guider"]["state"] == "done"
+        });
+        fs::write(&record, b"").unwrap();
+        confirm.join().unwrap();
+    });
+}
+
+#[test]
+fn darks_alone_do_not_run_while_phd2_cannot_be_reached() {
+    let mut rig = Rig::start();
+    rig.phd2.go_away();
+    rig.open(json!([darks(1)]));
+    // The mount's questions are asked all the same.
+    rig.confirm("mount_connect");
+    rig.confirm("mount_state");
+    let state = rig.core.until("the pause", |state| {
+        state["pause"]["kind"] == "mount_not_ready"
+    });
+    assert!(state["pause"]["reason"].as_str().unwrap().contains("PHD2"));
+    assert_eq!(exposures(&rig.core.server), 0);
+}
+
+#[test]
+fn a_session_with_a_mount_does_not_start_while_a_key_is_missing() {
+    for (line, named) in [
+        ("h_max_seconds", "meridian.h_max_seconds"),
+        ("h_end_seconds", "meridian.h_end_seconds"),
+        ("cutoff_lead_seconds", "meridian.cutoff_lead_seconds"),
+        ("gain", "centering.gain"),
+        ("camera = 'ZWO", "phd2.camera"),
+        ("abort_seconds", "mount.abort_seconds"),
+    ] {
+        let rig = Rig::without(&[line]);
+        for blocks in [json!([lights(1)]), json!([darks(1)])] {
+            let plan = json!({"plan": {"cooling": null, "blocks": blocks}});
+            let (status, said) = rig.core.command("start", plan);
+            assert_eq!(status, 409, "{said}");
+            assert!(said["reason"].as_str().unwrap().contains(named), "{said}");
+        }
+        assert_eq!(rig.core.sessions(), 0);
+        assert!(commanded(&rig.core.server, MOUNT).is_empty());
+    }
+}
+
+#[test]
+fn a_light_with_no_position_is_refused_with_a_mount() {
+    let rig = Rig::start();
+    let mut block = lights(1);
+    block.as_object_mut().unwrap().remove("position");
+    let plan = json!({"plan": {"cooling": null, "blocks": [block]}});
+    let (status, said) = rig.core.command("start", plan);
+    assert_eq!(status, 409, "{said}");
+    assert!(said["reason"].as_str().unwrap().contains("no position"));
+}
+
+#[test]
+fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
+    let rig = Rig::start();
+    rig.core.server.ok_before_image(Duration::from_millis(500));
+    rig.open(json!([lights(3)]));
+    rig.to_the_target();
+    // Another client syncs after the mount was confirmed.
+    rig.core.server.sync_mount_elsewhere(2, 0.01, -0.2);
+    thread::sleep(Duration::from_millis(500));
+    rig.confirm("target");
+    let prompt = rig.prompt("sync_data");
+    assert!(prompt["text"].as_str().unwrap().contains("2 sync points"));
+    assert_eq!(rig.mount_sent(GOTO), 0);
+    rig.confirm("sync_data");
+    // The approval was given before; whether it still holds is the
+    // sequence's to say.
+    let state = rig.core.until("a question", |state| {
+        ["target", "recalibration"]
+            .iter()
+            .any(|kind| state["prompt"]["kind"] == *kind)
+    });
+    if state["prompt"]["kind"] == "target" {
+        rig.confirm("target");
+    }
+    rig.confirm("recalibration");
+    rig.core.until("an exposure", |state| {
+        frame_states(state).contains(&"capturing")
+    });
+    rig.phd2.stop_guiding();
+    let prompt = rig.prompt("guider_recovery");
+    assert!(prompt["text"].as_str().unwrap().contains("guiding is lost"));
+    let guides = rig.phd2_sent("guide");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.phd2_sent("guide"), guides);
+    rig.confirm("guider_recovery");
+    // The calibration made above is not yet checked in PHD2.
+    let state = rig.core.until("the end", |state| {
+        state["status"] == "finished" || state["prompt"]["kind"] == "calibration_side"
+    });
+    if state["status"] != "finished" {
+        rig.confirm("calibration_side");
+        rig.core.done("resume", json!({}));
+        rig.core.until_status("finished");
+    }
+}
+
+/// Kills the core while the step is under way, then resolves it from the
+/// interface.
+fn resolve_after_a_kill(rig: Rig, session: &str, recorded: &str, shown: &str) {
+    let rig = rig.restart();
+    let sent = (rig.mount_sent(GOTO), rig.phd2_sent("guide"));
+    rig.core.done("resume", json!({"session": session}));
+    let said = rig.confirm("cutoff_limit");
+    assert_eq!(said["outcome"], "needs_resolution", "{said}");
+    let prompt = rig.prompt("unknown_step");
+    let text = prompt["text"].as_str().unwrap();
+    assert!(text.contains(recorded) && text.contains(shown), "{text}");
+    let id = prompt["id"].clone();
+    rig.core.done("resolve", json!({"prompt_id": id}));
+    let (status, said) = rig.core.command("resolve", json!({"prompt_id": id}));
+    assert_eq!(status, 409, "{said}");
+    // Resolving sends nothing.
+    assert_eq!((rig.mount_sent(GOTO), rig.phd2_sent("guide")), sent);
+    // And the session opens again.
+    rig.core.until("nothing more to decide", |state| {
+        state["messages"]
+            .to_string()
+            .contains("nothing more waits for a decision")
+    });
+    rig.core.done("resume", json!({"session": session}));
+    rig.confirm("cutoff_limit");
+    rig.prompt("mount_state");
+}
+
+#[test]
+fn an_unknown_mount_step_is_resolved_from_the_interface() {
+    let rig = Rig::start();
+    let session = rig.open(json!([lights(1)]));
+    rig.to_the_target();
+    rig.core.server.ignore_next(MOUNT, GOTO);
+    rig.confirm("target");
+    rig.core.until("the go-to", |_| rig.mount_sent(GOTO) == 1);
+    resolve_after_a_kill(rig, &session, "Goto", "tracking");
+}
+
+#[test]
+fn an_unknown_guider_step_is_resolved_from_the_interface() {
+    let rig = Rig::start();
+    let session = rig.open(json!([lights(1)]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    rig.phd2.withhold_settle_done();
+    rig.confirm("recalibration");
+    rig.core.until("the guide", |_| rig.phd2_sent("guide") == 1);
+    resolve_after_a_kill(rig, &session, "Guide", "PHD2");
+}

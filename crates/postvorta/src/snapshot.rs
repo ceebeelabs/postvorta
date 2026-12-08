@@ -6,7 +6,8 @@
 
 use postvorta_core::sequence::FrameState;
 use postvorta_model::{
-    CameraReport, FilterWheelReport, FrameId, IdleOrOk, Reading, Why, for_operator,
+    CameraReport, FilterWheelReport, FrameId, GuiderReport, IdleOrOk, MountReport, Reading, Why,
+    for_operator,
 };
 use serde_json::{Value, json};
 
@@ -102,6 +103,28 @@ pub(crate) fn wheel(report: Option<FilterWheelReport>) -> Value {
     })
 }
 
+/// The mount's readings.
+pub(crate) fn mount(report: &MountReport) -> Value {
+    json!({
+        "connection": reading(&report.connection, word),
+        "tracking": reading(&report.tracking, word),
+        "park": reading(&report.park, word),
+        "pier_side": reading(&report.pier_side, word),
+        "position": reading(&report.position, |p| json!({
+            "ra_hours": p.ra().get(), "dec_degrees": p.dec().get(),
+        })),
+    })
+}
+
+/// PHD2's readings.
+pub(crate) fn guider(report: &GuiderReport) -> Value {
+    json!({
+        "state": reading(&report.state, word),
+        "equipment": reading(&report.equipment, word),
+        "profile": reading(&report.profile, |name| json!(for_operator(name))),
+    })
+}
+
 /// Every planned frame. `current` is the one being captured.
 pub(crate) fn frames(states: &[(FrameId, FrameState)], current: Option<FrameId>) -> Value {
     states
@@ -109,6 +132,9 @@ pub(crate) fn frames(states: &[(FrameId, FrameState)], current: Option<FrameId>)
         .map(|(frame, state)| {
             let (word, attempts, detail) = match state {
                 FrameState::Saved => ("saved", None, None),
+                FrameState::SavedNeedsAttention(why) => {
+                    ("saved_needs_attention", None, Some(why.as_str()))
+                }
                 // Not saved until it is committed, whatever is going on.
                 FrameState::NotTaken { attempts, last } if current == Some(*frame) => {
                     ("capturing", Some(*attempts), last.as_deref())

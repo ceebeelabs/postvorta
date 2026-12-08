@@ -1,7 +1,6 @@
 //! Puts the parts of the capture path together: the session on disk, the
-//! devices on the INDI server and the core's [`Capture`]. The server's core
-//! task uses it for the camera and the wheel; the mount's and the guider's
-//! wiring is not reached from the command line or the network yet.
+//! devices on the INDI server and the core's [`Capture`], and the mount's gate
+//! with PHD2 and the tracking cutoff, for the server's core task.
 //!
 //! Opening a session and its journal blocks, so it runs on a thread that may
 //! block (ADR 0030).

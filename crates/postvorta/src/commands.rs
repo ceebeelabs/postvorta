@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use postvorta_core::plan::Plan;
 use postvorta_core::stop::Presses;
-use postvorta_model::{FrameId, SessionId};
+use postvorta_model::{FrameId, PierSide, SessionId};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -55,13 +55,18 @@ impl Reply {
 /// What the operator asks for.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
-    /// A new session with this plan, which is the whole of it.
-    Start { plan: Plan },
+    /// A new session with this plan, which is the whole of it. `undithered`
+    /// are the blocks that say nothing of dithering.
+    Start { plan: Plan, undithered: Vec<usize> },
     /// The paused sequence goes on, or the session `session` on disk is
     /// opened.
     Resume { session: Option<SessionId> },
-    /// The answer "yes, it is so" to the prompt `prompt`.
-    Confirm { prompt: String },
+    /// The answer "yes, it is so" to the prompt `prompt`. `pier_side` is for
+    /// the approval of a target.
+    Confirm {
+        prompt: String,
+        pier_side: Option<PierSide>,
+    },
     /// The decision the prompt `prompt` asks for.
     Resolve {
         prompt: String,
@@ -240,7 +245,7 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
     let own: &[&str] = match kind {
         "start" => &["plan"],
         "resume" => &["session"],
-        "confirm" => &["prompt_id"],
+        "confirm" => &["prompt_id", "pier_side"],
         "resolve" => &["prompt_id", "frame"],
         _ => return Err("type is start, resume, confirm or resolve".to_owned()),
     };
@@ -257,9 +262,13 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
             .ok_or_else(|| format!("a {kind} command needs a prompt_id"))
     };
     Ok(match kind {
-        "start" => Command::Start {
-            plan: plan(request.get("plan").ok_or("a start command needs a plan")?)?,
-        },
+        "start" => {
+            let given = request.get("plan").ok_or("a start command needs a plan")?;
+            Command::Start {
+                plan: Plan::from_json(given).map_err(|error| error.to_string())?,
+                undithered: undithered(given),
+            }
+        }
         "resume" => Command::Resume {
             session: match request.get("session") {
                 None => None,
@@ -271,7 +280,15 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
                 ),
             },
         },
-        "confirm" => Command::Confirm { prompt: prompt()? },
+        "confirm" => Command::Confirm {
+            prompt: prompt()?,
+            pier_side: match request.get("pier_side").map(Value::as_str) {
+                None => None,
+                Some(Some("east")) => Some(PierSide::East),
+                Some(Some("west")) => Some(PierSide::West),
+                Some(_) => return Err("pier_side is east or west".to_owned()),
+            },
+        },
         _ => Command::Resolve {
             prompt: prompt()?,
             frame: match request.get("frame") {
@@ -287,19 +304,13 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
     })
 }
 
-/// The plan of a start command. A block that says nothing of dithering gets
-/// none, since the server does not dither, and the journal records that.
-fn plan(value: &Value) -> Result<Plan, String> {
-    let mut plan = Plan::from_json(value).map_err(|error| error.to_string())?;
-    let given = value.get("blocks").and_then(Value::as_array);
-    for (block, given) in plan.blocks.iter_mut().zip(given.into_iter().flatten()) {
-        if let postvorta_core::plan::Block::Light { dither_every, .. } = block
-            && given.get("dither_every").is_none()
-        {
-            *dither_every = 0;
-        }
-    }
-    Ok(plan)
+/// The blocks of a plan that say nothing of dithering, by index.
+fn undithered(plan: &Value) -> Vec<usize> {
+    let blocks = plan.get("blocks").and_then(Value::as_array);
+    (blocks.into_iter().flatten().enumerate())
+        .filter(|(_, block)| block.get("dither_every").is_none())
+        .map(|(index, _)| index)
+        .collect()
 }
 
 #[cfg(test)]
@@ -387,10 +398,8 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_that_says_nothing_of_dithering_gets_none() {
-        let light = json!({"type": "light", "target": "T", "seconds": 1.0, "count": 1,
-            "gain": 0, "offset": 0});
-        let read = plan(&json!({"cooling": null, "blocks": [light]})).unwrap();
-        assert_eq!(read.to_json()["blocks"][0]["dither_every"], 0);
+    fn the_blocks_that_say_nothing_of_dithering_are_listed() {
+        let plan = json!({"blocks": [{"type": "light"}, {"dither_every": 2}, {}]});
+        assert_eq!(undithered(&plan), [0, 2]);
     }
 }

@@ -18,6 +18,7 @@ use postvorta_store::commit::Frames;
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::Entry;
+use postvorta_store::reconcile::{Status, reconcile};
 
 /// What the child does: one exposure, committed.
 #[test]
@@ -154,4 +155,49 @@ fn a_retry_saves_a_new_attempt_and_leaves_the_earlier_part() {
         earlier
     );
     assert_eq!(kinds(&entries(&root)).last(), Some(&"frame_saved"));
+}
+
+/// The mark of a frame that Stop was sent during is part of `commit_intent`:
+/// on either side of it, no frame is found saved without its mark.
+#[test]
+fn the_mark_of_a_stop_is_there_whenever_the_frame_can_be_saved() {
+    for point in [
+        CrashPoint::AfterTempSync,
+        CrashPoint::AfterCommitIntent,
+        CrashPoint::AfterRename,
+        CrashPoint::AfterDirSync,
+        CrashPoint::MidSavedAppend,
+        CrashPoint::AfterSaved,
+    ] {
+        let root = stopped_in(Scenario::Stopped, point);
+        let (journal, report) = reconcile(root.open(disk()).unwrap(), &Disk).unwrap();
+        drop(journal);
+        let saved = report
+            .frames
+            .iter()
+            .any(|one| matches!(one.status, Status::Saved { .. }));
+        let committed = point != CrashPoint::AfterTempSync;
+        assert_eq!(saved, committed, "{point:?}: {report:?}");
+        assert_eq!(
+            report.stopped_during.contains(&(frame(1), 1)),
+            committed,
+            "{point:?}"
+        );
+        // And after another restart, from the records.
+        let (_, again) = reconcile(root.open(disk()).unwrap(), &Disk).unwrap();
+        assert_eq!(again.stopped_during, report.stopped_during, "{point:?}");
+    }
+}
+
+#[test]
+fn the_mark_makes_a_version_7_line_and_its_absence_does_not() {
+    for (scenario, version) in [(Scenario::Stopped, 7), (Scenario::Frame, 1)] {
+        let root = stopped_in(scenario, CrashPoint::AfterSaved);
+        let text = String::from_utf8(root.bytes()).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.contains("commit_intent"))
+            .unwrap();
+        assert!(line.contains(&format!("\"v\":{version},")), "{line}");
+    }
 }

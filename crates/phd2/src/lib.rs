@@ -15,4 +15,4 @@
 mod client;
 mod wire;
 
-pub use client::{Client, ConnectError, Control, Deadlines, Expected, NotConnected};
+pub use client::{Client, ConnectError, Control, Deadlines, Expected, NotConnected, Standing};

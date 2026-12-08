@@ -624,6 +624,7 @@ fn a_commit_intent_naming_another_file_is_refused() {
         length: 1,
         crc32: 0,
         durations_ms: Default::default(),
+        stop_during_exposure: false,
     }))
     .unwrap();
     drop(journal);

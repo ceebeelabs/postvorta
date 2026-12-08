@@ -9,7 +9,11 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use postvorta_model::{FrameSize, Serial, Settle};
+use postvorta_core::center;
+use postvorta_indi::MountDeadlines;
+use postvorta_model::{Degrees, ExposureRequest, FrameSize, FrameType, Hours, Serial, Settle};
+use postvorta_motion::Limits;
+use postvorta_phd2::{Deadlines as Phd2Deadlines, Expected};
 use toml::{Table, Value};
 
 /// Every key, by table; the first entry is the file's top level.
@@ -17,7 +21,23 @@ const KEYS: &[(&str, &[&str])] = &[
     ("", &["data_root", "listen"]),
     ("camera", &["device", "serial"]),
     ("filter_wheel", &["device", "serial", "none"]),
-    ("mount", &["device", "serial"]),
+    (
+        "mount",
+        &[
+            "device",
+            "serial",
+            "connect_seconds",
+            "goto_seconds",
+            "slew_seconds",
+            "tracking_seconds",
+            "abort_seconds",
+            "settle_seconds",
+            "status_timeout_seconds",
+            "position_jump_degrees",
+            "arrival_degrees",
+            "meridian_margin_hours",
+        ],
+    ),
     ("indi", &["address"]),
     (
         "phd2",
@@ -31,6 +51,24 @@ const KEYS: &[(&str, &[&str])] = &[
             "settle_timeout_seconds",
             "dither_pixels",
             "star_loss_seconds",
+            "camera",
+            "mount",
+            "read_seconds",
+            "connect_seconds",
+            "stop_seconds",
+            "poll_seconds",
+            "settle_margin_seconds",
+            "calibration_seconds",
+        ],
+    ),
+    (
+        "centering",
+        &[
+            "tolerance_degrees",
+            "max_attempts",
+            "exposure_seconds",
+            "gain",
+            "offset",
         ],
     ),
     (
@@ -120,6 +158,62 @@ pub struct Solver {
     pub focal_length_mm: Option<f64>,
 }
 
+/// Everything a session with a mount needs beyond the camera's, with each key
+/// it takes present. See [`Config::mount_setup`].
+#[derive(Clone, Debug)]
+pub struct MountSetup {
+    /// The mount's INDI device name.
+    pub device: String,
+    pub deadlines: MountDeadlines,
+    /// What each command is given beyond the adapter's wait, to show in the
+    /// reports.
+    pub settle: Duration,
+    pub limits: Limits,
+    /// The equipment PHD2's profile is expected to have.
+    pub expected: Expected,
+    pub guider: Phd2Deadlines,
+    pub centering: center::Settings,
+    pub exposure_margin: Duration,
+}
+
+/// The `[mount]` keys beyond the device, as the file has them.
+#[derive(Clone, Copy, Debug, Default)]
+struct MountKeys {
+    connect: Option<Duration>,
+    goto: Option<Duration>,
+    slew: Option<Duration>,
+    tracking: Option<Duration>,
+    abort: Option<Duration>,
+    settle: Option<Duration>,
+    status_timeout: Option<Duration>,
+    position_jump: Option<Degrees>,
+    arrival: Option<Degrees>,
+    meridian_margin: Option<Hours>,
+}
+
+/// The `[phd2]` keys a session with a mount needs, beyond the profile and the
+/// frame size.
+#[derive(Clone, Debug, Default)]
+struct GuiderKeys {
+    camera: Option<String>,
+    mount: Option<String>,
+    read: Option<Duration>,
+    connect: Option<Duration>,
+    stop: Option<Duration>,
+    poll: Option<Duration>,
+    settle_margin: Option<Duration>,
+    calibration: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CenteringKeys {
+    tolerance: Option<Degrees>,
+    max_attempts: Option<u32>,
+    exposure_seconds: Option<f64>,
+    gain: Option<i32>,
+    offset: Option<i32>,
+}
+
 /// Times past the meridian (ADR 0011).
 #[derive(Clone, Copy, Debug)]
 pub struct Meridian {
@@ -196,6 +290,9 @@ pub struct Config {
     pub solver: Solver,
     pub meridian: Meridian,
     deadlines: Deadlines,
+    mount_keys: MountKeys,
+    guider_keys: GuiderKeys,
+    centering_keys: CenteringKeys,
 }
 
 /// Why the configuration is refused. It holds no value from the file.
@@ -288,7 +385,7 @@ impl Config {
         let camera = device(&mut file, "camera")?;
         let no_filter_wheel = no_wheel(&mut file)?;
         let filter_wheel = device(&mut file, "filter_wheel")?;
-        let mount = device(&mut file, "mount")?;
+        let (mount, mount_keys) = mount(&mut file)?;
 
         let mut indi = Section::take(&mut file, "indi")?;
         let indi_address = indi.server("address", INDI_PORT)?;
@@ -305,6 +402,16 @@ impl Config {
             (None, _) => return Err(phd2.refuse("frame_width", "is required with frame_height")),
             (_, None) => return Err(phd2.refuse("frame_height", "is required with frame_width")),
         };
+        let guider_keys = GuiderKeys {
+            camera: phd2.name("camera")?,
+            mount: phd2.name("mount")?,
+            read: phd2.seconds("read_seconds")?,
+            connect: phd2.seconds("connect_seconds")?,
+            stop: phd2.seconds("stop_seconds")?,
+            poll: phd2.seconds("poll_seconds")?,
+            settle_margin: phd2.seconds("settle_margin_seconds")?,
+            calibration: phd2.seconds("calibration_seconds")?,
+        };
         let phd2 = Phd2 {
             address,
             profile: phd2.name("profile")?,
@@ -320,6 +427,15 @@ impl Config {
             },
             dither_pixels: phd2.positive("dither_pixels")?.unwrap_or(DITHER_PIXELS),
             star_loss: phd2.seconds("star_loss_seconds")?.unwrap_or(STAR_LOSS),
+        };
+
+        let mut centering = Section::take(&mut file, "centering")?;
+        let centering_keys = CenteringKeys {
+            tolerance: centering.degrees("tolerance_degrees")?,
+            max_attempts: centering.count("max_attempts")?,
+            exposure_seconds: centering.positive("exposure_seconds")?,
+            gain: centering.integer("gain")?,
+            offset: centering.integer("offset")?,
         };
 
         let mut solver = Section::take(&mut file, "solver")?;
@@ -385,7 +501,103 @@ impl Config {
             solver,
             meridian,
             deadlines,
+            mount_keys,
+            guider_keys,
+            centering_keys,
         })
+    }
+
+    /// What a session needs of a configured mount, `None` without a `[mount]`
+    /// table, or the first key that is missing. None has a default: no figure
+    /// is measured on hardware. `h_max_seconds`, `h_end_seconds` and
+    /// `cutoff_lead_seconds` are among them, so a session with a mount has its tracking cutoff.
+    pub fn mount_setup(&self) -> Result<Option<MountSetup>, ConfigError> {
+        let Some(mount) = &self.mount else {
+            return Ok(None);
+        };
+        fn need<T>(
+            table: &'static str,
+            key: &'static str,
+            found: Option<T>,
+        ) -> Result<T, ConfigError> {
+            found.ok_or_else(|| refused(table, key, "is required and has no default"))
+        }
+        let m = &self.mount_keys;
+        let deadlines = MountDeadlines {
+            connect: need("mount", "connect_seconds", m.connect)?,
+            goto: need("mount", "goto_seconds", m.goto)?,
+            slew: need("mount", "slew_seconds", m.slew)?,
+            tracking: need("mount", "tracking_seconds", m.tracking)?,
+            abort: need("mount", "abort_seconds", m.abort)?,
+        };
+        let settle = need("mount", "settle_seconds", m.settle)?;
+        let limits = Limits {
+            status_timeout: need("mount", "status_timeout_seconds", m.status_timeout)?,
+            position_jump: need("mount", "position_jump_degrees", m.position_jump)?,
+            arrival: need("mount", "arrival_degrees", m.arrival)?,
+            meridian_margin: need("mount", "meridian_margin_hours", m.meridian_margin)?,
+        };
+        let g = &self.guider_keys;
+        let expected = Expected {
+            profile: need("phd2", "profile", self.phd2.profile.clone())?,
+            // The two are set together.
+            frame_size: need("phd2", "frame_width", self.phd2.frame_size)?,
+            camera: need("phd2", "camera", g.camera.clone())?,
+            mount: need("phd2", "mount", g.mount.clone())?,
+        };
+        let guider = Phd2Deadlines {
+            read: need("phd2", "read_seconds", g.read)?,
+            connect: need("phd2", "connect_seconds", g.connect)?,
+            stop: need("phd2", "stop_seconds", g.stop)?,
+            poll: need("phd2", "poll_seconds", g.poll)?,
+            settle_margin: need("phd2", "settle_margin_seconds", g.settle_margin)?,
+            calibration: need("phd2", "calibration_seconds", g.calibration)?,
+        };
+        let c = &self.centering_keys;
+        let tolerance = need("centering", "tolerance_degrees", c.tolerance)?;
+        let attempts = need("centering", "max_attempts", c.max_attempts)?;
+        let exposure = ExposureRequest {
+            frame_type: FrameType::Light,
+            seconds: need("centering", "exposure_seconds", c.exposure_seconds)?,
+            gain: need("centering", "gain", c.gain)?,
+            offset: need("centering", "offset", c.offset)?,
+        };
+        need("meridian", "h_max_seconds", self.meridian.h_max)?;
+        need("meridian", "h_end_seconds", self.meridian.h_end)?;
+        need("meridian", "cutoff_lead_seconds", self.meridian.cutoff_lead)?;
+        Ok(Some(MountSetup {
+            device: mount.device.clone(),
+            deadlines,
+            settle,
+            limits,
+            expected,
+            guider,
+            centering: center::Settings::new(tolerance, attempts, exposure),
+            exposure_margin: self.exposure_margin()?,
+        }))
+    }
+
+    /// How long a Stop's own connections and answers are waited for, where the
+    /// configuration says: the mount's connect and abort, and PHD2's connect,
+    /// read and stop. A Stop is sent whether or not they are set.
+    pub(crate) fn stop_waits(&self, unset: Duration) -> (MountDeadlines, Phd2Deadlines) {
+        let (m, g) = (&self.mount_keys, &self.guider_keys);
+        let mount = MountDeadlines {
+            connect: m.connect.unwrap_or(unset),
+            goto: unset,
+            slew: unset,
+            tracking: unset,
+            abort: m.abort.unwrap_or(unset),
+        };
+        let guider = Phd2Deadlines {
+            read: g.read.unwrap_or(unset),
+            connect: g.connect.unwrap_or(unset),
+            stop: g.stop.unwrap_or(unset),
+            poll: g.poll.unwrap_or(Duration::from_millis(200)),
+            settle_margin: unset,
+            calibration: unset,
+        };
+        (mount, guider)
     }
 
     /// The exposure margin of the time budget before the meridian (ADR
@@ -573,6 +785,40 @@ fn device(file: &mut Table, role: &'static str) -> Result<Option<Device>, Config
     Ok(Some(Device { device, serial }))
 }
 
+/// The `[mount]` table: the role, as [`device`] reads it, and its figures.
+fn mount(file: &mut Table) -> Result<(Option<Device>, MountKeys), ConfigError> {
+    if !file.contains_key("mount") {
+        return Ok((None, MountKeys::default()));
+    }
+    let mut section = Section::take(file, "mount")?;
+    let device = section
+        .name("device")?
+        .ok_or_else(|| section.refuse("device", "is required for this role"))?;
+    let serial = section.name("serial")?.map(Serial::new);
+    let margin = section.positive("meridian_margin_hours")?;
+    let margin = match margin {
+        None => None,
+        Some(hours) => Some(
+            Hours::new(hours)
+                .filter(|_| hours < 12.0)
+                .ok_or_else(|| section.refuse("meridian_margin_hours", "must be under 12"))?,
+        ),
+    };
+    let keys = MountKeys {
+        connect: section.seconds("connect_seconds")?,
+        goto: section.seconds("goto_seconds")?,
+        slew: section.seconds("slew_seconds")?,
+        tracking: section.seconds("tracking_seconds")?,
+        abort: section.seconds("abort_seconds")?,
+        settle: section.seconds("settle_seconds")?,
+        status_timeout: section.seconds("status_timeout_seconds")?,
+        position_jump: section.degrees("position_jump_degrees")?,
+        arrival: section.degrees("arrival_degrees")?,
+        meridian_margin: margin,
+    };
+    Ok((Some(Device { device, serial }), keys))
+}
+
 /// The values of one table, taken one at a time.
 struct Section {
     name: &'static str,
@@ -693,6 +939,39 @@ impl Section {
                 .map(Some)
                 .map_err(|_| self.refuse(key, "is not a time")),
             None => Ok(None),
+        }
+    }
+
+    /// An angle above 0 and at most 180 degrees.
+    fn degrees(&mut self, key: &'static str) -> Result<Option<Degrees>, ConfigError> {
+        match self.positive(key)? {
+            None => Ok(None),
+            Some(degrees) => Degrees::new(degrees)
+                .filter(|_| degrees <= 180.0)
+                .map(Some)
+                .ok_or_else(|| self.refuse(key, "must be at most 180")),
+        }
+    }
+
+    fn integer(&mut self, key: &'static str) -> Result<Option<i32>, ConfigError> {
+        match self.values.remove(key) {
+            None => Ok(None),
+            Some(Value::Integer(number)) => i32::try_from(number)
+                .map(Some)
+                .map_err(|_| self.refuse(key, "is out of range")),
+            Some(_) => Err(self.refuse(key, "must be a whole number")),
+        }
+    }
+
+    /// A whole number above 0.
+    fn count(&mut self, key: &'static str) -> Result<Option<u32>, ConfigError> {
+        match self.integer(key)? {
+            None => Ok(None),
+            Some(number) => u32::try_from(number)
+                .ok()
+                .filter(|&number| number > 0)
+                .map(Some)
+                .ok_or_else(|| self.refuse(key, "must be above 0")),
         }
     }
 

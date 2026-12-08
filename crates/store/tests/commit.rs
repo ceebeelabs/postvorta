@@ -21,6 +21,7 @@ fn a_good_delivery_is_saved() {
     assert_eq!(
         result,
         Ok(Saved {
+            stop_during_exposure: false,
             frame: frame(1),
             attempt: 1,
             path: saved(1),
@@ -48,6 +49,7 @@ fn a_good_delivery_is_saved() {
         length,
         crc32,
         durations_ms,
+        stop_during_exposure: false,
     } = &entries[0]
     else {
         unreachable!();
