@@ -1,7 +1,7 @@
 # 0045. Stop starts nothing more and lets the exposure under way finish
 
-- Status: Proposed
-- Date: 2026-12-07
+- Status: Accepted
+- Date: 2026-12-08
 
 ## Context
 
