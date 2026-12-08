@@ -2,9 +2,12 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 pub struct TempHome(PathBuf);
 
@@ -39,19 +42,55 @@ impl TempHome {
         format!("data_root = '{}'\n", self.0.join("data").display())
     }
 
+    /// [`Self::data_root_line`], and a loopback port chosen at start.
+    pub fn serving_lines(&self) -> String {
+        format!("{}listen = '127.0.0.1:0'\n", self.data_root_line())
+    }
+
     /// Writes the configuration at its default place.
     pub fn configure(&self, text: &str) {
         fs::create_dir_all(self.support()).unwrap();
         fs::write(self.support().join("config.toml"), text).unwrap();
     }
 
-    /// Runs the binary with this folder as its home.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postvorta"));
+        command.args(args).env("HOME", &self.0);
+        command
+    }
+
+    /// Runs the binary with this folder as its home, until it exits. One that
+    /// starts to serve does not exit: use [`Self::serve`] for it.
     pub fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_postvorta"))
-            .args(args)
-            .env("HOME", &self.0)
-            .output()
-            .unwrap()
+        self.command(args).output().unwrap()
+    }
+
+    /// Starts the binary and waits for it to say where it listens.
+    pub fn serve(&self, args: &[&str]) -> Served {
+        let mut child = self
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut said = String::new();
+        stdout.read_line(&mut said).unwrap();
+        let address = said
+            .split_once("listening on http://")
+            .and_then(|(_, rest)| rest.split(';').next())
+            .and_then(|address| address.parse().ok());
+        let Some(address) = address else {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("it does not serve: {said}{}", stderr(&output));
+        };
+        Served {
+            child,
+            stdout,
+            said,
+            address,
+        }
     }
 
     /// Everything in every file of the log folder.
@@ -72,4 +111,71 @@ impl Drop for TempHome {
 
 pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The binary while it serves. Dropping it kills it.
+pub struct Served {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    said: String,
+    pub address: SocketAddr,
+}
+
+impl Served {
+    /// Kills it and gives everything it printed.
+    pub fn stop(mut self) -> String {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        let mut said = std::mem::take(&mut self.said);
+        self.stdout.read_to_string(&mut said).unwrap();
+        let mut error = self.child.stderr.take().unwrap();
+        error.read_to_string(&mut said).unwrap();
+        said
+    }
+
+    /// One request on its own connection. `head` is the request line and the
+    /// headers, a line each; the whole answer is given back.
+    pub fn send(&self, head: &[&str], body: &str) -> Answer {
+        let mut request = String::new();
+        for line in head {
+            request += line;
+            request += "\r\n";
+        }
+        request += &format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(self.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        Answer(answer)
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug)]
+pub struct Answer(pub String);
+
+impl Answer {
+    pub fn status(&self) -> u16 {
+        self.0.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let head = self.0.split("\r\n\r\n").next().unwrap();
+        head.lines().find_map(|line| {
+            let (found, value) = line.split_once(':')?;
+            found.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
 }
