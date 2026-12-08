@@ -178,6 +178,15 @@ fn image() -> Vec<u8> {
     bytes
 }
 
+/// [`image`] as the camera delivers a dark.
+fn dark_image() -> Vec<u8> {
+    let mut bytes = image();
+    let light = b"Light Frame";
+    let at = bytes.windows(light.len()).position(|w| w == light).unwrap();
+    bytes[at..at + light.len()].copy_from_slice(b"Dark Frame ");
+    bytes
+}
+
 /// A solved `.ini` of ASTAP's keys, written by hand, centered here.
 fn solved(center: J2000) -> Vec<u8> {
     format!(
@@ -1900,5 +1909,44 @@ fn past_the_second_side_limit_no_centering_exposure_starts_and_no_go_to_is_sent(
             "{pause}"
         );
         assert_eq!(exposures(&bench.indi), 0);
+    });
+}
+
+#[test]
+fn a_cutoff_while_the_last_frame_is_committed_still_pauses_the_sequence() {
+    runtime(async {
+        let plan = plan_of(vec![lights("East", east_target(), 1, 1), darks(EXPOSURE)]);
+        let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+        seq.confirm_covered(1).await.unwrap();
+        bench.indi.set_image(dark_image());
+        // The dark is the last frame of the plan.
+        let held = bench.spy.stall_record("\"type\":\"frame_saved\"");
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            held.reached().await;
+            bench.at_hour_angle(east_target(), 3545.0);
+            let deadline = Instant::now() + LONG;
+            while !bench.gate.cutoff_underway() {
+                assert!(Instant::now() < deadline, "no cutoff");
+                sleep(Duration::from_millis(10)).await;
+            }
+            held.release.send(()).unwrap();
+        });
+        let pause = paused(ended);
+        let Pause::SecondSideLimit(cut) = &pause else {
+            panic!("{pause}");
+        };
+        assert_eq!(cut.tracking_off, TrackingOff::Confirmed);
+        assert_eq!(bench.tracking_offs(), 1);
+        assert!(
+            seq.frame_states()
+                .iter()
+                .all(|(_, state)| *state == FrameState::Saved)
+        );
+        // Said once: every frame is saved.
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
     });
 }

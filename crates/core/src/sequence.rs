@@ -694,26 +694,25 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// cannot be written still pauses.
     pub async fn run(&mut self, events: &mut impl DeviceEvents) -> Ended {
         self.report(None);
-        let pause = match self.go(events).await {
-            Ok(()) => {
-                self.report(None);
-                return Ended::Finished;
-            }
+        let stopped_by = match self.go(events).await {
+            Ok(()) => None,
             // A device that came or went explains a mount that is no longer
             // where it was put, as a restarted driver does.
             Err(pause @ (Pause::NotTracking(_) | Pause::NotCentered(_))) => {
-                match self.look(events) {
+                Some(match self.look(events) {
                     Err(changed @ Pause::DevicesChanged(_)) => changed,
                     _ => pause,
-                }
+                })
             }
-            Err(pause) => pause,
+            Err(pause) => Some(pause),
         };
         self.report(None);
-        // A cutoff on the second side explains whatever else stopped.
-        let pause = match self.pointing.limit_reached(&self.timer).await {
-            Some(limit) => limit,
-            None => pause,
+        // A cutoff on the second side explains whatever else stopped, and one
+        // that began while the last frame was taken or committed still pauses
+        // the run.
+        let limit = self.pointing.limit_reached(&self.timer).await;
+        let Some(pause) = limit.or(stopped_by) else {
+            return Ended::Finished;
         };
         // The journal writes it whether or not anyone waits, and a disk that
         // stalls must not keep the operator from hearing of the pause.
