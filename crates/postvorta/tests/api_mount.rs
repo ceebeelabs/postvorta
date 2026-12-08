@@ -484,6 +484,45 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
     assert_eq!(rig.phd2_sent("guide") + rig.phd2_sent("set_connected"), 0);
 }
 
+#[test]
+fn after_a_cutoff_the_operator_stands_it_down_and_the_session_goes_on() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(true);
+    rig.open(json!([lights(1)]));
+    rig.prompt("mount_state");
+    let state = rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+            && state["mount"]["readings"]["position"]["state"] == "settled"
+    });
+    let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+        .as_f64()
+        .unwrap();
+    let sent = rig.mount_sent(TRACK);
+    rig.core
+        .server
+        .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+    rig.confirm("mount_state");
+    rig.prompt("guider_connect");
+    rig.core
+        .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
+    // Back to before the meridian of the target. The cutoff that has begun
+    // keeps what it began with, and holds the axes stopped for the status
+    // timeout before it ends.
+    rig.core.server.set_sidereal_time(LST);
+    thread::sleep(Duration::from_secs(9));
+
+    rig.confirm("guider_connect");
+    let text = rig.prompt("cutoff_stand_down")["text"].clone();
+    let text = text.as_str().unwrap();
+    assert!(text.contains("tracking was confirmed off"), "{text}");
+    assert_eq!(rig.mount_sent(GOTO), 0);
+    rig.confirm("cutoff_stand_down");
+    rig.confirm("guiding");
+    rig.confirm("dither_scale");
+    rig.confirm("target");
+    rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > 0);
+}
+
 /// Puts a FIFO at `name` in the support folder: opening it blocks until the
 /// other end is opened, as a disk that stalls would.
 fn stall(rig: &Rig, name: &str) -> PathBuf {

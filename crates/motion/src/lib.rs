@@ -17,7 +17,7 @@ pub use cutoff::{
 };
 pub use gate::{
     Attachment, ConnectPrompt, Deadlines, Executed, GotoRefusal, Guided, GuiderRefusal, MotionGate,
-    NoGuider, Prediction, Refusal, StatePrompt, SyncData,
+    NoGuider, NoStandDown, Prediction, Refusal, StandDownPrompt, StatePrompt, SyncData,
 };
 pub use state::{
     Clock, Limits, Motion, MountState, NotConfirmable, Phase, Prompt, Refused, Sent, State,
