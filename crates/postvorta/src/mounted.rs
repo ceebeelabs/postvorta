@@ -1,7 +1,7 @@
 //! The mount and PHD2 of the core's task: claiming them for a session with the
 //! tracking cutoff, the operator's questions before the sequence may use them,
 //! and the Stop, which is sent with or without a session. A claim whose mount
-//! the operator confirmed outlives its session, cutoff and all (ADR 0046).
+//! the operator confirmed outlives its session, cutoff and all (ADR 0047).
 //!
 //! Every command to either goes through the motion gate (ADR 0029). A Stop
 //! without a session uses a gate of its own whose records go nowhere: the Stop
@@ -55,7 +55,7 @@ const WATCH_AGAIN: Duration = Duration::from_secs(1);
 
 /// Reads the mount for as long as the core runs, with a session or without,
 /// over a connection of its own that claims no device, so nothing can be sent
-/// to the mount through it (ADR 0046).
+/// to the mount through it (ADR 0047).
 pub(crate) fn watch(config: &Config, device: &str) -> IndiMountStatus {
     let (within, _) = config.stop_waits(STOP_WAIT);
     let (client, _) = Client::new(config.indi_address);

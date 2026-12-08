@@ -396,7 +396,7 @@ impl Journal {
 }
 
 /// A session's journal as held by something that may outlive the session: the
-/// mount's motion gate (ADR 0046). Once detached it records nothing and every
+/// mount's motion gate (ADR 0047). Once detached it records nothing and every
 /// write fails, so the gate sends no command that needs a record. It is never
 /// attached again.
 pub struct Detachable(Mutex<Option<Arc<Journal>>>);

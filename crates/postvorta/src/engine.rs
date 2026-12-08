@@ -11,7 +11,7 @@
 //! claims the mount and PHD2 ([`crate::mounted`]), starts only after the
 //! operator approved the tracking cutoff, points, guides and dithers, and Stop
 //! is sent to both, with or without a session. The mount is read from startup,
-//! and the cutoff of a confirmed mount goes on after its session (ADR 0046).
+//! and the cutoff of a confirmed mount goes on after its session (ADR 0047).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
