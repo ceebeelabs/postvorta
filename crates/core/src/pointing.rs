@@ -109,7 +109,8 @@ pub trait Pointing<C: Camera>: Send + Sync {
     fn fits(&self, position: Option<J2000>, seconds: f64) -> Result<Option<Fits>, Pause>;
 
     /// The time budget for a dark or a bias of `seconds`: only the second
-    /// side of the pier has one (ADR 0037).
+    /// side of the pier has one, for a mount that is not known to be stopped
+    /// (ADR 0037, ADR 0046).
     fn calibration_fits(&self, seconds: f64) -> Result<Option<Fits>, Pause>;
 
     /// The pause for a tracking cutoff on the second side that has not been
@@ -875,8 +876,10 @@ where
     }
 
     fn calibration_fits(&self, seconds: f64) -> Result<Option<Fits>, Pause> {
-        // The rule is for a known mount: an unknown one is not on a side.
-        if let State::Unknown(_) = self.gate.state() {
+        // The rule is for a known mount: an unknown one is not on a side
+        // (ADR 0037). One that is stopped does not move toward the pier, and
+        // the frame needs no tracking (ADR 0046).
+        if let State::Unknown(_) | State::Known(Phase::Stopped) = self.gate.state() {
             return Ok(None);
         }
         budget::second_side_fits(

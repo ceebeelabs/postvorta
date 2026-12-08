@@ -822,10 +822,16 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     settled(report, cooling)
                         .map_err(|said| format!("the camera is no longer at its target: {said}"))?;
                 }
-                if calibration {
-                    Ok(())
-                } else {
+                if !calibration {
                     pointing.ready()
+                } else if fits.is_none() {
+                    // No budget applied when it was checked: tracking may
+                    // have started since (ADR 0046).
+                    (pointing.calibration_fits(shot.seconds))
+                        .map(drop)
+                        .map_err(|pause| pause.to_string())
+                } else {
+                    Ok(())
                 }
             };
             let capture = &mut self.capture;

@@ -1825,6 +1825,12 @@ fn darks(seconds: f64) -> Block {
     }
 }
 
+fn all_saved(seq: &Seq) -> bool {
+    seq.frame_states()
+        .iter()
+        .all(|(_, state)| *state == FrameState::Saved)
+}
+
 #[test]
 fn at_the_second_side_limit_tracking_is_turned_off_and_the_sequence_pauses() {
     runtime(async {
@@ -1854,10 +1860,11 @@ fn at_the_second_side_limit_tracking_is_turned_off_and_the_sequence_pauses() {
         bench
             .written_saying("sequence_paused", "second side of the pier was reached")
             .await;
-        // Said once. A dark is an exposure too, and none starts there.
-        let again = paused(run(&mut seq, &mut events).await);
-        assert!(matches!(again, Pause::NoRoom(_)), "{again}");
-        assert_eq!(exposures(&bench.indi), taken);
+        // Said once. The mount does not track, so the dark is taken (ADR 0046).
+        bench.indi.set_image(dark_image());
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.indi), taken + 1);
+        assert!(all_saved(&seq));
         // Nothing started motion after the cutoff.
         assert_eq!(bench.phd2_sent("guide"), moved);
         assert_eq!(bench.go_tos(), go_tos);
@@ -1888,6 +1895,142 @@ fn on_the_second_side_a_light_or_a_dark_that_does_not_fit_is_not_started() {
             assert_eq!(exposures(&bench.indi), plan.blocks.len());
         });
     }
+}
+
+/// [`image`] as the camera delivers a bias of the same length.
+fn bias_image() -> Vec<u8> {
+    let mut bytes = image();
+    let light = b"Light Frame";
+    let at = bytes.windows(light.len()).position(|w| w == light).unwrap();
+    bytes[at..at + light.len()].copy_from_slice(b"Bias Frame ");
+    bytes
+}
+
+#[test]
+fn past_the_cutoff_darks_and_bias_run_while_the_mount_is_stopped_and_no_light_does() {
+    let bias = Block::Bias {
+        seconds: EXPOSURE,
+        count: 2,
+        gain: 139,
+        offset: 21,
+    };
+    let dark = Block::Dark {
+        seconds: EXPOSURE,
+        count: 2,
+        gain: 139,
+        offset: 21,
+    };
+    for (calibration, delivered) in [(dark, dark_image()), (bias, bias_image())] {
+        runtime(async {
+            let plan = plan_of(vec![
+                lights("East", east_target(), 1, 1),
+                calibration.clone(),
+                lights("East", east_target(), 1, 1),
+            ]);
+            let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+            // Past H_end itself: no time is left on that side at all.
+            bench.at_hour_angle(east_target(), 3700.0);
+            wait_for_phase(&bench.gate, Phase::Stopped).await;
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(pause, Pause::SecondSideLimit(_)), "{pause}");
+            let (taken, moved) = (exposures(&bench.indi), bench.mount_commands());
+
+            seq.confirm_covered(1).await.unwrap();
+            bench.indi.set_image(delivered.clone());
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(pause, Pause::NeedsUncover { .. }), "{pause}");
+            assert_eq!(exposures(&bench.indi), taken + 2);
+            let states = seq.frame_states();
+            let saved = states.iter().filter(|(_, s)| *s == FrameState::Saved);
+            assert_eq!(saved.count(), 3);
+
+            // The light after them stays held to the limit.
+            seq.confirm_uncovered(2).await.unwrap();
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(
+                matches!(&pause, Pause::Refused(why) if why.contains("cutoff")),
+                "{pause}"
+            );
+            assert_eq!(exposures(&bench.indi), taken + 2);
+            assert_eq!(bench.mount_commands(), moved);
+        });
+    }
+}
+
+#[test]
+fn a_dark_is_held_to_the_limit_again_if_tracking_starts_before_it_is_sent() {
+    runtime(async {
+        // A gain of its own, so that the camera has to be set for the dark.
+        let dark = Block::Dark {
+            seconds: 4000.0,
+            count: 1,
+            gain: 100,
+            offset: 21,
+        };
+        let plan = plan_of(vec![lights("East", east_target(), 1, 1), dark]);
+        let (mut seq, bench) = bench(&plan, Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+        let _ = bench.gate.set_tracking(Tracking::Off, None).await.unwrap();
+        wait_for_phase(&bench.gate, Phase::Stopped).await;
+        seq.confirm_covered(1).await.unwrap();
+        let taken = exposures(&bench.indi);
+        // The dark passed its check with the mount stopped, and waits for the
+        // camera to answer for its gain and offset.
+        let settings = || {
+            let sent = commanded(&bench.indi, CAMERA);
+            sent.iter().filter(|name| *name == "CCD_CONTROLS").count()
+        };
+        let set = settings();
+        bench.indi.ignore_next(CAMERA, "CCD_CONTROLS");
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            let deadline = Instant::now() + LONG;
+            while settings() == set {
+                assert!(Instant::now() < deadline, "no setting");
+                sleep(Duration::from_millis(5)).await;
+            }
+            let _ = bench.gate.set_tracking(Tracking::On, None).await.unwrap();
+            wait_for_phase(&bench.gate, Phase::Tracking).await;
+            bench.indi.update(
+                CAMERA,
+                "CCD_CONTROLS",
+                postvorta_testkit::indi::State::Ok,
+                &[("Gain", "100"), ("Offset", "21")],
+            );
+        });
+        let pause = paused(ended);
+        assert!(
+            matches!(&pause, Pause::Refused(why) if why.contains("cutoff")),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.indi), taken);
+    });
+}
+
+#[test]
+fn a_dark_with_an_unknown_mount_is_taken_and_nothing_is_sent_to_the_mount() {
+    runtime(async {
+        let plan = plan_of(vec![lights("East", east_target(), 1, 1), darks(EXPOSURE)]);
+        let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+        bench.gate.connection_lost();
+        assert!(matches!(bench.gate.state(), State::Unknown(_)));
+        seq.confirm_covered(1).await.unwrap();
+        bench.indi.set_image(dark_image());
+        let moved = bench.mount_commands();
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert!(all_saved(&seq));
+        assert_eq!(bench.mount_commands(), moved);
+    });
 }
 
 #[test]
