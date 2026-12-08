@@ -37,7 +37,7 @@ use postvorta_model::{
     GuiderStatus, Hours, J2000, OfDate, Outcome, PierSide, Settle, SolveHint, SolveOutcome, Solver,
     Tracking,
 };
-use postvorta_motion::{Alert, Guided, Limits, Phase, State};
+use postvorta_motion::{Alert, Guided, Limits, NoRoom, Phase, State, TrackingOff};
 use postvorta_phd2::{Client as Phd2Client, Control, Deadlines as Phd2Deadlines, Expected};
 use postvorta_store::journal::SessionStart;
 use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
@@ -175,6 +175,15 @@ fn image() -> Vec<u8> {
     let card = b"EXPTIME =                 0.05";
     let at = bytes.windows(card.len()).position(|w| w == card).unwrap();
     bytes[at..at + card.len()].copy_from_slice(b"EXPTIME =                  0.8");
+    bytes
+}
+
+/// [`image`] as the camera delivers a dark.
+fn dark_image() -> Vec<u8> {
+    let mut bytes = image();
+    let light = b"Light Frame";
+    let at = bytes.windows(light.len()).position(|w| w == light).unwrap();
+    bytes[at..at + light.len()].copy_from_slice(b"Dark Frame ");
     bytes
 }
 
@@ -350,11 +359,14 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
     let meridian = Meridian {
         h_min: Duration::from_secs(300),
         h_max: Some(Duration::from_secs(900)),
+        h_end: Some(Duration::from_secs(3600)),
         cutoff_lead: Some(Duration::from_secs(60)),
         exposure_margin: None,
     };
     let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
-    let meridian = proposal.approve(proposal.h_max()).unwrap();
+    let meridian = proposal
+        .approve(proposal.h_max(), proposal.h_end())
+        .unwrap();
     let deadlines = MountDeadlines {
         connect: LONG,
         goto: LONG,
@@ -598,6 +610,21 @@ impl Bench {
                 return lines;
             }
             assert!(Instant::now() < deadline, "no {kind}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits for a record of one type that says `text`, where an earlier
+    /// record of the type is already there.
+    async fn written_saying(&self, kind: &str, text: &str) {
+        let deadline = Instant::now() + LONG;
+        while !self
+            .written(kind)
+            .await
+            .iter()
+            .any(|line| line.contains(text))
+        {
+            assert!(Instant::now() < deadline, "no {kind} saying {text}");
             sleep(Duration::from_millis(10)).await;
         }
     }
@@ -1381,11 +1408,14 @@ fn a_cutoff_under_way_starts_no_exposure() {
         let meridian = Meridian {
             h_min: Duration::from_secs(1),
             h_max: Some(Duration::from_secs(30)),
+            h_end: Some(Duration::from_secs(3600)),
             cutoff_lead: Some(Duration::from_secs(20)),
             exposure_margin: None,
         };
         let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
-        let plan = proposal.approve(proposal.h_max()).unwrap();
+        let plan = proposal
+            .approve(proposal.h_max(), proposal.h_end())
+            .unwrap();
         let lst = bench.indi.sidereal_time();
         let past = postvorta_model::OfDate::new(
             Hours::new((lst - 0.1).rem_euclid(24.0)).unwrap(),
@@ -1768,4 +1798,166 @@ fn a_phd2_error_leaves_none_of_its_text_in_the_journal() {
             assert!(journal.contains("left out of the journal"), "{journal}");
         });
     }
+}
+
+// The second side of the pier (ADR 0037). With `bench`'s settings `H_end` is
+// 3600 s and the lead 60 s. At the fake's sidereal time this target is about
+// half an hour past the meridian, so a go-to to it ends on the east side.
+
+fn east_target() -> J2000 {
+    J2000::new(Hours::new(4.5).unwrap(), degrees(20.0)).unwrap()
+}
+
+fn long_lights(seconds: f64) -> Block {
+    let mut block = lights("East", east_target(), 1, 1);
+    if let Block::Light { seconds: long, .. } = &mut block {
+        *long = seconds;
+    }
+    block
+}
+
+fn darks(seconds: f64) -> Block {
+    Block::Dark {
+        seconds,
+        count: 1,
+        gain: 139,
+        offset: 21,
+    }
+}
+
+#[test]
+fn at_the_second_side_limit_tracking_is_turned_off_and_the_sequence_pauses() {
+    runtime(async {
+        let plan = plan_of(vec![lights("East", east_target(), 1, 1), darks(EXPOSURE)]);
+        let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+        let (_send, mut events) = events();
+        assert_eq!(approve(&mut seq, &mut events).await, PierSide::East);
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+        assert_eq!(bench.tracking_offs(), 0);
+        let (moved, go_tos) = (bench.phd2_sent("guide"), bench.go_tos());
+
+        bench.at_hour_angle(east_target(), 3545.0);
+        wait_for_phase(&bench.gate, Phase::Stopped).await;
+        assert_eq!(bench.tracking_offs(), 1);
+        seq.confirm_covered(1).await.unwrap();
+        let taken = exposures(&bench.indi);
+        let pause = paused(run(&mut seq, &mut events).await);
+        let Pause::SecondSideLimit(cut) = &pause else {
+            panic!("{pause}");
+        };
+        assert_eq!(cut.tracking_off, TrackingOff::Confirmed);
+        assert!(
+            pause.to_string().contains("tracking was confirmed off"),
+            "{pause}"
+        );
+        bench
+            .written_saying("sequence_paused", "second side of the pier was reached")
+            .await;
+        // Said once. A dark is an exposure too, and none starts there.
+        let again = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(again, Pause::NoRoom(_)), "{again}");
+        assert_eq!(exposures(&bench.indi), taken);
+        // Nothing started motion after the cutoff.
+        assert_eq!(bench.phd2_sent("guide"), moved);
+        assert_eq!(bench.go_tos(), go_tos);
+        assert_eq!(bench.tracking_offs(), 1);
+    });
+}
+
+#[test]
+fn on_the_second_side_a_light_or_a_dark_that_does_not_fit_is_not_started() {
+    for plan in [
+        plan_of(vec![long_lights(4000.0)]),
+        plan_of(vec![lights("East", east_target(), 1, 1), darks(4000.0)]),
+    ] {
+        runtime(async {
+            let (mut seq, bench) = bench(&plan, Options::default()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let mut pause = paused(run(&mut seq, &mut events).await);
+            if matches!(pause, Pause::NeedsCover { .. }) {
+                seq.confirm_covered(1).await.unwrap();
+                pause = paused(run(&mut seq, &mut events).await);
+            }
+            assert!(
+                matches!(pause, Pause::NoRoom(NoRoom::Short { .. })),
+                "{pause}"
+            );
+            // The centering image, and the light that fitted before the dark.
+            assert_eq!(exposures(&bench.indi), plan.blocks.len());
+        });
+    }
+}
+
+#[test]
+fn past_the_second_side_limit_no_centering_exposure_starts_and_no_go_to_is_sent() {
+    // About 3900 s past the meridian.
+    let past = J2000::new(Hours::new(3.9).unwrap(), degrees(20.0)).unwrap();
+    let plan = plan_of(vec![lights("Past", past, 1, 1)]);
+    // With the cutoff, the gate has the limit and refuses the go-to.
+    runtime(async {
+        let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+        let (_send, mut events) = events();
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(
+            matches!(&pause, Pause::Refused(why) if why.contains("second side")),
+            "{pause}"
+        );
+        assert_eq!(bench.go_tos(), 0);
+        assert_eq!(exposures(&bench.indi), 0);
+    });
+    // A gate that was given no limit sends it, and the sequence's own budget
+    // still starts no exposure there.
+    runtime(async {
+        let (mut seq, bench) = bench(&plan, Options::default()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(
+            matches!(&pause, Pause::NotCentered(why)
+                if why.contains("no centering exposure was started")),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.indi), 0);
+    });
+}
+
+#[test]
+fn a_cutoff_while_the_last_frame_is_committed_still_pauses_the_sequence() {
+    runtime(async {
+        let plan = plan_of(vec![lights("East", east_target(), 1, 1), darks(EXPOSURE)]);
+        let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+        seq.confirm_covered(1).await.unwrap();
+        bench.indi.set_image(dark_image());
+        // The dark is the last frame of the plan.
+        let held = bench.spy.stall_record("\"type\":\"frame_saved\"");
+        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+            held.reached().await;
+            bench.at_hour_angle(east_target(), 3545.0);
+            let deadline = Instant::now() + LONG;
+            while !bench.gate.cutoff_underway() {
+                assert!(Instant::now() < deadline, "no cutoff");
+                sleep(Duration::from_millis(10)).await;
+            }
+            held.release.send(()).unwrap();
+        });
+        let pause = paused(ended);
+        let Pause::SecondSideLimit(cut) = &pause else {
+            panic!("{pause}");
+        };
+        assert_eq!(cut.tracking_off, TrackingOff::Confirmed);
+        assert_eq!(bench.tracking_offs(), 1);
+        assert!(
+            seq.frame_states()
+                .iter()
+                .all(|(_, state)| *state == FrameState::Saved)
+        );
+        // Said once: every frame is saved.
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+    });
 }

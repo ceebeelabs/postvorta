@@ -940,6 +940,7 @@ fn pause_kind(pause: &Pause) -> &'static str {
         Pause::CoolingTimedOut { .. } => "cooling_timed_out",
         Pause::Refused(_) => "refused",
         Pause::NoRoom(_) => "no_room",
+        Pause::SecondSideLimit(_) => "second_side_limit",
         Pause::PathStopped(_) => "path_stopped",
         Pause::DevicesChanged(_) => "devices_changed",
         Pause::NeedsAttention(_) => "needs_attention",

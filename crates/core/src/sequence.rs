@@ -33,7 +33,7 @@ use postvorta_model::{
     Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId, PierSide,
     Reading, SessionId, for_operator, live_only,
 };
-use postvorta_motion::{NoRoom, SyncData};
+use postvorta_motion::{CutReport, NoRoom, SyncData};
 use postvorta_store::journal::{CoverWord, Entry, Journal};
 use postvorta_store::reconcile::{Cover, Report, Status};
 
@@ -85,6 +85,9 @@ pub enum Pause {
     /// The exposure does not fit before the tracking cutoff. Nothing was
     /// sent.
     NoRoom(NoRoom),
+    /// The tracking limit on the second side of the pier was reached and the
+    /// cutoff began (ADR 0037). Nothing turns tracking on again.
+    SecondSideLimit(CutReport),
     /// The capture path has stopped and sends nothing more in this run. A new
     /// run, after the operator has looked, may continue.
     PathStopped(String),
@@ -163,6 +166,7 @@ impl fmt::Display for Marked<'_> {
             Pause::Refused(why) => write!(f, "no exposure was started: {why}"),
             Pause::PathStopped(why) => write!(f, "capture stopped: {why}"),
             Pause::NoRoom(why) => write!(f, "no exposure was started: {why}"),
+            Pause::SecondSideLimit(cut) => cut.fmt(f),
             Pause::DevicesChanged(event) => {
                 write!(f, "{}; {CHECK_DEVICES}", describe(event))
             }
@@ -690,22 +694,26 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// cannot be written still pauses.
     pub async fn run(&mut self, events: &mut impl DeviceEvents) -> Ended {
         self.report(None);
-        let pause = match self.go(events).await {
-            Ok(()) => {
-                self.report(None);
-                return Ended::Finished;
-            }
+        let stopped_by = match self.go(events).await {
+            Ok(()) => None,
             // A device that came or went explains a mount that is no longer
             // where it was put, as a restarted driver does.
             Err(pause @ (Pause::NotTracking(_) | Pause::NotCentered(_))) => {
-                match self.look(events) {
+                Some(match self.look(events) {
                     Err(changed @ Pause::DevicesChanged(_)) => changed,
                     _ => pause,
-                }
+                })
             }
-            Err(pause) => pause,
+            Err(pause) => Some(pause),
         };
         self.report(None);
+        // A cutoff on the second side explains whatever else stopped, and one
+        // that began while the last frame was taken or committed still pauses
+        // the run.
+        let limit = self.pointing.limit_reached(&self.timer).await;
+        let Some(pause) = limit.or(stopped_by) else {
+            return Ended::Finished;
+        };
         // The journal writes it whether or not anyone waits, and a disk that
         // stalls must not keep the operator from hearing of the pause.
         drop(self.capture.journal().append(Entry::SequencePaused {
@@ -723,6 +731,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 continue;
             }
             let calibration = self.plan.blocks[block].needs_cover();
+            if let Some(pause) = self.pointing.limit_reached(&self.timer).await {
+                return Err(pause);
+            }
             if let Some(pause) = self.pointing.lost() {
                 return Err(pause);
             }
@@ -774,7 +785,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 self.cool(cooling, events).await?;
             }
             let fits = if calibration {
-                None
+                self.pointing.calibration_fits(shot.seconds)?
             } else {
                 let mut unchanged = unchanged(events, &mut self.changed, &self.stop);
                 let settled = self.pointing.settle(&mut unchanged, &self.timer).await;
@@ -819,6 +830,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             };
             let capture = &mut self.capture;
             let taken = match fits {
+                Some(fits) if calibration => {
+                    capture
+                        .take_fitting(&shot, fits, || timer.now(), ready)
+                        .await
+                }
                 Some(fits) => {
                     let work = capture.take_fitting(&shot, fits, || timer.now(), ready);
                     pointing.watch(&journal, watched, timer, work).await

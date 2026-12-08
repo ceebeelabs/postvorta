@@ -36,7 +36,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use postvorta_astro::{Offset, Utc, displace, offset, separation, to_of_date};
 use postvorta_model::{
@@ -44,10 +44,13 @@ use postvorta_model::{
     MountControl, MountStatus, Outcome, PierSide, SinkError, SolveHint, SolveOutcome, Solver,
     for_operator,
 };
-use postvorta_motion::{Attachment, Clock, GotoRefusal, MotionGate, Phase, Refusal, State};
+use postvorta_motion::{
+    Attachment, Clock, GotoRefusal, MotionGate, NoRoom, Phase, Plan, Refusal, State,
+};
 use postvorta_store::commit::{Notice, Unclaimed};
 
 use crate::Aside;
+use crate::budget;
 
 /// How often the gate's state is read while a go-to ends.
 const POLL: Duration = Duration::from_millis(100);
@@ -83,6 +86,17 @@ pub struct Settings {
     pub first: Search,
     /// The one retry of the same frame after no solution or a timeout.
     pub wider: Search,
+    /// The second side's time budget (ADR 0037): on that side no centering
+    /// exposure starts unless it and the margin end before `H_end − L`.
+    /// `None` for a mount with no approved limits; a sequence sets its own.
+    pub limit: Option<Limit>,
+}
+
+/// The approved limits and what has to be left beyond an exposure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limit {
+    pub plan: Plan,
+    pub margin: Duration,
 }
 
 impl Settings {
@@ -102,6 +116,7 @@ impl Settings {
                 radius: degrees(30.0),
                 time_limit: Duration::from_secs(180),
             },
+            limit: None,
         }
     }
 
@@ -215,6 +230,9 @@ fn unplaced(refusal: &Refusal) -> String {
              margin: the side the go-to ends on is uncertain, and the operator has to approve \
              one"
         .to_owned(),
+        Refusal::NoRoom(NoRoom::Short { .. }) => "the exposure and its margin do not fit before \
+             the tracking cutoff"
+            .to_owned(),
         other => other.to_string(),
     }
 }
@@ -500,7 +518,16 @@ impl<A: Aside, T: Time> Centering<A, T> {
                 .map_err(|why| format!("round {round}: {why}"))?;
             *moves += 1;
             steady(gate, began, *moves)?;
-            let image = self.take_image(camera, settings.exposure, go_on).await?;
+            let start_by = start_by(gate, settings)?;
+            let in_time = || match start_by {
+                Some(latest) if gate.now() > latest => {
+                    Err("the time before the tracking cutoff ran out".to_owned())
+                }
+                _ => Ok(()),
+            };
+            let image = self
+                .take_image(camera, settings.exposure, go_on, &in_time)
+                .await?;
             steady(gate, began, *moves)?;
             let (solved, wider_search) = self.solve(solver, &image, commanded, settings).await?;
             // A Stop or a loss during the solve ends the run, whatever the
@@ -607,6 +634,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         camera: &Cam,
         request: ExposureRequest,
         go_on: GoOn<'_>,
+        in_time: &(dyn Fn() -> Result<(), String> + Send + Sync),
     ) -> Result<String, String> {
         ready(camera)?;
         // Anything left from before is not this image's.
@@ -623,7 +651,10 @@ impl<A: Aside, T: Time> Centering<A, T> {
         go_on()?;
         // And once more after whatever the camera has to set first.
         let outcome = camera
-            .expose_when(request, Delivery(sink), |_| go_on())
+            .expose_when(request, Delivery(sink), |_| {
+                in_time()?;
+                go_on()
+            })
             .await;
         let mut kept = None;
         let mut lost = Vec::new();
@@ -715,6 +746,27 @@ where
         State::Known(other) => Err(format!("the mount is {other:?}, not tracking")),
         State::Unknown(cause) => Err(format!("the mount's state is unknown: {cause}")),
     }
+}
+
+/// The latest moment the centering exposure may be sent, where the second
+/// side's limit applies.
+fn start_by<M, J, S, C, G>(
+    gate: &MotionGate<M, J, S, C, G>,
+    settings: &Settings,
+) -> Result<Option<Instant>, String>
+where
+    M: MountControl,
+    J: IntentJournal,
+    S: MountStatus,
+    C: Clock,
+    G: Attachment,
+{
+    let Some(limit) = settings.limit else {
+        return Ok(None);
+    };
+    budget::second_side_fits(gate, &limit.plan, settings.exposure.seconds, limit.margin)
+        .map(|fits| fits.map(|fits| fits.start_by()))
+        .map_err(|refusal| format!("no centering exposure was started: {}", unplaced(&refusal)))
 }
 
 /// The camera is connected and its exposure reading is settled.

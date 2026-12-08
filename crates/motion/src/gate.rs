@@ -33,8 +33,8 @@ use postvorta_model::{
 
 use crate::pose::between;
 use crate::{
-    Clock, Item, Limits, Motion, MountState, NoRoom, NotConfirmable, Phase, Plan, Prompt, Refused,
-    State,
+    Clock, CutReport, Item, Limits, Motion, MountState, NoRoom, NotConfirmable, Phase, Plan,
+    Prompt, Refused, SecondSide, State, TrackingOff, Unlimited,
 };
 
 /// How long each command may take before the mount is unknown. No figure is
@@ -221,6 +221,10 @@ pub enum GotoRefusal {
         hour_angle: HourAngle,
         margin: Hours,
     },
+    /// The go-to would end on the second side with the target at or past
+    /// `H_end − L`, where the tracking cutoff is due (ADR 0037). It holds no
+    /// hour angle, so that it can be journaled.
+    SecondSideLimit,
 }
 
 impl fmt::Display for GotoRefusal {
@@ -248,6 +252,10 @@ impl fmt::Display for GotoRefusal {
                  this target",
                 hour_angle.hours().get(),
                 margin.get()
+            ),
+            Self::SecondSideLimit => f.write_str(
+                "the go-to would end on the second side of the pier at or past the tracking \
+                 limit there",
             ),
         }
     }
@@ -387,8 +395,13 @@ struct Inner<C> {
     was_unknown: bool,
     /// The adapter's count of connection losses at the last report.
     losses: Option<u64>,
-    /// The tracking cutoff has begun (see [`crate::Cutoff`]).
-    cutoff: bool,
+    /// The tracking cutoff has begun (see [`crate::Cutoff`]), and how it
+    /// stands, until it is stood down.
+    cutoff: Option<CutReport>,
+    /// How many cutoffs have begun.
+    cutoffs: u64,
+    /// The approved settings of the tracking limits, once a cutoff has them.
+    plan: Option<Plan>,
     /// How many go-tos and tracking commands have been begun.
     moves: u64,
     /// The targets of go-tos the mount may be on, the latest last. A go-to
@@ -397,7 +410,7 @@ struct Inner<C> {
     /// mount was unknown since.
     pointed: Vec<OfDate>,
     /// The position last read of a known mount that tracked, which stands in
-    /// when there is no target ([`MotionGate::first_side`]). A mount that is
+    /// when there is no target ([`MotionGate::limited`]). A mount that is
     /// known not to track has none.
     reported: Option<OfDate>,
     /// How many times the operator has confirmed the mount.
@@ -410,6 +423,8 @@ struct Inner<C> {
     side: Option<PierSide>,
     /// The latest go-to began on the second side ([`Inner::second_side`]).
     left_second_side: bool,
+    /// The latest go-to began from a mount that tracked.
+    left_tracking: bool,
 }
 
 impl<C: Clock> Inner<C> {
@@ -421,11 +436,30 @@ impl<C: Clock> Inner<C> {
         self.arrived = true;
     }
 
-    /// Whether the reports exempt the mount from the first-side limit: it is
-    /// known, which only the operator's confirmation makes it, and its pier
-    /// side is settled and east (ADR 0044).
+    /// Whether the reports put the mount on the second side: it is known,
+    /// which only the operator's confirmation makes it, and its pier side is
+    /// settled and east. The first-side limit then does not apply (ADR 0044),
+    /// and the second side's does (ADR 0037).
     fn second_side(&mut self) -> bool {
         matches!(self.state.state(), State::Known(_)) && self.side == Some(PierSide::East)
+    }
+
+    /// What the second side's limit is timed for, for a mount that is there:
+    /// the target of the last go-to that ended, or without one the position
+    /// last read. A mount that is stopped, or that was when the go-to under
+    /// way began, has no limit: it did not track there (ADR 0037).
+    fn second_side_targets(&mut self) -> Vec<OfDate> {
+        let state = self.state.state();
+        let slewing = state == State::Known(Phase::Goto);
+        if state == State::Known(Phase::Stopped) || (slewing && !self.left_tracking) {
+            return Vec::new();
+        }
+        let counted = self.pointed.len().saturating_sub(usize::from(slewing));
+        if counted == 0 {
+            self.reported.into_iter().collect()
+        } else {
+            self.pointed[..counted].to_vec()
+        }
     }
 
     /// Counts a change of the state to unknown, which a later confirmation
@@ -453,10 +487,13 @@ impl<C: Clock> Inner<C> {
     }
 }
 
-/// What the first-side tracking limit goes by, read at one moment.
-pub(crate) struct FirstSide {
-    /// The right ascensions it is timed for: none while the mount is exempt,
-    /// or has no target and no position of a tracking mount to go by.
+/// What the tracking limit goes by, read at one moment.
+pub(crate) struct Limited {
+    /// The side whose limit applies.
+    pub side: PierSide,
+    /// The right ascensions it is timed for: none while the mount has no
+    /// target and no position of a tracking mount to go by, or is on the
+    /// second side and does not track.
     pub targets: Vec<OfDate>,
     /// For [`MotionGate::cutoff_begins`].
     pub confirmations: u64,
@@ -517,7 +554,9 @@ where
                 lapses: 0,
                 was_unknown: true,
                 losses: None,
-                cutoff: false,
+                cutoff: None,
+                cutoffs: 0,
+                plan: None,
                 moves: 0,
                 pointed: Vec::new(),
                 reported: None,
@@ -526,6 +565,7 @@ where
                 arrived: false,
                 side: None,
                 left_second_side: false,
+                left_tracking: false,
             }),
         }
     }
@@ -635,7 +675,68 @@ where
 
     /// Whether the tracking cutoff has begun and has not been stood down.
     pub fn cutoff_underway(&self) -> bool {
+        self.lock().cutoff.is_some()
+    }
+
+    /// How the tracking cutoff that has begun stands.
+    pub fn cutoff_report(&self) -> Option<CutReport> {
         self.lock().cutoff
+    }
+
+    /// The approved settings, from which a go-to past the second side's limit
+    /// is refused. A [`crate::Cutoff`] gives them too; call this where it is
+    /// started later than the first command could be.
+    pub fn set_plan(&self, plan: Plan) {
+        self.lock().plan = Some(plan);
+    }
+
+    /// What the operator sees about the second side of the pier now (ADR
+    /// 0037). It sends nothing.
+    pub fn second_side(&self) -> SecondSide {
+        let report = self.observe();
+        let mut inner = self.lock();
+        let state = inner.state.state();
+        if let State::Unknown(cause) = state {
+            return SecondSide::Unlimited(Unlimited::MountUnknown(cause));
+        }
+        let stopped = state == State::Known(Phase::Stopped);
+        let slewing = state == State::Known(Phase::Goto);
+        let there = if slewing {
+            inner.left_second_side
+        } else {
+            inner.second_side()
+        };
+        if !there {
+            return SecondSide::NotThere;
+        }
+        if stopped {
+            return match inner.cutoff {
+                Some(cut) if cut.side == PierSide::East => SecondSide::CutOff(cut),
+                _ => SecondSide::NotThere,
+            };
+        }
+        let Some(plan) = inner.plan else {
+            return SecondSide::Unlimited(Unlimited::NoSettings);
+        };
+        // A mount that has just been told to track has no target yet.
+        let mut targets = inner.second_side_targets();
+        if targets.is_empty() && !slewing {
+            targets.extend(report.position.settled());
+        }
+        let hour_angle = report.sidereal_time.settled().and_then(|&lst| {
+            targets
+                .iter()
+                .map(|&target| HourAngle::new(lst, target))
+                .reduce(|a, b| if b > a { b } else { a })
+        });
+        match hour_angle {
+            Some(hour_angle) => SecondSide::Watched {
+                hour_angle,
+                h_end: plan.h_end(),
+                left: plan.time_before_second_side_cutoff(hour_angle),
+            },
+            None => SecondSide::NotThere,
+        }
     }
 
     /// The sync data the driver reports now (ADR 0012), `None` if either
@@ -845,7 +946,7 @@ where
             // A Stop, a loss or a confirmation while the intent was written
             // cancels this command.
             // Tracking on is not sent once the cutoff has begun.
-            let allowed = motion != Motion::TrackingOn || !inner.cutoff;
+            let allowed = motion != Motion::TrackingOn || inner.cutoff.is_none();
             if inner.epoch == epoch && allowed {
                 let begun = inner.state.begin(motion, within);
                 if begun.is_ok() {
@@ -925,21 +1026,47 @@ where
     /// The cutoff has begun: from now on a go-to, tracking on, guide and
     /// dither are refused. It does not begin, and `false` is returned, while
     /// the mount is unknown, or if the operator has confirmed it since the
-    /// [`FirstSide`] that `confirmations` is from: what the cutoff goes by is
+    /// [`Limited`] that `confirmations` is from: what the cutoff goes by is
     /// then to be read again.
     ///
     /// Whatever awaits its own I/O is withdrawn: the epoch moves, so a
     /// command that checks it before it is queued is refused, and each
     /// final authorization checks the flag under the gate's lock.
-    pub(crate) fn cutoff_begins(&self, confirmations: u64) -> bool {
+    pub(crate) fn cutoff_begins(&self, confirmations: u64, side: PierSide) -> bool {
         let mut inner = self.lock();
         if matches!(inner.state.state(), State::Unknown(_)) || inner.confirmations != confirmations
         {
             return false;
         }
-        inner.cutoff = true;
+        inner.cutoffs += 1;
+        inner.cutoff = Some(CutReport {
+            side,
+            number: inner.cutoffs,
+            tracking_off: TrackingOff::Pending,
+            guider_unconfirmed: false,
+            unrecorded: false,
+        });
         inner.epoch += 1;
         true
+    }
+
+    /// Takes in how the cutoff that has begun stands.
+    pub(crate) fn cutoff_stands(
+        &self,
+        tracking_off: TrackingOff,
+        guider_unconfirmed: bool,
+        unrecorded: bool,
+    ) {
+        if let Some(cut) = &mut self.lock().cutoff {
+            cut.tracking_off = tracking_off;
+            cut.guider_unconfirmed = guider_unconfirmed;
+            cut.unrecorded = unrecorded;
+        }
+    }
+
+    /// How many times the operator has confirmed the mount.
+    pub(crate) fn confirmations(&self) -> u64 {
+        self.lock().confirmations
     }
 
     /// How many times the mount has become unknown, without looking at a new
@@ -965,51 +1092,56 @@ where
     }
 
     pub(crate) fn cutoff_ends(&self) {
-        self.lock().cutoff = false;
+        self.lock().cutoff = None;
     }
 
     fn not_cut_off(&self) -> Result<(), Refusal> {
-        if self.lock().cutoff {
+        if self.lock().cutoff.is_some() {
             Err(Refusal::CutoffUnderway)
         } else {
             Ok(())
         }
     }
 
-    /// What the first-side tracking limit applies to. Only the reports exempt
-    /// the mount from it, never the side a go-to was expected to end on
+    /// Which tracking limit applies, and to what. Only the reports put the
+    /// mount on the second side, never the side a go-to was expected to end on
     /// ([`Inner::second_side`]).
     ///
     /// The targets are those of the go-tos since the operator last confirmed
     /// the mount. While a go-to is under way its own target is not counted
-    /// yet, and the exemption is the one it began with. Otherwise a go-to to a
-    /// target past the limit would open the window, which withdraws it, before
-    /// the mount could report the second side.
+    /// yet, and the side is the one it began on. Otherwise a go-to to a target
+    /// past the first side's limit would open the window, which withdraws it,
+    /// before the mount could report the second side.
     ///
-    /// `given` counts until a go-to has ended, and not once the mount, unknown
-    /// since `lapses`, is confirmed again. With no target at all, the position
-    /// the mount reports, or reported before the go-to, stands in (ADR 0044).
-    pub(crate) fn first_side(&self, given: Option<OfDate>, lapses: u64) -> FirstSide {
+    /// On the first side, `given` counts until a go-to has ended, and not once
+    /// the mount, unknown since `lapses`, is confirmed again. With no target at
+    /// all, the position the mount reports, or reported before the go-to,
+    /// stands in (ADR 0044). On the second side only the gate's own go-tos
+    /// and the reported position count ([`Inner::second_side_targets`]).
+    pub(crate) fn limited(&self, given: Option<OfDate>, lapses: u64) -> Limited {
         let mut inner = self.lock();
         let state = inner.state.state();
         let slewing = state == State::Known(Phase::Goto);
-        let exempt = if slewing {
+        let second = if slewing {
             inner.left_second_side
         } else {
             inner.second_side()
         };
-        let mut targets = Vec::new();
-        if !exempt {
-            let counted = inner.pointed.len().saturating_sub(usize::from(slewing));
-            targets.extend_from_slice(&inner.pointed[..counted]);
+        let counted = inner.pointed.len().saturating_sub(usize::from(slewing));
+        let (side, targets) = if second {
+            (PierSide::East, inner.second_side_targets())
+        } else {
+            let mut targets = inner.pointed[..counted].to_vec();
             if !inner.arrived && inner.confirmed_after <= lapses {
                 targets.extend(given);
             }
             if targets.is_empty() {
                 targets.extend(inner.reported);
             }
-        }
-        FirstSide {
+            (PierSide::West, targets)
+        };
+        Limited {
+            side,
             targets,
             confirmations: inner.confirmations,
         }
@@ -1049,31 +1181,70 @@ where
     /// Whether an exposure of `exposure` may start before the tracking
     /// cutoff, from the mount's own sidereal time: only if it and `margin`
     /// fit before the cutoff begins. Call it after settling, right before the
-    /// exposure. The time budget applies on the west side of the pier, for
-    /// the `target` that is to be flipped; on the east side it returns
-    /// `Ok(None)`, as there is no flip left to make (the limit there is
-    /// ADR 0037's). An unknown mount, or a reading that is not settled, is a
-    /// refusal, never a default.
+    /// exposure. On the west side of the pier the time budget before the
+    /// meridian applies, for the `target` that is to be flipped; on the east
+    /// side the second side's, as [`Self::second_side_room`] does. An unknown
+    /// mount, or a reading that is not settled, is a refusal, never a default.
     pub fn exposure_room(
         &self,
         plan: &Plan,
         target: OfDate,
         exposure: Duration,
         margin: Duration,
+    ) -> Result<Duration, Refusal> {
+        if let Some(left) = self.second_side_room(plan, exposure, margin)? {
+            return Ok(left);
+        }
+        let report = self.observe();
+        let lst =
+            *needed(report.sidereal_time.settled(), Item::SiderealTime).map_err(Refusal::Goto)?;
+        plan.fits(HourAngle::new(lst, target), exposure, margin)
+            .map_err(Refusal::NoRoom)
+    }
+
+    /// The time budget of the second side (ADR 0037), for any exposure: on the
+    /// east side of the pier, whether it and `margin` end before `H_end − L`,
+    /// by the target of the gate's last go-to that ended, or else the right
+    /// ascension the mount reports. `Ok(None)` on the west side. An unknown
+    /// mount, or a reading that is not settled, is a refusal.
+    pub fn second_side_room(
+        &self,
+        plan: &Plan,
+        exposure: Duration,
+        margin: Duration,
     ) -> Result<Option<Duration>, Refusal> {
         let report = self.observe();
-        if let State::Unknown(cause) = self.lock().state.state() {
-            return Err(Refusal::Mount(Refused::Unknown(cause)));
-        }
+        let targets = {
+            let mut inner = self.lock();
+            if let State::Unknown(cause) = inner.state.state() {
+                return Err(Refusal::Mount(Refused::Unknown(cause)));
+            }
+            inner.pointed.clone()
+        };
         let side = *needed(report.pier_side.settled(), Item::PierSide).map_err(Refusal::Goto)?;
         let lst =
             *needed(report.sidereal_time.settled(), Item::SiderealTime).map_err(Refusal::Goto)?;
-        if side != PierSide::West {
+        if side != PierSide::East {
             return Ok(None);
         }
-        plan.fits(HourAngle::new(lst, target), exposure, margin)
-            .map(Some)
-            .map_err(Refusal::NoRoom)
+        let targets = if targets.is_empty() {
+            vec![*needed(report.position.settled(), Item::Position).map_err(Refusal::Goto)?]
+        } else {
+            targets
+        };
+        let mut left = None;
+        for target in targets {
+            let room = plan
+                .fits_on(
+                    PierSide::East,
+                    HourAngle::new(lst, target),
+                    exposure,
+                    margin,
+                )
+                .map_err(Refusal::NoRoom)?;
+            left = Some(left.map_or(room, |least: Duration| least.min(room)));
+        }
+        Ok(left)
     }
 
     /// What a go-to to `target` would do, from what the mount reports now, or
@@ -1089,7 +1260,32 @@ where
         if let State::Unknown(cause) = self.lock().state.state() {
             return Err(Refusal::Mount(Refused::Unknown(cause)));
         }
-        self.predict_from(&report, target).map_err(Refusal::Goto)
+        let prediction = self.predict_from(&report, target).map_err(Refusal::Goto)?;
+        if let Some(side) = prediction.expected {
+            self.before_second_side_limit(&report, target, side)?;
+        }
+        Ok(prediction)
+    }
+
+    /// Refuses a go-to that is to end on the second side with `target` at or
+    /// past `H_end − L`. Without approved settings there is no `H_end` to hold
+    /// it to.
+    fn before_second_side_limit(
+        &self,
+        report: &MountReport,
+        target: OfDate,
+        side: PierSide,
+    ) -> Result<(), Refusal> {
+        let plan = self.lock().plan;
+        let Some(plan) = plan.filter(|_| side == PierSide::East) else {
+            return Ok(());
+        };
+        let lst =
+            *needed(report.sidereal_time.settled(), Item::SiderealTime).map_err(Refusal::Goto)?;
+        match plan.time_before_second_side_cutoff(HourAngle::new(lst, target)) {
+            Some(_) => Ok(()),
+            None => Err(Refusal::Goto(GotoRefusal::SecondSideLimit)),
+        }
     }
 
     fn predict_from(
@@ -1188,16 +1384,23 @@ where
         let within = self.deadlines.goto;
         self.not_cut_off()?;
         let (_busy, epoch) = self.allowed()?;
-        let expected = self.go_to_side(target, approved_side)?;
+        let report = self.status.report();
+        let expected = self.go_to_side_of(&report, target, approved_side)?;
+        self.before_second_side_limit(&report, intended, expected)?;
         self.stop_guiding_first(command_id).await?;
         let id = self.write_intent(Step::Goto { target }, command_id).await?;
         // Something may have happened while the intent was written.
         // The readings are looked at again: they may have changed too.
         let now = self.observe();
+        // Looked at outside the lock that follows, which it takes itself.
+        let in_time = self.before_second_side_limit(&now, intended, expected);
         let begun = {
             let mut inner = self.lock();
             if inner.epoch == epoch {
-                let again = self.go_to_side_of(&now, target, approved_side);
+                let again = self
+                    .go_to_side_of(&now, target, approved_side)
+                    .and_then(|side| in_time.map(|()| side));
+                let tracking = inner.state.state() == State::Known(Phase::Tracking);
                 let begun = match again {
                     // Capture may have been started again meanwhile.
                     Ok(_) if self.guider.stopped() == Some(false) => {
@@ -1216,6 +1419,7 @@ where
                     // Beside the earlier targets, which stay until the
                     // reports show where the go-to ended.
                     inner.left_second_side = inner.second_side();
+                    inner.left_tracking = tracking;
                     inner.pointed.push(intended);
                 }
                 Some(begun)
@@ -1251,11 +1455,13 @@ where
         // by a refusal.
         let authorize = |queue: &mut dyn FnMut()| {
             let report = self.observe();
+            let in_time = self.before_second_side_limit(&report, intended, expected);
             let mut inner = self.lock();
-            let ok = !inner.cutoff
+            let ok = inner.cutoff.is_none()
                 && matches!(inner.state.state(), State::Known(Phase::Goto))
                 && self.guider.stopped() != Some(false)
                 && self.go_to_side_of(&report, target, approved_side) == Ok(expected)
+                && in_time.is_ok()
                 && still();
             if ok {
                 queue();
@@ -1307,15 +1513,6 @@ where
                 describe(&other).1,
             ))),
         }
-    }
-
-    fn go_to_side(
-        &self,
-        target: OfDate,
-        approved_side: Option<PierSide>,
-    ) -> Result<PierSide, Refusal> {
-        let report = self.status.report();
-        self.go_to_side_of(&report, target, approved_side)
     }
 
     /// The side a go-to is to end on, if the readings and the operator's
@@ -1741,7 +1938,7 @@ where
             // information at that moment (its token), which any loss changes.
             let ok = same_side
                 && inner.epoch == epoch
-                && !inner.cutoff
+                && inner.cutoff.is_none()
                 && matches!(inner.state.state(), State::Known(Phase::Tracking))
                 && still();
             if ok {
@@ -1767,7 +1964,7 @@ where
         let still = {
             let mut inner = self.lock();
             inner.epoch == epoch
-                && !inner.cutoff
+                && inner.cutoff.is_none()
                 && matches!(inner.state.state(), State::Known(Phase::Tracking))
         };
         let why = if !still {

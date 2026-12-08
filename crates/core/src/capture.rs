@@ -427,7 +427,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         }
         let start_by = fits.start_by();
         self.take_checked(shot, move |report| {
-            if start_by.is_some_and(|latest| now() > latest) {
+            if now() > start_by {
                 return Err("the time before the tracking cutoff ran out".to_owned());
             }
             ready(report)
