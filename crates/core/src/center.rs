@@ -42,6 +42,7 @@ use postvorta_astro::{Offset, Utc, displace, offset, separation, to_of_date};
 use postvorta_model::{
     Availability, Camera, Degrees, ExposureRequest, FrameSink, IntentJournal, J2000, Link,
     MountControl, MountStatus, Outcome, PierSide, SinkError, SolveHint, SolveOutcome, Solver,
+    for_operator,
 };
 use postvorta_motion::{Attachment, Clock, GotoRefusal, MotionGate, Phase, Refusal, State};
 use postvorta_store::commit::{Notice, Unclaimed};
@@ -162,13 +163,21 @@ pub struct NotCentered {
     pub attempts: Vec<Attempt>,
 }
 
+impl NotCentered {
+    /// The message with the marks of what the journal leaves out
+    /// ([`live_only`](postvorta_model::live_only)).
+    pub(crate) fn marked(&self) -> String {
+        if self.sent {
+            format!("centering stopped: {}", self.why)
+        } else {
+            format!("centering did not start: {}", self.why)
+        }
+    }
+}
+
 impl fmt::Display for NotCentered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.sent {
-            write!(f, "centering stopped: {}", self.why)
-        } else {
-            write!(f, "centering did not start: {}", self.why)
-        }
+        f.write_str(&for_operator(&self.marked()))
     }
 }
 

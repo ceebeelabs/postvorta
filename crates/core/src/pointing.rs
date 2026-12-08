@@ -752,7 +752,7 @@ where
             .await;
         while now(&self.guider).is_some() {}
         *self.health() = Health::default();
-        let centered = centered.map_err(|stopped| Pause::NotCentered(stopped.to_string()))?;
+        let centered = centered.map_err(|stopped| Pause::NotCentered(stopped.marked()))?;
         self.sides.insert(target.name.to_owned(), approval.side);
         self.held = Some(Held {
             target: target.name.to_owned(),

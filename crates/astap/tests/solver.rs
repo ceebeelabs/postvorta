@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use postvorta_astap::{Astap, Config, DOCUMENTED_VERSION};
-use postvorta_model::{Availability, Degrees, Hours, J2000, SolveHint, SolveOutcome, Solver};
+use postvorta_model::{
+    Availability, Degrees, Hours, J2000, SolveHint, SolveOutcome, Solver, for_journal,
+};
 use postvorta_testkit::solver::{
     FakeSolver, NO_SOLUTION_INI, NOT_ENOUGH_STARS_INI, Run, SOLVED_INI,
 };
@@ -742,4 +744,38 @@ async fn a_solve_finishes_when_the_solver_floods_stdout_and_stderr() {
     let astap = bench.start().await;
     let outcome = astap.solve(&bench.frame, hint(DEADLINE)).await;
     assert!(matches!(outcome, SolveOutcome::Solved(_)), "{outcome:?}");
+}
+
+// ----- the journal -----
+
+#[tokio::test]
+async fn paths_and_the_solvers_text_are_marked_as_not_for_the_journal() {
+    let bench = Bench::new();
+    let mut config = bench.config();
+    config.program = bench.databases.path().join("no-such-astap_cli");
+    let missing = unavailable_reason(&Astap::start(config).await);
+    let mut config = bench.config();
+    config.database_dir = bench.scratch.path().join("no-such-database");
+    let no_database = unavailable_reason(&Astap::start(config).await);
+
+    let astap = bench.start().await;
+    bench.solver.say_on_stderr("EXAMPLE-STDERR\n");
+    let mut reasons = vec![missing, no_database];
+    for ini in [
+        &b"PLTSOLVD=F\nERROR=EXAMPLE-ERROR\n"[..],
+        b"PLTSOLVD=EXAMPLE-VALUE\n",
+    ] {
+        bench.solver.script(&[Run::new(ini, 1)]);
+        match astap.solve(&bench.frame, hint(DEADLINE)).await {
+            SolveOutcome::Failed { reason } => reasons.push(reason),
+            other => panic!("{other:?}"),
+        }
+    }
+    for reason in reasons {
+        let recorded = for_journal(&reason);
+        for kept_out in ["no-such", "EXAMPLE", "postvorta-"] {
+            assert!(!recorded.contains(kept_out), "{recorded}");
+        }
+        assert!(recorded.contains("left out of the journal"), "{recorded}");
+    }
 }

@@ -107,9 +107,27 @@ Reconcile gives the latest `sequence_paused`, with its time, and what the record
 
 A resumed sequence takes a light only with the cover off; on or not known, it asks the operator. So the first light after a restart is asked about unless the journal says the cover is off. A dark or bias block asks for the cover again after any restart.
 
-The reason of a pause is what the operator is told, with three things left out, since the journal holds no site coordinates or device serial numbers: the target's hour angle and the time left before the tracking cutoff (either one, beside the record's time, gives the longitude), and the name of a device that appeared or went (it is the driver's own text). A go-to refused during centering and the outcome of an exposure withdrawn for a device change leave the same out. Messages from PHD2 and the plate solver are recorded as they came; that they never name a serial number is not verified.
+The reason of a pause is what the operator is told, with some things left out, since the journal holds no site coordinates, device serial numbers or personal details: the target's hour angle and the time left before the tracking cutoff (either one, beside the record's time, gives the longitude), the name of a device that appeared or went (it is the driver's own text), and the text from outside described below. A go-to refused during centering and the outcome of an exposure withdrawn for a device change leave the same out.
 
 What a running sequence says of a frame that is not saved comes from the records it has written, in the words reconcile uses. After a restart reconcile also looks at the files, and may say more.
+
+### Text from outside the journal
+
+Text received from PHD2, the plate solver or an INDI driver is shown to the operator and not written to the journal: nothing verifies that it never names a serial number or a person. No part of it is kept for diagnosis, not even a path cut down to its file name. The record has Postvorta's own words for what failed, with `(left out of the journal)` where the text was. This holds for every record with free text (`step_outcome`, `frame_not_saved`, `image_not_kept`, `guiding_interrupted`, `sequence_paused`, `session_ended`).
+
+| Left out | Where it can come up |
+| --- | --- |
+| PHD2's error messages, and the reasons of a failed settle or calibration | guiding, dithering, stopping and connecting |
+| Profile and equipment names that PHD2 reports, and the configured names compared with them | the profile and equipment checks |
+| The solver's stderr, its `ERROR=` and `PLTSOLVD` values | a failed solve |
+| The solver's configured program, database and scratch paths, the path of the file given to it, and a configured database name | a solve that is unavailable or failed |
+| The parser's message about an unreadable calibration record, which can quote PHD2's text | the offer to recalibrate |
+| Device names and the names of the sync delta's members, from INDI | a device that appeared or went, and the driver's sync data |
+| Target and filter names quoted by a folder naming error | an exposure refused because its folder cannot be named |
+
+The code marks such text where it enters a message (`live_only` in `crates/model/src/outside.rs`), and the journal's writer replaces what is marked. The writer cannot recognize text that was not marked, so a new source of outside text has to mark it.
+
+Two things from outside do reach the journal. A filter's name, as the wheel's driver reports it, is part of the frame's folder and so of the paths in `commit_intent`, `frame_not_saved` and the reasons that name a file; reconcile needs those paths. Numbers read from a device, such as a temperature or a sync delta, are recorded as numbers. The error text of the operating system and of the connections (a read or a write that failed) is also recorded; it is not from PHD2, the solver or a driver. Journals written before this rule keep what they hold, since the journal is only appended to.
 
 ### Torn and damaged records
 

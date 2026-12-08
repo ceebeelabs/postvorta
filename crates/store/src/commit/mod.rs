@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use postvorta_fits::{Data, Expected, Header, HeaderReader, LengthError, Progress, ReadError};
 use postvorta_fits::{Fault, Rejected, Salvage, Source, Text, WriteError, Writer};
-use postvorta_model::{FrameId, FrameSink, JournalError, SinkError};
+use postvorta_model::{FrameId, FrameSink, JournalError, SinkError, live_only};
 
 use crate::crash::{self, CrashPoint};
 use crate::folders::{self, NameError, Unprepared};
@@ -160,7 +160,14 @@ impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request => f.write_str("the frame does not match the session or the request"),
-            Self::Name(error) => error.fmt(f),
+            // It can quote a filter's name as the wheel's driver reports it.
+            Self::Name(error) => {
+                write!(
+                    f,
+                    "the frame's folder cannot be named: {}",
+                    live_only(error)
+                )
+            }
             Self::Stopped => f.write_str("an earlier storage failure stopped the session"),
             Self::NoRoom { needed, available } => write!(
                 f,

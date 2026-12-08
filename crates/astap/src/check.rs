@@ -4,8 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use crate::Config;
+use postvorta_model::live_only;
+
 use crate::run::{Ended, run};
+use crate::{Config, local};
 
 /// The version the document was written against.
 pub const DOCUMENTED_VERSION: &str = "2026.11.01";
@@ -88,7 +90,7 @@ impl Known {
     /// or why they cannot be counted. Names are compared ignoring case.
     fn count(&self, directory: &Path) -> Result<usize, String> {
         let entries = fs::read_dir(directory)
-            .map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+            .map_err(|error| format!("cannot read {}: {error}", local(directory)))?;
         let prefix = format!("{}_", self.name);
         let suffix = format!(".{}", self.extension);
         let mut count = 0;
@@ -138,7 +140,8 @@ pub(crate) fn check(config: &Config) -> Result<Checked, String> {
             let name = wanted.to_lowercase();
             let known = DATABASES.iter().find(|d| d.name == name).ok_or_else(|| {
                 format!(
-                    "the configured database {wanted:?} is not one of {}",
+                    "the configured database {} is not one of {}",
+                    live_only(format!("{wanted:?}")),
                     DATABASES.map(|d| d.name).join(", ")
                 )
             })?;
@@ -173,7 +176,7 @@ pub(crate) fn check(config: &Config) -> Result<Checked, String> {
     Err(format!(
         "no usable star database in {} for a field {field} degrees high; databases that suit \
          it: {}; {}",
-        config.database_dir.display(),
+        local(&config.database_dir),
         if suited.is_empty() {
             "none".to_string()
         } else {
@@ -187,7 +190,7 @@ pub(crate) fn check(config: &Config) -> Result<Checked, String> {
 fn identify(config: &Config) -> Result<(String, Vec<String>), String> {
     let path = &config.program;
     if !path.exists() {
-        return Err(format!("the solver is not at {}", path.display()));
+        return Err(format!("the solver is not at {}", local(path)));
     }
     let mut command = std::process::Command::new(path);
     command.arg("-h");
@@ -196,15 +199,15 @@ fn identify(config: &Config) -> Result<(String, Vec<String>), String> {
         Ended::TimedOut => {
             return Err(format!(
                 "{} -h did not answer within {} s; it was stopped",
-                path.display(),
+                local(path),
                 config.help_limit.as_secs_f64()
             ));
         }
         Ended::CouldNotStart(error) => {
-            return Err(format!("cannot run {}: {error}", path.display()));
+            return Err(format!("cannot run {}: {error}", local(path)));
         }
         Ended::WaitFailed(error) => {
-            return Err(format!("waiting for {} -h failed: {error}", path.display()));
+            return Err(format!("waiting for {} -h failed: {error}", local(path)));
         }
         Ended::Canceled => return Err("the check was canceled".to_string()),
     };
@@ -222,7 +225,7 @@ fn identify(config: &Config) -> Result<(String, Vec<String>), String> {
             format!(
                 "{} is not supported: -h did not print a line starting {VERSION_PREFIX:?}, \
                  so it is not identified as the command-line build",
-                path.display()
+                local(path)
             )
         })?;
     let mut warnings = Vec::new();

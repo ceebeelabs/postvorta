@@ -4,6 +4,7 @@
 //! carry on from there, so a line that does not parse is lost information,
 //! not an error to retry.
 
+use postvorta_model::live_only;
 use serde_json::Value;
 
 /// The longest line taken in. PHD2's own events are far shorter; a longer one
@@ -87,10 +88,10 @@ pub(crate) fn parse(line: &[u8]) -> Message {
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("an error with no message");
+                .map_or_else(|| "an error with no message".to_string(), live_only);
             return Message::Reply {
                 id,
-                outcome: Err(message.to_string()),
+                outcome: Err(message),
             };
         }
         if let Some(result) = object.get("result") {
@@ -163,7 +164,7 @@ mod tests {
             parse(br#"{"jsonrpc":"2.0","error":{"code":1,"message":"no"},"id":4}"#),
             Message::Reply {
                 id: 4,
-                outcome: Err("no".to_string())
+                outcome: Err(live_only("no"))
             }
         );
     }
