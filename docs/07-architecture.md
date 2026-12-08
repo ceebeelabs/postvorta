@@ -157,6 +157,8 @@ For every command except the operator's Stop, the gate:
 
 Each command path gets two tests: the allowed case, and an unknown state in which the fake receives **nothing**.
 
+**Not wired to the server yet.** `postvorta run` builds no gate and connects to neither the mount nor PHD2, so its Stop sends them nothing, and the snapshot says so. A plan that asks for a position or a dither is refused. What Stop does to the running sequence is in [ADR 0044](adr/0044-what-stop-does-to-a-sequence.md) (proposed).
+
 ## 4. Runtime and the capture path
 
 [Tokio](https://crates.io/crates/tokio), one runtime. Four rules:
@@ -184,9 +186,23 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 | `POST /api/stop` | Stop; needs the token, not `run_id` or `prompt_id` |
 | `GET /api/preview/<frame-id>.png` | reduced, stretched preview |
 
-- A snapshot holds the schema version, `run_id`, revision, plan, every frame's status, readings (including unknown and busy), the pause reason, the open prompt and the last 50 messages (design). It is sent on connect and on change, coalesced.
+- A snapshot holds the schema version, `run_id`, revision, status, session, the sessions on disk, plan, every frame's status, readings (including unknown and busy), the pause reason, the open prompt and the last 50 messages. It is sent on connect and on change; changes are looked for every 100 ms, and a client that is behind gets only the latest. A reading is `unknown` with why, `busy` or `alert` with the last value reported, or `settled` with its value. No device serial number is in it.
 - **Catching up** is reconnecting. Browsers [restart a dropped event stream](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events), and the first event is the whole state. No event log is replayed.
-- Command replies follow [ADR 0009](adr/0009-command-identity.md): the stored result for a repeat, 409 while in progress, 422 for a different body, and a refusal naming the restart for an old `run_id`.
+- Command replies follow [ADR 0009](adr/0009-command-identity.md): the stored result for a repeat, 409 while in progress, 422 for a different body, and a refusal naming the restart for an old `run_id`. A body is `{"status": ..., "reason": ...}`: `done` (200), `refused` (409, or 400 for what is not a command), `in_progress` (409) and `busy` (503, not remembered, so it may be sent again).
+
+| `type` | Arguments | Does |
+| --- | --- | --- |
+| `start` | `plan`, the whole of it | a new session, and runs it |
+| `resume` | `session`, or none | opens that session on disk, or goes on with the paused sequence |
+| `confirm` | `prompt_id` | answers `cover`, `uncover` or `devices_changed`; the sequence goes on |
+| `resolve` | `prompt_id`, and `frame` for `retake` | `retake`: takes that frame again. `finding`, `unknown_step`: records the decision; `resume` the session afterwards |
+
+- A question the core has is the snapshot's one prompt, with a one-time ID, its kind, the command that answers it and its text. A later question is another kind of the same.
+- A step with an unknown outcome is resolved only with the state it needs [as read now](06-session-journal.md#resolving-an-unknown-step), shown in the prompt. For a mount or guider step the server has none, so the session stays stopped.
+- Stop reads no body. A command accepted before a Stop does not override it, and a Stop withdraws a prompt whose answer would let capture go on.
+- After the capture path stops, `start` and `resume` are refused until a restart. After a lost INDI connection the session is resumed by its ID.
+- **Limits** (choices, not measurements): 64 connections, 16 of them event streams; 10 s for a request's head, which also ends an idle connection, and 10 s for its body of at most 64 KiB; a client that takes nothing for 30 s is dropped; 16 commands may wait; a plan has at most 10,000 frames.
+- The token is checked again before each event, so after a rotation a stream ends at its next change.
 - Without HTTP/2, browsers [limit event streams to six per origin](https://developer.mozilla.org/en-US/docs/Web/API/EventSource). Extra tabs on one device can stall; the interface says so.
 
 **Preview (design):** average 4×4 pixel blocks (4656×3520 becomes 1164×880), apply an automatic stretch from the median and spread, encode 8-bit gray PNG. Color frames are shown gray, labeled as such. It is held in memory, never written under the data root, and never changes the frame.
@@ -195,7 +211,7 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 
 - **Default:** listen on `127.0.0.1` only, port 8080.
 - **Wider access:** the operator sets a listen address in the configuration or on the command line. It is never inferred. The startup message and the interface say that the core is reachable from the network. Not built yet: until it is, an address that is not loopback stops startup.
-- **Token:** 128 random bits from [`getrandom`](https://crates.io/crates/getrandom), kept in a file readable only by the user. `postvorta token` prints it; `--rotate` replaces it. It is never logged or put in a URL. The server reads the file for each request, so a rotation ends the old token and its cookies at once; a file that others can use, or that holds no token, is refused. Others can use it if its mode says so or, on macOS, if an entry of its access control list allows anything; a new token file takes no entry from its folder. The system's `ls -le` and `chmod -N` read and remove the lists.
+- **Token:** 128 random bits from [`getrandom`](https://crates.io/crates/getrandom), kept in a file readable only by the user. `postvorta token` prints it; `--rotate` replaces it. It is never logged or put in a URL. The server looks at the file's metadata for each request and reads it again when that changed, on a thread of its own, so a rotation ends the old token and its cookies at once; a file that others can use, or that holds no token, is refused. Others can use it if its mode says so or, on macOS, if an entry of its access control list allows anything; a new token file takes no entry from its folder. The system's `ls -le` and `chmod -N` read and remove the lists.
 - **Required on every API request, loopback included** (design). The browser exchanges it for an [`HttpOnly`, `SameSite=Strict` cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie); scripts may send `Authorization: Bearer`. A cookie is used because the browser's `EventSource` API offers no way to set that header (general knowledge of the HTML standard; the MDN page does not say).
 - **Browser attacks:** refuse a request whose `Host` is not a loopback name, the listen address or a configured name (against [DNS rebinding](https://github.com/nccgroup/singularity/wiki/Preventing-DNS-Rebinding-Attacks), a third-party wiki), and refuse any request whose `Origin`, if it sends one, is not `http://` followed by its `Host` (another port is another origin). A configured name has no key yet; it comes with wider access.
 - **Plain HTTP.** Anyone who can capture the network's traffic can read the token and use it. The cookie cannot be [`Secure`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie). The README and interface say: trusted network only, never forwarded to the internet.

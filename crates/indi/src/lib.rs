@@ -28,7 +28,7 @@ mod roles;
 mod state;
 mod wheel;
 
-pub use camera::{CameraDeadlines, IndiCamera};
+pub use camera::{CameraDeadlines, IndiCamera, IndiCameraStatus};
 pub use client::{Claims, Client, ConnectError, DeviceHandle};
 pub use command::Command;
 pub use events::DeviceWatch;
@@ -37,4 +37,4 @@ pub use mount::IndiMountStatus;
 pub use mount_control::{IndiMountControl, MountDeadlines};
 pub use roles::{Aftermath, Assignment, Problem, RoleStop, Verified, verify};
 pub use state::{LightState, Snapshot};
-pub use wheel::{IndiFilterWheel, WheelDeadlines};
+pub use wheel::{IndiFilterWheel, IndiFilterWheelStatus, WheelDeadlines};

@@ -1,0 +1,394 @@
+//! The commands of the interface and their identity (ADR 0009;
+//! docs/06-session-journal.md, "Commands that are safe to send twice").
+//!
+//! [`Commands::submit`] answers a repeat, a reused ID and an old run ID by
+//! itself, and passes a new command to the core's task through a bounded
+//! channel, without waiting for room. A Stop does not go this way: it only
+//! raises a count, which nothing can be in front of.
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use postvorta_core::plan::Plan;
+use postvorta_core::stop::Presses;
+use postvorta_model::{FrameId, SessionId};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// How many commands may wait for the core. A choice, not a measurement.
+const WAITING: usize = 16;
+/// The longest command ID. 32 hex digits are 128 bits.
+const LONGEST_ID: usize = 64;
+
+/// An HTTP status and the JSON that goes with it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) body: Value,
+}
+
+impl Reply {
+    /// The command was carried out. `more` are further members of the body.
+    pub(crate) fn done(more: Value) -> Self {
+        let mut body = json!({ "status": "done" });
+        if let (Some(body), Value::Object(more)) = (body.as_object_mut(), more) {
+            body.extend(more);
+        }
+        Self { status: 200, body }
+    }
+
+    pub(crate) fn refused(why: impl Into<String>) -> Self {
+        Self::with(409, "refused", why)
+    }
+
+    fn with(status: u16, word: &str, why: impl Into<String>) -> Self {
+        let reason = postvorta_model::for_operator(&why.into());
+        Self {
+            status,
+            body: json!({ "status": word, "reason": reason }),
+        }
+    }
+}
+
+/// What the operator asks for.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Command {
+    /// A new session with this plan, which is the whole of it.
+    Start { plan: Plan },
+    /// The paused sequence goes on, or the session `session` on disk is
+    /// opened.
+    Resume { session: Option<SessionId> },
+    /// The answer "yes, it is so" to the prompt `prompt`.
+    Confirm { prompt: String },
+    /// The decision the prompt `prompt` asks for.
+    Resolve {
+        prompt: String,
+        frame: Option<FrameId>,
+    },
+}
+
+/// A new command on its way to the core.
+pub(crate) struct Job {
+    pub(crate) id: String,
+    pub(crate) command: Command,
+    /// The count of Stop presses when the command was accepted: a press since
+    /// then overrides it.
+    pub(crate) stops: u64,
+    answer: oneshot::Sender<Reply>,
+}
+
+struct Seen {
+    /// Two hashes of the whole request, with keys of this run.
+    content: [u64; 2],
+    /// `None` while it is being carried out.
+    reply: Option<Reply>,
+}
+
+/// The ledger and the way to the core.
+pub(crate) struct Commands {
+    run_id: String,
+    hashes: [RandomState; 2],
+    /// Every command of this run (ADR 0009: it need not survive a restart).
+    seen: Mutex<HashMap<String, Seen>>,
+    jobs: mpsc::Sender<Job>,
+    presses: Presses,
+    pressed: watch::Sender<()>,
+}
+
+/// The core's ends.
+pub(crate) struct Inbox {
+    pub(crate) jobs: mpsc::Receiver<Job>,
+    pub(crate) pressed: watch::Receiver<()>,
+    pub(crate) presses: Presses,
+}
+
+/// What [`Commands::submit`] gives.
+pub(crate) enum Submitted {
+    Answered(Reply),
+    /// Sent to the core, which answers.
+    Waiting(oneshot::Receiver<Reply>),
+}
+
+impl Commands {
+    pub(crate) fn new(run_id: String) -> (Arc<Self>, Inbox) {
+        let (jobs, received) = mpsc::channel(WAITING);
+        let (pressed, noticed) = watch::channel(());
+        let presses = Presses::default();
+        let commands = Arc::new(Self {
+            run_id,
+            hashes: [RandomState::new(), RandomState::new()],
+            seen: Mutex::default(),
+            jobs,
+            presses: presses.clone(),
+            pressed,
+        });
+        let inbox = Inbox {
+            jobs: received,
+            pressed: noticed,
+            presses,
+        };
+        (commands, inbox)
+    }
+
+    fn seen(&self) -> MutexGuard<'_, HashMap<String, Seen>> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The operator's Stop. It asks for no ID and waits for nothing.
+    pub(crate) fn stop(&self) {
+        self.presses.press();
+        self.pressed.send_replace(());
+    }
+
+    /// Takes one request body.
+    pub(crate) fn submit(&self, body: &[u8]) -> Submitted {
+        let refused = |reply| Submitted::Answered(reply);
+        let malformed = |why: &str| refused(Reply::with(400, "refused", why));
+        let Ok(Value::Object(request)) = serde_json::from_slice(body) else {
+            return malformed("the command is not a JSON object");
+        };
+        let Some(id) = text(&request, "command_id").filter(|id| is_id(id)) else {
+            return malformed("command_id must be 1 to 64 letters, digits, '-' or '_'");
+        };
+        let Some(run_id) = text(&request, "run_id") else {
+            return malformed("run_id is missing");
+        };
+        // The members are in a sorted map, so the same content is the same
+        // text whatever the order it was sent in.
+        let canonical = Value::Object(request.clone()).to_string();
+        let content = [0, 1].map(|n| self.hashes[n].hash_one(&canonical));
+
+        let mut seen = self.seen();
+        if let Some(earlier) = seen.get(id) {
+            return refused(if earlier.content != content {
+                Reply::with(
+                    422,
+                    "refused",
+                    "this command_id was used with different content",
+                )
+            } else {
+                earlier.reply.clone().unwrap_or_else(|| {
+                    Reply::with(409, "in_progress", "the command is still being carried out")
+                })
+            });
+        }
+        if run_id != self.run_id {
+            return refused(Reply::refused(
+                "the core restarted; check the current state",
+            ));
+        }
+        let command = match command(&request) {
+            Ok(command) => command,
+            Err(why) => return malformed(&why),
+        };
+        let (answer, answered) = oneshot::channel();
+        let job = Job {
+            id: id.to_owned(),
+            command,
+            stops: self.presses.count(),
+            answer,
+        };
+        // Under the lock, so that the core cannot answer before the entry is
+        // there. It does not wait.
+        if self.jobs.try_send(job).is_err() {
+            // Not remembered: nothing was done, and it may be sent again.
+            return refused(Reply::with(503, "busy", "the core is busy; send it again"));
+        }
+        let entry = Seen {
+            content,
+            reply: None,
+        };
+        seen.insert(id.to_owned(), entry);
+        Submitted::Waiting(answered)
+    }
+
+    /// The core's answer to a job. It is stored, also if nobody waits for it
+    /// any more.
+    pub(crate) fn finish(&self, job_id: &str, answer: Answer, reply: Reply) {
+        if let Some(entry) = self.seen().get_mut(job_id) {
+            entry.reply = Some(reply.clone());
+        }
+        let _ = answer.0.send(reply);
+    }
+}
+
+/// Where a job's reply goes.
+pub(crate) struct Answer(oneshot::Sender<Reply>);
+
+impl Job {
+    pub(crate) fn split(self) -> (String, Command, u64, Answer) {
+        (self.id, self.command, self.stops, Answer(self.answer))
+    }
+}
+
+fn text<'a>(request: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    request.get(key).and_then(Value::as_str)
+}
+
+/// The ID goes into the journal, so it can hold nothing but an identifier.
+fn is_id(id: &str) -> bool {
+    (1..=LONGEST_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn command(request: &Map<String, Value>) -> Result<Command, String> {
+    let kind = text(request, "type").ok_or("type is missing")?;
+    let own: &[&str] = match kind {
+        "start" => &["plan"],
+        "resume" => &["session"],
+        "confirm" => &["prompt_id"],
+        "resolve" => &["prompt_id", "frame"],
+        _ => return Err("type is start, resume, confirm or resolve".to_owned()),
+    };
+    if let Some(key) = request
+        .keys()
+        .find(|key| !["command_id", "run_id", "type"].contains(&key.as_str()))
+        .filter(|key| !own.contains(&key.as_str()))
+    {
+        return Err(format!("a {kind} command has no {key}"));
+    }
+    let prompt = || {
+        text(request, "prompt_id")
+            .map(str::to_owned)
+            .ok_or_else(|| format!("a {kind} command needs a prompt_id"))
+    };
+    Ok(match kind {
+        "start" => Command::Start {
+            plan: plan(request.get("plan").ok_or("a start command needs a plan")?)?,
+        },
+        "resume" => Command::Resume {
+            session: match request.get("session") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .and_then(|id| id.parse().ok())
+                        .ok_or("session is not a session ID")?,
+                ),
+            },
+        },
+        "confirm" => Command::Confirm { prompt: prompt()? },
+        _ => Command::Resolve {
+            prompt: prompt()?,
+            frame: match request.get("frame") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .and_then(|id| id.parse().ok())
+                        .ok_or("frame is not a frame ID")?,
+                ),
+            },
+        },
+    })
+}
+
+/// The plan of a start command. A block that says nothing of dithering gets
+/// none, since the server does not dither, and the journal records that.
+fn plan(value: &Value) -> Result<Plan, String> {
+    let mut plan = Plan::from_json(value).map_err(|error| error.to_string())?;
+    let given = value.get("blocks").and_then(Value::as_array);
+    for (block, given) in plan.blocks.iter_mut().zip(given.into_iter().flatten()) {
+        if let postvorta_core::plan::Block::Light { dither_every, .. } = block
+            && given.get("dither_every").is_none()
+        {
+            *dither_every = 0;
+        }
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(id: &str, run: &str, more: &str) -> Vec<u8> {
+        format!(r#"{{"command_id":"{id}","run_id":"{run}"{more}}}"#).into_bytes()
+    }
+
+    fn answered(submitted: Submitted) -> Reply {
+        match submitted {
+            Submitted::Answered(reply) => reply,
+            Submitted::Waiting(_) => panic!("it went to the core"),
+        }
+    }
+
+    // The rows of the table that need the core to be held still; the others
+    // are in tests/api.rs.
+    #[test]
+    fn a_command_still_running_is_in_progress_and_a_full_channel_is_busy() {
+        let (commands, mut inbox) = Commands::new("run".to_owned());
+        let resume = body("a", "run", r#","type":"resume""#);
+        let Submitted::Waiting(mut first) = commands.submit(&resume) else {
+            panic!("a new command goes to the core");
+        };
+        let again = answered(commands.submit(&resume));
+        assert_eq!(
+            (again.status, &again.body["status"]),
+            (409, &json!("in_progress"))
+        );
+        // The same members in another order are the same content.
+        let reordered = br#"{"type":"resume","run_id":"run","command_id":"a"}"#;
+        assert_eq!(answered(commands.submit(reordered)), again);
+
+        // One job for the three requests.
+        let job = inbox.jobs.try_recv().unwrap();
+        assert!(inbox.jobs.try_recv().is_err());
+        let (id, _, _, answer) = job.split();
+        commands.finish(&id, answer, Reply::done(json!({})));
+        assert_eq!(first.try_recv().unwrap(), Reply::done(json!({})));
+        assert_eq!(answered(commands.submit(&resume)), Reply::done(json!({})));
+
+        for number in 0..WAITING {
+            let fill = body(&format!("fill-{number}"), "run", r#","type":"resume""#);
+            assert!(matches!(commands.submit(&fill), Submitted::Waiting(_)));
+        }
+        let over = body("over", "run", r#","type":"resume""#);
+        assert_eq!(answered(commands.submit(&over)).status, 503);
+        // It was not remembered: with room, it is taken.
+        inbox.jobs.try_recv().unwrap();
+        assert!(matches!(commands.submit(&over), Submitted::Waiting(_)));
+    }
+
+    #[test]
+    fn a_stop_is_counted_whatever_waits() {
+        let (commands, inbox) = Commands::new("run".to_owned());
+        for number in 0..WAITING + 1 {
+            let fill = body(&format!("fill-{number}"), "run", r#","type":"resume""#);
+            commands.submit(&fill);
+        }
+        commands.stop();
+        assert_eq!(inbox.presses.count(), 1);
+        assert!(inbox.pressed.has_changed().unwrap());
+    }
+
+    #[test]
+    fn what_is_not_a_command_is_not_remembered() {
+        let (commands, _inbox) = Commands::new("run".to_owned());
+        for bad in [
+            &b"[]"[..],
+            b"{}",
+            &body("", "run", r#","type":"resume""#),
+            &body("a b", "run", r#","type":"resume""#),
+            &body("a", "run", r#","type":"stop""#),
+            &body("a", "run", r#","type":"resume","plan":{}"#),
+            &body("a", "run", r#","type":"confirm""#),
+            &body("a", "run", r#","type":"start""#),
+        ] {
+            assert_eq!(answered(commands.submit(bad)).status, 400);
+        }
+        assert!(commands.seen().is_empty());
+    }
+
+    #[test]
+    fn a_plan_that_says_nothing_of_dithering_gets_none() {
+        let light = json!({"type": "light", "target": "T", "seconds": 1.0, "count": 1,
+            "gain": 0, "offset": 0});
+        let read = plan(&json!({"cooling": null, "blocks": [light]})).unwrap();
+        assert_eq!(read.to_json()["blocks"][0]["dither_every"], 0);
+    }
+}

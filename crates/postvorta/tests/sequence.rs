@@ -17,6 +17,7 @@ use postvorta::wiring::{
 use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::pointing::Unpointed;
 use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
+use postvorta_core::stop::Presses;
 use postvorta_core::{Capture, History, NoWheel};
 use postvorta_indi::{IndiCamera, IndiFilterWheel};
 use postvorta_model::{
@@ -1275,4 +1276,92 @@ fn the_last_text_comes_from_the_journal_in_this_run_and_after_a_restart() {
             assert_eq!(lasts(&sequence.frame_states()), now);
         });
     }
+}
+
+/// A sequence given a Stop that is counted by `Presses`.
+fn stoppable(sequence: &mut Seq) -> Presses {
+    let presses = Presses::default();
+    sequence.set_stop(presses.since(0));
+    presses
+}
+
+#[test]
+fn a_stop_before_a_run_sends_neither_the_cooler_nor_an_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        stoppable(&mut sequence).press();
+        assert_eq!(paused(sequence.run(&mut events).await), Pause::Stopped);
+        assert_eq!(exposures(&bench.server), 0);
+        assert!(cooler_commands(&bench.server).is_empty());
+    });
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_the_temperature() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(2)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let presses = stoppable(&mut sequence);
+        bench.server.ok_before_image(Duration::from_millis(200));
+        let stop = async {
+            while exposures(&bench.server) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // Warm during the first exposure, so that the second waits.
+            drift_to(&bench, 15.0).await;
+            while saved_files(&bench.root).is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            presses.press();
+        };
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), stop);
+        // Not the pause at the end of the wait.
+        assert_eq!(paused(ended), Pause::Stopped);
+        assert_eq!(exposures(&bench.server), 1);
+        assert_eq!(sequence.capture().stopped(), None);
+    });
+}
+
+#[test]
+fn a_stop_during_an_exposure_saves_it_and_starts_no_other() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(3)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let presses = stoppable(&mut sequence);
+        // What is shown while the frames are taken: saved only once the file
+        // is under its final name.
+        let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        let directory = bench.root.directory();
+        sequence.observe(move |progress| {
+            for (frame, state) in &progress.frames {
+                if *state == FrameState::Saved {
+                    let path = format!("Test-Target/Green/lights/{frame}.fits");
+                    assert!(directory.join(path).is_file());
+                }
+            }
+            seen.lock().unwrap().push(progress.current);
+        });
+        bench.server.ok_before_image(Duration::from_millis(200));
+        let stop = async {
+            while exposures(&bench.server) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            presses.press();
+        };
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), stop);
+        assert_eq!(paused(ended), Pause::Stopped);
+        assert_eq!(exposures(&bench.server), 1);
+        assert_eq!(saved_files(&bench.root).len(), 1);
+        assert!(shown.lock().unwrap().contains(&Some(ids(&plan)[0])));
+
+        sequence.set_stop(presses.since(presses.count()));
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(saved_files(&bench.root).len(), 3);
+    });
 }

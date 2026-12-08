@@ -288,6 +288,8 @@ Every state-changing request from the interface carries:
 
 The duplicate-key handling follows the [IETF Idempotency-Key draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) (version 09, a draft and not a standard), sections 2.6 and 2.7: 409 while in progress, 422 for a different payload. The run ID means the ID table need not survive a restart. Stop and abort commands are accepted regardless of `run_id` and `prompt_id`: they only reduce activity.
 
+In the code, a `command_id` is 1 to 64 letters, digits, `-` or `_`, and the content compared is the whole request, whatever the order of its members. A request that is not a command, or that found no room to wait for the core, did nothing and is not remembered.
+
 The browser must make IDs with `crypto.getRandomValues`. [`crypto.randomUUID`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/randomUUID) is limited to secure contexts, and a tablet reaching the Mac over plain HTTP is not expected to be one, while [`getRandomValues`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues) works in insecure contexts. A command ID is not an access token.
 
 ## How tests stop the core on each side of the commit

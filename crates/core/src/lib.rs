@@ -17,5 +17,6 @@ pub mod goto;
 pub mod plan;
 pub mod pointing;
 pub mod sequence;
+pub mod stop;
 
 pub use capture::{Aside, Capture, CaptureError, History, Light, NoWheel, Shot, Subject};

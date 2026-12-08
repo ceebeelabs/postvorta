@@ -22,6 +22,8 @@ mod delivery;
 mod report;
 mod setup;
 
+pub use report::IndiCameraStatus;
+
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
