@@ -19,10 +19,10 @@ use std::time::Duration;
 use postvorta::config::{Meridian, Solver as SolverConfig};
 use postvorta::wiring::{
     BlockingThreads, GuiderSetup, RunningMount, TokioTimer, capture, centering_with,
-    cutoff_proposal, new_session, start_guided_mount, start_solver,
+    cutoff_proposal, new_session, start_guided_mount, start_guided_mount_with_cutoff, start_solver,
 };
 use postvorta_astap::Astap;
-use postvorta_astro::Utc;
+use postvorta_astro::{Utc, to_of_date};
 use postvorta_core::center::{self, Time};
 use postvorta_core::goto;
 use postvorta_core::plan::{Block, Cooling, Plan};
@@ -37,7 +37,7 @@ use postvorta_model::{
     GuiderStatus, Hours, J2000, OfDate, Outcome, PierSide, Settle, SolveHint, SolveOutcome, Solver,
     Tracking,
 };
-use postvorta_motion::{Guided, Limits, Phase, State};
+use postvorta_motion::{Alert, Guided, Limits, Phase, State};
 use postvorta_phd2::{Client as Phd2Client, Control, Deadlines as Phd2Deadlines, Expected};
 use postvorta_store::journal::SessionStart;
 use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
@@ -228,6 +228,10 @@ fn limits() -> Limits {
 struct Options {
     star_loss: Duration,
     sync_data: bool,
+    /// The mount is started with the tracking cutoff.
+    cutoff: bool,
+    /// The solver's answers, if not each target's own position.
+    solves: Option<Vec<J2000>>,
 }
 
 /// A star loss limit short enough to wait out.
@@ -243,6 +247,8 @@ impl Default for Options {
         Self {
             star_loss: Duration::from_secs(5),
             sync_data: false,
+            cutoff: false,
+            solves: None,
         }
     }
 }
@@ -257,6 +263,8 @@ struct Bench {
     root: TempRoot,
     solving: Arc<Mutex<Option<Hold>>>,
     _mount: RunningMount<Guided<Control, Phd2Client>>,
+    /// What the cutoff has said.
+    alerts: Arc<Mutex<Vec<Alert>>>,
     _solver: FakeSolver,
     _databases: Dir,
 }
@@ -339,22 +347,51 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
             calibration: Duration::from_secs(10),
         },
     };
-    let (mount, phd2_client) = start_guided_mount(
-        client.clone(),
-        claims.take(MOUNT).unwrap(),
-        session.journal.clone(),
-        MountDeadlines {
-            connect: LONG,
-            goto: LONG,
-            slew: Duration::from_secs(20),
-            tracking: Duration::from_secs(1),
-            abort: LONG,
-        },
-        Duration::from_secs(5),
-        limits(),
-        Duration::from_millis(20),
-        setup,
-    );
+    let meridian = Meridian {
+        h_min: Duration::from_secs(300),
+        h_max: Some(Duration::from_secs(900)),
+        cutoff_lead: Some(Duration::from_secs(60)),
+        exposure_margin: None,
+    };
+    let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
+    let meridian = proposal.approve(proposal.h_max()).unwrap();
+    let deadlines = MountDeadlines {
+        connect: LONG,
+        goto: LONG,
+        slew: Duration::from_secs(20),
+        tracking: Duration::from_secs(1),
+        abort: LONG,
+    };
+    let alerts: Arc<Mutex<Vec<Alert>>> = Arc::default();
+    let handle = claims.take(MOUNT).unwrap();
+    let journal = session.journal.clone();
+    let (answer, every) = (Duration::from_secs(5), Duration::from_millis(20));
+    let (mount, phd2_client) = if options.cutoff {
+        let said = alerts.clone();
+        start_guided_mount_with_cutoff(
+            client.clone(),
+            handle,
+            journal,
+            deadlines,
+            answer,
+            limits(),
+            every,
+            setup,
+            meridian,
+            move |alert| said.lock().unwrap().push(alert),
+        )
+    } else {
+        start_guided_mount(
+            client.clone(),
+            handle,
+            journal,
+            deadlines,
+            answer,
+            limits(),
+            every,
+            setup,
+        )
+    };
     let gate = mount.gate.clone();
 
     let fake_solver = FakeSolver::new();
@@ -375,6 +412,10 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
             _ => None,
         })
         .collect();
+    let runs = match &options.solves {
+        Some(solves) => solves.iter().map(|at| Run::new(&solved(*at), 0)).collect(),
+        None => runs,
+    };
     fake_solver.script(&runs);
     let centering = centering_with(&session, Fixed).unwrap();
     let path = capture(session, devices);
@@ -413,13 +454,6 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
     gate.confirm_calibration_side(side).unwrap();
     phd2.forget_received();
 
-    let meridian = Meridian {
-        h_min: Duration::from_secs(300),
-        h_max: Some(Duration::from_secs(900)),
-        cutoff_lead: Some(Duration::from_secs(60)),
-        exposure_margin: None,
-    };
-    let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
     let solving: Arc<Mutex<Option<Hold>>> = Arc::default();
     let points = Pointed::new(
         gate.clone(),
@@ -430,7 +464,7 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
         },
         centering,
         Settings {
-            meridian: proposal.approve(proposal.h_max()).unwrap(),
+            meridian,
             exposure_margin: Duration::from_millis(500),
             centering: center::Settings::new(
                 degrees(0.05),
@@ -464,6 +498,7 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
             root,
             solving,
             _mount: mount,
+            alerts,
             _solver: fake_solver,
             _databases: databases,
         },
@@ -1365,6 +1400,147 @@ fn a_cutoff_under_way_starts_no_exposure() {
         assert!(pause.to_string().contains("cutoff"), "{pause}");
         assert_eq!(exposures(&bench.indi), 0);
         assert_eq!(bench.mount_commands(), moved);
+    });
+}
+
+// The tracking cutoff follows the sequence. With `bench`'s settings it begins
+// 840 s past the meridian; the two targets are half an hour apart.
+
+fn with_cutoff() -> Options {
+    Options {
+        cutoff: true,
+        ..Options::default()
+    }
+}
+
+impl Bench {
+    /// Moves the mount's sidereal time to where `target` is `h` seconds past
+    /// the meridian.
+    fn at_hour_angle(&self, target: J2000, h: f64) {
+        let ra = to_of_date(target, Fixed.utc().unwrap()).ra().get();
+        self.indi.set_sidereal_time(ra + h / 3600.0);
+    }
+
+    fn tracking_offs(&self) -> usize {
+        self.indi
+            .received()
+            .iter()
+            .filter(|r| r.element.attribute("device") == Some(MOUNT))
+            .filter(|r| r.element.attribute("name") == Some("TELESCOPE_TRACK_STATE"))
+            .filter(|r| {
+                r.element
+                    .children
+                    .iter()
+                    .any(|c| c.attribute("name") == Some("TRACK_OFF") && c.text == "On")
+            })
+            .count()
+    }
+
+    /// Nothing is sent while `target` is short of the cutoff, and tracking is
+    /// turned off once it is past its start.
+    async fn cut_off_only_past(&self, target: J2000) {
+        let sent = self.tracking_offs();
+        self.at_hour_angle(target, 700.0);
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(self.tracking_offs(), sent);
+        assert!(!self.gate.cutoff_underway());
+        self.at_hour_angle(target, 850.0);
+        let deadline = Instant::now() + LONG;
+        while self.tracking_offs() == sent {
+            assert!(Instant::now() < deadline, "{:?}", self.alerts);
+            sleep(Duration::from_millis(20)).await;
+        }
+        wait_for_phase(&self.gate, Phase::Stopped).await;
+        assert_eq!(self.tracking_offs(), sent + 1);
+    }
+}
+
+#[test]
+fn on_a_plan_of_two_targets_the_cutoff_is_the_one_of_the_target_being_imaged() {
+    // Both orders: in the first, the target left behind is far past its own
+    // limit when the one being imaged is not yet.
+    let (first, second) = (("First", first_target()), ("Second", second_target()));
+    for (one, then) in [(first, second), (second, first)] {
+        runtime(async {
+            let plan = plan_of(vec![
+                lights(one.0, one.1, 1, 1),
+                lights(then.0, then.1, 1, 1),
+            ]);
+            let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            approve(&mut seq, &mut events).await;
+            assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+            bench.cut_off_only_past(then.1).await;
+        });
+    }
+}
+
+#[test]
+fn darks_and_bias_after_a_light_keep_the_limit_of_that_target() {
+    let dark = Block::Dark {
+        seconds: EXPOSURE,
+        count: 1,
+        gain: 139,
+        offset: 21,
+    };
+    let bias = Block::Bias {
+        seconds: EXPOSURE,
+        count: 1,
+        gain: 139,
+        offset: 21,
+    };
+    for calibration in [dark, bias] {
+        runtime(async {
+            let plan = plan_of(vec![
+                lights("First", first_target(), 1, 1),
+                calibration.clone(),
+            ]);
+            let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+            bench.cut_off_only_past(first_target()).await;
+        });
+    }
+}
+
+#[test]
+fn a_confirmed_mount_with_no_go_to_has_no_limit_and_the_alert_says_so() {
+    runtime(async {
+        // `bench` confirms the mount and turns tracking on, with no go-to.
+        let (_seq, bench) = bench(&one_target(1, 1), with_cutoff()).await;
+        let deadline = Instant::now() + LONG;
+        while !bench.alerts.lock().unwrap().contains(&Alert::NoTarget) {
+            assert!(Instant::now() < deadline, "{:?}", bench.alerts);
+            sleep(Duration::from_millis(20)).await;
+        }
+        bench.at_hour_angle(first_target(), 850.0);
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(bench.tracking_offs(), 0);
+        assert!(!bench.gate.cutoff_underway());
+    });
+}
+
+#[test]
+fn after_a_centering_correction_the_cutoff_is_still_the_targets_own() {
+    runtime(async {
+        // The first image solves 0.1 h of right ascension short of the
+        // target, so the mount is then sent 0.1 h beyond it.
+        let target = first_target();
+        let short = J2000::new(Hours::new(5.9).unwrap(), target.dec()).unwrap();
+        let options = Options {
+            solves: Some(vec![short, target]),
+            ..with_cutoff()
+        };
+        let (mut seq, bench) = bench(&one_target(1, 1), options).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert_eq!(bench.go_tos(), 2);
+        // By the coordinates last sent, 850 s would be about 490 s.
+        bench.cut_off_only_past(target).await;
     });
 }
 

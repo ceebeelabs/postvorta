@@ -330,7 +330,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
             None => return Err("no offset is held for this target".to_owned()),
         };
         let sent = self
-            .slew(gate, held.commanded, approved_side, &mut || Ok(()))
+            .slew(gate, target, held.commanded, approved_side, &mut || Ok(()))
             .await;
         if sent.is_err() {
             self.held = None;
@@ -486,7 +486,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         for round in 1..=settings.max_attempts {
             go_on()?;
             *sent = true;
-            self.slew(gate, commanded, approved_side, go_on)
+            self.slew(gate, target, commanded, approved_side, go_on)
                 .await
                 .map_err(|why| format!("round {round}: {why}"))?;
             *moves += 1;
@@ -541,6 +541,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
     async fn slew<M, J, S, C, G>(
         &self,
         gate: &MotionGate<M, J, S, C, G>,
+        target: J2000,
         commanded: J2000,
         approved_side: Option<PierSide>,
         go_on: GoOn<'_>,
@@ -559,7 +560,13 @@ impl<A: Aside, T: Time> Centering<A, T> {
         let go_on = Mutex::new(go_on);
         let still = || (go_on.lock().unwrap_or_else(PoisonError::into_inner))().is_ok();
         let executed = gate
-            .goto_while(to_of_date(commanded, at), approved_side, None, &still)
+            .goto_toward_while(
+                to_of_date(target, at),
+                to_of_date(commanded, at),
+                approved_side,
+                None,
+                &still,
+            )
             .await
             .map_err(|refusal| format!("the go-to was not sent: {}", unplaced(&refusal)))?;
         if executed.outcome != Outcome::Done {
