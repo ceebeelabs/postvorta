@@ -4052,7 +4052,7 @@ fn a_confirmation_during_a_cutoff_does_not_start_it_again_when_it_ends() {
     assert_eq!(rig.mount.received(), ["tracking off"]);
 }
 
-// Standing a finished cutoff down (ADR 0046).
+// Standing a finished cutoff down (ADR 0048).
 
 /// A go-to to 6 h, cut off at its limit: tracking off and confirmed stopped.
 fn cut_off_after_a_go_to(rig: &Rig, cutoff: &mut Following<'_>) {

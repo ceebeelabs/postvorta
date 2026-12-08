@@ -668,7 +668,7 @@ impl Timed {
 /// call it at least as often as the mount reports, and at least once a second.
 /// Dropping it does not stop anything that was sent, and once it has begun
 /// the gate sends no go-to, tracking on, guide or dither until the operator
-/// stands it down ([`MotionGate::stand_down`], ADR 0046).
+/// stands it down ([`MotionGate::stand_down`], ADR 0048).
 pub struct Cutoff<'g, M, J, S, C, G> {
     gate: &'g MotionGate<M, J, S, C, G>,
     plan: Plan,
@@ -822,7 +822,7 @@ where
     /// A cutoff that has ended watches again once the operator has confirmed
     /// the mount: the limit is checked right after a confirmation (ADR 0037).
     /// The gate goes on refusing unless the confirmation stood the cutoff down
-    /// (ADR 0046).
+    /// (ADR 0048).
     fn watch_again(&mut self) {
         if matches!(self.stage, Stage::Done | Stage::Ended)
             && self.gate.confirmations() != self.confirmations

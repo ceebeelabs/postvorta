@@ -68,7 +68,7 @@ pub enum Refusal {
     /// its own answer do not allow.
     Guider(GuiderRefusal),
     /// The tracking cutoff has begun, and nothing that would move the mount
-    /// is sent until the operator stands it down (ADR 0046).
+    /// is sent until the operator stands it down (ADR 0048).
     CutoffUnderway,
     /// The time before the tracking cutoff does not allow the exposure.
     NoRoom(NoRoom),
@@ -342,7 +342,7 @@ impl StandDownPrompt {
     }
 }
 
-/// Why a tracking cutoff cannot be stood down (ADR 0046).
+/// Why a tracking cutoff cannot be stood down (ADR 0048).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoStandDown {
     /// None has begun.
@@ -759,7 +759,7 @@ where
     }
 
     /// The question whether the cutoff that has ended may be stood down, for
-    /// a mount that is known to be stopped (ADR 0046). A mount that is unknown
+    /// a mount that is known to be stopped (ADR 0048). A mount that is unknown
     /// has none: [`MotionGate::ask_state`] is its question, and confirming it
     /// stopped stands the cutoff down too.
     pub fn ask_stand_down(&self) -> Result<StandDownPrompt, NoStandDown> {
@@ -924,7 +924,7 @@ where
     }
 
     /// The operator looked at the mount and says it is as reported. A mount
-    /// confirmed stopped stands a finished cutoff down (ADR 0046).
+    /// confirmed stopped stands a finished cutoff down (ADR 0048).
     ///
     /// If the driver holds sync data ([`SyncData::is_clear`] is false), the
     /// operator has to acknowledge exactly those values in `acknowledged`; a

@@ -78,4 +78,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0043](0043-exposure-start-and-download-deadlines.md) | The exposure's start and its download have separate deadlines | Accepted |
 | [0044](0044-first-side-cutoff-without-a-target.md) | Time the first-side cutoff from the reported RA when there is no target | Accepted |
 | [0045](0045-what-stop-does-to-a-sequence.md) | Stop starts nothing more and lets the exposure under way finish | Accepted |
-| [0046](0046-standing-down-a-tracking-cutoff.md) | What stands a tracking cutoff down | Proposed |
+| [0048](0048-standing-down-a-tracking-cutoff.md) | What stands a tracking cutoff down | Proposed |
