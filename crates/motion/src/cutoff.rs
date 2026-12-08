@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use postvorta_model::{
     HourAngle, Intent, IntentJournal, JournalError, MountControl, MountStatus, OfDate, Outcome,
-    PierSide, SiderealTime, Step, StepId, StepKind,
+    SiderealTime, Step, StepId, StepKind,
 };
 
 use crate::gate::{Attachment, Executed, MotionGate, Refusal};
@@ -248,9 +248,8 @@ pub enum Alert {
     /// No sidereal time has been read for longer than the lead, so the cutoff
     /// has not been timed.
     CannotBeTimed,
-    /// The mount is tracking and there is no target to time the cutoff for,
-    /// and no go-to has put it on the second side. Raised again if it recurs
-    /// after there has been a target.
+    /// The mount is tracking and there is no target to time the cutoff for:
+    /// none was given and no go-to was begun.
     NoTarget,
     /// The mount's state is unknown: nothing is sent, and the cutoff goes on
     /// when the operator has confirmed the mount.
@@ -458,10 +457,10 @@ impl Timed {
     }
 }
 
-/// The cutoff's run. It follows the targets of the gate's go-tos: those the
-/// mount may be on that were to end on the west side, and, of more than one,
-/// the one furthest past the meridian counts. Once it has begun it keeps the
-/// targets it began with. [`Cutoff::tick`] takes it a step further;
+/// The cutoff's run. It follows the targets of the gate's go-tos that the
+/// mount may be on, unless the reports show the second side after a go-to has
+/// ended; of more than one, the one furthest past the meridian counts. Once
+/// it has begun it keeps the targets it began with. [`Cutoff::tick`] takes it a step further;
 /// call it at least as often as the mount reports, and at least once a second.
 /// Dropping it does not stop anything that was sent, and once it has begun
 /// the gate sends no go-to, tracking on, guide or dither until
@@ -578,11 +577,17 @@ where
     }
 
     /// Takes on the targets the gate has now, and says when there is none to
-    /// go by while the mount tracks. `side` is the pier side it reports.
-    fn follow(&mut self, side: Option<PierSide>, new: &mut Vec<Alert>) {
-        let (targets, arrived) = self.gate.first_side_targets(self.given);
+    /// go by while the mount tracks.
+    fn follow(&mut self, new: &mut Vec<Alert>) {
+        let targets = self.gate.first_side_targets(self.given);
+        if targets.as_ref().is_some_and(Vec::is_empty)
+            && self.gate.state() == State::Known(Phase::Tracking)
+        {
+            self.raise(Alert::NoTarget, new);
+        }
         let mut before = std::mem::take(&mut self.targets);
         self.targets = targets
+            .unwrap_or_default()
             .into_iter()
             .map(
                 |target| match before.iter().position(|timed| timed.target == target) {
@@ -591,14 +596,6 @@ where
                 },
             )
             .collect();
-        if !self.targets.is_empty() {
-            self.raised.retain(|alert| *alert != Alert::NoTarget);
-        } else if self.gate.state() == State::Known(Phase::Tracking)
-            // A go-to that ended put the mount on the second side.
-            && !(arrived && side == Some(PierSide::East))
-        {
-            self.raise(Alert::NoTarget, new);
-        }
     }
 
     /// The latest hour angle of the targets, in hours. `None` without a
@@ -627,7 +624,7 @@ where
         self.watch_unsynced(now, &mut new).await;
         // Not after it has begun: the deadline it began with stays.
         if matches!(self.stage, Stage::Waiting) {
-            self.follow(report.pier_side.settled().copied(), &mut new);
+            self.follow(&mut new);
         }
         if self.sidereal.is_none() {
             // The first reports take a moment. A sidereal time that has not

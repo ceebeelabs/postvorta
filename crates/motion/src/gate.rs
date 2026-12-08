@@ -391,12 +391,16 @@ struct Inner<C> {
     cutoff: bool,
     /// How many go-tos and tracking commands have been begun.
     moves: u64,
-    /// The targets of go-tos the mount may be on, with the side each go-to
-    /// was to end on, the latest last. A go-to adds its own when it is
-    /// begun; only reports that show it ended drop the earlier ones.
-    pointed: Vec<(OfDate, PierSide)>,
+    /// The targets of go-tos the mount may be on, the latest last. A go-to
+    /// adds its own when it is begun; only reports that show it ended drop
+    /// the earlier ones.
+    pointed: Vec<OfDate>,
     /// Reports have shown a go-to of this gate end.
     arrived: bool,
+    /// The pier side of the last report, if it was settled.
+    side: Option<PierSide>,
+    /// The latest go-to began on the second side ([`Inner::second_side`]).
+    left_second_side: bool,
 }
 
 impl<C: Clock> Inner<C> {
@@ -406,6 +410,12 @@ impl<C: Clock> Inner<C> {
         let earlier = self.pointed.len().saturating_sub(1);
         self.pointed.drain(..earlier);
         self.arrived = true;
+    }
+
+    /// Whether the reports exempt the mount from the first-side limit: a
+    /// go-to has ended and the pier side is settled and east.
+    fn second_side(&self) -> bool {
+        self.arrived && self.side == Some(PierSide::East)
     }
 
     /// Counts a change of the state to unknown, which a later confirmation
@@ -478,6 +488,8 @@ where
                 moves: 0,
                 pointed: Vec::new(),
                 arrived: false,
+                side: None,
+                left_second_side: false,
             }),
         }
     }
@@ -524,6 +536,8 @@ where
         let report: MountReport = self.status.report();
         let mut inner = self.lock();
         inner.state.observe(&report);
+        // Kept with the state, so that the cutoff reads both from one report.
+        inner.side = report.pier_side.settled().copied();
         inner.note_lapse();
         // A loss that the reports show withdraws every earlier confirmation,
         // also when the device is back in the next report.
@@ -902,24 +916,31 @@ where
         }
     }
 
-    /// The targets the first-side tracking limit applies to, and whether the
-    /// reports have shown a go-to of this gate end. The targets are those of
-    /// the go-tos the mount may be on that were to end on the west side;
-    /// `given` counts too until one has ended. A target on the east side is
-    /// on the second side of the pier, where `H_max` is not the limit
-    /// (docs/02-mount.md, "Tracking cutoff").
-    pub(crate) fn first_side_targets(&self, given: Option<OfDate>) -> (Vec<OfDate>, bool) {
-        let inner = self.lock();
-        let mut targets: Vec<OfDate> = inner
-            .pointed
-            .iter()
-            .filter(|(_, side)| *side == PierSide::West)
-            .map(|(target, _)| *target)
-            .collect();
+    /// The targets the first-side tracking limit applies to, or `None` while
+    /// the mount is exempt from it. Only the reports exempt it, never the
+    /// side a go-to was expected to end on ([`Inner::second_side`]).
+    ///
+    /// While a go-to is under way its own target is not counted yet, and the
+    /// exemption is the one it began with. Otherwise a go-to to a target past
+    /// the limit would open the window, which withdraws it, before the mount
+    /// could report the second side. `given` counts until a go-to has ended.
+    pub(crate) fn first_side_targets(&self, given: Option<OfDate>) -> Option<Vec<OfDate>> {
+        let mut inner = self.lock();
+        let slewing = matches!(inner.state.state(), State::Known(Phase::Goto));
+        let exempt = if slewing {
+            inner.left_second_side
+        } else {
+            inner.second_side()
+        };
+        if exempt {
+            return None;
+        }
+        let counted = inner.pointed.len().saturating_sub(usize::from(slewing));
+        let mut targets = inner.pointed[..counted].to_vec();
         if !inner.arrived {
             targets.extend(given);
         }
-        (targets, inner.arrived)
+        Some(targets)
     }
 
     pub(crate) fn observe_report(&self) -> MountReport {
@@ -1120,10 +1141,10 @@ where
                 if begun.is_ok() {
                     inner.epoch += 1;
                     inner.moves += 1;
-                    // Beside the earlier targets, so that the cutoff has them
-                    // all from before anything is queued until the reports
-                    // show where the go-to ended.
-                    inner.pointed.push((intended, expected));
+                    // Beside the earlier targets, which stay until the
+                    // reports show where the go-to ended.
+                    inner.left_second_side = inner.second_side();
+                    inner.pointed.push(intended);
                 }
                 Some(begun)
             } else {
