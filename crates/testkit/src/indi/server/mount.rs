@@ -175,6 +175,8 @@ pub(super) struct Mount {
     /// Local sidereal time in hours, and when it was that.
     sidereal: (f64, Instant),
     reconnect: Option<Instant>,
+    /// Pulse timers do not end until the test ends them.
+    hold_pulses: bool,
     /// What the driver saved on disk, so that it outlives the driver.
     parked: bool,
     /// What the driver holds and has not saved.
@@ -198,6 +200,7 @@ impl Mount {
             driver: Driver::new(),
             sidereal: (0.0, Instant::now()),
             reconnect: None,
+            hold_pulses: false,
             parked: false,
             sync: SyncData::default(),
             goto_limit: None,
@@ -229,6 +232,7 @@ impl Mount {
     pub(super) fn next_due(&self) -> Option<Instant> {
         let pulses = self.driver.pulses.iter().map(|(due, _)| *due);
         pulses
+            .filter(|_| !self.hold_pulses)
             .chain(self.driver.next_poll)
             .chain(self.reconnect)
             .min()
@@ -532,12 +536,13 @@ impl Inner {
             self.mount.reconnect = None;
             self.connect(MOUNT, &[("CONNECT", "On")]);
         }
-        while let Some(at) = self
-            .mount
-            .driver
-            .pulses
-            .iter()
-            .position(|(due, _)| *due <= now)
+        while !self.mount.hold_pulses
+            && let Some(at) = self
+                .mount
+                .driver
+                .pulses
+                .iter()
+                .position(|(due, _)| *due <= now)
         {
             let (_, axis) = self.mount.driver.pulses.remove(at);
             self.end_pulse(axis, now);
@@ -640,6 +645,24 @@ impl FakeIndiServer {
     /// The mount's local sidereal time now, in hours.
     pub fn sidereal_time(&self) -> f64 {
         self.shared.lock().mount.lst(Instant::now())
+    }
+
+    /// From now on a timed guide pulse stays pending, whatever its length,
+    /// until [`Self::end_mount_pulses`].
+    pub fn hold_mount_pulses(&self) {
+        self.shared.lock().mount.hold_pulses = true;
+    }
+
+    /// Ends the timers of the pending pulses now, and holds no more.
+    pub fn end_mount_pulses(&self) {
+        let mut inner = self.shared.lock();
+        let now = Instant::now();
+        inner.mount.hold_pulses = false;
+        for (due, _) in &mut inner.mount.driver.pulses {
+            *due = now;
+        }
+        drop(inner);
+        self.shared.changed.notify_all();
     }
 
     /// Fault: from now on the driver rejects a go-to to a target whose hour
