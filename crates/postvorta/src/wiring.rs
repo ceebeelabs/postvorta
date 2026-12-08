@@ -711,10 +711,11 @@ impl Drop for AbortOnDrop {
     }
 }
 /// The settings of the tracking cutoff from the configuration, checked
-/// (ADR 0011): `H_max` and the lead have no default, so a configuration that
-/// lacks either, or has an `H_min` that is not earlier than `H_max − L`, is
-/// refused. The operator then approves `H_max` ([`Proposal::approve`]) at the
-/// start of the session, and a sequence does not start without the
+/// (ADR 0011, ADR 0037): `H_max`, `H_end` and the lead have no default, so a
+/// configuration that lacks one, has an `H_min` that is not earlier than
+/// `H_max − L`, or an `H_end − L` that is not later than `H_max`, is refused.
+/// The operator then approves `H_max` and `H_end` ([`Proposal::approve`]) at
+/// the start of the session, and a sequence does not start without the
 /// [`Plan`] that gives. The time the axes are held stopped is the state
 /// machine's status timeout, which is longer than the longest guide pulse by
 /// its own definition.
@@ -722,6 +723,7 @@ pub fn cutoff_proposal(meridian: &Meridian, limits: &Limits) -> Result<Proposal,
     Proposal::new(
         meridian.h_min,
         meridian.h_max,
+        meridian.h_end,
         meridian.cutoff_lead,
         limits.status_timeout,
     )
@@ -754,6 +756,8 @@ pub fn start_mount_with_cutoff(
         settle,
         limits,
     ));
+    // Before the cutoff's task runs: a go-to is held to `H_end` from the start.
+    gate.set_plan(plan);
     let keeper = keep(
         gate.clone(),
         &client,
@@ -934,6 +938,8 @@ pub fn start_guided_mount_with_cutoff(
         limits,
         guider,
     );
+    // Before the cutoff's task runs: a go-to is held to `H_end` from the start.
+    gate.set_plan(plan);
     let gate = Arc::new(gate);
     let keeper = keep(
         gate.clone(),

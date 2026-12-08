@@ -18,40 +18,55 @@ fn at(hours: f64) -> HourAngle {
     HourAngle::new(lst, target)
 }
 
-/// 10 minutes after the meridian, a 1 minute lead, 5 minutes to start the
-/// flip, and a 5 second hold.
+/// A first side's limit 20 minutes after the meridian and a second side's an
+/// hour after it, a 1 minute lead, 5 minutes to start the flip, and a 5 second
+/// hold.
 fn proposal() -> Proposal {
-    Proposal::new(secs(300), Some(secs(1200)), Some(secs(60)), secs(5)).unwrap()
+    new(300, Some(1200), Some(3600), Some(60)).unwrap()
+}
+
+/// All in seconds, with a hold of 5.
+fn new(
+    h_min: u64,
+    h_max: Option<u64>,
+    h_end: Option<u64>,
+    lead: Option<u64>,
+) -> Result<Proposal, PlanRefusal> {
+    Proposal::new(
+        secs(h_min),
+        h_max.map(secs),
+        h_end.map(secs),
+        lead.map(secs),
+        secs(5),
+    )
 }
 
 #[test]
-fn there_is_no_default_for_h_max_or_the_lead() {
-    assert_eq!(
-        Proposal::new(secs(300), None, Some(secs(60)), secs(5)).unwrap_err(),
-        PlanRefusal::NoHMax
-    );
-    assert_eq!(
-        Proposal::new(secs(300), Some(secs(1200)), None, secs(5)).unwrap_err(),
-        PlanRefusal::NoLead
-    );
-    // Both missing: the first is named, and nothing is made.
-    assert!(Proposal::new(secs(300), None, None, secs(5)).is_err());
+fn there_is_no_default_for_h_max_h_end_or_the_lead() {
+    for (h_max, h_end, lead, refusal) in [
+        (None, Some(3600), Some(60), PlanRefusal::NoHMax),
+        (Some(1200), Some(3600), None, PlanRefusal::NoLead),
+        (Some(1200), None, Some(60), PlanRefusal::NoHEnd),
+    ] {
+        assert_eq!(new(300, h_max, h_end, lead).unwrap_err(), refusal);
+    }
+    // All missing: the first is named, and nothing is made.
+    assert!(new(300, None, None, None).is_err());
 }
 
 #[test]
 fn h_min_has_to_be_earlier_than_h_max_minus_the_lead() {
     // H_max - L = 1140 s.
-    assert!(Proposal::new(secs(1139), Some(secs(1200)), Some(secs(60)), secs(5)).is_ok());
+    assert!(new(1139, Some(1200), Some(3600), Some(60)).is_ok());
     for h_min in [1140, 1141, 1200, 3000] {
-        let refused =
-            Proposal::new(secs(h_min), Some(secs(1200)), Some(secs(60)), secs(5)).unwrap_err();
+        let refused = new(h_min, Some(1200), Some(3600), Some(60)).unwrap_err();
         assert!(
             matches!(refused, PlanRefusal::HMinNotBeforeCutoff { .. }),
             "{refused:?}"
         );
     }
     // A lead as long as H_max starts the cutoff at the meridian or before.
-    let refused = Proposal::new(secs(0), Some(secs(60)), Some(secs(60)), secs(5)).unwrap_err();
+    let refused = new(0, Some(60), Some(3600), Some(60)).unwrap_err();
     assert!(matches!(
         refused,
         PlanRefusal::HMinNotBeforeCutoff { .. } | PlanRefusal::LeadTooShort { .. }
@@ -59,34 +74,78 @@ fn h_min_has_to_be_earlier_than_h_max_minus_the_lead() {
 }
 
 #[test]
-fn a_lead_that_cannot_hold_the_waits_is_refused() {
-    // Two journal waits and the hold have to fit in the lead.
-    let needed = JOURNAL_WAIT * 2 + secs(5);
-    assert!(Proposal::new(secs(0), Some(secs(1200)), Some(needed + secs(1)), secs(5)).is_ok());
-    let refused = Proposal::new(secs(0), Some(secs(1200)), Some(needed), secs(5)).unwrap_err();
-    assert_eq!(refused, PlanRefusal::LeadTooShort { needed });
+fn h_end_minus_the_lead_has_to_be_later_than_h_max_and_h_end_below_12_hours() {
+    // H_max = 1200 s and L = 60 s: H_end has to be above 1260 s.
+    assert!(new(300, Some(1200), Some(1261), Some(60)).is_ok());
+    for h_end in [0, 59, 1200, 1259, 1260] {
+        let refused = new(300, Some(1200), Some(h_end), Some(60)).unwrap_err();
+        assert_eq!(
+            refused,
+            PlanRefusal::HEndNotAfterHMax {
+                h_end: secs(h_end),
+                h_max: secs(1200),
+                lead: secs(60)
+            }
+        );
+    }
+    assert!(new(300, Some(1200), Some(43_199), Some(60)).is_ok());
+    for h_end in [43_200, 90_000] {
+        assert_eq!(
+            new(300, Some(1200), Some(h_end), Some(60)).unwrap_err(),
+            PlanRefusal::HEndTooLate { h_end: secs(h_end) }
+        );
+    }
 }
 
 #[test]
-fn h_max_has_to_be_approved_as_shown_and_nothing_else_is_approved() {
+fn a_lead_that_cannot_hold_the_waits_is_refused() {
+    // Two journal waits and the hold have to fit in the lead.
+    let needed = JOURNAL_WAIT * 2 + secs(5);
+    let with = |lead| {
+        Proposal::new(
+            secs(0),
+            Some(secs(1200)),
+            Some(secs(3600)),
+            Some(lead),
+            secs(5),
+        )
+    };
+    assert!(with(needed + secs(1)).is_ok());
+    assert_eq!(
+        with(needed).unwrap_err(),
+        PlanRefusal::LeadTooShort { needed }
+    );
+}
+
+#[test]
+fn both_limits_have_to_be_approved_as_shown_and_nothing_else_is_approved() {
     let proposal = proposal();
     assert_eq!(proposal.h_max(), secs(1200));
+    assert_eq!(proposal.h_end(), secs(3600));
     assert_eq!(
-        proposal.approve(secs(1199)).unwrap_err(),
+        proposal.approve(secs(1199), secs(3600)).unwrap_err(),
         ApprovalRefusal::Different {
             shown: secs(1200),
             approved: secs(1199)
         }
     );
-    let plan = proposal.approve(secs(1200)).unwrap();
+    assert_eq!(
+        proposal.approve(secs(1200), secs(3601)).unwrap_err(),
+        ApprovalRefusal::DifferentHEnd {
+            shown: secs(3600),
+            approved: secs(3601)
+        }
+    );
+    let plan = proposal.approve(secs(1200), secs(3600)).unwrap();
     assert_eq!(plan.h_max(), secs(1200));
+    assert_eq!(plan.h_end(), secs(3600));
     assert_eq!(plan.lead(), secs(60));
     assert_eq!(plan.h_min(), secs(300));
 }
 
 #[test]
 fn the_time_left_is_the_hour_angle_to_h_max_minus_the_lead() {
-    let plan = proposal().approve(secs(1200)).unwrap();
+    let plan = proposal().approve(secs(1200), secs(3600)).unwrap();
     // H = -0.5 h; the cutoff starts at H = 1140 s = 0.31667 h: 0.81667 h away,
     // at 3590 s for each hour.
     let left = plan.time_before_cutoff(at(-0.5)).unwrap();
@@ -102,7 +161,7 @@ fn the_time_left_is_the_hour_angle_to_h_max_minus_the_lead() {
 
 #[test]
 fn an_exposure_starts_only_if_it_and_the_margin_fit() {
-    let plan = proposal().approve(secs(1200)).unwrap();
+    let plan = proposal().approve(secs(1200), secs(3600)).unwrap();
     // 0.31667 h - (-0.1 h) = 0.41667 h = 1495.8 s left.
     let h = at(-0.1);
     let left = plan.time_before_cutoff(h).unwrap();

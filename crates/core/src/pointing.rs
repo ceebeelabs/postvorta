@@ -35,7 +35,7 @@ use postvorta_model::{
 };
 use postvorta_motion::{
     Clock, GotoRefusal, Guided, MotionGate, Phase, Plan as Meridian, Prediction, Refusal, State,
-    SyncData,
+    SyncData, TrackingOff,
 };
 use postvorta_store::journal::{Entry, Journal};
 
@@ -108,6 +108,15 @@ pub trait Pointing<C: Camera>: Send + Sync {
     /// before it. `None` when none applies.
     fn fits(&self, position: Option<J2000>, seconds: f64) -> Result<Option<Fits>, Pause>;
 
+    /// The time budget for a dark or a bias of `seconds`: only the second
+    /// side of the pier has one (ADR 0037).
+    fn calibration_fits(&self, seconds: f64) -> Result<Option<Fits>, Pause>;
+
+    /// The pause for a tracking cutoff on the second side that has not been
+    /// said yet: each is said once. It waits, no longer than the cutoff lead,
+    /// for the cutoff to say whether tracking is off.
+    fn limit_reached(&mut self, timer: &impl Timer) -> impl Future<Output = Option<Pause>> + Send;
+
     /// The last look right before the exposure is sent.
     fn ready(&self) -> Result<(), String>;
 
@@ -163,6 +172,14 @@ impl<C: Camera> Pointing<C> for Unpointed {
 
     fn fits(&self, _position: Option<J2000>, _seconds: f64) -> Result<Option<Fits>, Pause> {
         Ok(None)
+    }
+
+    fn calibration_fits(&self, _seconds: f64) -> Result<Option<Fits>, Pause> {
+        Ok(None)
+    }
+
+    async fn limit_reached(&mut self, _timer: &impl Timer) -> Option<Pause> {
+        None
     }
 
     fn ready(&self) -> Result<(), String> {
@@ -337,6 +354,8 @@ pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm> {
     dither_due: bool,
     /// The next `guide` calibrates, as the operator asked.
     recalibrate: bool,
+    /// The number of the last second-side cutoff the sequence paused for.
+    said_cutoff: u64,
 }
 
 impl<M, J, S, K, GC, GS, Sol, A, Tm> Pointed<M, J, S, K, GC, GS, Sol, A, Tm>
@@ -377,6 +396,7 @@ where
             lights: BTreeMap::new(),
             dither_due: false,
             recalibrate: false,
+            said_cutoff: 0,
         }
     }
 
@@ -738,6 +758,13 @@ where
         self.held = None;
         self.guiding = false;
         self.dither_due = false;
+        let centering = center::Settings {
+            limit: Some(center::Limit {
+                plan: self.settings.meridian,
+                margin: self.settings.exposure_margin,
+            }),
+            ..self.settings.centering
+        };
         let centered = self
             .centering
             .center_while(
@@ -746,7 +773,7 @@ where
                 &self.solver,
                 target.position,
                 Some(approval.side),
-                &self.settings.centering,
+                &centering,
                 go_on,
             )
             .await;
@@ -844,10 +871,42 @@ where
             self.settings.exposure_margin,
         )
         .map(Some)
-        .map_err(|refusal| match refusal {
-            Refusal::NoRoom(why) => Pause::NoRoom(why),
-            other => Pause::Refused(other.to_string()),
-        })
+        .map_err(no_room)
+    }
+
+    fn calibration_fits(&self, seconds: f64) -> Result<Option<Fits>, Pause> {
+        // The rule is for a known mount: an unknown one is not on a side.
+        if let State::Unknown(_) = self.gate.state() {
+            return Ok(None);
+        }
+        budget::second_side_fits(
+            &*self.gate,
+            &self.settings.meridian,
+            seconds,
+            self.settings.exposure_margin,
+        )
+        .map_err(no_room)
+    }
+
+    async fn limit_reached(&mut self, timer: &impl Timer) -> Option<Pause> {
+        let unsaid = || {
+            self.gate
+                .cutoff_report()
+                .filter(|cut| cut.side == PierSide::East && cut.number > self.said_cutoff)
+        };
+        let began = timer.now();
+        let mut cut = unsaid()?;
+        // The lead holds the cutoff's steps. One whose mount is unknown may
+        // never end.
+        while cut.tracking_off == TrackingOff::Pending
+            && matches!(self.gate.state(), State::Known(_))
+            && timer.now().saturating_duration_since(began) < self.settings.meridian.lead()
+        {
+            timer.sleep(self.poll).await;
+            cut = unsaid()?;
+        }
+        self.said_cutoff = cut.number;
+        Some(Pause::SecondSideLimit(cut))
     }
 
     fn ready(&self) -> Result<(), String> {
@@ -965,6 +1024,13 @@ where
             return Err(flip());
         }
         Ok(prediction)
+    }
+}
+
+fn no_room(refusal: Refusal) -> Pause {
+    match refusal {
+        Refusal::NoRoom(why) => Pause::NoRoom(why),
+        other => Pause::Refused(other.to_string()),
     }
 }
 

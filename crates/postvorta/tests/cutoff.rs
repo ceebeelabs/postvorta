@@ -49,16 +49,19 @@ fn limits() -> Limits {
 }
 
 /// `H_min` 1 s, `H_max` 20 s and a 12 s lead: the cutoff begins at 8 s past
-/// the meridian.
+/// the meridian. `H_end` is an hour past it.
 fn plan() -> Plan {
     let meridian = Meridian {
         h_min: Duration::from_secs(1),
         h_max: Some(Duration::from_secs(20)),
+        h_end: Some(Duration::from_secs(3600)),
         cutoff_lead: Some(Duration::from_secs(12)),
         exposure_margin: None,
     };
     let proposal = cutoff_proposal(&meridian, &limits()).unwrap();
-    proposal.approve(proposal.h_max()).unwrap()
+    proposal
+        .approve(proposal.h_max(), proposal.h_end())
+        .unwrap()
 }
 
 type Alerts = Arc<Mutex<Vec<Alert>>>;
@@ -352,7 +355,7 @@ fn a_reconnect_reads_tracking_off_with_the_motor_running_and_the_cutoff_sends_no
             matches!(
                 a,
                 Alert::MountUnknown {
-                    past_h_max: true,
+                    past_limit: true,
                     ..
                 }
             )
@@ -450,6 +453,7 @@ fn a_configuration_without_h_max_or_the_lead_or_with_a_late_h_min_refuses_the_se
     let meridian = |h_min: u64, h_max: Option<u64>, lead: Option<u64>| Meridian {
         h_min: secs(h_min),
         h_max: h_max.map(secs),
+        h_end: Some(secs(3600)),
         cutoff_lead: lead.map(secs),
         exposure_margin: None,
     };
@@ -471,6 +475,16 @@ fn a_configuration_without_h_max_or_the_lead_or_with_a_late_h_min_refuses_the_se
         PlanRefusal::LeadTooShort { .. }
     ));
     assert!(cutoff_proposal(&meridian(300, Some(1200), Some(60)), &limits()).is_ok());
+    // The second side's limit: missing, and not later than H_max by the lead.
+    let with_h_end = |h_end| Meridian {
+        h_end,
+        ..meridian(300, Some(1200), Some(60))
+    };
+    assert_eq!(refused(with_h_end(None)), PlanRefusal::NoHEnd);
+    assert!(matches!(
+        refused(with_h_end(Some(secs(1260)))),
+        PlanRefusal::HEndNotAfterHMax { .. }
+    ));
 }
 
 #[test]
