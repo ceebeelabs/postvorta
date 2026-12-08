@@ -12,13 +12,13 @@ mod rig;
 
 use std::fs;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_client::*;
 use postvorta_indi::{Client, Command};
 use postvorta_model::{Degrees, Hours, J2000, Outcome};
 use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT};
-use postvorta_testkit::phd2::FakePhd2Server;
+use postvorta_testkit::phd2::{FakePhd2Server, app_state};
 use postvorta_testkit::solver::{FakeSolver, Run};
 use rig::{CAMERA_SERIAL, WHEEL_SERIAL, commanded, exposures, fake, image_of_800_ms, solved};
 use serde_json::{Value, json};
@@ -92,6 +92,10 @@ impl Rig {
     }
 
     fn without(keys: &[&str]) -> Self {
+        Self::configured(keys, str::to_owned)
+    }
+
+    fn configured(keys: &[&str], change: impl Fn(&str) -> String) -> Self {
         let indi = fake();
         indi.set_image(image_of_800_ms());
         indi.set_sidereal_time(LST);
@@ -99,7 +103,7 @@ impl Rig {
         let solver = FakeSolver::new();
         solver.script(&vec![Run::new(&solved(target()), 0); 8]);
         let core = Core::start_with(indi, |home, indi| {
-            configuration(home, indi, &phd2, &solver, keys)
+            change(&configuration(home, indi, &phd2, &solver, keys))
         });
         Self {
             core,
@@ -198,13 +202,13 @@ impl Rig {
             client.connect(LONG).await.unwrap();
             let handle = claims.take(MOUNT).unwrap();
             let connect = Command::Switch(vec![("CONNECT".to_string(), true)]);
-            let deadline = std::time::Instant::now() + LONG;
+            let deadline = Instant::now() + LONG;
             loop {
                 let outcome = handle.send("CONNECTION", connect.clone(), LONG).await;
                 if outcome == Outcome::Done {
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "{outcome:?}");
+                assert!(Instant::now() < deadline, "{outcome:?}");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             loop {
@@ -218,7 +222,7 @@ impl Rig {
                 if !matches!(outcome, Outcome::Refused(_)) {
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "{outcome:?}");
+                assert!(Instant::now() < deadline, "{outcome:?}");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
@@ -363,6 +367,35 @@ fn a_stop_in_a_pause_withdraws_the_question_and_is_still_sent() {
 }
 
 #[test]
+fn a_stalled_phd2_does_not_hold_the_mounts_second_abort() {
+    // Far longer than the bound below.
+    let rig = Rig::configured(&[], |text| {
+        text.replace("\nstop_seconds = 5\n", "\nstop_seconds = 60\n")
+    });
+    rig.phd2.change(|phd2| {
+        phd2.connected = true;
+        phd2.app_state = app_state::GUIDING.to_string();
+    });
+    rig.open(json!([lights(1)]));
+    rig.confirm("mount_connect");
+    rig.prompt("mount_state");
+    // The session's INDI connection is lost, so its abort cannot be sent, and
+    // PHD2 does not stop.
+    rig.core.server.drop_connections();
+    rig.phd2.ignore_stop_capture();
+    let pressed = Instant::now();
+    rig.core.stop();
+    rig.core
+        .until("the mount's abort", |_| rig.mount_sent(ABORT) == 1);
+    assert!(
+        pressed.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        pressed.elapsed()
+    );
+    assert!(rig.phd2_sent("stop_capture") >= 1);
+}
+
+#[test]
 fn stop_with_no_session_is_sent_and_claims_nothing_it_cannot_reach() {
     let rig = Rig::start();
     rig.connect_mount_elsewhere(false);
@@ -396,7 +429,12 @@ fn stop_with_no_session_is_sent_and_claims_nothing_it_cannot_reach() {
 fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown() {
     let rig = Rig::start();
     rig.connect_mount_elsewhere(true);
-    rig.open(json!([darks(1)]));
+    // PHD2 is guiding already, started by hand.
+    rig.phd2.change(|phd2| {
+        phd2.connected = true;
+        phd2.app_state = app_state::GUIDING.to_string();
+    });
+    let session = rig.open(json!([darks(1)]));
     rig.prompt("mount_state");
     let state = rig.core.until("a tracking mount", |state| {
         state["mount"]["readings"]["tracking"]["value"] == "on"
@@ -406,11 +444,11 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
         .as_f64()
         .unwrap();
     let sent = rig.mount_sent(TRACK);
-    // Half an hour past the meridian, beyond `h_max_seconds`: nothing is sent
-    // to a mount whose state is unknown.
+    // 850 s past the meridian: the cutoff is due, 50 s before
+    // `h_max_seconds`, but nothing is sent to a mount whose state is unknown.
     rig.core
         .server
-        .set_sidereal_time((ra + 0.5).rem_euclid(24.0));
+        .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(rig.mount_sent(TRACK), sent);
 
@@ -421,8 +459,39 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
     rig.core.until("a mount that does not track", |state| {
         state["mount"]["readings"]["tracking"]["value"] == "off"
     });
+    // PHD2's capture was stopped, and it was done before tracking off was
+    // begun.
+    assert_eq!(rig.phd2_sent("stop_capture"), 1);
+    let journal = rig.core.journal(&session);
+    let at = |text: &str| {
+        let found = journal.lines().position(|line| line.contains(text));
+        found.unwrap_or_else(|| panic!("{text}: {journal}"))
+    };
+    let guide_stop = at("\"kind\":\"guide_stop\"");
+    let line = journal.lines().nth(guide_stop).unwrap();
+    let step = line.split("\"step\":").nth(1).unwrap();
+    let step = step.split(',').next().unwrap();
+    let ended = at(&format!(
+        "\"step_outcome\",\"step\":{step},\"outcome\":\"done\""
+    ));
+    assert!(ended < at("\"kind\":\"tracking_off\""), "{journal}");
     // PHD2 was asked for nothing but what stops it.
     assert_eq!(rig.phd2_sent("guide") + rig.phd2_sent("set_connected"), 0);
+}
+
+#[test]
+fn darks_alone_do_not_run_while_phd2_cannot_be_reached() {
+    let mut rig = Rig::start();
+    rig.phd2.go_away();
+    rig.open(json!([darks(1)]));
+    // The mount's questions are asked all the same.
+    rig.confirm("mount_connect");
+    rig.confirm("mount_state");
+    let state = rig.core.until("the pause", |state| {
+        state["pause"]["kind"] == "mount_not_ready"
+    });
+    assert!(state["pause"]["reason"].as_str().unwrap().contains("PHD2"));
+    assert_eq!(exposures(&rig.core.server), 0);
 }
 
 #[test]

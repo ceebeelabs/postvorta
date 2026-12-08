@@ -30,6 +30,7 @@ use postvorta_phd2::{
 };
 use postvorta_store::journal::Journal;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
 
 use crate::config::{Config, MountSetup};
@@ -202,10 +203,28 @@ impl Mount {
         )
     }
 
+    /// Connects to PHD2's event server, if there is no connection, and reads
+    /// its state. Nothing that changes PHD2 is sent.
+    async fn reach_guider(&self) -> Result<(), String> {
+        if self.phd2.standing().is_none() {
+            self.phd2
+                .connect(self.setup.guider.connect)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        self.phd2.refresh().await;
+        Ok(())
+    }
+
     /// The next thing the operator has to answer, `None` when the sequence
     /// may run. The error says what is not known. It connects to PHD2 and
     /// reads; it sends neither the mount nor PHD2 a command.
+    ///
+    /// PHD2 is connected for every plan, darks alone too, and before the
+    /// mount can be confirmed: the cutoff stops its capture over this
+    /// connection.
     pub(crate) async fn question(&self, needs: Needs) -> Result<Option<Question>, String> {
+        let reached = self.reach_guider().await;
         let until = Instant::now() + self.setup.deadlines.connect;
         let link = loop {
             let reading = self.report().connection;
@@ -241,16 +260,12 @@ impl Mount {
                 }
             }
         }
+        // Said only now: an unreachable PHD2 does not hold up the mount's
+        // questions, and the cutoff sends nothing before they are answered.
+        reached?;
         if !needs.lights {
             return Ok(None);
         }
-        if self.phd2.standing().is_none() {
-            self.phd2
-                .connect(self.setup.guider.connect)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        self.phd2.refresh().await;
         let standing = self
             .phd2
             .standing()
@@ -457,8 +472,9 @@ async fn stop_capture_unclaimed(config: &Config, device: &str) -> Outcome {
 /// The operator's Stop. With a session it goes through the session's gate,
 /// which records it. What that gate cannot reach, or did not get done, and
 /// everything where there is no session, is sent over new connections. Neither
-/// the mount nor PHD2 waits for the other. The result is sent as
-/// [`News::Stopped`]. It is spawned: the core's task does not wait for it.
+/// the mount nor PHD2 waits for the other, for the second attempt either. The
+/// result is sent as [`News::Stopped`]. It is spawned: the core's task does not
+/// wait for it.
 pub(crate) fn stop(
     config: Arc<Config>,
     device: String,
@@ -467,45 +483,47 @@ pub(crate) fn stop(
     news: UnboundedSender<News>,
 ) {
     tokio::spawn(async move {
-        // PHD2's connection is made late, and may have been lost. Where it is
+        // PHD2's connection may have been lost, or not made yet. Where it is
         // not there, its stop goes beside the gate's and not after it.
         let linked = session
             .as_ref()
             .is_some_and(|mount| mount.phd2.standing().is_some());
+        let (mount_ended, mount_through) = oneshot::channel();
+        let (guider_ended, guider_through) = oneshot::channel();
         let through = async {
             let Some(mount) = &session else {
-                return (None, None);
+                return;
             };
-            let executed = mount.gate().stop(None).await;
-            (Some(executed.outcome), executed.guider)
+            // Both ends are told as they come, so the whole is not looked at.
+            // A receiver that is gone wants nothing of its end.
+            let _executed = mount
+                .gate()
+                .stop_telling(
+                    None,
+                    |outcome| {
+                        let _ = mount_ended.send(outcome.clone());
+                    },
+                    |outcome| {
+                        let _ = guider_ended.send(outcome.cloned());
+                    },
+                )
+                .await;
         };
-        let abort = async {
-            match session {
-                Some(_) => None,
-                None => Some(abort_unclaimed(&config, &device).await),
-            }
-        };
-        let beside = async {
-            if linked {
-                return None;
-            }
-            Some(stop_capture_unclaimed(&config, &device).await)
-        };
-        let ((mount, guider), abort, beside) = tokio::join!(through, abort, beside);
-        let (mount, guider) = (abort.or(mount), beside.or(guider));
         let mount = async {
-            match mount {
-                Some(outcome) if outcome == Outcome::Done || session.is_none() => outcome,
-                _ => abort_unclaimed(&config, &device).await,
+            if session.is_some()
+                && let Ok(Outcome::Done) = mount_through.await
+            {
+                return Outcome::Done;
             }
+            abort_unclaimed(&config, &device).await
         };
         let guider = async {
-            match guider {
-                Some(outcome) if outcome == Outcome::Done || !linked => outcome,
-                _ => stop_capture_unclaimed(&config, &device).await,
+            if linked && let Ok(Some(Outcome::Done)) = guider_through.await {
+                return Outcome::Done;
             }
+            stop_capture_unclaimed(&config, &device).await
         };
-        let (mount, guider) = tokio::join!(mount, guider);
+        let ((), mount, guider) = tokio::join!(through, mount, guider);
         let _ = news.send(News::Stopped {
             press,
             mount,
