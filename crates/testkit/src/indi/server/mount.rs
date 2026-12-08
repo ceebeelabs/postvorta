@@ -488,6 +488,10 @@ impl Inner {
         let parked = self.mount.parked;
         let values = [("PARK", on_off(parked)), ("UNPARK", on_off(!parked))];
         self.update(MOUNT, PARK, State::Ok, &values);
+        self.report_sync();
+    }
+
+    fn report_sync(&mut self) {
         let sync = self.mount.sync;
         let points = sync.points.to_string();
         let values = [("ALIGNCOUNT_POINTS", points.as_str())];
@@ -663,6 +667,13 @@ impl FakeIndiServer {
             delta_ra,
             delta_dec,
         };
+    }
+
+    /// Another client synced the connected mount: the driver reports new sync
+    /// data now.
+    pub fn sync_mount_elsewhere(&self, points: u32, delta_ra: f64, delta_dec: f64) {
+        self.set_mount_sync_data(points, delta_ra, delta_dec);
+        self.shared.lock().report_sync();
     }
 
     /// Fault: the mount's driver dies and is started again, not connected. The

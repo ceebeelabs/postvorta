@@ -6,19 +6,31 @@
 //! for a client. While a sequence runs or a session opens, the task goes on
 //! publishing, takes note of Stop and refuses other commands.
 //!
-//! It runs the linear sequence with the camera and the wheel. It does not
-//! connect to the mount or to PHD2, so it sends neither anything.
+//! Without a configured mount it runs the sequence with the camera and the
+//! wheel, and sends neither a mount nor PHD2 anything. With one, every session
+//! claims the mount and PHD2 ([`crate::mounted`]), starts only after the
+//! operator approved the tracking cutoff, points, guides and dithers, and Stop
+//! is sent to both, with or without a session.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use postvorta_core::plan::{Block, Plan};
+use postvorta_core::pointing::Pointing;
 use postvorta_core::sequence::{Ended, Pause, Progress, Sequence, frame_states};
 use postvorta_core::stop::Presses;
-use postvorta_indi::{Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus};
-use postvorta_model::{DeviceEvent, FrameId, Reading, SessionId, UtcSecond, for_operator};
+use postvorta_indi::{
+    Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus, IndiMountStatus,
+};
+use postvorta_model::{
+    Availability, DeviceEvent, FrameId, GuiderStatus, MountStatus, Outcome, PierSide, Reading,
+    SessionId, Solver, UtcSecond, for_operator,
+};
+use postvorta_motion::{Plan as Meridian, Proposal, State, SyncData};
+use postvorta_phd2::Client as Phd2Client;
 use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
 use postvorta_store::fs::Disk;
@@ -27,16 +39,19 @@ use postvorta_store::journal::{
 };
 use postvorta_store::reconcile::{Acceptance, Report, Resolution};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
 
 use crate::commands::{Command, Commands, Inbox, Job, Reply};
-use crate::config::{Config, StepDeadlines};
+use crate::config::{Config, MountSetup, StepDeadlines};
+use crate::mounted::{self, Mount, Needs, News, Points, Question};
 use crate::snapshot;
 use crate::token;
 use crate::wiring::{
     BlockingThreads, Connected, SessionError, TokioTimer, Wheel, accept_finding, capture_either,
-    connect_camera, connect_devices, new_session, open_session, resolve_step,
+    centering, connect_camera, connect_devices, cutoff_proposal, new_session, open_session,
+    resolve_step, start_solver,
 };
 
 /// How often the readings are looked at and a changed state is published. A
@@ -53,22 +68,33 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// A choice, not a measurement.
 const MOST_FRAMES: u64 = 10_000;
 
-/// What the snapshot says of the mount.
+/// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
+/// With a mount configured, while no session holds it.
+const UNCLAIMED_NOTE: &str = "No session holds the mount: no tracking cutoff is running and \
+     Postvorta will not stop its tracking. Stop is still sent to the mount and PHD2.";
+const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
+     cutoff sends nothing while the mount's state is unknown.";
 
-type Seq = Sequence<IndiCamera, Wheel, BlockingThreads, TokioTimer>;
+type Seq = Sequence<IndiCamera, Wheel, BlockingThreads, TokioTimer, Option<Points>>;
 
 /// A sequence with its devices.
 struct Live {
     sequence: Seq,
     events: DeviceWatch,
+    /// The plan has lights.
+    lights: bool,
+    dithers: bool,
 }
 
 /// What the readings are read from. Neither can command a device.
 struct Sources {
     camera: Option<IndiCameraStatus>,
     wheel: Option<IndiFilterWheelStatus>,
+    mount: Option<IndiMountStatus>,
+    /// PHD2 as read to decide on an unknown step. It has no control object.
+    guider: Option<Phd2Client>,
 }
 
 impl Sources {
@@ -82,13 +108,34 @@ impl Sources {
                 .filter_wheel
                 .as_ref()
                 .map(|role| IndiFilterWheelStatus::new(client.clone(), &role.device)),
+            mount: config
+                .mount
+                .as_ref()
+                .map(|role| IndiMountStatus::new(client.clone(), &role.device)),
+            guider: None,
         }
     }
 }
 
+/// A session that waits for the operator's approval of the cutoff.
+enum Opening {
+    Start(Box<Plan>),
+    Reopen(SessionId),
+}
+
 /// What an open question asks for.
-#[derive(Clone, Debug, PartialEq)]
 enum Ask {
+    /// The hour angle the tracking cutoff stops at, before a session with a
+    /// mount is opened.
+    CutoffLimit(Opening),
+    /// A question about the mount or PHD2 before the sequence goes on.
+    Mount(Question),
+    Recalibration,
+    CalibrationSide(PierSide),
+    Target {
+        expected: Option<PierSide>,
+    },
+    SyncData(SyncData),
     Cover {
         block: usize,
     },
@@ -119,6 +166,17 @@ impl Ask {
             Self::Cover { .. } => "cover",
             Self::Uncover { .. } => "uncover",
             Self::DevicesChanged => "devices_changed",
+            Self::CutoffLimit(_) => "cutoff_limit",
+            Self::Mount(Question::Connect(_)) => "mount_connect",
+            Self::Mount(Question::State(_)) => "mount_state",
+            Self::Mount(Question::GuiderConnect) => "guider_connect",
+            Self::Mount(Question::Guiding) => "guiding",
+            Self::Mount(Question::DitherScale) => "dither_scale",
+            Self::Mount(Question::GuiderRecovery) => "guider_recovery",
+            Self::Recalibration => "recalibration",
+            Self::CalibrationSide(_) => "calibration_side",
+            Self::Target { .. } => "target",
+            Self::SyncData(_) => "sync_data",
             Self::Retake { .. } => "retake",
             Self::Finding { .. } => "finding",
             Self::Step { .. } => "unknown_step",
@@ -128,16 +186,26 @@ impl Ask {
     /// The command that answers it.
     fn verb(&self) -> &'static str {
         match self {
-            Self::Cover { .. } | Self::Uncover { .. } | Self::DevicesChanged => "confirm",
             Self::Retake { .. } | Self::Finding { .. } | Self::Step { .. } => "resolve",
+            _ => "confirm",
         }
     }
 
     /// Whether answering it lets the sequence go on, so that a Stop withdraws
     /// it.
     fn runs_on(&self) -> bool {
-        !matches!(self, Self::Finding { .. } | Self::Step { .. })
+        !matches!(
+            self,
+            Self::Finding { .. } | Self::Step { .. } | Self::CalibrationSide(_)
+        )
     }
+}
+
+/// What became of the latest Stop sent to the mount and PHD2.
+struct Stopping {
+    press: u64,
+    /// `None` while it is being sent.
+    outcome: Option<(Outcome, Outcome)>,
 }
 
 /// A question with its one-time ID. A later issue's question is another
@@ -166,6 +234,7 @@ struct View {
     unclaimed: Option<Unclaimed>,
     pause: Option<(&'static str, String)>,
     prompt: Option<Prompt>,
+    stop: Option<Stopping>,
     messages: VecDeque<(u64, String)>,
     said: u64,
 }
@@ -208,6 +277,16 @@ struct Opened {
     unclaimed: Unclaimed,
     frames: watch::Receiver<Progress>,
     notes: Vec<String>,
+    mount: Option<Arc<Mount>>,
+}
+
+/// What a session with a mount is opened with: the cutoff's settings as the
+/// operator approved them, and where its news goes.
+struct WithMount {
+    setup: MountSetup,
+    meridian: Meridian,
+    support: PathBuf,
+    news: UnboundedSender<News>,
 }
 
 enum Reopened {
@@ -231,6 +310,12 @@ enum Next {
 
 pub(crate) struct Engine {
     config: Arc<Config>,
+    /// Where the calibration record is kept.
+    support: PathBuf,
+    /// The mount of the open session.
+    mount: Option<Arc<Mount>>,
+    news: UnboundedSender<News>,
+    heard: UnboundedReceiver<News>,
     run_id: String,
     commands: Arc<Commands>,
     jobs: tokio::sync::mpsc::Receiver<Job>,
@@ -254,10 +339,16 @@ impl Engine {
         run_id: String,
         commands: Arc<Commands>,
         inbox: Inbox,
+        support: PathBuf,
     ) -> (Self, watch::Receiver<Arc<str>>) {
         let (out, snapshots) = watch::channel(Arc::from(""));
+        let (news, heard) = unbounded_channel();
         let mut engine = Self {
             config,
+            support,
+            mount: None,
+            news,
+            heard,
             run_id,
             commands,
             jobs: inbox.jobs,
@@ -276,6 +367,7 @@ impl Engine {
                 unclaimed: None,
                 pause: None,
                 prompt: None,
+                stop: None,
                 messages: VecDeque::new(),
                 said: 0,
             },
@@ -299,6 +391,7 @@ impl Engine {
             tokio::select! {
                 biased;
                 Ok(()) = self.pressed.changed() => self.on_stop(),
+                Some(news) = self.heard.recv() => self.on_news(news),
                 job = self.jobs.recv() => match job {
                     Some(job) => self.carry_out(job).await,
                     None => return,
@@ -320,6 +413,7 @@ impl Engine {
                 biased;
                 done = &mut work => return done,
                 Ok(()) = self.pressed.changed() => self.on_stop(),
+                Some(news) = self.heard.recv() => self.on_news(news),
                 _ = tick.tick() => self.publish(),
                 Some(job) = self.jobs.recv() => self.refuse_busy(job),
             }
@@ -338,14 +432,35 @@ impl Engine {
         self.commands.finish(&id, answer, Reply::refused(why));
     }
 
-    /// A Stop was pressed. The sequence sees it by itself.
+    /// A Stop was pressed. The sequence sees it by itself. The mount and PHD2
+    /// are sent theirs here, whatever the state, and nothing is waited for.
     fn on_stop(&mut self) {
-        self.view.say(
-            "Stop pressed: nothing more is started, and an exposure under way is finished and \
-             saved. Postvorta is not connected to the mount here and sent it nothing.",
-        );
+        const SAID: &str = "Stop pressed: nothing more is started, and an exposure under way is \
+                            finished and saved.";
+        match &self.config.mount {
+            Some(role) => {
+                let press = self.presses.count();
+                self.view.stop = Some(Stopping {
+                    press,
+                    outcome: None,
+                });
+                mounted::stop(
+                    self.config.clone(),
+                    role.device.clone(),
+                    self.mount.clone(),
+                    press,
+                    self.news.clone(),
+                );
+                self.view.say(format!(
+                    "{SAID} The mount's abort and PHD2's stop_capture are being sent."
+                ));
+            }
+            None => self.view.say(format!(
+                "{SAID} Postvorta is not connected to the mount here and sent it nothing."
+            )),
+        }
         match self.view.status {
-            "running" | "starting" => self.view.status = "stopping",
+            "running" | "starting" | "preparing" => self.view.status = "stopping",
             "paused" => self.view.status = "stopped",
             _ => {}
         }
@@ -355,15 +470,39 @@ impl Engine {
         self.publish();
     }
 
+    fn on_news(&mut self, news: News) {
+        match news {
+            News::Alert(alert) => self.view.say(format!("tracking cutoff: {alert}")),
+            News::Stopped {
+                press,
+                mount,
+                guider,
+            } => {
+                let Some(stopping) = self.view.stop.as_mut().filter(|s| s.press == press) else {
+                    return;
+                };
+                stopping.outcome = Some((mount.clone(), guider.clone()));
+                self.view.say(format!(
+                    "{}. {}.",
+                    stop_text("the mount", &mount),
+                    stop_text("PHD2", &guider)
+                ));
+            }
+        }
+        self.publish();
+    }
+
     async fn carry_out(&mut self, job: Job) {
         let (id, command, stops, answer) = job.split();
         let done = match command {
-            Command::Start { plan } => self.start(plan, stops).await,
+            Command::Start { plan, undithered } => self.start(plan, &undithered, stops).await,
             Command::Resume { session: None } => self.go_on(stops),
             Command::Resume {
                 session: Some(session),
             } => self.reopen(session, stops).await,
-            Command::Confirm { prompt } => self.confirm(&prompt, stops).await,
+            Command::Confirm { prompt, pier_side } => {
+                self.confirm(&id, &prompt, pier_side, stops).await
+            }
             Command::Resolve { prompt, frame } => self.resolve(&id, &prompt, frame, stops).await,
         };
         let (reply, run) = match done {
@@ -372,7 +511,11 @@ impl Engine {
             Err(why) => (Reply::refused(why), false),
         };
         if run {
-            self.view.status = "running";
+            // With a mount there may be questions first.
+            self.view.status = match self.mount {
+                Some(_) => "preparing",
+                None => "running",
+            };
             self.view.pause = None;
             self.view.prompt = None;
         }
@@ -402,6 +545,8 @@ impl Engine {
     /// Closes what is open. Nothing is sent.
     fn close(&mut self) {
         self.live = None;
+        // Which stops the cutoff.
+        self.mount = None;
         self.resolving = None;
         self.view.status = "idle";
         self.view.session = None;
@@ -413,27 +558,135 @@ impl Engine {
         self.view.prompt = None;
     }
 
-    async fn start(&mut self, plan: Plan, stops: u64) -> Result<Next, String> {
+    /// With a mount, the cutoff's settings are read and checked, or the first
+    /// key that is missing is named.
+    fn mount_settings(&self) -> Result<Option<(MountSetup, Proposal)>, String> {
+        let Some(setup) = self.config.mount_setup().map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let proposal = cutoff_proposal(&self.config.meridian, &setup.limits)
+            .map_err(|refusal| format!("the tracking cutoff cannot be set: {refusal}"))?;
+        Ok(Some((setup, proposal)))
+    }
+
+    async fn start(
+        &mut self,
+        mut plan: Plan,
+        undithered: &[usize],
+        stops: u64,
+    ) -> Result<Next, String> {
         self.may_begin(stops)?;
+        // A block that says nothing of dithering gets none where nothing can
+        // dither, and the journal records that.
+        if self.config.mount.is_none() {
+            for (index, block) in plan.blocks.iter_mut().enumerate() {
+                if let Block::Light { dither_every, .. } = block
+                    && undithered.contains(&index)
+                {
+                    *dither_every = 0;
+                }
+            }
+        }
         plan.check().map_err(|error| error.to_string())?;
-        servable(&plan)?;
+        servable(&plan, self.config.mount.is_some())?;
+        ready_to_start(&self.config)?;
+        let opening = Opening::Start(Box::new(plan));
+        match self.mount_settings()? {
+            Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
+            None => self.open(opening, None).await,
+        }
+    }
+
+    /// Asked before the session is opened, so that no session holds the mount
+    /// without its cutoff.
+    fn ask_cutoff(&mut self, opening: Opening, proposal: &Proposal) -> Next {
+        let text = format!(
+            "approve the tracking cutoff of this session: tracking is stopped by {} s past the \
+             meridian (meridian.h_max_seconds). The session opens once you confirm.",
+            proposal.h_max().as_secs_f64()
+        );
+        self.view.ask(Ask::CutoffLimit(opening), text);
+        Next::Answer(json!({ "outcome": "needs_confirmation" }))
+    }
+
+    /// Opens a session, new or on disk, and with `mount` claims it and PHD2.
+    async fn open(
+        &mut self,
+        opening: Opening,
+        mount: Option<(MountSetup, Meridian)>,
+    ) -> Result<Next, String> {
         let deadlines = ready_to_start(&self.config)?;
         self.close();
         self.view.status = "starting";
         let config = self.config.clone();
         let run = self.run_id.clone();
-        let opened = self.during(open_new(config, deadlines, run, plan)).await;
-        let root = self.config.data_root.clone();
-        let listed = self.during(sessions(root)).await;
-        self.listed(listed);
-        match opened {
-            Ok(opened) => Ok(Next::Run(self.adopt(opened))),
-            Err(why) => {
-                self.view.status = "idle";
-                self.view.say(format!("the session did not start: {why}"));
-                Err(why)
+        let mount = mount.map(|(setup, meridian)| WithMount {
+            setup,
+            meridian,
+            support: self.support.clone(),
+            news: self.news.clone(),
+        });
+        let (session, plan) = match opening {
+            Opening::Start(plan) => {
+                let opened = self
+                    .during(open_new(config, deadlines, run, *plan, mount))
+                    .await;
+                let root = self.config.data_root.clone();
+                let listed = self.during(sessions(root)).await;
+                self.listed(listed);
+                return match opened {
+                    Ok(opened) => Ok(Next::Run(self.adopt(opened))),
+                    Err(why) => Err(self.not_opened("the session did not start", why)),
+                };
             }
+            Opening::Reopen(session) => {
+                let opened = self
+                    .during(open_existing(config, deadlines, run, session, mount))
+                    .await;
+                match opened {
+                    Ok(Reopened::Ready(opened)) => return Ok(Next::Run(self.adopt(*opened))),
+                    Ok(Reopened::Stops {
+                        report,
+                        plan,
+                        frames,
+                        notes,
+                    }) => {
+                        let states = Progress {
+                            frames: frame_states(frames, &report),
+                            current: None,
+                        };
+                        self.view.frames = watch::channel(states).1;
+                        for note in notes {
+                            self.view.say(note);
+                        }
+                        self.resolving = Some(Resolving {
+                            session,
+                            report: *report,
+                        });
+                        (session, plan)
+                    }
+                    Err(why) => return Err(self.not_opened("the session was not opened", why)),
+                }
+            }
+        };
+        self.view.status = "needs_resolution";
+        self.view.session = Some(session);
+        self.view.plan = plan;
+        self.next_question().await;
+        Ok(Next::Answer(json!({
+            "session": session.to_string(),
+            "outcome": "needs_resolution",
+        })))
+    }
+
+    fn not_opened(&mut self, what: &str, why: String) -> String {
+        self.view.status = "idle";
+        self.view.say(format!("{what}: {why}"));
+        if self.config.mount.is_some() {
+            self.view
+                .say("no tracking cutoff is running: check the mount");
         }
+        why
     }
 
     /// Takes in a session that was opened, and gives the answer's members.
@@ -448,6 +701,7 @@ impl Engine {
             self.view.say(note);
         }
         self.live = Some(Box::new(opened.live));
+        self.mount = opened.mount;
         json!({ "session": session })
     }
 
@@ -462,52 +716,83 @@ impl Engine {
 
     async fn reopen(&mut self, session: SessionId, stops: u64) -> Result<Next, String> {
         self.may_begin(stops)?;
-        let deadlines = ready_to_start(&self.config)?;
-        self.close();
-        self.view.status = "starting";
-        let config = self.config.clone();
-        let run = self.run_id.clone();
-        let reopened = self
-            .during(open_existing(config, deadlines, run, session))
-            .await;
-        match reopened {
-            Ok(Reopened::Ready(opened)) => Ok(Next::Run(self.adopt(*opened))),
-            Ok(Reopened::Stops {
-                report,
-                plan,
-                frames,
-                notes,
-            }) => {
-                self.view.status = "needs_resolution";
-                self.view.session = Some(session);
-                self.view.plan = plan;
-                let states = Progress {
-                    frames: frame_states(frames, &report),
-                    current: None,
-                };
-                self.view.frames = watch::channel(states).1;
-                for note in notes {
-                    self.view.say(note);
-                }
-                self.resolving = Some(Resolving {
-                    session,
-                    report: *report,
-                });
-                self.next_question().await;
-                Ok(Next::Answer(json!({
-                    "session": session.to_string(),
-                    "outcome": "needs_resolution",
-                })))
-            }
-            Err(why) => {
-                self.view.status = "idle";
-                self.view.say(format!("the session was not opened: {why}"));
-                Err(why)
-            }
+        ready_to_start(&self.config)?;
+        let opening = Opening::Reopen(session);
+        match self.mount_settings()? {
+            Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
+            None => self.open(opening, None).await,
         }
     }
 
+    /// The next question about the mount and PHD2, with what the operator is
+    /// told; `None` when there is none or no mount.
+    async fn mount_question(&mut self) -> Result<Option<(Ask, String)>, String> {
+        let Some(mount) = self.mount.clone() else {
+            return Ok(None);
+        };
+        let Some(live) = self.live.as_mut() else {
+            return Ok(None);
+        };
+        let lost = Pointing::<IndiCamera>::lost(live.sequence.pointing_mut());
+        let needs = Needs {
+            lights: live.lights,
+            dithers: live.dithers,
+            lost: lost.is_some(),
+        };
+        let asking = mount.clone();
+        let question = self
+            .during(async move { asking.question(needs).await })
+            .await?;
+        Ok(question.map(|question| {
+            let text = question_text(&question, &mount, lost.as_ref());
+            (Ask::Mount(question), text)
+        }))
+    }
+
+    /// Whether the sequence may run. If not, the question or the reason is in
+    /// the state.
+    async fn prepare(&mut self, stops: u64) -> bool {
+        if self.mount.is_none() || self.presses.count() != stops {
+            return true;
+        }
+        let question = self.mount_question().await;
+        // A Stop meanwhile: the sequence sees it and pauses for it.
+        if self.presses.count() != stops {
+            return true;
+        }
+        match question {
+            Ok(None) => {
+                self.view.status = "running";
+                return true;
+            }
+            Ok(Some((ask, text))) => {
+                self.view.status = "paused";
+                self.view.ask(ask, text);
+            }
+            Err(why) => {
+                self.view.status = "paused";
+                self.view.pause = Some(("mount_not_ready", for_operator(&why)));
+                self.view.say(why);
+            }
+        }
+        false
+    }
+
+    /// The question about a calibration that the operator has not yet checked
+    /// in PHD2.
+    fn calibration_question(&self) -> Option<(Ask, String)> {
+        let side = self.mount.as_ref()?.phd2.standing()?.calibration_to_check?;
+        let text = format!(
+            "check in PHD2 that the calibration just made is saved with the {side:?} pier side, \
+             and confirm only if it is: it is then reused"
+        );
+        Some((Ask::CalibrationSide(side), text))
+    }
+
     async fn run_sequence(&mut self, stops: u64) {
+        if !self.prepare(stops).await {
+            return;
+        }
         let Some(mut live) = self.live.take() else {
             return;
         };
@@ -533,6 +818,9 @@ impl Engine {
             Ended::Finished => {
                 self.view.status = "finished";
                 self.view.say("every planned frame is saved");
+                if let Some((ask, text)) = self.calibration_question() {
+                    self.view.ask(ask, text);
+                }
             }
             Ended::Paused(pause) => {
                 let text = pause.to_string();
@@ -541,28 +829,44 @@ impl Engine {
                 self.view.pause = Some((pause_kind(&pause), text.clone()));
                 self.view.say(&text);
                 if !stopped && !self.path_stopped {
-                    let ask = match pause {
-                        Pause::NeedsCover { block, .. } => Some(Ask::Cover { block }),
-                        Pause::NeedsUncover { block, .. } => Some(Ask::Uncover { block }),
-                        // This connection reports nothing more, so a
-                        // confirmation would only be asked for again.
-                        Pause::DevicesChanged(DeviceEvent::Lost { .. }) => {
-                            self.view.say(
-                                "resume the session by its ID to connect to the INDI server again",
-                            );
-                            None
-                        }
-                        Pause::DevicesChanged(_) => Some(Ask::DevicesChanged),
-                        Pause::NeedsAttention(frames) => Some(Ask::Retake {
-                            frames: frames.into_iter().map(|(frame, _)| frame).collect(),
-                        }),
-                        _ => None,
-                    };
-                    if let Some(ask) = ask {
-                        self.view.ask(ask, text);
-                    }
+                    self.ask_after(pause, text).await;
                 }
             }
+        }
+    }
+
+    /// The question that a pause leads to, if one does.
+    async fn ask_after(&mut self, pause: Pause, text: String) {
+        let ask = match pause {
+            Pause::NeedsCover { block, .. } => Some((Ask::Cover { block }, text)),
+            Pause::NeedsUncover { block, .. } => Some((Ask::Uncover { block }, text)),
+            // This connection reports nothing more, so a confirmation would
+            // only be asked for again.
+            Pause::DevicesChanged(DeviceEvent::Lost { .. }) => {
+                self.view
+                    .say("resume the session by its ID to connect to the INDI server again");
+                None
+            }
+            Pause::DevicesChanged(_) => Some((Ask::DevicesChanged, text)),
+            Pause::NeedsAttention(frames) => {
+                let frames = frames.into_iter().map(|(frame, _)| frame).collect();
+                Some((Ask::Retake { frames }, text))
+            }
+            Pause::NeedsApproval { expected, .. } => Some((Ask::Target { expected }, text)),
+            Pause::SyncData(sync) => Some((Ask::SyncData(sync), text)),
+            Pause::RecalibrationOffered(_) => self.calibration_question().or_else(|| {
+                let text = format!("{text}. Confirming lets PHD2 calibrate, which moves the mount");
+                Some((Ask::Recalibration, text))
+            }),
+            // The guider's recovery is among the mount's questions.
+            Pause::GuiderLost(_) => self.mount_question().await.ok().flatten(),
+            _ => match self.calibration_question() {
+                Some(question) => Some(question),
+                None => self.mount_question().await.ok().flatten(),
+            },
+        };
+        if let Some((ask, text)) = ask {
+            self.view.ask(ask, text);
         }
     }
 
@@ -584,34 +888,152 @@ impl Engine {
         }
     }
 
-    async fn confirm(&mut self, id: &str, stops: u64) -> Result<Next, String> {
+    async fn confirm(
+        &mut self,
+        command_id: &str,
+        id: &str,
+        pier_side: Option<PierSide>,
+        stops: u64,
+    ) -> Result<Next, String> {
         self.may_begin(stops)?;
-        let prompt = self.take_prompt(id, "confirm")?;
-        let Some(mut live) = self.live.take() else {
-            return Err(ANSWERED.to_owned());
-        };
-        let ask = prompt.ask.clone();
-        let (live, confirmed) = self
-            .during(async move {
-                let confirmed = match ask {
-                    Ask::Cover { block } => live.sequence.confirm_covered(block).await,
-                    Ask::Uncover { block } => live.sequence.confirm_uncovered(block).await,
-                    _ => {
-                        live.sequence.acknowledge_device_change();
-                        Ok(())
-                    }
-                };
-                (live, confirmed)
-            })
-            .await;
-        self.live = Some(live);
-        match confirmed {
-            Ok(()) => Ok(Next::Run(json!({}))),
-            Err(why) => {
-                // Asked anew: the answer was not taken.
-                self.view.ask(prompt.ask, prompt.text);
-                Err(why)
+        // Looked at before the prompt is used up.
+        if let Some(prompt) = self.view.prompt.as_ref().filter(|p| p.id == id) {
+            match prompt.ask {
+                Ask::Target { expected: None } if pier_side.is_none() => {
+                    return Err(
+                        "no side can be predicted: name the one you expect, with pier_side"
+                            .to_owned(),
+                    );
+                }
+                Ask::Target { .. } => {}
+                _ if pier_side.is_some() => {
+                    return Err("this prompt takes no pier_side".to_owned());
+                }
+                _ => {}
             }
+        }
+        let Prompt { ask, text, .. } = self.take_prompt(id, "confirm")?;
+        match ask {
+            Ask::CutoffLimit(opening) => {
+                let (setup, proposal) = self.mount_settings()?.ok_or(ANSWERED)?;
+                let meridian = proposal
+                    .approve(proposal.h_max())
+                    .map_err(|refusal| refusal.to_string())?;
+                self.open(opening, Some((setup, meridian))).await
+            }
+            Ask::Mount(question) => {
+                let answered = self.answer(question, command_id, stops).await;
+                if let Err(why) = answered {
+                    // Asked anew, from what holds now.
+                    if let Ok(Some((ask, text))) = self.mount_question().await {
+                        self.view.ask(ask, text);
+                    }
+                    return Err(why);
+                }
+                Ok(Next::Run(json!({})))
+            }
+            Ask::CalibrationSide(side) => {
+                let mount = self.mount.as_ref().ok_or(ANSWERED)?;
+                if let Err(why) = mount.gate().confirm_calibration_side(side) {
+                    self.view.ask(Ask::CalibrationSide(side), text);
+                    return Err(why);
+                }
+                Ok(Next::Answer(json!({})))
+            }
+            Ask::Target { expected } => {
+                let side = pier_side.or(expected).ok_or(ANSWERED)?;
+                let approved = self.points()?.approve_target(side);
+                if let Err(why) = approved {
+                    self.view.ask(Ask::Target { expected }, text);
+                    return Err(why);
+                }
+                Ok(Next::Run(json!({})))
+            }
+            Ask::SyncData(sync) => {
+                // If it changed, the sequence shows what it is now.
+                let acknowledged = self.points()?.acknowledge_sync(&sync);
+                if let Err(why) = acknowledged {
+                    self.view.say(why);
+                }
+                Ok(Next::Run(json!({})))
+            }
+            Ask::Recalibration => {
+                let approved = self.points()?.approve_recalibration();
+                if let Err(why) = approved {
+                    self.view.ask(Ask::Recalibration, text);
+                    return Err(why);
+                }
+                Ok(Next::Run(json!({})))
+            }
+            ask @ (Ask::Cover { .. } | Ask::Uncover { .. } | Ask::DevicesChanged) => {
+                let Some(mut live) = self.live.take() else {
+                    return Err(ANSWERED.to_owned());
+                };
+                let (live, ask, confirmed) = self
+                    .during(async move {
+                        let confirmed = match ask {
+                            Ask::Cover { block } => live.sequence.confirm_covered(block).await,
+                            Ask::Uncover { block } => live.sequence.confirm_uncovered(block).await,
+                            _ => {
+                                live.sequence.acknowledge_device_change();
+                                Ok(())
+                            }
+                        };
+                        (live, ask, confirmed)
+                    })
+                    .await;
+                self.live = Some(live);
+                match confirmed {
+                    Ok(()) => Ok(Next::Run(json!({}))),
+                    Err(why) => {
+                        // Asked anew: the answer was not taken.
+                        self.view.ask(ask, text);
+                        Err(why)
+                    }
+                }
+            }
+            Ask::Retake { .. } | Ask::Finding { .. } | Ask::Step { .. } => Err(ANSWERED.to_owned()),
+        }
+    }
+
+    /// The pointing of the open sequence.
+    fn points(&mut self) -> Result<&mut Points, String> {
+        self.live
+            .as_mut()
+            .and_then(|live| live.sequence.pointing_mut().as_mut())
+            .ok_or_else(|| ANSWERED.to_owned())
+    }
+
+    /// The operator's answer to a question about the mount or PHD2.
+    async fn answer(
+        &mut self,
+        question: Question,
+        command_id: &str,
+        stops: u64,
+    ) -> Result<(), String> {
+        let mount = self.mount.clone().ok_or(ANSWERED)?;
+        match question {
+            Question::Connect(prompt) => {
+                self.during(async { mount.connect(prompt, command_id).await })
+                    .await
+            }
+            Question::State(prompt) => {
+                // Exactly what was shown is acknowledged.
+                let sync = prompt.sync().clone();
+                mount
+                    .gate()
+                    .confirm_state(prompt, Some(&sync))
+                    .map_err(|why| format!("the mount's state was not confirmed: {why:?}"))?;
+                self.points()?.acknowledge_sync(&sync)
+            }
+            Question::GuiderConnect => {
+                self.may_begin(stops)?;
+                self.during(async { mount.connect_guider(command_id).await })
+                    .await
+            }
+            Question::Guiding => mount.gate().confirm_guiding(),
+            Question::DitherScale => mount.gate().confirm_dither_scale(),
+            Question::GuiderRecovery => self.points()?.confirm_guiding_recovery(),
         }
     }
 
@@ -738,7 +1160,41 @@ impl Engine {
             | RecordedStep::Disconnect {
                 role: Disconnectable::FilterWheel,
             } => Some(format!("filter wheel {}", reported(&wheel()?.connection)?)),
-            _ => None,
+            RecordedStep::Connect { role: Role::Mount } => {
+                let report = sources.mount.as_ref()?.report();
+                Some(format!("mount {}", reported(&report.connection)?))
+            }
+            // The position is left out: a stopped mount's changes all the
+            // time. The prompt gives it beside this.
+            RecordedStep::Goto { .. }
+            | RecordedStep::Flip { .. }
+            | RecordedStep::TrackingOn {}
+            | RecordedStep::TrackingOff {}
+            | RecordedStep::Stop {} => {
+                let report = sources.mount.as_ref()?.report();
+                Some(format!(
+                    "mount {}, tracking {}, park {}, pier side {}",
+                    reported(&report.connection)?,
+                    reported(&report.tracking)?,
+                    reported(&report.park)?,
+                    reported(&report.pier_side)?
+                ))
+            }
+            RecordedStep::Connect { role: Role::Guider } => {
+                let report = sources.guider.as_ref()?.report();
+                Some(format!("PHD2 equipment {}", reported(&report.equipment)?))
+            }
+            RecordedStep::Guide { .. }
+            | RecordedStep::Dither { .. }
+            | RecordedStep::GuideStop {} => {
+                let report = sources.guider.as_ref()?.report();
+                Some(format!(
+                    "PHD2 {}, equipment {}",
+                    reported(&report.state)?,
+                    reported(&report.equipment)?
+                ))
+            }
+            RecordedStep::Exposure { .. } | RecordedStep::Filter { .. } => None,
         }
     }
 
@@ -800,9 +1256,17 @@ impl Engine {
             ));
             return;
         }
-        let state = shown
+        let mut state = shown
             .as_ref()
             .map_or_else(String::new, |s| format!(" Now: {s}."));
+        if matches!(
+            command,
+            RecordedStep::Goto { .. } | RecordedStep::Flip { .. }
+        ) && let Some(mount) = self.view.sources.as_ref().and_then(|s| s.mount.as_ref())
+            && let Some(position) = reported(&mount.report().position)
+        {
+            state.push_str(&format!(" Position: {position}."));
+        }
         let text = format!(
             "the outcome of step {step} ({command:?}) is unknown.{state} Resolving it treats the \
              step as not done; nothing is sent."
@@ -836,6 +1300,31 @@ impl Engine {
             return;
         }
         let until = Instant::now() + within;
+        let guider = matches!(
+            command,
+            RecordedStep::Guide { .. }
+                | RecordedStep::Dither { .. }
+                | RecordedStep::GuideStop {}
+                | RecordedStep::Connect { role: Role::Guider }
+        );
+        if guider && self.config.mount.is_some() {
+            let phd2 = mounted::reader(&self.config);
+            let (connecting, wait) = (phd2.clone(), within);
+            let connected = self
+                .during(async move {
+                    connecting.connect(wait).await?;
+                    connecting.refresh().await;
+                    Ok::<_, postvorta_phd2::ConnectError>(())
+                })
+                .await;
+            if let Err(error) = connected {
+                self.view.say(error.to_string());
+                return;
+            }
+            if let Some(sources) = self.view.sources.as_mut() {
+                sources.guider = Some(phd2);
+            }
+        }
         while self.shown(command).is_none() && Instant::now() < until {
             self.during(sleep(Duration::from_millis(20))).await;
         }
@@ -870,15 +1359,61 @@ impl Engine {
         } else {
             snapshot::wheel(wheel.map(IndiFilterWheelStatus::report))
         };
+        let mount = match (&self.config.mount, &self.mount) {
+            (None, _) => json!({ "connected": false, "note": MOUNT_NOTE }),
+            (Some(_), None) => json!({
+                "connected": false,
+                "cutoff_running": false,
+                "note": UNCLAIMED_NOTE,
+            }),
+            (Some(_), Some(mount)) => {
+                let report = mount.report();
+                let known = match mount.gate().state() {
+                    State::Known(phase) => format!("{phase:?}").to_lowercase(),
+                    State::Unknown(cause) => format!("unknown: {cause}"),
+                };
+                json!({
+                    "connected": report.connection.settled().is_some(),
+                    "cutoff_running": true,
+                    "h_max_seconds": mount.meridian.h_max().as_secs_f64(),
+                    "note": CLAIMED_NOTE,
+                    "state": for_operator(&known),
+                    "readings": snapshot::mount(&report),
+                    "guider": snapshot::guider(&mount.phd2.report()),
+                })
+            }
+        };
+        let stop = view.stop.as_ref().map(|stopping| {
+            let one = |who: &str, outcome: Option<&Outcome>| match outcome {
+                None => json!({ "state": "sending" }),
+                Some(outcome) => json!({
+                    "state": match outcome {
+                        Outcome::Done => "done",
+                        _ => "not_confirmed",
+                    },
+                    "text": for_operator(&stop_text(who, outcome)),
+                }),
+            };
+            let outcome = stopping.outcome.as_ref();
+            json!({
+                "mount": one("the mount", outcome.map(|o| &o.0)),
+                "guider": one("PHD2", outcome.map(|o| &o.1)),
+            })
+        });
         let prompt = view.prompt.as_ref().map(|prompt| {
             let frames = match &prompt.ask {
                 Ask::Retake { frames } => frames.iter().map(FrameId::to_string).collect(),
                 Ask::Finding { frame, .. } => vec![frame.to_string()],
                 _ => Vec::new(),
             };
+            let pier_side = match &prompt.ask {
+                Ask::Target { expected } => expected.map(|side| format!("{side:?}").to_lowercase()),
+                _ => None,
+            };
             json!({
                 "id": prompt.id,
                 "kind": prompt.ask.kind(),
+                "pier_side": pier_side,
                 "answer": prompt.ask.verb(),
                 "text": prompt.text,
                 "frames": frames,
@@ -896,7 +1431,8 @@ impl Engine {
                 "camera": snapshot::camera(camera.map(IndiCameraStatus::report)),
                 "filter_wheel": wheel,
             },
-            "mount": { "connected": false, "note": MOUNT_NOTE },
+            "mount": mount,
+            "stop": stop,
             "pause": view.pause.as_ref().map(|(kind, reason)| {
                 json!({ "kind": kind, "reason": reason })
             }),
@@ -917,6 +1453,71 @@ impl Engine {
 }
 
 const ANSWERED: &str = "the prompt was already answered or withdrawn";
+
+/// What is said of a Stop to one of the two. Nothing is claimed to have
+/// stopped unless it answered that it did.
+fn stop_text(who: &str, outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Done => format!("Stop: {who} answered that it stopped"),
+        Outcome::Refused(why) | Outcome::Failed(why) | Outcome::Unknown(why) => format!(
+            "Stop: {who} is NOT known to have stopped ({why}); check it and stop it by hand"
+        ),
+    }
+}
+
+/// What the operator is told with a question about the mount or PHD2.
+fn question_text(question: &Question, mount: &Mount, lost: Option<&Pause>) -> String {
+    match question {
+        Question::Connect(_) => "the mount's driver is not connected. Look at the mount; \
+             confirming connects it. What connecting does to tracking is not verified."
+            .to_owned(),
+        Question::State(prompt) => {
+            let report = mount.report();
+            let said = |text: Option<String>| text.unwrap_or_else(|| "unknown".to_owned());
+            let mut text = format!(
+                "the mount's state is unknown. Look at the mount: it reports tracking {}, park \
+                 {}, pier side {}, position {}. Confirming says it is as reported.",
+                said(reported(&report.tracking)),
+                said(reported(&report.park)),
+                said(reported(&report.pier_side)),
+                said(reported(&report.position)),
+            );
+            let sync = prompt.sync();
+            if !sync.is_clear() {
+                let delta: Vec<String> = sync
+                    .delta
+                    .iter()
+                    .map(|one| format!("{}={}", one.name, one.value))
+                    .collect();
+                text.push_str(&format!(
+                    " The driver holds {} sync points and the delta {}, which confirming \
+                     acknowledges.",
+                    sync.points,
+                    delta.join(" ")
+                ));
+            }
+            text
+        }
+        Question::GuiderConnect => {
+            let expected = &mount.setup.expected;
+            format!(
+                "confirm that PHD2's equipment may be connected with the profile {}: camera {}, \
+                 guiding {}. What it has is checked against the configuration.",
+                expected.profile, expected.camera, expected.mount
+            )
+        }
+        Question::Guiding => "confirm that guide commands may be sent on this connection to \
+             PHD2. Look at PHD2 first: what it has been doing is not known."
+            .to_owned(),
+        Question::DitherScale => "confirm that the Dither Scale of PHD2's profile is 1: \
+             without that nothing is dithered."
+            .to_owned(),
+        Question::GuiderRecovery => format!(
+            "{}. Confirming says guiding may be started again.",
+            lost.map_or_else(|| "guiding is lost".to_owned(), ToString::to_string)
+        ),
+    }
+}
 
 /// A reading's report in words: `None` if there is none.
 fn reported<T: std::fmt::Debug>(reading: &Reading<T>) -> Option<String> {
@@ -949,12 +1550,14 @@ fn pause_kind(pause: &Pause) -> &'static str {
         Pause::FlipNeeded(_) => "flip_needed",
         Pause::NotTracking(_) => "not_tracking",
         Pause::GuiderLost(_) => "guider_lost",
+        Pause::RecalibrationOffered(_) => "recalibration_offered",
     }
 }
 
-/// Refuses a plan that asks for pointing or dithering, which the core's task
-/// does not do: it would take the frames wherever the mount happens to be.
-fn servable(plan: &Plan) -> Result<(), String> {
+/// Refuses a plan the rig cannot run: without a mount, one that asks for
+/// pointing or dithering, whose frames would be taken wherever the mount
+/// happens to be; with one, a light with no position to point at.
+fn servable(plan: &Plan, mounted: bool) -> Result<(), String> {
     let frames: u64 = plan.blocks.iter().map(|b| u64::from(b.count())).sum();
     if frames > MOST_FRAMES {
         return Err(format!(
@@ -962,16 +1565,23 @@ fn servable(plan: &Plan) -> Result<(), String> {
         ));
     }
     for (index, block) in plan.blocks.iter().enumerate() {
-        if let Block::Light {
+        let Block::Light {
             position,
             dither_every,
             ..
         } = block
-            && (position.is_some() || *dither_every > 0)
-        {
+        else {
+            continue;
+        };
+        if mounted && position.is_none() {
             return Err(format!(
-                "block {} asks for a position or a dither, and Postvorta does not point, guide \
-                 or dither from the interface yet",
+                "block {} gives its target no position, so it cannot be pointed at",
+                index + 1
+            ));
+        }
+        if !mounted && (position.is_some() || *dither_every > 0) {
+            return Err(format!(
+                "block {} asks for a position or a dither, and no mount is configured",
                 index + 1
             ));
         }
@@ -1068,7 +1678,9 @@ async fn connect(
         let wheel = wheel.is_none_or(|report| {
             report.slot.settled().is_some() && report.slot_names.settled().is_some()
         });
-        if camera && wheel {
+        let mount = sources.mount.as_ref().map(MountStatus::report);
+        let mount = mount.is_none_or(|report| !matches!(report.connection, Reading::Unknown(_)));
+        if camera && wheel && mount {
             break;
         }
         sleep(Duration::from_millis(20)).await;
@@ -1088,17 +1700,94 @@ fn watched(sequence: &mut Seq) -> watch::Receiver<Progress> {
     frames
 }
 
+/// Connects the devices of `session`, claims the mount and PHD2 if there is
+/// one, and makes the sequence: new, or resumed with `report`.
+async fn assemble(
+    config: Arc<Config>,
+    deadlines: StepDeadlines,
+    session: crate::wiring::Session,
+    plan: Plan,
+    mount: Option<WithMount>,
+) -> Result<Opened, String> {
+    let id = session.journal.session();
+    // A session on disk is resumed with what reconcile found.
+    let report = session.report.clone();
+    let mut notes = Vec::new();
+    let recorded = session.plan.clone();
+    let lights = plan.blocks.iter().any(|b| matches!(b, Block::Light { .. }));
+    let dithers = plan
+        .blocks
+        .iter()
+        .any(|b| matches!(b, Block::Light { dither_every, .. } if *dither_every > 0));
+    let connected = connect(&config, deadlines, &session).await?;
+    let client = connected.client().clone();
+    notes.extend_from_slice(connected.warnings());
+    let unclaimed = session.unclaimed.clone();
+    let mut pointed = None;
+    if let Some(with) = mount {
+        let mount = mounted::attach(
+            &config,
+            with.setup,
+            with.meridian,
+            session.journal.clone(),
+            with.support,
+            with.news,
+        )
+        .await?;
+        notes.extend(mount.phd2.record_warning());
+        let centering = centering(&session).map_err(|error| error.to_string())?;
+        pointed = Some((Arc::new(mount), centering));
+    }
+    // After the role checks, as the sequence asks.
+    let events = client.device_events();
+    let capture = capture_either(session, connected);
+    let mut pointing = None;
+    let mut mount = None;
+    if let Some((claimed, centering)) = pointed {
+        let solver = start_solver(&config.solver, capture.camera()).await;
+        if let Availability::Unavailable { reason } = solver.availability() {
+            notes.push(format!("the plate solver is not available: {reason}"));
+        }
+        pointing = Some(claimed.pointing(&config, solver, centering));
+        mount = Some(claimed);
+    }
+    let wait = deadlines.cooling_wait;
+    let sequence = match &report {
+        None => Sequence::new(capture, plan, id, TokioTimer, wait),
+        Some(report) => Sequence::resume(capture, plan, id, TokioTimer, wait, report),
+    };
+    let mut sequence = sequence
+        .and_then(|sequence| sequence.with_pointing(pointing))
+        .map_err(|error| error.to_string())?;
+    let frames = watched(&mut sequence);
+    Ok(Opened {
+        live: Live {
+            sequence,
+            events,
+            lights,
+            dithers,
+        },
+        session: id,
+        plan: recorded,
+        sources: Sources::new(&config, &client),
+        unclaimed,
+        frames,
+        notes,
+        mount,
+    })
+}
+
 async fn open_new(
     config: Arc<Config>,
     deadlines: StepDeadlines,
     run: String,
     plan: Plan,
+    mount: Option<WithMount>,
 ) -> Result<Opened, String> {
     unlocked(&config.data_root).await?;
     let id = new_id()?;
-    let recorded = plan.to_json();
     let start = SessionStart {
-        plan: recorded.clone(),
+        plan: plan.to_json(),
         frames: plan.shots(id).iter().map(|(_, shot)| shot.frame).collect(),
     };
     let session = new_session(
@@ -1111,25 +1800,7 @@ async fn open_new(
     )
     .await
     .map_err(|error| error.to_string())?;
-    let connected = connect(&config, deadlines, &session).await?;
-    let client = connected.client().clone();
-    let notes = connected.warnings().to_vec();
-    let unclaimed = session.unclaimed.clone();
-    // After the role checks, as the sequence asks.
-    let events = client.device_events();
-    let capture = capture_either(session, connected);
-    let mut sequence = Sequence::new(capture, plan, id, TokioTimer, deadlines.cooling_wait)
-        .map_err(|error| error.to_string())?;
-    let frames = watched(&mut sequence);
-    Ok(Opened {
-        live: Live { sequence, events },
-        session: id,
-        plan: recorded,
-        sources: Sources::new(&config, &client),
-        unclaimed,
-        frames,
-        notes,
-    })
+    assemble(config, deadlines, session, plan, mount).await
 }
 
 async fn open_existing(
@@ -1137,6 +1808,7 @@ async fn open_existing(
     deadlines: StepDeadlines,
     run: String,
     id: SessionId,
+    mount: Option<WithMount>,
 ) -> Result<Reopened, String> {
     unlocked(&config.data_root).await?;
     let opened = open_session(
@@ -1166,29 +1838,13 @@ async fn open_existing(
         Err(error) => return Err(error.to_string()),
     };
     let plan = Plan::from_json(&session.plan).map_err(|error| error.to_string())?;
-    servable(&plan)?;
-    let report = session.report.clone().ok_or("the session has no report")?;
-    let mut said = notes(&report, session.repaired.is_some());
-    let recorded = session.plan.clone();
-    let connected = connect(&config, deadlines, &session).await?;
-    let client = connected.client().clone();
-    said.extend_from_slice(connected.warnings());
-    let unclaimed = session.unclaimed.clone();
-    let events = client.device_events();
-    let capture = capture_either(session, connected);
-    let wait = deadlines.cooling_wait;
-    let mut sequence = Sequence::resume(capture, plan, id, TokioTimer, wait, &report)
-        .map_err(|error| error.to_string())?;
-    let frames = watched(&mut sequence);
-    Ok(Reopened::Ready(Box::new(Opened {
-        live: Live { sequence, events },
-        session: id,
-        plan: recorded,
-        sources: Sources::new(&config, &client),
-        unclaimed,
-        frames,
-        notes: said,
-    })))
+    servable(&plan, config.mount.is_some())?;
+    let report = session.report.as_ref().ok_or("the session has no report")?;
+    let mut said = notes(report, session.repaired.is_some());
+    let mut opened = assemble(config, deadlines, session, plan, mount).await?;
+    said.append(&mut opened.notes);
+    opened.notes = said;
+    Ok(Reopened::Ready(Box::new(opened)))
 }
 
 /// What reconcile found that the operator is told.

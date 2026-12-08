@@ -157,7 +157,7 @@ For every command except the operator's Stop, the gate:
 
 Each command path gets two tests: the allowed case, and an unknown state in which the fake receives **nothing**.
 
-**Not wired to the server yet.** `postvorta run` builds no gate and connects to neither the mount nor PHD2, so its Stop sends them nothing, and the snapshot says so. A plan that asks for a position or a dither is refused. What Stop does to the running sequence is in [ADR 0045](adr/0045-what-stop-does-to-a-sequence.md) (proposed). Its mark on a light frame that was being exposed when Stop reached the mount or PHD2 is not built; it comes with the wiring of those two (#274).
+**In the server (#274).** With `[mount]` configured, every session claims the mount and PHD2 and runs the tracking cutoff, which the operator approves before the session opens. Connecting, confirming the mount, sync data, each target, a lost guider and recalibration are one-time prompts. Stop is sent to both through the session's gate, or over new connections without a journal record when there is no session or the gate does not get it done; the snapshot says for each whether it answered. Without a session no cutoff runs. What Stop does to the running sequence is in [ADR 0045](adr/0045-what-stop-does-to-a-sequence.md); a light frame it marks is shown as `saved_needs_attention`. Without `[mount]`, nothing is sent to a mount or PHD2, and a plan that asks for a position or a dither is refused.
 
 ## 4. Runtime and the capture path
 
@@ -194,11 +194,11 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 | --- | --- | --- |
 | `start` | `plan`, the whole of it | a new session, and runs it |
 | `resume` | `session`, or none | opens that session on disk, or goes on with the paused sequence |
-| `confirm` | `prompt_id` | answers `cover`, `uncover` or `devices_changed`; the sequence goes on |
+| `confirm` | `prompt_id`; `pier_side` (`east` or `west`) for a `target` with no predicted side | answers `cover`, `uncover`, `devices_changed`, `cutoff_limit`, `mount_connect`, `mount_state`, `sync_data`, `guider_connect`, `guiding`, `dither_scale`, `target`, `recalibration`, `guider_recovery` or `calibration_side` |
 | `resolve` | `prompt_id`, and `frame` for `retake` | `retake`: takes that frame again. `finding`, `unknown_step`: records the decision; `resume` the session afterwards |
 
 - A question the core has is the snapshot's one prompt, with a one-time ID, its kind, the command that answers it and its text. A later question is another kind of the same.
-- A step with an unknown outcome is resolved only with the state it needs [as read now](06-session-journal.md#resolving-an-unknown-step), shown in the prompt. For a mount or guider step the server has none, so the session stays stopped.
+- A step with an unknown outcome is resolved only with the state it needs [as read now](06-session-journal.md#resolving-an-unknown-step), shown in the prompt. For a mount or guider step it is read from the configured mount and PHD2, and nothing is sent to either that changes them.
 - Stop reads no body. A command accepted before a Stop does not override it, and a Stop withdraws a prompt whose answer would let capture go on.
 - After the capture path stops, `start` and `resume` are refused until a restart. After a lost INDI connection the session is resumed by its ID.
 - **Limits** (choices, not measurements): 64 connections, 16 of them event streams; 10 s for a request's head, which also ends an idle connection, and 10 s for its body of at most 64 KiB; a client that takes nothing for 30 s is dropped; 16 commands may wait; a plan has at most 10,000 frames.

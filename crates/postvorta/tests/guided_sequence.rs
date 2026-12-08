@@ -170,26 +170,6 @@ fn one_target(count: u32, dither_every: u32) -> Plan {
     plan_of(vec![lights("First", first_target(), count, dither_every)])
 }
 
-fn image() -> Vec<u8> {
-    let mut bytes = delivery();
-    let card = b"EXPTIME =                 0.05";
-    let at = bytes.windows(card.len()).position(|w| w == card).unwrap();
-    bytes[at..at + card.len()].copy_from_slice(b"EXPTIME =                  0.8");
-    bytes
-}
-
-/// A solved `.ini` of ASTAP's keys, written by hand, centered here.
-fn solved(center: J2000) -> Vec<u8> {
-    format!(
-        "PLTSOLVD=T\nCRPIX1=2328.5\nCRPIX2=1760.5\nCRVAL1={}\nCRVAL2={}\nCDELT1=-0.00038\n\
-         CDELT2=0.00038\nCROTA1=0.0\nCROTA2=0.0\nCD1_1=-0.00038\nCD1_2=0.0\nCD2_1=0.0\n\
-         CD2_2=0.00038\nCMDLINE=astap_cli -f frame.fits -o scratch/solve\n",
-        center.ra().get() * 15.0,
-        center.dec().get()
-    )
-    .into_bytes()
-}
-
 struct Dir(PathBuf);
 
 impl Dir {
@@ -273,7 +253,7 @@ struct Bench {
 /// connected with a calibration Postvorta made, and the sequence not yet run.
 async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
     let (indi, spy, root) = (fake(), Spy::default(), TempRoot::new());
-    indi.set_image(image());
+    indi.set_image(image_of_800_ms());
     indi.set_sidereal_time(LST);
     if options.sync_data {
         indi.set_mount_sync_data(2, 0.01, -0.2);
@@ -1331,7 +1311,7 @@ fn a_calibration_that_cannot_be_reused_pauses_with_the_offer_and_guides_nothing(
         bench.phd2.change(|s| s.calibration.x_rate = 9.0);
         let pause = paused(run(&mut seq, &mut events).await);
         assert!(
-            matches!(&pause, Pause::Refused(why) if why.contains("recalibration")),
+            matches!(&pause, Pause::RecalibrationOffered(why) if why.contains("recalibration")),
             "{pause}"
         );
         assert_eq!(bench.phd2_sent("guide"), 0);

@@ -266,6 +266,9 @@ struct Parts<C, W, A> {
     history: History,
     stopped: Option<String>,
     stop: StopSignal,
+    /// Mark the frame about to be taken if Stop is pressed while it is
+    /// exposed.
+    mark_stop: bool,
 }
 
 /// Takes the frames of one session, one at a time. The camera and the wheel
@@ -328,6 +331,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
                 history,
                 stopped: None,
                 stop: StopSignal::default(),
+                mark_stop: false,
             })),
         }
     }
@@ -349,6 +353,13 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// [`CaptureError::Refused`].
     pub fn set_stop(&mut self, stop: StopSignal) {
         self.parts.stop = stop;
+    }
+
+    /// Whether the next frames are marked when Stop is pressed while they are
+    /// exposed: the lights of a rig whose mount and PHD2 the Stop reaches
+    /// (ADR 0045).
+    pub(crate) fn mark_stop(&mut self, mark: bool) {
+        self.parts.mark_stop = mark;
     }
 
     /// Why the path has stopped, if it has.
@@ -519,13 +530,20 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
 
         // Before any command: the free-space preflight is part of this.
         let (frames, wanted) = (self.parts.frames.clone(), expected.clone());
-        let (sink, commit) = self
+        let (mut sink, commit) = self
             .parts
             .aside
             .run(move || frames.receive(frame, attempt, wanted))
             .await
             .ok_or_else(|| Refused("the commit could not be prepared".to_owned()))?
             .map_err(|refusal| Refused(refusal.to_string()))?;
+
+        if self.parts.mark_stop {
+            // No exposure is sent once Stop is pressed, so a press seen at the
+            // commit came while this one was under way.
+            let stop = self.parts.stop.clone();
+            sink.mark_if_stopped(move || stop.pressed());
+        }
 
         // From here a command may be sent. A caller that stops waiting leaves
         // the path stopped.

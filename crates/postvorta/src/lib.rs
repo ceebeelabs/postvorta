@@ -9,6 +9,7 @@ pub mod config;
 mod engine;
 mod lock;
 mod log;
+mod mounted;
 mod server;
 mod snapshot;
 mod token;
@@ -198,6 +199,8 @@ impl Server {
     pub fn run(self) -> io::Result<()> {
         // A new one at each start (ADR 0009).
         let run_id = token::random()?;
+        // The support folder also holds the calibration record (ADR 0036).
+        let calibration_folder = self.support.clone();
         let checker = token::Checker::start(self.support)?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -205,17 +208,22 @@ impl Server {
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(self.listener)?;
                 let (commands, inbox) = Commands::new(run_id.clone());
-                let (core, snapshots) =
-                    engine::Engine::new(self.config, run_id, commands.clone(), inbox);
+                let (core, snapshots) = engine::Engine::new(
+                    self.config,
+                    run_id,
+                    commands.clone(),
+                    inbox,
+                    calibration_folder,
+                );
                 let ip = self.address.ip();
                 let router = server::router(checker, ip, commands, snapshots, self.limits);
                 // The server does not go on without its core, which would
-                // leave the last state it published standing as the truth.
+                // leave the last state it published standing as the truth: a
+                // core that ends or panics ends this. The core is not spawned,
+                // because the compiler cannot show its sequence to be `Send`,
+                // and the runtime has one thread either way.
                 tokio::select! {
-                    ended = tokio::spawn(core.run()) => Err(io::Error::other(match ended {
-                        Ok(()) => "the core ended".to_owned(),
-                        Err(error) => format!("the core failed: {error}"),
-                    })),
+                    () = core.run() => Err(io::Error::other("the core ended")),
                     () = server::serve(listener, router, self.limits) => Ok(()),
                 }
             })

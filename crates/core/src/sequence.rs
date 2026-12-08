@@ -116,6 +116,10 @@ pub enum Pause {
     /// The guider counts as lost (ADR 0015). It stays until the operator
     /// confirms the recovery.
     GuiderLost(String),
+    /// The saved calibration cannot be reused, and no `guide` was sent
+    /// (ADR 0016). The operator may approve a recalibration, which moves the
+    /// mount.
+    RecalibrationOffered(String),
 }
 
 impl fmt::Display for Pause {
@@ -203,6 +207,7 @@ impl fmt::Display for Marked<'_> {
                 f,
                 "guiding is lost: {why}. Check PHD2 and confirm before continuing"
             ),
+            Pause::RecalibrationOffered(why) => write!(f, "guiding was not started: {why}"),
             Pause::NeedsAttention(frames) => {
                 f.write_str("frames need the operator:")?;
                 for (frame, why) in frames {
@@ -262,6 +267,9 @@ pub enum Ended {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameState {
     Saved,
+    /// Saved, but not plainly usable: the operator judges it. It is not taken
+    /// again.
+    SavedNeedsAttention(String),
     /// No saved frame. `attempts` were made, and `last` says how the latest
     /// one ended; resuming takes it again as a new attempt.
     NotTaken {
@@ -272,6 +280,10 @@ pub enum FrameState {
     NeedsAttention(String),
 }
 
+/// What is said of a frame that was being exposed when Stop was sent.
+pub const STOPPED_DURING: &str = "Saved, but the operator's Stop was sent to the mount and PHD2 \
+     while it was exposed, so it may be unguided or trailed: look at it before using it.";
+
 /// What each planned frame shows after a restart, from what reconcile found.
 /// It reads no device, and it works while the session is stopped for a
 /// finding too.
@@ -280,6 +292,7 @@ pub fn frame_states(
     report: &Report,
 ) -> Vec<(FrameId, FrameState)> {
     let mut saved = BTreeSet::new();
+    let mut stopped = BTreeSet::new();
     let mut attention: BTreeMap<FrameId, String> = BTreeMap::new();
     let mut accepted: BTreeMap<FrameId, String> = BTreeMap::new();
     let mut last: BTreeMap<FrameId, (u32, String)> = BTreeMap::new();
@@ -287,6 +300,9 @@ pub fn frame_states(
         match &one.status {
             Status::Saved { .. } => {
                 saved.insert(one.frame);
+                if report.stopped_during.contains(&(one.frame, one.attempt)) {
+                    stopped.insert(one.frame);
+                }
             }
             Status::Waiting { .. } => {
                 attention.insert(one.frame, one.status.to_string());
@@ -318,6 +334,8 @@ pub fn frame_states(
         .map(|frame| {
             let state = if let Some(why) = attention.remove(&frame) {
                 FrameState::NeedsAttention(why)
+            } else if stopped.contains(&frame) {
+                FrameState::SavedNeedsAttention(STOPPED_DURING.to_owned())
             } else if saved.contains(&frame) {
                 FrameState::Saved
             } else if let Some(why) = accepted.remove(&frame) {
@@ -383,22 +401,26 @@ pub struct Sequence<
     /// it ended.
     earlier: BTreeMap<FrameId, (u32, String)>,
     stop: StopSignal,
+    /// The saved frames that were exposed while Stop was sent (ADR 0045).
+    stopped_during: BTreeSet<FrameId>,
     /// Told where the sequence stands.
     observer: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 }
 
 impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence<C, W, A, T> {
     /// The same sequence, which also points, guides and dithers. Every light
-    /// block needs a position. Nothing is sent.
+    /// block needs a position, unless there is no pointing after all (`None`).
+    /// Nothing is sent.
     pub fn with_pointing<P: Pointing<C>>(
         self,
         pointing: P,
     ) -> Result<Sequence<C, W, A, T, P>, StartError> {
-        if let Some(index) = self
-            .plan
-            .blocks
-            .iter()
-            .position(|block| matches!(block, Block::Light { position: None, .. }))
+        if pointing.needs_positions()
+            && let Some(index) = self
+                .plan
+                .blocks
+                .iter()
+                .position(|block| matches!(block, Block::Light { position: None, .. }))
         {
             return Err(StartError(format!(
                 "block {} gives its target no position, so it cannot be pointed at",
@@ -420,6 +442,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             changed: self.changed,
             earlier: self.earlier,
             stop: self.stop,
+            stopped_during: self.stopped_during,
             observer: self.observer,
         })
     }
@@ -474,6 +497,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             changed: None,
             earlier: BTreeMap::new(),
             stop: StopSignal::default(),
+            stopped_during: BTreeSet::new(),
             observer: None,
         })
     }
@@ -534,6 +558,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
                 } => {
                     sequence.earlier.insert(frame, (attempts, last));
                 }
+                FrameState::SavedNeedsAttention(_) => {
+                    sequence.stopped_during.insert(frame);
+                }
                 FrameState::NotTaken { last: None, .. } | FrameState::Saved => {}
             }
         }
@@ -589,7 +616,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             .iter()
             .map(|(_, shot)| {
                 let frame = shot.frame;
-                let state = if history.is_saved(frame) {
+                let state = if self.stopped_during.contains(&frame) {
+                    FrameState::SavedNeedsAttention(STOPPED_DURING.to_owned())
+                } else if history.is_saved(frame) {
                     FrameState::Saved
                 } else if let Some(why) = self.attention.get(&frame) {
                     FrameState::NeedsAttention(why.clone())
@@ -818,6 +847,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 }
             };
             let capture = &mut self.capture;
+            capture.mark_stop(!calibration && pointing.commands_mount());
             let taken = match fits {
                 Some(fits) => {
                     let work = capture.take_fitting(&shot, fits, || timer.now(), ready);
@@ -846,8 +876,15 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     )
                     .await
             };
+            if taken.as_ref().is_ok_and(|saved| saved.stop_during_exposure) {
+                self.stopped_during.insert(frame);
+            }
             self.report(None);
             match taken {
+                // After a Stop, what it did to the guider and the mount is no
+                // news of its own; a lost guider is still held and pauses the
+                // next run.
+                Ok(_) if self.stop.pressed() => {}
                 Ok(_) => followed?,
                 Err(CaptureError::Refused(_)) if self.stop.pressed() => return Err(Pause::Stopped),
                 Err(CaptureError::Refused(why)) => {

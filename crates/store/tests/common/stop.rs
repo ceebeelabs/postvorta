@@ -30,6 +30,8 @@ const SCENARIO: &str = "POSTVORTA_TEST_SCENARIO";
 pub enum Scenario {
     /// A good frame, committed.
     Frame,
+    /// A good frame that the operator's Stop was sent during.
+    Stopped,
     /// A frame whose header fails a check and whose pixels can be read.
     Quarantine,
     /// An image no exposure waits for.
@@ -66,6 +68,7 @@ pub fn commit_until_stopped() {
     let scenario = match env::var(SCENARIO).as_deref() {
         Ok("Quarantine") => Scenario::Quarantine,
         Ok("Unclaimed") => Scenario::Unclaimed,
+        Ok("Stopped") => Scenario::Stopped,
         _ => Scenario::Frame,
     };
     let point = *POINTS
@@ -110,6 +113,9 @@ pub fn commit_until_stopped() {
     wait(written).unwrap();
 
     let (mut sink, result) = receive(&frames, 1, 1);
+    if scenario == Scenario::Stopped {
+        sink.mark_if_stopped(|| true);
+    }
     let bytes = match scenario {
         Scenario::Quarantine => delivery_with_gain(140),
         _ => delivery(),

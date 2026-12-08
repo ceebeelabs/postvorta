@@ -1,0 +1,515 @@
+//! The mount and PHD2 of the core's task: claiming them for a session with the
+//! tracking cutoff, the operator's questions before the sequence may use them,
+//! and the Stop, which is sent with or without a session.
+//!
+//! Every command to either goes through the motion gate (ADR 0029). A Stop
+//! without a session uses a gate of its own whose records go nowhere: the Stop
+//! is sent without a journal (docs/07-architecture.md, section 3).
+//!
+//! How a mount and PHD2 behave rests on documentation and the fakes: not
+//! checked on hardware.
+
+use std::future::{Future, ready};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use postvorta_core::center;
+use postvorta_core::pointing::{Pointed, Settings};
+use postvorta_indi::{Client, IndiMountControl, IndiMountStatus};
+use postvorta_model::{
+    Intent, IntentJournal, JournalError, Link, MountControl, MountReport, MountStatus, OfDate,
+    Outcome, Reading, StepId, StepResult, Tracking,
+};
+use postvorta_motion::{
+    Alert, ConnectPrompt, Guided, MotionGate, Plan as Meridian, State, StatePrompt,
+};
+use postvorta_phd2::{
+    Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
+};
+use postvorta_store::journal::Journal;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::{Instant, sleep};
+
+use crate::config::{Config, MountSetup};
+use crate::wiring::{
+    BlockingThreads, GuidedMountGate, GuiderSetup, MonotonicClock, RunningMount, SystemTime,
+    start_guided_mount_with_cutoff,
+};
+
+/// How often the mount's reports are looked at when none arrives. The cutoff
+/// asks for at least once a second; this is a choice.
+const KEEP_EVERY: Duration = Duration::from_millis(200);
+/// How long a Stop's connections and answers are waited for where the
+/// configuration does not say. It bounds only the wait for the report of what
+/// became of the Stop, which is sent at once. A choice, not a measurement.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+const AGAIN: Duration = Duration::from_millis(50);
+
+/// What a session points, guides and dithers with.
+pub(crate) type Points = Pointed<
+    IndiMountControl,
+    Arc<Journal>,
+    IndiMountStatus,
+    MonotonicClock,
+    Phd2Control,
+    Phd2Client,
+    postvorta_astap::Astap,
+    BlockingThreads,
+    SystemTime,
+>;
+
+/// What reaches the core's task from the mount's side.
+pub(crate) enum News {
+    Alert(Alert),
+    /// What became of the Stop of this press.
+    Stopped {
+        press: u64,
+        mount: Outcome,
+        guider: Outcome,
+    },
+}
+
+/// The mount and PHD2 of an open session. Dropping it stops the cutoff.
+pub(crate) struct Mount {
+    pub(crate) setup: MountSetup,
+    pub(crate) meridian: Meridian,
+    running: RunningMount<Guided<Phd2Control, Phd2Client>>,
+    pub(crate) phd2: Phd2Client,
+    client: Client,
+    /// The PHD2 connection whose equipment was connected and checked; 0 for
+    /// none.
+    checked: AtomicU64,
+}
+
+/// What the operator has to answer before the sequence may go on.
+pub(crate) enum Question {
+    Connect(ConnectPrompt),
+    State(StatePrompt),
+    GuiderConnect,
+    Guiding,
+    DitherScale,
+    GuiderRecovery,
+}
+
+/// What of the plan decides which questions are asked.
+#[derive(Clone, Copy)]
+pub(crate) struct Needs {
+    /// It has lights, so PHD2 is used.
+    pub(crate) lights: bool,
+    pub(crate) dithers: bool,
+    /// The sequence holds a lost guider.
+    pub(crate) lost: bool,
+}
+
+/// Claims the mount and starts its gate with the tracking cutoff, which runs
+/// until the [`Mount`] is dropped. There is no other way to a `Mount`, so none
+/// is without it. PHD2's client is made and not connected. Nothing is sent.
+pub(crate) async fn attach(
+    config: &Config,
+    setup: MountSetup,
+    meridian: Meridian,
+    journal: Arc<Journal>,
+    support: PathBuf,
+    news: UnboundedSender<News>,
+) -> Result<Mount, String> {
+    let others = [&config.camera, &config.filter_wheel];
+    if others
+        .iter()
+        .any(|role| role.as_ref().is_some_and(|r| r.device == setup.device))
+    {
+        return Err("the mount and another role name one device".to_owned());
+    }
+    let (client, mut claims) = Client::new(config.indi_address);
+    let within = setup.deadlines.connect;
+    client
+        .connect(within)
+        .await
+        .map_err(|error| error.to_string())?;
+    let handle = claims
+        .take(&setup.device)
+        .ok_or("the mount's device was claimed twice")?;
+    let status = IndiMountStatus::new(client.clone(), &setup.device);
+    let until = Instant::now() + within;
+    while matches!(status.report().connection, Reading::Unknown(_)) {
+        if Instant::now() >= until {
+            return Err("the INDI server does not list the configured mount".to_owned());
+        }
+        sleep(AGAIN).await;
+    }
+    let guider = GuiderSetup {
+        address: config.phd2.address,
+        expected: setup.expected.clone(),
+        deadlines: setup.guider,
+        support,
+    };
+    let (running, phd2) = start_guided_mount_with_cutoff(
+        client.clone(),
+        handle,
+        journal,
+        setup.deadlines,
+        setup.settle,
+        setup.limits,
+        KEEP_EVERY,
+        guider,
+        meridian,
+        move |alert| {
+            let _ = news.send(News::Alert(alert));
+        },
+    );
+    Ok(Mount {
+        setup,
+        meridian,
+        running,
+        phd2,
+        client,
+        checked: AtomicU64::new(0),
+    })
+}
+
+impl Mount {
+    pub(crate) fn gate(&self) -> &Arc<GuidedMountGate> {
+        &self.running.gate
+    }
+
+    pub(crate) fn report(&self) -> MountReport {
+        IndiMountStatus::new(self.client.clone(), &self.setup.device).report()
+    }
+
+    /// The pointing of a sequence, with the same cutoff settings as the
+    /// cutoff's.
+    pub(crate) fn pointing(
+        &self,
+        config: &Config,
+        solver: postvorta_astap::Astap,
+        centering: center::Centering<BlockingThreads, SystemTime>,
+    ) -> Points {
+        let settings = Settings {
+            meridian: self.meridian,
+            exposure_margin: self.setup.exposure_margin,
+            centering: self.setup.centering,
+            settle: config.phd2.settle,
+            dither_pixels: config.phd2.dither_pixels,
+            star_loss: config.phd2.star_loss,
+        };
+        Pointed::new(
+            self.gate().clone(),
+            self.phd2.clone(),
+            solver,
+            centering,
+            settings,
+        )
+    }
+
+    /// The next thing the operator has to answer, `None` when the sequence
+    /// may run. The error says what is not known. It connects to PHD2 and
+    /// reads; it sends neither the mount nor PHD2 a command.
+    pub(crate) async fn question(&self, needs: Needs) -> Result<Option<Question>, String> {
+        let until = Instant::now() + self.setup.deadlines.connect;
+        let link = loop {
+            let reading = self.report().connection;
+            if let Some(link) = reading.settled() {
+                break Some(*link);
+            }
+            // A driver that failed to connect may be asked again.
+            if matches!(reading, Reading::Alert(_)) {
+                break Some(Link::Disconnected);
+            }
+            if Instant::now() >= until {
+                break None;
+            }
+            sleep(AGAIN).await;
+        };
+        let link = link.ok_or("whether the mount's driver is connected is not known")?;
+        if link == Link::Disconnected {
+            let prompt = self.gate().ask_connect().map_err(|why| why.to_string())?;
+            return Ok(Some(Question::Connect(prompt)));
+        }
+        if let State::Unknown(cause) = self.gate().state() {
+            let until = Instant::now() + self.setup.limits.status_timeout;
+            loop {
+                match self.gate().ask_state() {
+                    Ok(prompt) => return Ok(Some(Question::State(prompt))),
+                    Err(why) if Instant::now() >= until => {
+                        return Err(format!(
+                            "the mount's state is unknown ({cause}) and cannot be confirmed from \
+                             its reports: {why:?}"
+                        ));
+                    }
+                    Err(_) => sleep(AGAIN).await,
+                }
+            }
+        }
+        if !needs.lights {
+            return Ok(None);
+        }
+        if self.phd2.standing().is_none() {
+            self.phd2
+                .connect(self.setup.guider.connect)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        self.phd2.refresh().await;
+        let standing = self
+            .phd2
+            .standing()
+            .ok_or("the connection to PHD2 closed")?;
+        Ok(self.guider_question(standing, needs))
+    }
+
+    fn guider_question(&self, standing: Phd2Standing, needs: Needs) -> Option<Question> {
+        if self.checked.load(Ordering::SeqCst) != standing.connection {
+            Some(Question::GuiderConnect)
+        } else if needs.lost {
+            Some(Question::GuiderRecovery)
+        } else if !standing.guiding_confirmed {
+            Some(Question::Guiding)
+        } else if needs.dithers && !standing.dither_scale_confirmed {
+            Some(Question::DitherScale)
+        } else {
+            None
+        }
+    }
+
+    /// The operator said that the mount's driver may be connected.
+    pub(crate) async fn connect(
+        &self,
+        prompt: ConnectPrompt,
+        command_id: &str,
+    ) -> Result<(), String> {
+        let done = self.gate().connect(prompt, Some(command_id)).await;
+        succeeded(&done.map_err(|why| why.to_string())?.outcome)
+    }
+
+    /// The operator said that PHD2's equipment may be connected. The profile
+    /// and the equipment are checked against the configuration.
+    pub(crate) async fn connect_guider(&self, command_id: &str) -> Result<(), String> {
+        let connection = self
+            .phd2
+            .standing()
+            .ok_or("the connection to PHD2 closed")?
+            .connection;
+        self.gate().confirm_guider_connect()?;
+        let done = self
+            .gate()
+            .connect_guider(&self.setup.expected.profile, Some(command_id))
+            .await
+            .map_err(|why| why.to_string())?;
+        succeeded(&done.outcome)?;
+        self.phd2.refresh().await;
+        self.checked.store(connection, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Why a command did not end as done.
+fn succeeded(outcome: &Outcome) -> Result<(), String> {
+    match outcome {
+        Outcome::Done => Ok(()),
+        Outcome::Refused(why) => Err(format!("refused: {why}")),
+        Outcome::Failed(why) => Err(format!("failed: {why}")),
+        Outcome::Unknown(why) => Err(format!("the outcome is unknown: {why}")),
+    }
+}
+
+/// A PHD2 client for reading only: its control object is dropped, so nothing
+/// can be sent through it that changes PHD2.
+pub(crate) fn reader(config: &Config) -> Phd2Client {
+    let (_, deadlines) = config.stop_waits(STOP_WAIT);
+    Phd2Client::new(config.phd2.address, no_equipment(), deadlines).0
+}
+
+/// For a client that checks no equipment.
+fn no_equipment() -> Expected {
+    Expected {
+        profile: String::new(),
+        frame_size: postvorta_model::FrameSize {
+            width: 0,
+            height: 0,
+        },
+        camera: String::new(),
+        mount: String::new(),
+    }
+}
+
+/// The records of a Stop that has no session: there is no journal for them.
+struct NoRecord;
+
+impl IntentJournal for NoRecord {
+    fn step_intent(
+        &self,
+        _intent: Intent,
+    ) -> (
+        StepId,
+        impl Future<Output = Result<(), JournalError>> + Send,
+    ) {
+        (StepId(0), ready(Ok(())))
+    }
+
+    fn step_outcome(
+        &self,
+        _step: StepId,
+        _result: StepResult,
+        _reported: &str,
+    ) -> impl Future<Output = Result<(), JournalError>> + Send {
+        ready(Ok(()))
+    }
+}
+
+/// Stands in for the mount in the gate that stops PHD2 alone: it sends
+/// nothing.
+struct NoMount;
+
+impl NoMount {
+    fn nothing() -> Outcome {
+        Outcome::Refused("no mount is attached".to_owned())
+    }
+}
+
+impl MountControl for NoMount {
+    async fn connect(&self) -> Outcome {
+        Self::nothing()
+    }
+
+    async fn goto(
+        &self,
+        _target: OfDate,
+        _authorize: &(dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync),
+    ) -> Outcome {
+        Self::nothing()
+    }
+
+    async fn set_tracking(&self, _tracking: Tracking) -> Outcome {
+        Self::nothing()
+    }
+
+    async fn abort(&self) -> Outcome {
+        Self::nothing()
+    }
+}
+
+/// What a Stop's own gates are made with. Nothing of it is used by a Stop.
+fn stop_gate<C: MountControl>(
+    control: C,
+    status: IndiMountStatus,
+    within: Duration,
+) -> MotionGate<C, NoRecord, IndiMountStatus, MonotonicClock> {
+    let deadlines = postvorta_motion::Deadlines {
+        tracking: within,
+        stop: within,
+        goto: within,
+    };
+    let degree =
+        postvorta_model::Degrees::new(1.0).unwrap_or_else(|| unreachable!("it is in range"));
+    let limits = postvorta_motion::Limits {
+        status_timeout: STOP_WAIT,
+        position_jump: degree,
+        arrival: degree,
+        meridian_margin: postvorta_model::Hours::new(0.0)
+            .unwrap_or_else(|| unreachable!("it is in range")),
+    };
+    MotionGate::new(control, NoRecord, status, MonotonicClock, limits, deadlines)
+}
+
+/// Sends the mount's abort over a connection of its own. Nothing is read from
+/// a session and no record is written.
+async fn abort_unclaimed(config: &Config, device: &str) -> Outcome {
+    let (mount, _) = config.stop_waits(STOP_WAIT);
+    let (client, mut claims) = Client::new(config.indi_address);
+    let Some(handle) = claims.take(device) else {
+        return Outcome::Refused("the mount could not be claimed".to_owned());
+    };
+    let status = IndiMountStatus::new(client.clone(), device);
+    let gate = stop_gate(IndiMountControl::new(handle, mount), status, mount.abort);
+    if let Err(error) = client.connect(mount.connect).await {
+        return Outcome::Refused(format!("{error}; nothing was sent to the mount"));
+    }
+    // A refusal means nothing was sent: the driver's properties may not have
+    // arrived yet.
+    let until = Instant::now() + mount.connect;
+    loop {
+        let outcome = gate.stop(None).await.outcome;
+        if !matches!(outcome, Outcome::Refused(_)) || Instant::now() >= until {
+            return outcome;
+        }
+        sleep(AGAIN).await;
+    }
+}
+
+/// Sends PHD2's `stop_capture` over a connection of its own, as
+/// [`abort_unclaimed`] does for the mount.
+async fn stop_capture_unclaimed(config: &Config, device: &str) -> Outcome {
+    let (mount, guider) = config.stop_waits(STOP_WAIT);
+    // A stop checks no equipment.
+    let (phd2, control) = Phd2Client::new(config.phd2.address, no_equipment(), guider);
+    // Never connected: this gate has no mount.
+    let (client, _) = Client::new(config.indi_address);
+    let status = IndiMountStatus::new(client, device);
+    let gate = stop_gate(NoMount, status, mount.abort).with_guider(control, phd2.clone());
+    if let Err(error) = phd2.connect(guider.connect).await {
+        return Outcome::Refused(format!("{error}; nothing was sent to PHD2"));
+    }
+    let stopped = gate.stop(None).await.guider;
+    stopped.unwrap_or_else(|| Outcome::Refused("nothing was sent to PHD2".to_owned()))
+}
+
+/// The operator's Stop. With a session it goes through the session's gate,
+/// which records it. What that gate cannot reach, or did not get done, and
+/// everything where there is no session, is sent over new connections. Neither
+/// the mount nor PHD2 waits for the other. The result is sent as
+/// [`News::Stopped`]. It is spawned: the core's task does not wait for it.
+pub(crate) fn stop(
+    config: Arc<Config>,
+    device: String,
+    session: Option<Arc<Mount>>,
+    press: u64,
+    news: UnboundedSender<News>,
+) {
+    tokio::spawn(async move {
+        // PHD2's connection is made late, and may have been lost. Where it is
+        // not there, its stop goes beside the gate's and not after it.
+        let linked = session
+            .as_ref()
+            .is_some_and(|mount| mount.phd2.standing().is_some());
+        let through = async {
+            let Some(mount) = &session else {
+                return (None, None);
+            };
+            let executed = mount.gate().stop(None).await;
+            (Some(executed.outcome), executed.guider)
+        };
+        let abort = async {
+            match session {
+                Some(_) => None,
+                None => Some(abort_unclaimed(&config, &device).await),
+            }
+        };
+        let beside = async {
+            if linked {
+                return None;
+            }
+            Some(stop_capture_unclaimed(&config, &device).await)
+        };
+        let ((mount, guider), abort, beside) = tokio::join!(through, abort, beside);
+        let (mount, guider) = (abort.or(mount), beside.or(guider));
+        let mount = async {
+            match mount {
+                Some(outcome) if outcome == Outcome::Done || session.is_none() => outcome,
+                _ => abort_unclaimed(&config, &device).await,
+            }
+        };
+        let guider = async {
+            match guider {
+                Some(outcome) if outcome == Outcome::Done || !linked => outcome,
+                _ => stop_capture_unclaimed(&config, &device).await,
+            }
+        };
+        let (mount, guider) = tokio::join!(mount, guider);
+        let _ = news.send(News::Stopped {
+            press,
+            mount,
+            guider,
+        });
+    });
+}

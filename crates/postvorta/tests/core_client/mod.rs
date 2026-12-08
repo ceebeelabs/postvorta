@@ -1,0 +1,221 @@
+//! A client of the served binary: commands, Stop and the state, as the
+//! interface uses them.
+#![allow(dead_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use postvorta_testkit::indi::FakeIndiServer;
+use serde_json::{Value, json};
+
+use crate::common::{Answer, Served, TempHome};
+
+pub const LONG: Duration = Duration::from_secs(20);
+
+/// The binary, its home and the fake it talks to.
+pub struct Core {
+    pub served: Served,
+    pub token: String,
+    pub server: FakeIndiServer,
+    pub home: TempHome,
+    pub ids: AtomicU32,
+}
+
+impl Core {
+    /// Serves `home` with the configuration given for it and its fake.
+    pub fn start_with(
+        server: FakeIndiServer,
+        configuration: impl FnOnce(&TempHome, &FakeIndiServer) -> String,
+    ) -> Self {
+        let home = TempHome::new();
+        home.configure(&configuration(&home, &server));
+        let served = home.serve(&[]);
+        let token = fs::read_to_string(home.support().join("token")).unwrap();
+        Self {
+            served,
+            token: token.trim().to_owned(),
+            server,
+            home,
+            ids: AtomicU32::new(0),
+        }
+    }
+
+    /// Kills the core, as a crash would, and starts it again.
+    pub fn restart_after_kill(self) -> Self {
+        let Self {
+            served,
+            token,
+            server,
+            home,
+            ids,
+        } = self;
+        served.stop();
+        Self {
+            served: home.serve(&[]),
+            token,
+            server,
+            home,
+            ids,
+        }
+    }
+
+    pub fn bearer(&self) -> String {
+        format!("Authorization: Bearer {}", self.token)
+    }
+
+    pub fn post(&self, path: &str, body: &str) -> Answer {
+        let line = format!("POST {path} HTTP/1.1");
+        self.served
+            .send(&[&line, "Host: localhost", &self.bearer()], body)
+    }
+
+    pub fn id(&self) -> String {
+        format!("command-{}", self.ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// A command's body with a new ID and the current run ID.
+    pub fn body(&self, kind: &str, more: Value) -> Value {
+        let mut body = json!({
+            "command_id": self.id(),
+            "run_id": self.state()["run_id"],
+            "type": kind,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    }
+
+    pub fn send(&self, body: &Value) -> (u16, Value) {
+        reply(&self.post("/api/commands", &body.to_string()))
+    }
+
+    pub fn command(&self, kind: &str, more: Value) -> (u16, Value) {
+        self.send(&self.body(kind, more))
+    }
+
+    pub fn done(&self, kind: &str, more: Value) -> Value {
+        let (status, said) = self.command(kind, more);
+        assert_eq!(status, 200, "{kind}: {said}");
+        said
+    }
+
+    pub fn start_plan(&self, blocks: Value) -> String {
+        let said = self.done(
+            "start",
+            json!({"plan": {"cooling": null, "blocks": blocks}}),
+        );
+        said["session"].as_str().unwrap().to_owned()
+    }
+
+    pub fn stop(&self) {
+        assert_eq!(self.post("/api/stop", "").status(), 200);
+    }
+
+    pub fn events(&self) -> Events {
+        let mut stream = TcpStream::connect(self.served.address).unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        let request = format!(
+            "GET /api/events HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
+            self.bearer()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        Events(BufReader::new(stream))
+    }
+
+    /// The first event of a new stream.
+    pub fn state(&self) -> Value {
+        self.events().next().expect("a first event")
+    }
+
+    pub fn until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let state = self.state();
+            if done(&state) {
+                return state;
+            }
+            assert!(Instant::now() < deadline, "{what}: {state:#}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn until_status(&self, status: &str) -> Value {
+        self.until(status, |state| state["status"] == status)
+    }
+
+    /// The frame files of a session, by name.
+    pub fn files(&self, session: &str) -> Vec<String> {
+        fn walk(folder: &std::path::Path, found: &mut Vec<String>) {
+            for entry in fs::read_dir(folder).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "fits") {
+                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.home.path().join("data").join(session), &mut found);
+        found.sort();
+        found
+    }
+
+    pub fn journal(&self, session: &str) -> String {
+        let path = self.home.path().join("data").join(session);
+        fs::read_to_string(path.join("journal.jsonl")).unwrap()
+    }
+
+    pub fn sessions(&self) -> usize {
+        self.state()["sessions"].as_array().unwrap().len()
+    }
+}
+
+pub fn reply(answer: &Answer) -> (u16, Value) {
+    let body = answer.0.split_once("\r\n\r\n").unwrap().1;
+    let value = serde_json::from_str(body).unwrap_or_else(|_| Value::from(body));
+    (answer.status(), value)
+}
+
+pub struct Events(pub BufReader<TcpStream>);
+
+impl Events {
+    /// The next snapshot, `None` once the stream has ended.
+    pub fn next(&mut self) -> Option<Value> {
+        loop {
+            let mut line = String::new();
+            if self.0.read_line(&mut line).unwrap() == 0 || line == "0\r\n" {
+                return None;
+            }
+            if let Some(data) = line.strip_prefix("data: ") {
+                return Some(serde_json::from_str(data.trim_end()).unwrap());
+            }
+        }
+    }
+}
+
+pub fn frame_states(state: &Value) -> Vec<&str> {
+    state["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| frame["state"].as_str().unwrap())
+        .collect()
+}
+
+pub fn saved(state: &Value) -> usize {
+    frame_states(state)
+        .iter()
+        .filter(|s| **s == "saved")
+        .count()
+}
+
+pub fn prompt_of<'a>(state: &'a Value, kind: &str) -> &'a str {
+    assert_eq!(state["prompt"]["kind"], kind, "{state:#}");
+    state["prompt"]["id"].as_str().unwrap()
+}

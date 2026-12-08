@@ -78,6 +78,9 @@ pub struct Saved {
     pub attempt: u32,
     /// Relative to the session directory.
     pub path: String,
+    /// The operator's Stop was sent while it was exposed: it is saved, and
+    /// for the operator to judge.
+    pub stop_during_exposure: bool,
 }
 
 /// A frame that is not to be reported as saved.
@@ -321,6 +324,7 @@ impl Frames {
                 kept: None,
                 intended: false,
                 quarantining: None,
+                stopped: None,
             },
             state: State::Waiting,
             reply: Some(reply),
@@ -465,6 +469,9 @@ struct Attempt {
     /// The checks the delivered header failed, once the pixels are being
     /// quarantined. Kept here so that a failure after that does not lose them.
     quarantining: Option<Rejected>,
+    /// Whether Stop was sent while the exposure was under way, asked when
+    /// `commit_intent` is written.
+    stopped: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 /// The temporary file while the data arrives.
@@ -511,6 +518,13 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    /// `stopped` is asked once, when the whole image is on disk and before
+    /// `commit_intent`: if it holds, the frame is committed with the mark that
+    /// Stop was sent during its exposure ([`Saved::stop_during_exposure`]).
+    pub fn mark_if_stopped(&mut self, stopped: impl Fn() -> bool + Send + 'static) {
+        self.attempt.stopped = Some(Box::new(stopped));
+    }
+
     /// Ends the attempt without a saved frame and answers the commit.
     fn give_up(&mut self, cause: Cause) -> SinkError {
         self.state = State::Over;
@@ -737,6 +751,7 @@ impl Attempt {
         file::validate(read, length, crc32, &header, &self.expected)?;
         durations.insert("validate".to_owned(), milliseconds(start));
 
+        let stop_during_exposure = self.stopped.as_ref().is_some_and(|stopped| stopped());
         // From here on the record may be on disk even if the call fails.
         self.intended = true;
         frames
@@ -748,6 +763,7 @@ impl Attempt {
                 length,
                 crc32,
                 durations_ms: durations,
+                stop_during_exposure,
             })
             .map_err(Cause::Journal)?;
         crash::reached(CrashPoint::AfterCommitIntent);
@@ -778,6 +794,7 @@ impl Attempt {
             frame: self.frame,
             attempt: self.number,
             path: final_path,
+            stop_during_exposure,
         })
     }
 }
