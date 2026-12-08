@@ -157,7 +157,7 @@ For every command except the operator's Stop, the gate:
 
 Each command path gets two tests: the allowed case, and an unknown state in which the fake receives **nothing**.
 
-**Not wired to the server yet.** `postvorta run` builds no gate and connects to neither the mount nor PHD2, so its Stop sends them nothing, and the snapshot says so. A plan that asks for a position or a dither is refused. What Stop does to the running sequence is in [ADR 0044](adr/0044-what-stop-does-to-a-sequence.md) (proposed).
+**Not wired to the server yet.** `postvorta run` builds no gate and connects to neither the mount nor PHD2, so its Stop sends them nothing, and the snapshot says so. A plan that asks for a position or a dither is refused. What Stop does to the running sequence is in [ADR 0045](adr/0045-what-stop-does-to-a-sequence.md) (proposed). Its mark on a light frame that was being exposed when Stop reached the mount or PHD2 is not built; it comes with the wiring of those two (#274).
 
 ## 4. Runtime and the capture path
 

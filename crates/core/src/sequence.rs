@@ -16,7 +16,7 @@
 //! The operator's Stop ([`Sequence::set_stop`]) ends the run: nothing more is
 //! started and the wait for the temperature ends. A command already sent is
 //! waited for as usual, and an exposure under way is finished and committed
-//! (ADR 0044).
+//! (ADR 0045).
 //!
 //! A saved frame is never taken again. A frame that is lost or damaged after
 //! it was saved is listed as needing attention and is taken again only when
