@@ -1365,3 +1365,60 @@ fn a_stop_during_an_exposure_saves_it_and_starts_no_other() {
         assert_eq!(saved_files(&bench.root).len(), 3);
     });
 }
+
+/// How often the wheel was told to move.
+fn filter_moves(server: &FakeIndiServer) -> usize {
+    let sent = commanded(server, FILTER_WHEEL);
+    sent.iter().filter(|name| *name == "FILTER_SLOT").count()
+}
+
+/// Runs the sequence, presses Stop while `held` holds it, and lets it go.
+async fn stop_while_held(sequence: &mut Seq, held: Held, events: &mut Events) -> Presses {
+    let presses = stoppable(sequence);
+    let stop = async {
+        held.reached().await;
+        presses.press();
+        held.release.send(()).unwrap();
+    };
+    let (ended, ()) = tokio::join!(sequence.run(events), stop);
+    assert_eq!(paused(ended), Pause::Stopped);
+    assert_eq!(sequence.capture().stopped(), None);
+    presses
+}
+
+/// A Stop that comes while `hold` holds the run sends neither the cooler
+/// target, if `cooled` is false, nor a filter move nor an exposure. The next
+/// run takes the frame.
+fn a_stop_while_held_sends_nothing_more(cooled: bool, hold: impl Fn(&Spy) -> Held) {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let held = hold(&bench.spy);
+        let presses = stop_while_held(&mut sequence, held, &mut events).await;
+        assert_eq!(cooler_commands(&bench.server).is_empty(), !cooled);
+        assert_eq!(filter_moves(&bench.server), 0);
+        assert_eq!(exposures(&bench.server), 0);
+
+        sequence.set_stop(presses.since(presses.count()));
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert!(!cooler_commands(&bench.server).is_empty());
+        assert_eq!(filter_moves(&bench.server), 1);
+        assert_eq!(saved_files(&bench.root).len(), 1);
+    });
+}
+
+#[test]
+fn a_stop_during_the_cooler_intent_sync_sends_no_cooler_target() {
+    a_stop_while_held_sends_nothing_more(false, |spy| spy.stall_record("\"kind\":\"cooler\""));
+}
+
+#[test]
+fn a_stop_during_the_free_space_preflight_sends_no_filter_move() {
+    a_stop_while_held_sends_nothing_more(true, Spy::stall_free_space);
+}
+
+#[test]
+fn a_stop_during_the_filter_intent_sync_sends_no_filter_move() {
+    a_stop_while_held_sends_nothing_more(true, |spy| spy.stall_record("\"kind\":\"filter\""));
+}

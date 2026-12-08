@@ -244,10 +244,10 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
         "resolve" => &["prompt_id", "frame"],
         _ => return Err("type is start, resume, confirm or resolve".to_owned()),
     };
+    let common = ["command_id", "run_id", "type"];
     if let Some(key) = request
         .keys()
-        .find(|key| !["command_id", "run_id", "type"].contains(&key.as_str()))
-        .filter(|key| !own.contains(&key.as_str()))
+        .find(|key| !common.contains(&key.as_str()) && !own.contains(&key.as_str()))
     {
         return Err(format!("a {kind} command has no {key}"));
     }
@@ -377,6 +377,8 @@ mod tests {
             &body("a", "run", r#","type":"stop""#),
             &body("a", "run", r#","type":"resume","plan":{}"#),
             &body("a", "run", r#","type":"confirm""#),
+            // Behind a key the command does have.
+            &body("a", "run", r#","type":"confirm","prompt_id":"p","zzz":1"#),
             &body("a", "run", r#","type":"start""#),
         ] {
             assert_eq!(answered(commands.submit(bad)).status, 400);

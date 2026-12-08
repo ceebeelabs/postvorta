@@ -561,6 +561,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
 
     /// The Stop that the runs from now on look at.
     pub fn set_stop(&mut self, stop: StopSignal) {
+        self.capture.set_stop(stop.clone());
         self.stop = stop;
     }
 
@@ -928,6 +929,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             };
             match sent {
                 Some(Ok(())) => self.cooler_sent = true,
+                Some(Err(CaptureError::Refused(_))) if self.stop.pressed() => {
+                    return Err(Pause::Stopped);
+                }
                 Some(Err(CaptureError::Refused(why))) => return Err(Pause::Refused(why)),
                 Some(Err(CaptureError::Stopped(why))) => return Err(Pause::PathStopped(why)),
                 None => {
