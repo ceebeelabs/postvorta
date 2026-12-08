@@ -731,8 +731,7 @@ pub fn cutoff_proposal(meridian: &Meridian, limits: &Limits) -> Result<Proposal,
 /// by `target` until a go-to of the gate has ended and then follows the
 /// gate's go-tos, run beside the gate's refreshing: it works while the sequence
 /// is running, paused or finished, and needs no client. `on_alert` is given
-/// each new alert, once; nothing
-/// shows them yet. It has to run on a Tokio runtime.
+/// each new alert, once; nothing shows them yet. It has to run on a Tokio runtime.
 #[allow(clippy::too_many_arguments)]
 pub fn start_mount_with_cutoff(
     client: Client,
@@ -910,9 +909,9 @@ pub fn start_guided_mount(
 /// [`start_guided_mount`] with the tracking cutoff of the approved `plan`, run
 /// as [`start_mount_with_cutoff`] runs it: what a sequence that points the
 /// mount is started with. The cutoff follows the gate's go-tos and is given no
-/// target: until one has ended it times only a go-to under way, and a mount
-/// that tracks with none is alerted ([`Alert::NoTarget`]). Give the sequence
-/// the same `plan`, which its time budget uses.
+/// target: until the first go-to is over it has none, and a mount that tracks
+/// with none is alerted ([`Alert::NoTarget`]). Give the sequence the same
+/// `plan`, which its time budget uses.
 #[allow(clippy::too_many_arguments)]
 pub fn start_guided_mount_with_cutoff(
     client: Client,

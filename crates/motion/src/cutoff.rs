@@ -460,7 +460,9 @@ impl Timed {
 /// The cutoff's run. It follows the targets of the gate's go-tos that the
 /// mount may be on, unless the reports show the second side after a go-to has
 /// ended; of more than one, the one furthest past the meridian counts. Once
-/// it has begun it keeps the targets it began with. [`Cutoff::tick`] takes it a step further;
+/// it has begun it keeps the targets it began with.
+///
+/// [`Cutoff::tick`] takes it a step further;
 /// call it at least as often as the mount reports, and at least once a second.
 /// Dropping it does not stop anything that was sent, and once it has begun
 /// the gate sends no go-to, tracking on, guide or dither until
