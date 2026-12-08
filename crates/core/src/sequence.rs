@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use postvorta_model::{
     Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId, PierSide,
-    Reading, SessionId,
+    Reading, SessionId, for_operator, live_only,
 };
 use postvorta_motion::{NoRoom, SyncData};
 use postvorta_store::journal::{CoverWord, Entry, Journal};
@@ -103,15 +103,26 @@ pub enum Pause {
 }
 
 impl fmt::Display for Pause {
+    /// What the operator is told.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NeedsCover { block, what } => write!(
+        f.write_str(&for_operator(&self.marked()))
+    }
+}
+
+/// [`Pause`] with the marks of what the journal leaves out
+/// ([`live_only`]).
+struct Marked<'a>(&'a Pause);
+
+impl fmt::Display for Marked<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Pause::NeedsCover { block, what } => write!(
                 f,
                 "block {} ({what}) needs the operator to confirm that the telescope or camera \
                  is covered",
                 block + 1
             ),
-            Self::NeedsUncover {
+            Pause::NeedsUncover {
                 block,
                 what,
                 not_known: false,
@@ -121,24 +132,24 @@ impl fmt::Display for Pause {
                  confirm that the cover is off",
                 block + 1
             ),
-            Self::NeedsUncover { block, what, .. } => write!(
+            Pause::NeedsUncover { block, what, .. } => write!(
                 f,
                 "block {} ({what}): whether the telescope or camera is covered is not known, \
                  so the operator has to confirm that the cover is off",
                 block + 1
             ),
-            Self::CoolingTimedOut { waited, reported } => write!(
+            Pause::CoolingTimedOut { waited, reported } => write!(
                 f,
                 "the camera did not reach its target temperature within {} s: {reported}",
                 waited.as_secs()
             ),
-            Self::Refused(why) => write!(f, "no exposure was started: {why}"),
-            Self::PathStopped(why) => write!(f, "capture stopped: {why}"),
-            Self::NoRoom(why) => write!(f, "no exposure was started: {why}"),
-            Self::DevicesChanged(event) => {
+            Pause::Refused(why) => write!(f, "no exposure was started: {why}"),
+            Pause::PathStopped(why) => write!(f, "capture stopped: {why}"),
+            Pause::NoRoom(why) => write!(f, "no exposure was started: {why}"),
+            Pause::DevicesChanged(event) => {
                 write!(f, "{}; {CHECK_DEVICES}", describe(event))
             }
-            Self::NeedsApproval {
+            Pause::NeedsApproval {
                 target,
                 now,
                 expected,
@@ -157,25 +168,25 @@ impl fmt::Display for Pause {
                     ),
                 }
             }
-            Self::SyncData(sync) => {
+            Pause::SyncData(sync) => {
                 write!(
                     f,
                     "the driver holds {} sync points and the delta",
                     sync.points
                 )?;
                 for one in &sync.delta {
-                    write!(f, " {}={}", one.name, one.value)?;
+                    write!(f, " {}={}", live_only(&one.name), one.value)?;
                 }
                 f.write_str("; acknowledge them before the sequence points the mount")
             }
-            Self::NotCentered(why) => write!(f, "the target is not centered: {why}"),
-            Self::FlipNeeded(why) => write!(f, "a meridian flip is needed: {why}"),
-            Self::NotTracking(why) => write!(f, "the mount is not tracking the target: {why}"),
-            Self::GuiderLost(why) => write!(
+            Pause::NotCentered(why) => write!(f, "the target is not centered: {why}"),
+            Pause::FlipNeeded(why) => write!(f, "a meridian flip is needed: {why}"),
+            Pause::NotTracking(why) => write!(f, "the mount is not tracking the target: {why}"),
+            Pause::GuiderLost(why) => write!(
                 f,
                 "guiding is lost: {why}. Check PHD2 and confirm before continuing"
             ),
-            Self::NeedsAttention(frames) => {
+            Pause::NeedsAttention(frames) => {
                 f.write_str("frames need the operator:")?;
                 for (frame, why) in frames {
                     write!(f, " {frame}: {why};")?;
@@ -189,10 +200,15 @@ impl fmt::Display for Pause {
 const CHECK_DEVICES: &str = "check the devices, the cooling and guiding before continuing";
 
 impl Pause {
-    /// The reason the journal holds. It is what the operator is told, without
-    /// what could place the site or name a device's serial number: an hour
-    /// angle or the time left before the cutoff, beside the record's time,
-    /// gives the longitude, and a device's name is the driver's own text.
+    fn marked(&self) -> String {
+        Marked(self).to_string()
+    }
+
+    /// The reason handed to the journal, which leaves out the marked parts. It
+    /// is what the operator is told, without what could place the site or name
+    /// a device's serial number: an hour angle or the time left before the
+    /// cutoff, beside the record's time, gives the longitude, and a device's
+    /// name is the driver's own text.
     fn recorded(&self) -> String {
         match self {
             Self::NeedsApproval {
@@ -212,7 +228,7 @@ impl Pause {
             Self::DevicesChanged(event) => {
                 format!("{}; {CHECK_DEVICES}", describe_unnamed(event))
             }
-            _ => self.to_string(),
+            _ => self.marked(),
         }
     }
 }
@@ -890,8 +906,12 @@ fn unchanged<'a>(
 
 fn describe(event: &DeviceEvent) -> String {
     match event {
-        DeviceEvent::Removed { device } => format!("the device {device} went away"),
-        DeviceEvent::Appeared { device } => format!("the device {device} appeared"),
+        DeviceEvent::Removed { device } => {
+            format!("the device {} went away", live_only(device))
+        }
+        DeviceEvent::Appeared { device } => {
+            format!("the device {} appeared", live_only(device))
+        }
         DeviceEvent::Lost { reason } => {
             format!("the connection to the INDI server was lost: {reason}")
         }
@@ -997,6 +1017,8 @@ fn now(events: &mut impl DeviceEvents) -> Option<DeviceEvent> {
 
 #[cfg(test)]
 mod tests {
+    use postvorta_model::{NamedNumber, for_journal};
+
     use super::*;
 
     #[test]
@@ -1052,14 +1074,26 @@ mod tests {
         let removed = Pause::DevicesChanged(DeviceEvent::Removed {
             device: "Camera EXAMPLE-0001".into(),
         });
+        let lost = Pause::PathStopped(format!("PHD2 refused: {}", live_only("EXAMPLE-0002")));
+        let sync = Pause::SyncData(SyncData {
+            points: 1,
+            delta: vec![NamedNumber {
+                name: "EXAMPLE-0003".into(),
+                value: 0.5,
+            }],
+        });
         for (pause, kept_out) in [
+            (lost, "EXAMPLE"),
+            (sync, "EXAMPLE"),
             (approval, "0.062"),
             (short, "137"),
             (appeared, "EXAMPLE"),
             (removed, "EXAMPLE"),
         ] {
-            assert!(pause.to_string().contains(kept_out), "{pause}");
-            let recorded = pause.recorded();
+            let shown = pause.to_string();
+            assert!(shown.contains(kept_out), "{shown}");
+            assert!(!shown.contains(char::is_control), "{shown:?}");
+            let recorded = for_journal(&pause.recorded());
             assert!(!recorded.contains(kept_out), "{recorded}");
             assert!(recorded.len() > 20, "{recorded}");
         }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use postvorta_model::{
     Calibration, CalibrationRecord, CalibrationStore, FrameSize, GuiderControl, GuiderEvent,
     GuiderReport, GuiderState, GuiderStatus, IdleOrOk, Link, Outcome, PierSide, Reading,
-    RecalibrationOffer, Settle, Why,
+    RecalibrationOffer, Settle, Why, live_only,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -303,9 +303,13 @@ impl Inner {
                 GuiderEvent::CalibrationComplete
             }
             "CalibrationFailed" => {
-                let reason = text("Reason").unwrap_or_else(|| "no reason given".to_string());
+                let given = text("Reason");
+                let said = given
+                    .as_deref()
+                    .map_or_else(|| "no reason given".to_string(), live_only);
+                let reason = given.unwrap_or_else(|| "no reason given".to_string());
                 // The calibration of a `guide` that is waited on ended.
-                self.end_settle(Ended::Failed(format!("calibration failed: {reason}")));
+                self.end_settle(Ended::Failed(format!("calibration failed: {said}")));
                 GuiderEvent::CalibrationFailed { reason }
             }
             "Paused" => GuiderEvent::Paused,
@@ -323,7 +327,7 @@ impl Inner {
                 };
                 self.end_settle(match &error {
                     None => Ended::Settled,
-                    Some(error) => Ended::Failed(error.clone()),
+                    Some(error) => Ended::Failed(live_only(error)),
                 });
                 GuiderEvent::SettleDone { error }
             }
@@ -430,6 +434,12 @@ impl Client {
         }
         state
     }
+}
+
+/// A name in quotation marks that the journal leaves out: PHD2's, or the
+/// operator's configuration of it.
+fn quoted(name: &str) -> String {
+    live_only(format!("{name:?}"))
 }
 
 /// Why a request got no usable answer.
@@ -980,7 +990,9 @@ impl Control {
         };
         let Some(wanted) = unique_profile(&profiles, name) else {
             return stop(format!(
-                "PHD2 does not have exactly one profile named {name:?}; Postvorta cannot create or choose one"
+                "PHD2 does not have exactly one profile named {}; Postvorta cannot create or \
+                 choose one",
+                quoted(name)
             ));
         };
         let current = match client.call("get_profile", None, read).await {
@@ -1001,8 +1013,10 @@ impl Control {
 
         if connected && !right_profile {
             return stop(format!(
-                "equipment is connected under profile {current_name:?}, not {name:?}; \
-                 Postvorta did not disconnect it, so the operator must"
+                "equipment is connected under profile {}, not {}; \
+                 Postvorta did not disconnect it, so the operator must",
+                quoted(current_name),
+                quoted(name)
             ));
         }
         if !connected {
@@ -1075,7 +1089,11 @@ impl Control {
         match profile.get("name").and_then(Value::as_str) {
             Some(found) if found == name => {}
             Some(found) => {
-                return stop(format!("the profile is {found:?}, not {name:?}"));
+                return stop(format!(
+                    "the profile is {}, not {}",
+                    quoted(found),
+                    quoted(name)
+                ));
             }
             None => return stop("the profile could not be read".to_string()),
         }
@@ -1091,7 +1109,9 @@ impl Control {
                 (Some(found), Some(true)) if found == wanted => {}
                 (Some(found), Some(true)) => {
                     return stop(format!(
-                        "the {member} is {found:?}, not {wanted:?}; equipment left connected"
+                        "the {member} is {}, not {}; equipment left connected",
+                        quoted(found),
+                        quoted(wanted)
                     ));
                 }
                 (Some(_), Some(false)) => {
@@ -1263,8 +1283,9 @@ impl Control {
                 Ok(name) if name == client.shared.expected.profile => {}
                 Ok(name) => {
                     return Err(refuse(format!(
-                        "PHD2's profile is {name:?}, not the configured {:?}",
-                        client.shared.expected.profile
+                        "PHD2's profile is {}, not the configured {}",
+                        quoted(&name),
+                        quoted(&client.shared.expected.profile)
                     )));
                 }
                 Err(why) => return Err(unread("reading the profile", why)),
@@ -1590,7 +1611,8 @@ impl GuiderControl for Control {
     async fn connect_profile(&self, name: &str) -> Outcome {
         if name != self.client.shared.expected.profile {
             return Outcome::Refused(format!(
-                "{name:?} is not the profile the operator configured; nothing was sent"
+                "{} is not the profile the operator configured; nothing was sent",
+                quoted(name)
             ));
         }
         if self.client.shared.lock().connection.is_none() {

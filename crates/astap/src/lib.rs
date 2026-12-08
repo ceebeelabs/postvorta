@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use postvorta_model::{
-    Availability, Degrees, Hours, J2000, Solution, SolveHint, SolveOutcome, Solver,
+    Availability, Degrees, Hours, J2000, Solution, SolveHint, SolveOutcome, Solver, live_only,
 };
 
 use crate::ini::Ini;
@@ -168,7 +168,7 @@ impl Astap {
         };
         if !file.is_file() {
             return SolveReport::without_run(SolveOutcome::Failed {
-                reason: format!("{} is not a file", file.display()),
+                reason: format!("{} is not a file", local(file)),
             });
         }
         if hint.radius.get() <= 0.0 || hint.radius.get() > 180.0 {
@@ -306,6 +306,11 @@ impl Drop for Scratch {
     }
 }
 
+/// A path of this computer, which can name the operator.
+fn local(path: &Path) -> String {
+    live_only(path.display())
+}
+
 /// The report with `reason` as its failure and the start of stderr beside it.
 fn with_reason(mut report: SolveReport, stderr: &[u8], reason: String) -> SolveReport {
     let tail = String::from_utf8_lossy(stderr);
@@ -314,7 +319,7 @@ fn with_reason(mut report: SolveReport, stderr: &[u8], reason: String) -> SolveR
         reason
     } else {
         let start: String = tail.chars().take(300).collect();
-        format!("{reason}; stderr began: {start}")
+        format!("{reason}; stderr began: {}", live_only(start))
     };
     report.outcome = SolveOutcome::Failed { reason };
     report
@@ -342,7 +347,7 @@ fn attempt(
             return SolveReport::without_run(SolveOutcome::Failed {
                 reason: format!(
                     "cannot make a scratch directory in {}: {error}",
-                    config.scratch_root.display()
+                    local(&config.scratch_root)
                 ),
             });
         }
@@ -390,7 +395,7 @@ fn attempt(
             return report;
         }
         Ended::CouldNotStart(error) => {
-            return fail(format!("cannot run {}: {error}", config.program.display()));
+            return fail(format!("cannot run {}: {error}", local(&config.program)));
         }
         Ended::WaitFailed(error) => {
             return fail(format!("waiting for the solver failed: {error}"));
@@ -480,8 +485,8 @@ fn attempt(
                     report,
                     &stderr,
                     format!(
-                        "ASTAP reported {:?} with exit code {code}",
-                        errors.join(" ")
+                        "ASTAP reported {} with exit code {code}",
+                        live_only(format!("{:?}", errors.join(" ")))
                     ),
                 ),
             }

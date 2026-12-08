@@ -8,6 +8,7 @@ use std::time::Duration;
 use postvorta_model::{
     Calibration, CalibrationRecord, CalibrationStore, FrameSize, GuiderControl, GuiderEvent,
     GuiderState, GuiderStatus, Link, Outcome, PierSide, Reading, RecalibrationOffer, Settle, Why,
+    for_journal,
 };
 use postvorta_phd2::{Client, Control, Deadlines, Expected};
 use postvorta_testkit::phd2::{FakePhd2Server, Json};
@@ -404,7 +405,13 @@ fn equipment_connected_under_another_profile_stops_and_stays_connected() {
         });
         let (_client, control) = open(&server, expected()).await;
         control.confirm_connect().unwrap();
-        failed(control.connect_profile("Guide").await, "\"Other\"");
+        let outcome = control.connect_profile("Guide").await;
+        // A profile's name is shown, and is not for the journal.
+        let Outcome::Failed(why) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!for_journal(why).contains("Other"), "{why}");
+        failed(outcome, "\"Other\"");
         assert_eq!(
             sent(&server, "set_profile") + sent(&server, "set_connected"),
             0

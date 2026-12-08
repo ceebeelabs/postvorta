@@ -7,6 +7,8 @@
 //! an empty or unreadable file, a missing or repeated key it needs, a value
 //! that is not finite or not in range.
 
+use postvorta_model::live_only;
+
 /// What the file says.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Ini {
@@ -98,7 +100,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Ini, String> {
                 warnings,
             })
         }
-        Some(other) => Err(format!("PLTSOLVD is {other:?}, not T or F")),
+        Some(other) => Err(format!(
+            "PLTSOLVD is {}, not T or F",
+            live_only(format!("{other:?}"))
+        )),
     }
 }
 
