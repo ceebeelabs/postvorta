@@ -844,7 +844,10 @@ where
             self.settings.exposure_margin,
         )
         .map(Some)
-        .map_err(|refusal| Pause::Refused(refusal.to_string()))
+        .map_err(|refusal| match refusal {
+            Refusal::NoRoom(why) => Pause::NoRoom(why),
+            other => Pause::Refused(other.to_string()),
+        })
     }
 
     fn ready(&self) -> Result<(), String> {

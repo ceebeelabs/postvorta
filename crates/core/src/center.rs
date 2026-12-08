@@ -43,7 +43,7 @@ use postvorta_model::{
     Availability, Camera, Degrees, ExposureRequest, FrameSink, IntentJournal, J2000, Link,
     MountControl, MountStatus, Outcome, PierSide, SinkError, SolveHint, SolveOutcome, Solver,
 };
-use postvorta_motion::{Attachment, Clock, MotionGate, Phase, State};
+use postvorta_motion::{Attachment, Clock, GotoRefusal, MotionGate, Phase, Refusal, State};
 use postvorta_store::commit::{Notice, Unclaimed};
 
 use crate::Aside;
@@ -193,6 +193,21 @@ pub struct Centering<A, T> {
     aside: A,
     time: T,
     held: Option<Held>,
+}
+
+/// A go-to's refusal without the target's hour angle: the sequence journals
+/// this, and beside a time an hour angle gives the site's longitude.
+fn unplaced(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Goto(GotoRefusal::WouldFlip { .. }) => "the target is within the meridian \
+             margin or past it with the mount on the west side: a go-to would flip"
+            .to_owned(),
+        Refusal::Goto(GotoRefusal::SideUncertain { .. }) => "the target is within the meridian \
+             margin: the side the go-to ends on is uncertain, and the operator has to approve \
+             one"
+        .to_owned(),
+        other => other.to_string(),
+    }
 }
 
 /// A boxed sink is a sink.
@@ -546,7 +561,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
         let executed = gate
             .goto_while(to_of_date(commanded, at), approved_side, None, &still)
             .await
-            .map_err(|refusal| format!("the go-to was not sent: {refusal}"))?;
+            .map_err(|refusal| format!("the go-to was not sent: {}", unplaced(&refusal)))?;
         if executed.outcome != Outcome::Done {
             return Err(format!(
                 "the go-to did not end well, and the mount is unknown: {}",
@@ -695,4 +710,36 @@ fn ready<Cam: Camera>(camera: &Cam) -> Result<(), String> {
     report
         .ready_to_expose()
         .map_err(|blocked| blocked.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use postvorta_model::{HourAngle, Hours, SiderealTime};
+
+    use super::*;
+
+    #[test]
+    fn a_refused_go_to_does_not_say_the_hour_angle() {
+        let sky = |ra| {
+            to_of_date(
+                J2000::new(Hours::new(ra).unwrap(), Degrees::new(20.0).unwrap()).unwrap(),
+                Utc::new(2026, 12, 6, 0, 0, 0.0).unwrap(),
+            )
+        };
+        let hour_angle = HourAngle::new(
+            SiderealTime::new(Hours::new(5.1234).unwrap()).unwrap(),
+            sky(5.0),
+        );
+        let margin = Hours::new(0.1).unwrap();
+        for refusal in [
+            GotoRefusal::WouldFlip { hour_angle, margin },
+            GotoRefusal::SideUncertain { hour_angle, margin },
+        ] {
+            let said = unplaced(&Refusal::Goto(refusal));
+            assert!(
+                said.contains("meridian") && !said.contains(char::is_numeric),
+                "{said}"
+            );
+        }
+    }
 }

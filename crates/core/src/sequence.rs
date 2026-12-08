@@ -1,7 +1,8 @@
 //! The linear sequence: the blocks of a [`Plan`] in order, one frame at a
 //! time, through [`Capture`].
 //!
-//! The sequence pauses, and every pause says why ([`Pause`]). It pauses when
+//! The sequence pauses, and every pause says why ([`Pause`]) and is written
+//! to the journal, as is the operator's word on the cover. It pauses when
 //! a block of darks or bias needs the operator's word that the telescope or
 //! camera is covered, when the camera has not reached its temperature in the
 //! time allowed, when a device appears, goes or is lost, when a frame needs
@@ -27,8 +28,9 @@ use postvorta_model::{
     Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId, PierSide,
     Reading, SessionId,
 };
-use postvorta_motion::SyncData;
-use postvorta_store::reconcile::{Report, Status};
+use postvorta_motion::{NoRoom, SyncData};
+use postvorta_store::journal::{CoverWord, Entry, Journal};
+use postvorta_store::reconcile::{Cover, Report, Status};
 
 use crate::capture::{Aside, Capture, CaptureError, Shot, Subject};
 use crate::plan::{Block, Cooling, Plan, PlanError};
@@ -54,18 +56,26 @@ pub enum Pause {
     /// last said, which may be that it said nothing usable. Resuming waits
     /// again.
     CoolingTimedOut { waited: Duration, reported: String },
-    /// A light block follows calibration frames: the operator says the
-    /// cover is off ([`Sequence::confirm_uncovered`]).
-    NeedsUncover { block: usize, what: String },
+    /// A light block, and the cover is on, or after a restart not known to
+    /// be off (`not_known`): the operator says it is off
+    /// ([`Sequence::confirm_uncovered`]).
+    NeedsUncover {
+        block: usize,
+        what: String,
+        not_known: bool,
+    },
     /// Nothing was sent; asking again may work once the reason is gone.
     Refused(String),
+    /// The exposure does not fit before the tracking cutoff. Nothing was
+    /// sent.
+    NoRoom(NoRoom),
     /// The capture path has stopped and sends nothing more in this run. A new
     /// run, after the operator has looked, may continue.
     PathStopped(String),
     /// A device appeared, went away or was lost. The operator checks the
     /// devices and the sequence's settings, then calls
     /// [`Sequence::acknowledge_device_change`].
-    DevicesChanged(String),
+    DevicesChanged(DeviceEvent),
     /// Every frame that can be taken is saved, but these are not, and need
     /// the operator.
     NeedsAttention(Vec<(FrameId, String)>),
@@ -101,10 +111,20 @@ impl fmt::Display for Pause {
                  is covered",
                 block + 1
             ),
-            Self::NeedsUncover { block, what } => write!(
+            Self::NeedsUncover {
+                block,
+                what,
+                not_known: false,
+            } => write!(
                 f,
                 "block {} ({what}) follows calibration frames and needs the operator to \
                  confirm that the cover is off",
+                block + 1
+            ),
+            Self::NeedsUncover { block, what, .. } => write!(
+                f,
+                "block {} ({what}): whether the telescope or camera is covered is not known, \
+                 so the operator has to confirm that the cover is off",
                 block + 1
             ),
             Self::CoolingTimedOut { waited, reported } => write!(
@@ -114,10 +134,10 @@ impl fmt::Display for Pause {
             ),
             Self::Refused(why) => write!(f, "no exposure was started: {why}"),
             Self::PathStopped(why) => write!(f, "capture stopped: {why}"),
-            Self::DevicesChanged(why) => write!(
-                f,
-                "{why}; check the devices, the cooling and guiding before continuing"
-            ),
+            Self::NoRoom(why) => write!(f, "no exposure was started: {why}"),
+            Self::DevicesChanged(event) => {
+                write!(f, "{}; {CHECK_DEVICES}", describe(event))
+            }
             Self::NeedsApproval {
                 target,
                 now,
@@ -162,6 +182,37 @@ impl fmt::Display for Pause {
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+const CHECK_DEVICES: &str = "check the devices, the cooling and guiding before continuing";
+
+impl Pause {
+    /// The reason the journal holds. It is what the operator is told, without
+    /// what could place the site or name a device's serial number: an hour
+    /// angle or the time left before the cutoff, beside the record's time,
+    /// gives the longitude, and a device's name is the driver's own text.
+    fn recorded(&self) -> String {
+        match self {
+            Self::NeedsApproval {
+                target,
+                now,
+                expected,
+                ..
+            } => {
+                let expected = expected.map_or_else(String::new, |side| {
+                    format!(" and is expected on the {side:?} side")
+                });
+                format!("approve the target {target}: the mount is on the {now:?} side{expected}")
+            }
+            Self::NoRoom(NoRoom::Short { .. }) => "no exposure was started: the exposure and \
+                 its margin do not fit before the tracking cutoff"
+                .to_owned(),
+            Self::DevicesChanged(event) => {
+                format!("{}; {CHECK_DEVICES}", describe_unnamed(event))
+            }
+            _ => self.to_string(),
         }
     }
 }
@@ -268,16 +319,6 @@ impl From<PlanError> for StartError {
     }
 }
 
-/// Whether the telescope or camera is covered, as the operator last said.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cover {
-    /// Lights may be taken.
-    Off,
-    /// Calibration frames were confirmed or taken, and nobody has said the
-    /// cover is off since: no light is taken.
-    On,
-}
-
 /// The blocks of a plan, taken in order.
 pub struct Sequence<
     C: Camera + 'static,
@@ -296,15 +337,18 @@ pub struct Sequence<
     /// temperature, from the configuration.
     cooling_wait: Duration,
     covered: BTreeSet<usize>,
-    /// What the operator last said about the cover, across what was
-    /// actually taken.
+    /// What is settled about the cover. A light is taken only when it is
+    /// off.
     cover: Cover,
     /// Frames the operator must ask for: the reason, until they do.
     attention: BTreeMap<FrameId, String>,
     /// The cooler's target was sent in this run.
     cooler_sent: bool,
     /// A device change nobody has acknowledged.
-    changed: Option<String>,
+    changed: Option<DeviceEvent>,
+    /// Each frame's latest attempt before this run, and how reconcile said
+    /// it ended.
+    earlier: BTreeMap<FrameId, (u32, String)>,
 }
 
 impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence<C, W, A, T> {
@@ -338,6 +382,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             attention: self.attention,
             cooler_sent: self.cooler_sent,
             changed: self.changed,
+            earlier: self.earlier,
         })
     }
 
@@ -389,6 +434,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             attention: BTreeMap::new(),
             cooler_sent: false,
             changed: None,
+            earlier: BTreeMap::new(),
         })
     }
 
@@ -399,7 +445,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
     /// (ADR 0008). Nothing is sent.
     ///
     /// Only the frames that are not saved are taken, each as a new attempt.
-    /// Confirmations of covers are not remembered across a restart.
+    /// The cover is what the journal's records settle ([`Report::cover`]): a
+    /// light is taken only if they say it is off. A dark or bias block asks
+    /// for the cover again.
     pub fn resume(
         capture: Capture<C, W, A>,
         plan: Plan,
@@ -434,17 +482,19 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         for (frame, attempt, ..) in findings.filter_map(|problem| problem.answer()) {
             sequence.capture.note_attempt(frame, attempt);
         }
-        // Calibration frames were tried before this run, and where the cover
-        // is now is not known: lights wait for the operator's word.
-        let history = sequence.capture.history();
-        if sequence.shots.iter().any(|(block, shot)| {
-            sequence.plan.blocks[*block].needs_cover() && history.attempts(shot.frame) > 0
-        }) {
-            sequence.cover = Cover::On;
-        }
+        sequence.cover = report.cover;
         for (frame, state) in frame_states(sequence.shots.iter().map(|(_, s)| s.frame), report) {
-            if let FrameState::NeedsAttention(why) = state {
-                sequence.attention.insert(frame, why);
+            match state {
+                FrameState::NeedsAttention(why) => {
+                    sequence.attention.insert(frame, why);
+                }
+                FrameState::NotTaken {
+                    attempts,
+                    last: Some(last),
+                } => {
+                    sequence.earlier.insert(frame, (attempts, last));
+                }
+                FrameState::NotTaken { last: None, .. } | FrameState::Saved => {}
             }
         }
         Ok(sequence)
@@ -472,6 +522,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// Where each planned frame stands now.
     pub fn frame_states(&self) -> Vec<(FrameId, FrameState)> {
         let history = self.capture.history();
+        let journal = self.capture.journal();
         self.shots
             .iter()
             .map(|(_, shot)| {
@@ -483,7 +534,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 } else {
                     FrameState::NotTaken {
                         attempts: history.attempts(frame),
-                        last: None,
+                        last: self.last(&journal, frame),
                     }
                 };
                 (frame, state)
@@ -491,13 +542,27 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             .collect()
     }
 
+    /// How the latest attempt at an unsaved frame ended: what this run's
+    /// records say of a newer attempt, else what reconcile said.
+    fn last(&self, journal: &Journal, frame: FrameId) -> Option<String> {
+        let earlier = self.earlier.get(&frame);
+        journal
+            .last_attempt(frame)
+            .filter(|(number, _)| earlier.is_none_or(|(before, _)| number > before))
+            .map(|(_, said)| said)
+            .or_else(|| earlier.map(|(_, said)| said.clone()))
+    }
+
     /// The operator says the telescope or camera is covered for this block.
-    /// One word covers the whole block.
-    pub fn confirm_covered(&mut self, block: usize) -> Result<(), String> {
+    /// One word covers the whole block. It counts once it is in the journal.
+    pub async fn confirm_covered(&mut self, block: usize) -> Result<(), String> {
         match self.plan.blocks.get(block) {
             Some(one) if one.needs_cover() => {
-                self.covered.insert(block);
+                // Before the wait: whatever becomes of the record, no light
+                // is taken after this word.
                 self.cover = Cover::On;
+                self.record_cover(block, CoverWord::On).await?;
+                self.covered.insert(block);
                 Ok(())
             }
             Some(_) => Err(format!("block {} is not a dark or bias block", block + 1)),
@@ -507,12 +572,14 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
 
     /// The operator says the cover is off, for a light block. It is needed
     /// whenever calibration frames were confirmed or taken since the cover
-    /// was last off, in any order of the blocks and for a retake. It voids
-    /// the confirmations of the calibration blocks: a dark block taken
-    /// afterwards asks again.
-    pub fn confirm_uncovered(&mut self, block: usize) -> Result<(), String> {
+    /// was last off, in any order of the blocks and for a retake, and after a
+    /// restart unless the journal says it is off. It voids the confirmations
+    /// of the calibration blocks: a dark block taken afterwards asks again. It
+    /// counts once it is in the journal.
+    pub async fn confirm_uncovered(&mut self, block: usize) -> Result<(), String> {
         match self.plan.blocks.get(block) {
-            Some(Block::Light { .. }) if self.cover == Cover::On => {
+            Some(Block::Light { .. }) if self.cover != Cover::Off => {
+                self.record_cover(block, CoverWord::Off).await?;
                 self.cover = Cover::Off;
                 self.covered.clear();
                 Ok(())
@@ -521,6 +588,15 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             Some(_) => Err(format!("block {} is not a light block", block + 1)),
             None => Err(format!("there is no block {}", block + 1)),
         }
+    }
+
+    async fn record_cover(&self, block: usize, cover: CoverWord) -> Result<(), String> {
+        let entry = Entry::CoverConfirmed {
+            block: block as u64 + 1,
+            cover,
+        };
+        let written = self.capture.journal().append(entry);
+        written.await.map_err(|error| error.to_string())
     }
 
     /// The operator asks for a frame again that was lost or damaged. Only a
@@ -547,19 +623,28 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// (an exposure in progress is finished and committed first). Subscribe
     /// after the devices' role checks, so that the devices listed at the
     /// start are not taken for new ones.
+    ///
+    /// A pause is submitted to the journal and not waited for: one that
+    /// cannot be written still pauses.
     pub async fn run(&mut self, events: &mut impl DeviceEvents) -> Ended {
-        match self.go(events).await {
-            Ok(()) => Ended::Finished,
+        let pause = match self.go(events).await {
+            Ok(()) => return Ended::Finished,
             // A device that came or went explains a mount that is no longer
             // where it was put, as a restarted driver does.
             Err(pause @ (Pause::NotTracking(_) | Pause::NotCentered(_))) => {
-                Ended::Paused(match self.look(events) {
+                match self.look(events) {
                     Err(changed @ Pause::DevicesChanged(_)) => changed,
                     _ => pause,
-                })
+                }
             }
-            Err(pause) => Ended::Paused(pause),
-        }
+            Err(pause) => pause,
+        };
+        // The journal writes it whether or not anyone waits, and a disk that
+        // stalls must not keep the operator from hearing of the pause.
+        drop(self.capture.journal().append(Entry::SequencePaused {
+            reason: pause.recorded(),
+        }));
+        Ended::Paused(pause)
     }
 
     async fn go(&mut self, events: &mut impl DeviceEvents) -> Result<(), Pause> {
@@ -585,10 +670,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             }
             // Whatever the order of the blocks, and for a retake or a
             // skipped frame too: a light is taken only with the cover off.
-            if !calibration && self.cover == Cover::On {
+            if !calibration && self.cover != Cover::Off {
                 return Err(Pause::NeedsUncover {
                     block,
                     what: self.plan.blocks[block].describe(),
+                    not_known: self.cover == Cover::NotKnown,
                 });
             }
             let (position, dither_every) = match self.plan.blocks[block] {
@@ -641,8 +727,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             let timer = &self.timer;
             let ready = |report: &CameraReport| {
                 if let Some(event) = now(events) {
-                    let why = describe(event);
-                    *changed = Some(why.clone());
+                    // The step's outcome records this.
+                    let why = describe_unnamed(&event);
+                    *changed = Some(event);
                     return Err(why);
                 }
                 if let Some(cooling) = cooling {
@@ -721,10 +808,10 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// Pauses for a stopped path or a device change.
     fn look(&mut self, events: &mut impl DeviceEvents) -> Result<(), Pause> {
         if let Some(event) = now(events) {
-            self.changed = Some(describe(event));
+            self.changed = Some(event);
         }
-        if let Some(why) = &self.changed {
-            return Err(Pause::DevicesChanged(why.clone()));
+        if let Some(event) = &self.changed {
+            return Err(Pause::DevicesChanged(event.clone()));
         }
         match self.capture.stopped() {
             Some(why) => Err(Pause::PathStopped(why.to_owned())),
@@ -789,23 +876,34 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
 /// for nothing.
 fn unchanged<'a>(
     events: &'a mut impl DeviceEvents,
-    changed: &'a mut Option<String>,
+    changed: &'a mut Option<DeviceEvent>,
 ) -> impl FnMut() -> Result<(), String> + Send + 'a {
     move || {
         if let Some(event) = now(events) {
-            *changed = Some(describe(event));
+            *changed = Some(event);
         }
-        changed.clone().map_or(Ok(()), Err)
+        changed
+            .as_ref()
+            .map_or(Ok(()), |event| Err(describe_unnamed(event)))
     }
 }
 
-fn describe(event: DeviceEvent) -> String {
+fn describe(event: &DeviceEvent) -> String {
     match event {
         DeviceEvent::Removed { device } => format!("the device {device} went away"),
         DeviceEvent::Appeared { device } => format!("the device {device} appeared"),
         DeviceEvent::Lost { reason } => {
             format!("the connection to the INDI server was lost: {reason}")
         }
+    }
+}
+
+/// [`describe`] for the journal: the device's name is left out.
+fn describe_unnamed(event: &DeviceEvent) -> String {
+    match event {
+        DeviceEvent::Removed { .. } => "a device went away".to_owned(),
+        DeviceEvent::Appeared { .. } => "a device appeared".to_owned(),
+        DeviceEvent::Lost { .. } => describe(event),
     }
 }
 
@@ -922,14 +1020,48 @@ mod tests {
             Pause::NeedsUncover {
                 block: 2,
                 what: "1 lights".into(),
+                not_known: true,
             },
             Pause::Refused("the camera is busy".into()),
             Pause::PathStopped("a step failed".into()),
-            Pause::DevicesChanged("a device appeared".into()),
+            Pause::DevicesChanged(DeviceEvent::Appeared {
+                device: "Other".into(),
+            }),
             Pause::NeedsAttention(vec![(frame, "lost".into())]),
         ];
         for pause in pauses {
             assert!(pause.to_string().len() > 20, "{pause}");
+        }
+    }
+
+    #[test]
+    fn a_journaled_reason_holds_nothing_that_places_the_site_or_names_a_device() {
+        let approval = Pause::NeedsApproval {
+            target: "M31".into(),
+            now: PierSide::West,
+            expected: None,
+            hour_angle_hours: -0.0625,
+        };
+        let short = Pause::NoRoom(NoRoom::Short {
+            left: Duration::from_secs(137),
+            needed: Duration::from_secs(300),
+        });
+        let appeared = Pause::DevicesChanged(DeviceEvent::Appeared {
+            device: "Camera EXAMPLE-0001".into(),
+        });
+        let removed = Pause::DevicesChanged(DeviceEvent::Removed {
+            device: "Camera EXAMPLE-0001".into(),
+        });
+        for (pause, kept_out) in [
+            (approval, "0.062"),
+            (short, "137"),
+            (appeared, "EXAMPLE"),
+            (removed, "EXAMPLE"),
+        ] {
+            assert!(pause.to_string().contains(kept_out), "{pause}");
+            let recorded = pause.recorded();
+            assert!(!recorded.contains(kept_out), "{recorded}");
+            assert!(recorded.len() > 20, "{recorded}");
         }
     }
 }
