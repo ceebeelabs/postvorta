@@ -452,8 +452,8 @@ impl Timed {
 }
 
 /// The cutoff's run. It follows the targets of the gate's go-tos that the
-/// mount may be on, unless the reports show the second side after a go-to has
-/// ended; of more than one, the one furthest past the meridian counts. With no
+/// mount may be on, unless a known mount reports the second side; of more than
+/// one, the one furthest past the meridian counts. With no
 /// target since the operator last confirmed the mount, it goes by the position
 /// a tracking mount reports (ADR 0044). While the mount is unknown it does not
 /// begin. Once it has begun it keeps the targets it began with.

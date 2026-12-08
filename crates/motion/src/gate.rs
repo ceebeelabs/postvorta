@@ -421,10 +421,11 @@ impl<C: Clock> Inner<C> {
         self.arrived = true;
     }
 
-    /// Whether the reports exempt the mount from the first-side limit: a
-    /// go-to has ended and the pier side is settled and east.
-    fn second_side(&self) -> bool {
-        self.arrived && self.side == Some(PierSide::East)
+    /// Whether the reports exempt the mount from the first-side limit: it is
+    /// known, which only the operator's confirmation makes it, and its pier
+    /// side is settled and east (ADR 0044).
+    fn second_side(&mut self) -> bool {
+        matches!(self.state.state(), State::Known(_)) && self.side == Some(PierSide::East)
     }
 
     /// Counts a change of the state to unknown, which a later confirmation
