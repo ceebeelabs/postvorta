@@ -248,11 +248,9 @@ pub enum Alert {
     /// No sidereal time has been read for longer than the lead, so the cutoff
     /// has not been timed.
     CannotBeTimed,
-    /// The mount is tracking and there is no target to time the cutoff for:
-    /// none was given and no go-to was begun.
-    NoTarget,
-    /// The mount's state is unknown: nothing is sent, and the cutoff goes on
-    /// when the operator has confirmed the mount.
+    /// The mount's state is unknown: nothing is sent. When the operator has
+    /// confirmed the mount, a cutoff that had begun goes on, and one that had
+    /// not is judged again.
     MountUnknown { cause: Cause, past_h_max: bool },
     /// PHD2's capture did not stop, or had not by `H_max`.
     GuiderNotStopped(String),
@@ -277,10 +275,6 @@ impl fmt::Display for Alert {
             Self::CannotBeTimed => {
                 f.write_str("the sidereal time is not known: the tracking cutoff cannot be timed")
             }
-            Self::NoTarget => f.write_str(
-                "the mount is tracking and the tracking cutoff has no target to time: Postvorta \
-                 will not stop tracking at H_max, so watch the mount",
-            ),
             Self::MountUnknown { cause, past_h_max } => write!(
                 f,
                 "the tracking cutoff {} and the mount's state is unknown, so nothing is sent: \
@@ -458,9 +452,11 @@ impl Timed {
 }
 
 /// The cutoff's run. It follows the targets of the gate's go-tos that the
-/// mount may be on, unless the reports show the second side after a go-to has
-/// ended; of more than one, the one furthest past the meridian counts. Once
-/// it has begun it keeps the targets it began with.
+/// mount may be on, unless a known mount reports the second side; of more than
+/// one, the one furthest past the meridian counts. With no
+/// target since the operator last confirmed the mount, it goes by the position
+/// a tracking mount reports (ADR 0044). While the mount is unknown it does not
+/// begin. Once it has begun it keeps the targets it began with.
 ///
 /// [`Cutoff::tick`] takes it a step further;
 /// call it at least as often as the mount reports, and at least once a second.
@@ -472,7 +468,11 @@ pub struct Cutoff<'g, M, J, S, C, G> {
     plan: Plan,
     /// The target to go by until a go-to of the gate has ended.
     given: Option<OfDate>,
+    /// The gate's lapses when `given` was given.
+    given_at: u64,
     targets: Vec<Timed>,
+    /// The gate's confirmations when `targets` were read.
+    confirmations: u64,
     hold: Duration,
     stage: Stage<'g>,
     /// The last sidereal time reading that differed, and when it was seen.
@@ -494,8 +494,9 @@ where
 {
     /// The cutoff of the plan, which follows the targets of this gate's
     /// go-tos ([`Cutoff`]). `given` is the target of a mount that the gate
-    /// has not pointed itself; it counts until a go-to has ended. Nothing is
-    /// sent until [`Cutoff::tick`] finds the time has come.
+    /// has not pointed itself; it counts until a go-to has ended, or the
+    /// mount is confirmed after becoming unknown. Nothing is sent until
+    /// [`Cutoff::tick`] finds the time has come.
     pub fn cutoff(
         &self,
         plan: Plan,
@@ -505,7 +506,9 @@ where
             gate: self,
             plan,
             given: given.into(),
+            given_at: self.lapses(),
             targets: Vec::new(),
+            confirmations: 0,
             hold: plan.0.hold,
             stage: Stage::Waiting,
             sidereal: None,
@@ -524,7 +527,9 @@ where
     C: Clock,
     G: Attachment,
 {
-    /// Every alert raised so far, each once.
+    /// Every alert raised so far, each once. One of an unknown mount, from
+    /// before the cutoff began, goes when the operator confirms the mount, so
+    /// that the next is said again.
     pub fn alerts(&self) -> &[Alert] {
         &self.raised
     }
@@ -578,18 +583,17 @@ where
         }
     }
 
-    /// Takes on the targets the gate has now, and says when there is none to
-    /// go by while the mount tracks.
-    fn follow(&mut self, new: &mut Vec<Alert>) {
-        let targets = self.gate.first_side_targets(self.given);
-        if targets.as_ref().is_some_and(Vec::is_empty)
-            && self.gate.state() == State::Known(Phase::Tracking)
-        {
-            self.raise(Alert::NoTarget, new);
+    /// Takes on the targets the gate has now.
+    fn follow(&mut self) {
+        let first_side = self.gate.first_side(self.given, self.given_at);
+        if self.confirmations != first_side.confirmations {
+            self.confirmations = first_side.confirmations;
+            self.raised
+                .retain(|alert| !matches!(alert, Alert::MountUnknown { .. }));
         }
         let mut before = std::mem::take(&mut self.targets);
-        self.targets = targets
-            .unwrap_or_default()
+        self.targets = first_side
+            .targets
             .into_iter()
             .map(
                 |target| match before.iter().position(|timed| timed.target == target) {
@@ -626,7 +630,7 @@ where
         self.watch_unsynced(now, &mut new).await;
         // Not after it has begun: the deadline it began with stays.
         if matches!(self.stage, Stage::Waiting) {
-            self.follow(&mut new);
+            self.follow();
         }
         if self.sidereal.is_none() {
             // The first reports take a moment. A sidereal time that has not
@@ -650,13 +654,14 @@ where
         for _ in 0..8 {
             let state = self.gate.state();
             let before = std::mem::discriminant(&self.stage);
-            // An unknown mount is said once the window has opened, and again
-            // at H_max, whatever the guider or the pulses are doing.
+            // An unknown mount is said once the window is due, and again at
+            // H_max, whatever the guider or the pulses are doing.
             if let State::Unknown(cause) = &state
-                && matches!(
-                    self.stage,
-                    Stage::Guider { .. } | Stage::Drain | Stage::TrackingOff { .. }
-                )
+                && match self.stage {
+                    Stage::Waiting => begun,
+                    Stage::Guider { .. } | Stage::Drain | Stage::TrackingOff { .. } => true,
+                    Stage::Confirm { .. } | Stage::Done | Stage::Ended => false,
+                }
             {
                 let alert = Alert::MountUnknown {
                     cause: cause.clone(),
@@ -666,8 +671,7 @@ where
             }
             match &mut self.stage {
                 Stage::Waiting => {
-                    if begun {
-                        self.gate.cutoff_begins();
+                    if begun && self.gate.cutoff_begins(self.confirmations) {
                         self.stage = Stage::Guider {
                             intent: None,
                             sending: None,
