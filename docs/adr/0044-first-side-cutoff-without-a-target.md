@@ -1,7 +1,7 @@
 # 0044. Time the first-side cutoff from the reported RA when there is no target
 
-- Status: Proposed
-- Date: 2026-12-07
+- Status: Accepted
+- Date: 2026-12-08
 
 ## Context
 
