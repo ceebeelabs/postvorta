@@ -703,3 +703,211 @@ fn an_unknown_guider_step_is_resolved_from_the_interface() {
     rig.core.until("the guide", |_| rig.phd2_sent("guide") == 1);
     resolve_after_a_kill(rig, &session, "Guide", "PHD2");
 }
+
+impl Rig {
+    /// A tracking mount, PHD2 guiding and a darks session that waits for the
+    /// operator to look at the mount.
+    fn tracking_darks() -> (Self, String) {
+        let rig = Rig::start();
+        rig.connect_mount_elsewhere(true);
+        rig.phd2.change(|phd2| {
+            phd2.connected = true;
+            phd2.app_state = app_state::GUIDING.to_string();
+        });
+        let session = rig.open(json!([darks(1)]));
+        rig.prompt("mount_state");
+        (rig, session)
+    }
+
+    /// Confirms the mount and waits until the cover is asked for, which
+    /// follows it.
+    fn confirm_mount(&self) {
+        self.confirm("mount_state");
+        self.prompt("cover");
+    }
+
+    /// Leaves the core with no session: opens one that is not on disk, which
+    /// closes the open one and then fails.
+    fn lose_the_session(&self, session: &str) {
+        let other = if session.ends_with('0') { "1" } else { "0" };
+        let other = format!("{}{other}", &session[..session.len() - 1]);
+        self.core.done("resume", json!({"session": other}));
+        let id = self.prompt("cutoff_limit")["id"].clone();
+        let (status, said) = self.core.command("confirm", json!({"prompt_id": id}));
+        assert_eq!(status, 409, "{said}");
+        let state = self.core.state();
+        assert_eq!(state["status"], "idle", "{state:#}");
+        assert_eq!(state["session"], Value::Null, "{state:#}");
+    }
+
+    /// Puts the mount 850 s past the meridian: the cutoff of the first side
+    /// is due, 50 s before `h_max_seconds`.
+    fn past_the_limit(&self) {
+        let state = self.core.until("a tracking mount", |state| {
+            state["mount"]["readings"]["tracking"]["value"] == "on"
+                && state["mount"]["readings"]["position"]["state"] == "settled"
+        });
+        let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+            .as_f64()
+            .unwrap();
+        self.core
+            .server
+            .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+    }
+
+    /// The state says that tracking will not be stopped.
+    fn alerted(&self, cutoff_running: bool) {
+        let state = self.core.until("the alert", |state| {
+            state["mount"]["alert"]
+                .as_str()
+                .is_some_and(|text| text.contains("will not stop tracking"))
+        });
+        assert_eq!(
+            state["mount"]["cutoff_running"], cutoff_running,
+            "{state:#}"
+        );
+    }
+
+    /// The cutoff is due, and neither the mount nor PHD2 is sent anything.
+    fn is_sent_nothing_at_the_limit(&self) {
+        let sent = (self.mount_sent(TRACK), self.phd2_sent("stop_capture"));
+        self.past_the_limit();
+        thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            (self.mount_sent(TRACK), self.phd2_sent("stop_capture")),
+            sent
+        );
+    }
+}
+
+#[test]
+fn a_confirmed_mount_is_cut_off_with_no_session_open() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    let state = rig.core.state();
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    assert_eq!(state["mount"]["alert"], Value::Null, "{state:#}");
+    let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    assert_eq!(rig.mount_sent(TRACK), tracking + 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    // There is no journal to record it in, which is said.
+    rig.core.until("the unrecorded command", |state| {
+        state["messages"]
+            .to_string()
+            .contains("no synced record of it")
+    });
+    // The closed session's journal holds neither command.
+    let journal = rig.core.journal(&session);
+    assert!(!journal.contains("tracking_off"), "{journal}");
+}
+
+#[test]
+fn a_mount_never_confirmed_in_this_run_is_alerted_and_sent_nothing() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(true);
+    // At startup, with no session.
+    rig.alerted(false);
+    rig.is_sent_nothing_at_the_limit();
+    // Only what the other client sent: connect and tracking on.
+    assert_eq!(commanded(&rig.core.server, MOUNT), ["CONNECTION", TRACK]);
+
+    // The limits approved, and the session gone before the mount was looked
+    // at.
+    rig.core.server.set_sidereal_time(LST);
+    let session = rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    rig.alerted(true);
+    rig.lose_the_session(&session);
+    rig.alerted(false);
+    rig.is_sent_nothing_at_the_limit();
+
+    // A confirmation does not survive a restart.
+    rig.core.server.set_sidereal_time(LST);
+    rig.open(json!([darks(1)]));
+    rig.confirm_mount();
+    let rig = rig.restart();
+    rig.alerted(false);
+    rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_confirmed_mount_that_was_lost_since_is_sent_nothing_with_no_session() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.core.server.drop_connections();
+    rig.alerted(true);
+    rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_stop_with_no_session_goes_through_the_kept_claim() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    assert_eq!(rig.mount_sent(ABORT), 1);
+    // The claim's gate sent it, so it expects the mount to be stopped. A
+    // tracking mount from here on is not what it left, and is unknown.
+    rig.core.until("a stopped mount", |state| {
+        state["mount"]["state"] == "stopped"
+    });
+    rig.connect_mount_elsewhere(true);
+    rig.alerted(true);
+    rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_stop_beside_a_new_session_lets_the_earlier_claim_go() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    rig.connect_mount_elsewhere(true);
+    rig.alerted(true);
+    rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_new_session_leaves_the_earlier_cutoff_until_its_mount_is_confirmed() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    let state = rig.core.state();
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    assert_eq!(state["mount"]["alert"], Value::Null, "{state:#}");
+    let tracking = rig.mount_sent(TRACK);
+    rig.past_the_limit();
+    rig.core
+        .until("tracking off", |_| rig.mount_sent(TRACK) > tracking);
+}
+
+#[test]
+fn only_one_cutoff_acts_once_the_new_sessions_mount_is_confirmed() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    let session = rig.open(json!([darks(1)]));
+    rig.confirm_mount();
+    let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(rig.mount_sent(TRACK), tracking + 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    assert!(rig.core.journal(&session).contains("tracking_off"));
+}

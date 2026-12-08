@@ -22,7 +22,8 @@ use postvorta_indi::{
     IndiMountControl, IndiMountStatus, MountDeadlines, RoleStop, WheelDeadlines,
 };
 use postvorta_model::{
-    Camera, FilterWheel, FilterWheelReport, FrameId, J2000, OfDate, Outcome, PierSide, SessionId,
+    Camera, FilterWheel, FilterWheelReport, FrameId, IntentJournal, J2000, OfDate, Outcome,
+    PierSide, SessionId,
 };
 use postvorta_motion::{
     Alert, Attachment, Clock, Deadlines as GateDeadlines, Executed, Guided, Limits, MotionGate,
@@ -701,13 +702,14 @@ impl Clock for MonotonicClock {
 }
 
 /// The only holder of the mount's commands (ADR 0029).
-pub type MountGate = MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock>;
+pub type MountGate<J = Arc<Journal>> =
+    MotionGate<IndiMountControl, J, IndiMountStatus, MonotonicClock>;
 
 /// The mount's gate with PHD2's client attached: a go-to stops PHD2's capture
 /// first, and guide and dither go through the gate (ADR 0016, ADR 0029).
-pub type GuidedMountGate = MotionGate<
+pub type GuidedMountGate<J = Arc<Journal>> = MotionGate<
     IndiMountControl,
-    Arc<Journal>,
+    J,
     IndiMountStatus,
     MonotonicClock,
     Guided<Phd2Control, Phd2Client>,
@@ -739,14 +741,14 @@ pub struct GuiderSetup {
 /// waits for its answer, to be read from the reports. A go-to is two
 /// messages, and the second waits `deadlines.slew` more for the slew. There is no default for
 /// any of them: no figure is measured on hardware.
-pub fn mount_gate(
+pub fn mount_gate<J: IntentJournal + 'static>(
     client: Client,
     handle: DeviceHandle,
-    journal: Arc<Journal>,
+    journal: J,
     deadlines: MountDeadlines,
     settle: Duration,
     limits: Limits,
-) -> MountGate {
+) -> MountGate<J> {
     let device = handle.device().to_owned();
     let gate_deadlines = GateDeadlines {
         tracking: deadlines.tracking + settle,
@@ -766,27 +768,29 @@ pub fn mount_gate(
 /// Passes every change of the mount's reports to the gate, and looks again at
 /// least every `every`, so that a deadline that passes is noticed without a
 /// change. It sends nothing and waits for nothing but the next change.
-pub fn keep_current<G>(
-    gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
+pub fn keep_current<G, J>(
+    gate: Arc<MotionGate<IndiMountControl, J, IndiMountStatus, MonotonicClock, G>>,
     client: &Client,
     every: Duration,
 ) -> tokio::task::JoinHandle<()>
 where
     G: Attachment + 'static,
+    J: IntentJournal + 'static,
 {
     keep(gate, client, every, None)
 }
 
 type Alerts = Box<dyn FnMut(Alert) + Send>;
 
-fn keep<G>(
-    gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
+fn keep<G, J>(
+    gate: Arc<MotionGate<IndiMountControl, J, IndiMountStatus, MonotonicClock, G>>,
     client: &Client,
     every: Duration,
     cutoff: Option<(Plan, Option<OfDate>, Alerts)>,
 ) -> tokio::task::JoinHandle<()>
 where
     G: Attachment + 'static,
+    J: IntentJournal + 'static,
 {
     let mut changes = client.changes();
     let mut watch = changes.clone();
@@ -864,10 +868,10 @@ pub fn cutoff_proposal(meridian: &Meridian, limits: &Limits) -> Result<Proposal,
 /// paused or finished, and needs no client. `on_alert` is given each new
 /// alert; nothing shows them yet. It has to run on a Tokio runtime.
 #[allow(clippy::too_many_arguments)]
-pub fn start_mount_with_cutoff(
+pub fn start_mount_with_cutoff<J: IntentJournal + 'static>(
     client: Client,
     handle: DeviceHandle,
-    journal: Arc<Journal>,
+    journal: J,
     deadlines: MountDeadlines,
     settle: Duration,
     limits: Limits,
@@ -875,7 +879,7 @@ pub fn start_mount_with_cutoff(
     plan: Plan,
     target: OfDate,
     on_alert: impl FnMut(Alert) + Send + 'static,
-) -> RunningMount {
+) -> RunningMount<NoGuider, J> {
     let gate = Arc::new(mount_gate(
         client.clone(),
         handle,
@@ -898,12 +902,12 @@ pub fn start_mount_with_cutoff(
 /// The mount's gate with the task that keeps it current, which stops when
 /// this is dropped. The gate is not made without the task: a deadline that
 /// passes is noticed only when the gate is given the reports again.
-pub struct RunningMount<G = NoGuider> {
-    pub gate: Arc<MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>>,
+pub struct RunningMount<G = NoGuider, J = Arc<Journal>> {
+    pub gate: Arc<MotionGate<IndiMountControl, J, IndiMountStatus, MonotonicClock, G>>,
     keeper: tokio::task::JoinHandle<()>,
 }
 
-impl<G> Drop for RunningMount<G> {
+impl<G, J> Drop for RunningMount<G, J> {
     fn drop(&mut self) {
         self.keeper.abort();
     }
@@ -913,15 +917,15 @@ impl<G> Drop for RunningMount<G> {
 /// `every`. It has to run on a Tokio runtime. The mount is unknown until the
 /// operator confirms it. Nothing is sent.
 #[allow(clippy::too_many_arguments)]
-pub fn start_mount(
+pub fn start_mount<J: IntentJournal + 'static>(
     client: Client,
     handle: DeviceHandle,
-    journal: Arc<Journal>,
+    journal: J,
     deadlines: MountDeadlines,
     settle: Duration,
     limits: Limits,
     every: Duration,
-) -> RunningMount {
+) -> RunningMount<NoGuider, J> {
     let gate = Arc::new(mount_gate(
         client.clone(),
         handle,
@@ -992,15 +996,15 @@ pub async fn go_to<G: Attachment>(
 /// [`Phd2Client::record_warning`] if it gives one. The client is not connected:
 /// connect it with [`Phd2Client::connect`], and the operator's confirmations
 /// reach it through the gate. Nothing is sent to the mount or to PHD2.
-pub fn guided_mount_gate(
+pub fn guided_mount_gate<J: IntentJournal + 'static>(
     client: Client,
     handle: DeviceHandle,
-    journal: Arc<Journal>,
+    journal: J,
     deadlines: MountDeadlines,
     settle: Duration,
     limits: Limits,
     guider: GuiderSetup,
-) -> (GuidedMountGate, Phd2Client) {
+) -> (GuidedMountGate<J>, Phd2Client) {
     let (phd2, control) = Phd2Client::with_record_store(
         guider.address,
         guider.expected,
@@ -1015,16 +1019,16 @@ pub fn guided_mount_gate(
 /// [`guided_mount_gate`], started with [`keep_current`] as [`start_mount`]
 /// is. It has to run on a Tokio runtime.
 #[allow(clippy::too_many_arguments)]
-pub fn start_guided_mount(
+pub fn start_guided_mount<J: IntentJournal + 'static>(
     client: Client,
     handle: DeviceHandle,
-    journal: Arc<Journal>,
+    journal: J,
     deadlines: MountDeadlines,
     settle: Duration,
     limits: Limits,
     every: Duration,
     guider: GuiderSetup,
-) -> (RunningMount<Guided<Phd2Control, Phd2Client>>, Phd2Client) {
+) -> (RunningMount<Guided<Phd2Control, Phd2Client>, J>, Phd2Client) {
     let (gate, phd2) = guided_mount_gate(
         client.clone(),
         handle,
@@ -1045,10 +1049,10 @@ pub fn start_guided_mount(
 /// target: with none, it goes by the position a tracking mount reports
 /// (ADR 0044). Give the sequence the same `plan`, which its time budget uses.
 #[allow(clippy::too_many_arguments)]
-pub fn start_guided_mount_with_cutoff(
+pub fn start_guided_mount_with_cutoff<J: IntentJournal + 'static>(
     client: Client,
     handle: DeviceHandle,
-    journal: Arc<Journal>,
+    journal: J,
     deadlines: MountDeadlines,
     settle: Duration,
     limits: Limits,
@@ -1056,7 +1060,7 @@ pub fn start_guided_mount_with_cutoff(
     guider: GuiderSetup,
     plan: Plan,
     on_alert: impl FnMut(Alert) + Send + 'static,
-) -> (RunningMount<Guided<Phd2Control, Phd2Client>>, Phd2Client) {
+) -> (RunningMount<Guided<Phd2Control, Phd2Client>, J>, Phd2Client) {
     let (gate, phd2) = guided_mount_gate(
         client.clone(),
         handle,

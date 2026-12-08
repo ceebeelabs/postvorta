@@ -222,7 +222,7 @@ A stop before the record is synced leaves the finding open (a partial record is 
 
 A confirmation never replays the old message. The core first reads the current state and shows it. The operator then chooses to treat the step as done, issue it again (a new step ID) or stop. If the state needed to decide (such as pier side) is not reported, the core stays stopped.
 
-**Exception:** an operator's stop or abort command is sent even if the journal cannot be written. A full disk must not block a stop. The automatic tracking cutoff's two commands, PHD2 `stop_capture` and tracking off, are also sent if their `step_intent` cannot be written or the write has not finished in 2 seconds ([ADR 0024](adr/0024-cutoff-without-a-journal-record.md)).
+**Exception:** an operator's stop or abort command is sent even if the journal cannot be written. A full disk must not block a stop. The automatic tracking cutoff's two commands, PHD2 `stop_capture` and tracking off, are also sent if their `step_intent` cannot be written or the write has not finished in 2 seconds ([ADR 0024](adr/0024-cutoff-without-a-journal-record.md)). A cutoff that outlives its session has no journal and sends them without a record ([ADR 0046](adr/0046-tracking-cutoff-outlives-the-session.md)).
 
 ### What stops the capture path
 
