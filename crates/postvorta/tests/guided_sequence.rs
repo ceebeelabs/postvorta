@@ -614,6 +614,21 @@ impl Bench {
         }
     }
 
+    /// Waits for a record of one type that says `text`, where an earlier
+    /// record of the type is already there.
+    async fn written_saying(&self, kind: &str, text: &str) {
+        let deadline = Instant::now() + LONG;
+        while !self
+            .written(kind)
+            .await
+            .iter()
+            .any(|line| line.contains(text))
+        {
+            assert!(Instant::now() < deadline, "no {kind} saying {text}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn marks(&self) -> Vec<String> {
         self.journal()
             .into_iter()
@@ -1836,13 +1851,9 @@ fn at_the_second_side_limit_tracking_is_turned_off_and_the_sequence_pauses() {
             pause.to_string().contains("tracking was confirmed off"),
             "{pause}"
         );
-        assert!(
-            bench
-                .written("sequence_paused")
-                .await
-                .iter()
-                .any(|line| line.contains("second side of the pier was reached"))
-        );
+        bench
+            .written_saying("sequence_paused", "second side of the pier was reached")
+            .await;
         // Said once. A dark is an exposure too, and none starts there.
         let again = paused(run(&mut seq, &mut events).await);
         assert!(matches!(again, Pause::NoRoom(_)), "{again}");
