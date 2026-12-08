@@ -290,14 +290,14 @@ fn light_dark_and_bias_blocks_run_with_no_wheel_configured() {
             "{pause}"
         );
         server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(1).unwrap();
+        sequence.confirm_covered(1).await.unwrap();
         let pause = paused(sequence.run(&mut events).await);
         assert!(
             matches!(pause, Pause::NeedsCover { block: 2, .. }),
             "{pause}"
         );
         server.set_image(image("Bias Frame"));
-        sequence.confirm_covered(2).unwrap();
+        sequence.confirm_covered(2).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         drop(sequence);
 
@@ -435,7 +435,7 @@ fn a_wheel_that_goes_away_during_the_sequence_pauses_it_with_the_device_named() 
         .unwrap();
         let pause = paused(sequence.run(&mut events).await);
         assert!(
-            matches!(&pause, Pause::DevicesChanged(why) if why.contains(FILTER_WHEEL)),
+            matches!(pause, Pause::DevicesChanged(_)) && pause.to_string().contains(FILTER_WHEEL),
             "{pause}"
         );
         assert_eq!(exposures(&bench.server), 0);
@@ -515,7 +515,7 @@ fn the_wait_for_the_temperature_pauses_at_its_deadline_and_says_what_the_camera_
         // The camera warms past the tolerance and stays there.
         drift_to(&bench, -5.0).await;
         bench.server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(1).unwrap();
+        sequence.confirm_covered(1).await.unwrap();
         let started = Instant::now();
         let pause = paused(sequence.run(&mut events).await);
         assert!(started.elapsed() >= Duration::from_millis(550));

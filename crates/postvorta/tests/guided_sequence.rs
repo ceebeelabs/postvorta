@@ -586,6 +586,22 @@ impl Bench {
             .collect()
     }
 
+    /// The records of one type, once there is one: a pause is not waited
+    /// for.
+    async fn written(&self, kind: &str) -> Vec<String> {
+        let needle = format!("\"type\":\"{kind}\"");
+        let deadline = Instant::now() + LONG;
+        loop {
+            let mut lines = self.journal();
+            lines.retain(|line| line.contains(&needle));
+            if !lines.is_empty() {
+                return lines;
+            }
+            assert!(Instant::now() < deadline, "no {kind}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn marks(&self) -> Vec<String> {
         self.journal()
             .into_iter()
@@ -674,6 +690,15 @@ fn each_new_target_shows_its_side_and_needs_approval_then_is_centered_and_guided
         };
         assert!(seq.pointing_mut().approve_target(other).is_err());
         seq.pointing_mut().approve_target(side).unwrap();
+
+        // The operator is told the hour angle; the journal is not, because
+        // beside the record's time it gives the site's longitude.
+        let records = bench.written("sequence_paused").await;
+        assert!(
+            records[0].contains("approve the target First"),
+            "{records:?}"
+        );
+        assert!(!records[0].contains("hour angle"), "{records:?}");
 
         let pause = paused(run(&mut seq, &mut events).await);
         assert!(

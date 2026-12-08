@@ -1,7 +1,8 @@
-//! The records of format versions 1 to 5 (docs/06-session-journal.md,
+//! The records of format versions 1 to 6 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
-//! `finding_accepted` record, version 4 the `image_not_kept` record and
-//! version 5 the `guiding_interrupted` record.
+//! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
+//! the `guiding_interrupted` record and version 6 the `sequence_paused` and
+//! `cover_confirmed` records.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -122,10 +123,29 @@ pub enum Entry {
         /// stopped tracking the target. A shorter star loss does not.
         pauses: bool,
     },
+    /// The sequence paused. Since format version 6.
+    SequencePaused {
+        reason: String,
+    },
+    /// The operator's word on whether the telescope or camera is covered.
+    /// Since format version 6.
+    CoverConfirmed {
+        /// The block of the plan it was given for, counted from 1.
+        block: u64,
+        cover: CoverWord,
+    },
 }
 
-/// Every `type` of versions 1 to 5.
-pub(super) const TYPES: [&str; 12] = [
+/// What the operator said about the cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverWord {
+    On,
+    Off,
+}
+
+/// Every `type` of versions 1 to 6.
+pub(super) const TYPES: [&str; 14] = [
     "session_started",
     "run_started",
     "step_intent",
@@ -138,6 +158,8 @@ pub(super) const TYPES: [&str; 12] = [
     "finding_accepted",
     "image_not_kept",
     "guiding_interrupted",
+    "sequence_paused",
+    "cover_confirmed",
 ];
 
 /// The kind and parameters of a `step_intent`.

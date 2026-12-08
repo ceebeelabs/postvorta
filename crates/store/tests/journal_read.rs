@@ -8,7 +8,9 @@ use std::fs;
 
 use common::*;
 use postvorta_model::{ImagingRole, Intent, IntentJournal, Step};
-use postvorta_store::journal::{Damage, Entry, Finding, FindingDecision, OpenError};
+use postvorta_store::fs::Disk;
+use postvorta_store::journal::{CoverWord, Damage, Entry, Finding, FindingDecision, OpenError};
+use postvorta_store::reconcile::{Cover, PauseRecord, Report, reconcile};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/journal.jsonl");
 
@@ -193,7 +195,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":6");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":7");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -367,6 +369,103 @@ fn an_interrupted_guiding_is_a_version_5_record() {
         changed.extend(line(&INTERRUPTED.replacen(from, to, 1)));
         refused(&changed, 6, Damage::NotARecord);
     }
+}
+
+/// A version 6 record after the fixture's five, written by hand from the
+/// format in `docs/06-session-journal.md`.
+fn sixth_version(seq: u64, rest: &str) -> String {
+    format!(
+        "{{\"v\":6,\"seq\":{seq},\"at\":\"2026-01-02T03:04:{seq:02}.000Z\",\"run\":\"run-2\",{rest}}}"
+    )
+}
+
+#[test]
+fn a_pause_and_a_cover_word_are_version_6_records() {
+    let paused = sixth_version(6, "\"type\":\"sequence_paused\",\"reason\":\"invented\"");
+    let covered = sixth_version(
+        7,
+        "\"type\":\"cover_confirmed\",\"block\":2,\"cover\":\"on\"",
+    );
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&paused));
+    bytes.extend(line(&covered));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(
+        opened.records[5].entry,
+        Entry::SequencePaused {
+            reason: "invented".into()
+        }
+    );
+    assert_eq!(
+        opened.records[6].entry,
+        Entry::CoverConfirmed {
+            block: 2,
+            cover: CoverWord::On
+        }
+    );
+    drop(opened);
+    for (record, from, to) in [
+        (&paused, "\"v\":6", "\"v\":5"),
+        (&paused, "\"reason\"", "\"extra\":1,\"reason\""),
+        (&paused, ",\"reason\":\"invented\"", ""),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&record.replacen(from, to, 1)));
+        refused(&changed, 6, Damage::NotARecord);
+    }
+    for (from, to) in [("\"v\":6", "\"v\":1"), ("\"on\"", "\"ajar\"")] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&paused));
+        changed.extend(line(&covered.replacen(from, to, 1)));
+        refused(&changed, 7, Damage::NotARecord);
+    }
+}
+
+/// What reconcile derives from the fixture with these records after it.
+fn derived(records: &[&str]) -> Report {
+    let mut bytes = FIXTURE.to_vec();
+    for (index, rest) in records.iter().enumerate() {
+        bytes.extend(line(&sixth_version(6 + index as u64, rest)));
+    }
+    let root = TempRoot::new();
+    root.put(&bytes);
+    reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1
+}
+
+#[test]
+fn the_last_pause_and_the_cover_are_what_the_records_settle() {
+    const ON: &str = "\"type\":\"cover_confirmed\",\"block\":1,\"cover\":\"on\"";
+    const OFF: &str = "\"type\":\"cover_confirmed\",\"block\":2,\"cover\":\"off\"";
+    let dark = "\"type\":\"step_intent\",\"step\":3,\"command\":{\"kind\":\"exposure\",\
+        \"frame\":\"s20260102T030405Z-000000-0001\",\"attempt\":1,\"frame_type\":\"dark\",\
+        \"seconds\":1.0,\"gain\":1,\"offset\":1}";
+    let light = dark.replace("\"dark\"", "\"light\"");
+
+    // An older journal settles nothing, and has no pause.
+    let old = derived(&[]);
+    assert_eq!((old.cover, old.last_pause), (Cover::NotKnown, None));
+    assert_eq!(derived(&[dark]).cover, Cover::NotKnown);
+    assert_eq!(derived(&[ON]).cover, Cover::On);
+    assert_eq!(derived(&[ON, dark]).cover, Cover::On);
+    assert_eq!(derived(&[ON, dark, OFF]).cover, Cover::Off);
+    assert_eq!(derived(&[OFF, &light]).cover, Cover::Off);
+    // A dark with no "on" before it contradicts the "off".
+    assert_eq!(derived(&[OFF, dark]).cover, Cover::NotKnown);
+
+    let report = derived(&[
+        "\"type\":\"sequence_paused\",\"reason\":\"first\"",
+        "\"type\":\"sequence_paused\",\"reason\":\"second\"",
+    ]);
+    assert_eq!(
+        report.last_pause,
+        Some(PauseRecord {
+            at: "2026-01-02T03:04:07.000Z".into(),
+            reason: "second".into(),
+        })
+    );
+    assert!(!report.must_stop());
 }
 
 #[test]

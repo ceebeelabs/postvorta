@@ -24,13 +24,16 @@ use crate::crash::{self, CrashPoint};
 use crate::folders::{self, Unprepared};
 use crate::fs::{FileSystem, Listed};
 use crate::journal::{
-    Decision, Durations, Entry, Finding, FindingDecision, Journal, Opened, RecordedResult,
-    RecordedStep,
+    CoverWord, Decision, Durations, Entry, Finding, FindingDecision, FrameKind, Journal, Opened,
+    RecordedResult, RecordedStep,
 };
 
 const QUARANTINE: &str = "quarantine";
 const UNCLAIMED: &str = "unclaimed";
 const TORN: &str = "journal.torn-";
+
+/// Why an attempt whose exposure ended with nothing more is not saved.
+pub(crate) const NO_FRAME: &str = "the exposure ended and no frame was recorded";
 
 /// What is recorded for a step that has no outcome.
 const NO_OUTCOME: &str = "nothing: no outcome was recorded before this run";
@@ -61,6 +64,41 @@ pub struct Report {
     pub name_disagreements: Vec<NameDisagreement>,
     /// The torn journal appends that were copied aside, oldest first.
     pub torn_journals: Vec<String>,
+    /// The latest `sequence_paused` record. It stops nothing.
+    pub last_pause: Option<PauseRecord>,
+    /// What the records settle about the cover.
+    pub cover: Cover,
+}
+
+/// A pause of the sequence, as the journal holds it. `Display` is what the
+/// operator is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PauseRecord {
+    /// When it was written, UTC.
+    pub at: String,
+    pub reason: String,
+}
+
+impl fmt::Display for PauseRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "The sequence last paused at {}: {}",
+            self.at, self.reason
+        )
+    }
+}
+
+/// Whether the telescope or camera is covered, as far as the operator's words
+/// settle it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cover {
+    /// Nothing settles it: no word was recorded, or a dark or bias exposure
+    /// follows a recorded "off". It is never taken to be off.
+    #[default]
+    NotKnown,
+    Off,
+    On,
 }
 
 impl Report {
@@ -550,6 +588,8 @@ struct History {
     /// The first reason journaled for each file kept of an image no exposure
     /// waited for.
     unclaimed: BTreeMap<String, String>,
+    last_pause: Option<PauseRecord>,
+    cover: Cover,
 }
 
 impl History {
@@ -559,8 +599,18 @@ impl History {
             match &record.entry {
                 Entry::StepIntent { step, command, .. } => {
                     history.steps.insert(*step, command.clone());
-                    if let RecordedStep::Exposure { frame, attempt, .. } = command {
+                    if let RecordedStep::Exposure {
+                        frame,
+                        attempt,
+                        frame_type,
+                        ..
+                    } = command
+                    {
                         history.attempt(*frame, *attempt).step = Some(*step);
+                        // The core asks for "on" before any of these.
+                        if *frame_type != FrameKind::Light && history.cover == Cover::Off {
+                            history.cover = Cover::NotKnown;
+                        }
                     }
                 }
                 Entry::StepOutcome { step, outcome, .. } => {
@@ -640,6 +690,18 @@ impl History {
                 Entry::ImageNotKept {
                     kept_path: None, ..
                 } => {}
+                Entry::SequencePaused { reason } => {
+                    history.last_pause = Some(PauseRecord {
+                        at: record.at.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+                Entry::CoverConfirmed { cover, .. } => {
+                    history.cover = match cover {
+                        CoverWord::On => Cover::On,
+                        CoverWord::Off => Cover::Off,
+                    };
+                }
             }
         }
         history
@@ -1123,7 +1185,7 @@ pub fn reconcile(
                 let outcome = attempt.step.and_then(|step| history.outcomes.get(&step));
                 report(match outcome {
                     Some(RecordedResult::Done | RecordedResult::Failed) => Status::NotSaved {
-                        reason: "the exposure ended and no frame was recorded".to_owned(),
+                        reason: NO_FRAME.to_owned(),
                     },
                     Some(RecordedResult::Unknown) | None => Status::Interrupted,
                 });
@@ -1239,6 +1301,8 @@ pub fn reconcile(
         unclaimed,
         name_disagreements,
         torn_journals: found.torn.into_iter().map(|(_, name)| name).collect(),
+        last_pause: history.last_pause,
+        cover: history.cover,
     };
     Ok((journal, report))
 }

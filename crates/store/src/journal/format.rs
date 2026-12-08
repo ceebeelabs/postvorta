@@ -19,6 +19,8 @@ const ACCEPTANCE_VERSION: u64 = 3;
 const UNCLAIMED_VERSION: u64 = 4;
 /// Adds the `guiding_interrupted` record.
 const GUIDING_VERSION: u64 = 5;
+/// Adds the `sequence_paused` and `cover_confirmed` records.
+const SEQUENCE_VERSION: u64 = 6;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -29,6 +31,7 @@ fn version(entry: &Entry) -> u64 {
         Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         Entry::ImageNotKept { .. } => UNCLAIMED_VERSION,
         Entry::GuidingInterrupted { .. } => GUIDING_VERSION,
+        Entry::SequencePaused { .. } | Entry::CoverConfirmed { .. } => SEQUENCE_VERSION,
         _ => FIRST_VERSION,
     }
 }
@@ -111,7 +114,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=GUIDING_VERSION) => v,
+        Some(v @ FIRST_VERSION..=SEQUENCE_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };
