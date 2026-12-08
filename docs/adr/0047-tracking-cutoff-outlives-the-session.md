@@ -1,6 +1,6 @@
 # 0047. Keep the tracking cutoff of a confirmed mount running after its session
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-08
 
 ## Context
