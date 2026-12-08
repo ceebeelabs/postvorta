@@ -12,7 +12,8 @@ mod state;
 
 pub use cause::{Cause, Change, Contradiction, Ending, Item, Miss};
 pub use cutoff::{
-    Alert, ApprovalRefusal, Cutoff, JOURNAL_WAIT, NoRoom, Plan, PlanRefusal, Proposal,
+    Alert, ApprovalRefusal, CutReport, Cutoff, JOURNAL_WAIT, NoRoom, Plan, PlanRefusal, Proposal,
+    SecondSide, TrackingOff, Unlimited,
 };
 pub use gate::{
     Attachment, ConnectPrompt, Deadlines, Executed, GotoRefusal, Guided, GuiderRefusal, MotionGate,

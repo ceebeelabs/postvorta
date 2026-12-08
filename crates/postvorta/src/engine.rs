@@ -603,8 +603,10 @@ impl Engine {
     fn ask_cutoff(&mut self, opening: Opening, proposal: &Proposal) -> Next {
         let text = format!(
             "approve the tracking cutoff of this session: tracking is stopped by {} s past the \
-             meridian (meridian.h_max_seconds). The session opens once you confirm.",
-            proposal.h_max().as_secs_f64()
+             meridian on the first side of the pier (meridian.h_max_seconds), and by {} s past \
+             it on the second (meridian.h_end_seconds). The session opens once you confirm.",
+            proposal.h_max().as_secs_f64(),
+            proposal.h_end().as_secs_f64()
         );
         self.view.ask(Ask::CutoffLimit(opening), text);
         Next::Answer(json!({ "outcome": "needs_confirmation" }))
@@ -918,7 +920,7 @@ impl Engine {
             Ask::CutoffLimit(opening) => {
                 let (setup, proposal) = self.mount_settings()?.ok_or(ANSWERED)?;
                 let meridian = proposal
-                    .approve(proposal.h_max())
+                    .approve(proposal.h_max(), proposal.h_end())
                     .map_err(|refusal| refusal.to_string())?;
                 self.open(opening, Some((setup, meridian))).await
             }
@@ -1382,6 +1384,7 @@ impl Engine {
                     "connected": report.connection.settled() == Some(&Link::Connected),
                     "cutoff_running": true,
                     "h_max_seconds": mount.meridian.h_max().as_secs_f64(),
+                    "h_end_seconds": mount.meridian.h_end().as_secs_f64(),
                     "note": CLAIMED_NOTE,
                     "state": for_operator(&known),
                     "readings": snapshot::mount(&report),
@@ -1547,6 +1550,7 @@ fn pause_kind(pause: &Pause) -> &'static str {
         Pause::CoolingTimedOut { .. } => "cooling_timed_out",
         Pause::Refused(_) => "refused",
         Pause::NoRoom(_) => "no_room",
+        Pause::SecondSideLimit(_) => "second_side_limit",
         Pause::PathStopped(_) => "path_stopped",
         Pause::DevicesChanged(_) => "devices_changed",
         Pause::NeedsAttention(_) => "needs_attention",

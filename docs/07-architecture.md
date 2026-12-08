@@ -157,7 +157,7 @@ For every command except the operator's Stop, the gate:
 
 Each command path gets two tests: the allowed case, and an unknown state in which the fake receives **nothing**.
 
-**In the server (#274).** With `[mount]` configured, every session claims the mount and PHD2 and runs the tracking cutoff, which the operator approves before the session opens. PHD2's event server is connected for every plan, darks alone too, before the mount can be confirmed, so that the cutoff can stop its capture; no sequence runs while it cannot be reached. Connecting, confirming the mount, sync data, each target, a lost guider and recalibration are one-time prompts. Stop is sent to both through the session's gate, or over new connections without a journal record when there is no session or the gate does not get it done; the snapshot says for each whether it answered. Without a session no cutoff runs. What Stop does to the running sequence is in [ADR 0045](adr/0045-what-stop-does-to-a-sequence.md); a light frame it marks is shown as `saved_needs_attention`. Without `[mount]`, nothing is sent to a mount or PHD2, and a plan that asks for a position or a dither is refused.
+**In the server (#274).** With `[mount]` configured, every session claims the mount and PHD2 and runs the tracking cutoff, whose two limits, `H_max` and `H_end`, the operator approves before the session opens. PHD2's event server is connected for every plan, darks alone too, before the mount can be confirmed, so that the cutoff can stop its capture; no sequence runs while it cannot be reached. Connecting, confirming the mount, sync data, each target, a lost guider and recalibration are one-time prompts. Stop is sent to both through the session's gate, or over new connections without a journal record when there is no session or the gate does not get it done; the snapshot says for each whether it answered. Without a session no cutoff runs. What Stop does to the running sequence is in [ADR 0045](adr/0045-what-stop-does-to-a-sequence.md); a light frame it marks is shown as `saved_needs_attention`. Without `[mount]`, nothing is sent to a mount or PHD2, and a plan that asks for a position or a dither is refused.
 
 ## 4. Runtime and the capture path
 
@@ -274,7 +274,7 @@ Apple describes [`Application Support` and `Logs`](https://developer.apple.com/l
 
 - **The data root has no default.** The operator creates and chooses it.
 - The configuration holds device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)), server addresses (INDI and PHD2 default to loopback), the PHD2 profile name and frame size, settle values, solver paths and field, `H_min`, `H_max`, `H_end` ([ADR 0037](adr/0037-second-side-tracking-limit.md)), cutoff lead, and listen address. No site coordinates. `H_max` and `H_end` have no default.
-- An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml); `H_end` has no key yet and gets one when its limit is built ([#137](https://github.com/ceebeelabs/postvorta/issues/137)).
+- An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml).
 - The instance lock stops a second core for the same user from commanding the same equipment, in addition to the data lock of [06](06-session-journal.md#form).
 - **IDs (design):** session `s<UTC as YYYYMMDDTHHMMSSZ>-<6 random hex>`; frame `<session-id>-<4 digits or more>`, in planned order. This meets [05's requirement](05-fits.md#6-file-names-and-folders).
 - Logs never hold serials, the token, FITS header values, site coordinates or raw protocol messages.
@@ -315,7 +315,7 @@ The flip succeeds or fails on the go-to, pier side and tracking ([ADR 0011](adr/
 
 Which failures in the flip step make the mount unknown is stated in [02](02-mount.md#the-step). See [ADR 0026](adr/0026-failed-solve-after-a-flip.md).
 
-**A gap this exposed:** the cutoff of [ADR 0011](adr/0011-confirmed-meridian-flip.md) does not cover a mount after a confirmed flip. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8** and settled by [ADR 0037](adr/0037-second-side-tracking-limit.md): an automatic limit at `H_end`, an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff. An unknown mount gets no command. Until the limit is built ([#137](https://github.com/ceebeelabs/postvorta/issues/137)), the README and the interface say that there is no limit after the flip.
+**A gap this exposed:** the cutoff of [ADR 0011](adr/0011-confirmed-meridian-flip.md) does not cover a mount after a confirmed flip. While the sequence waits, the mount tracks on the second side toward the horizon. **Decided on issue #8** and settled by [ADR 0037](adr/0037-second-side-tracking-limit.md): an automatic limit at `H_end`, an operator-set latest hour angle on the second side, with no default, using the same coordinated cutoff. An unknown mount gets no command.
 
 ## Bench checks
 

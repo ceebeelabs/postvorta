@@ -44,6 +44,7 @@ fn the_smallest_configuration_gets_the_documented_defaults_and_no_others() {
     assert_eq!(config.meridian.h_min, Duration::from_secs(300));
 
     assert_eq!(config.meridian.h_max, None);
+    assert_eq!(config.meridian.h_end, None);
     assert_eq!(config.meridian.cutoff_lead, None);
     assert_eq!(config.listen, None);
     assert_eq!(config.camera, None);
@@ -57,13 +58,14 @@ fn the_smallest_configuration_gets_the_documented_defaults_and_no_others() {
 }
 
 #[test]
-fn the_example_file_is_read_and_sets_neither_h_max_nor_the_lead() {
+fn the_example_file_is_read_and_sets_no_limit_and_no_lead() {
     let home = TempHome::new();
     let example = include_str!("../../../docs/config.example.toml");
     let data = home.path().join("data");
     let text = example.replace("/Volumes/Astro/Postvorta", data.to_str().unwrap());
     let config = Config::parse(&text).unwrap();
     assert_eq!(config.meridian.h_max, None);
+    assert_eq!(config.meridian.h_end, None);
     assert_eq!(config.meridian.cutoff_lead, None);
 
     // With every commented key switched on, it is read too.
@@ -78,6 +80,7 @@ fn the_example_file_is_read_and_sets_neither_h_max_nor_the_lead() {
         .collect();
     let config = Config::parse(&all).unwrap();
     assert!(config.meridian.h_max.is_some());
+    assert!(config.meridian.h_end.is_some());
     assert!(config.meridian.cutoff_lead.is_some());
     assert!(config.mount_setup().unwrap().is_some());
     assert!(config.camera.unwrap().serial.is_some());
@@ -118,6 +121,7 @@ focal_length_mm = 500
 [meridian]
 h_min_seconds = 0
 h_max_seconds = 1800
+h_end_seconds = 5400
 cutoff_lead_seconds = 90.5
 exposure_margin_seconds = 15
 "#,
@@ -145,6 +149,7 @@ exposure_margin_seconds = 15
     assert_eq!(config.solver.focal_length_mm, Some(500.0));
     assert_eq!(config.meridian.h_min, Duration::ZERO);
     assert_eq!(config.meridian.h_max, Some(Duration::from_secs(1800)));
+    assert_eq!(config.meridian.h_end, Some(Duration::from_secs(5400)));
     assert_eq!(
         config.meridian.cutoff_lead,
         Some(Duration::from_millis(90_500))
@@ -252,6 +257,11 @@ fn an_unreadable_value_is_refused_by_name() {
             "meridian.h_max_seconds",
         ),
         ("[meridian]\nh_max_seconds = nan", "meridian.h_max_seconds"),
+        (
+            "[meridian]\nh_end_seconds = 43200",
+            "meridian.h_end_seconds",
+        ),
+        ("[meridian]\nh_end_seconds = -1", "meridian.h_end_seconds"),
         (
             "[meridian]\ncutoff_lead_seconds = 0",
             "meridian.cutoff_lead_seconds",
@@ -549,6 +559,7 @@ const MOUNT_KEYS: &[(&str, &[&str])] = &[
         "meridian",
         &[
             "h_max_seconds = 900",
+            "h_end_seconds = 3600",
             "cutoff_lead_seconds = 60",
             "exposure_margin_seconds = 10",
         ],

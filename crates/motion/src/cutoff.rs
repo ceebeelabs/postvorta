@@ -1,11 +1,13 @@
-//! The time budget before the meridian and the tracking cutoff (ADR 0011,
-//! ADR 0024; docs/02-mount.md, section 3, "Time budget" and "Tracking
-//! cutoff").
+//! The time budgets and the tracking cutoff on both sides of the pier
+//! (ADR 0011, ADR 0024, ADR 0037; docs/02-mount.md, section 3, "Time budget"
+//! and "Tracking cutoff").
 //!
-//! [`Proposal`] and [`Plan`] hold the operator's settings: none has a default,
-//! and a plan exists only once the operator has approved `H_max`. [`Cutoff`]
-//! is the run: the gate's own object, which takes the cutoff's steps one tick
-//! at a time. It reads the clock only through the gate's.
+//! The first side is `PIER_WEST`, limited by `H_max`; the second is
+//! `PIER_EAST`, limited by `H_end`. [`Proposal`] and [`Plan`] hold the
+//! operator's settings: neither limit has a default, and a plan exists only
+//! once the operator has approved both. [`Cutoff`] is the run: the gate's own
+//! object, which takes the cutoff's steps one tick at a time. It reads the
+//! clock only through the gate's.
 
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use postvorta_model::{
     HourAngle, Intent, IntentJournal, JournalError, MountControl, MountStatus, OfDate, Outcome,
-    SiderealTime, Step, StepId, StepKind,
+    PierSide, SiderealTime, Step, StepId, StepKind,
 };
 
 use crate::gate::{Attachment, Executed, MotionGate, Refusal};
@@ -31,6 +33,9 @@ pub const JOURNAL_WAIT: Duration = Duration::from_secs(2);
 /// both uses: it leaves less time, and brings the cutoff earlier.
 const SECONDS_PER_HOUR_ANGLE_HOUR: f64 = 3590.0;
 
+/// An hour angle runs from −12 h up to, not including, this.
+const HALF_A_DAY: Duration = Duration::from_secs(12 * 3600);
+
 /// Why the settings are refused. Nothing is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanRefusal {
@@ -40,6 +45,18 @@ pub enum PlanRefusal {
     /// The cutoff lead has no default: the operator sets it from the timings
     /// of bench check 9.
     NoLead,
+    /// `H_end` has no default: the operator sets the value measured on the
+    /// rig (ADR 0037).
+    NoHEnd,
+    /// `H_end` is 12 hours or more, where an hour angle wraps.
+    HEndTooLate { h_end: Duration },
+    /// `H_end − L` is not later than `H_max`, so a late flip could be cut off
+    /// as soon as it lands.
+    HEndNotAfterHMax {
+        h_end: Duration,
+        h_max: Duration,
+        lead: Duration,
+    },
     /// `H_min` is not earlier than `H_max − L`, so a flip could not be
     /// offered before the cutoff begins.
     HMinNotBeforeCutoff {
@@ -57,6 +74,19 @@ impl fmt::Display for PlanRefusal {
         match self {
             Self::NoHMax => f.write_str("H_max is not set: it has no default"),
             Self::NoLead => f.write_str("the cutoff lead is not set: it has no default"),
+            Self::NoHEnd => f.write_str("H_end is not set: it has no default"),
+            Self::HEndTooLate { h_end } => write!(
+                f,
+                "H_end ({} s) has to be less than 12 hours",
+                h_end.as_secs_f64()
+            ),
+            Self::HEndNotAfterHMax { h_end, h_max, lead } => write!(
+                f,
+                "H_end ({} s) minus the lead ({} s) is not later than H_max ({} s)",
+                h_end.as_secs_f64(),
+                lead.as_secs_f64(),
+                h_max.as_secs_f64()
+            ),
             Self::HMinNotBeforeCutoff { h_min, h_max, lead } => write!(
                 f,
                 "H_min ({} s) is not earlier than H_max ({} s) minus the lead ({} s)",
@@ -76,19 +106,24 @@ impl fmt::Display for PlanRefusal {
 
 impl std::error::Error for PlanRefusal {}
 
-/// Why `H_max` was not approved.
+/// Why the limits were not approved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalRefusal {
-    /// The operator approved a value other than the one shown.
+    /// The operator approved an `H_max` other than the one shown.
     Different { shown: Duration, approved: Duration },
+    /// The operator approved an `H_end` other than the one shown.
+    DifferentHEnd { shown: Duration, approved: Duration },
 }
 
 impl fmt::Display for ApprovalRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self::Different { shown, approved } = self;
+        let (name, shown, approved) = match self {
+            Self::Different { shown, approved } => ("H_max", shown, approved),
+            Self::DifferentHEnd { shown, approved } => ("H_end", shown, approved),
+        };
         write!(
             f,
-            "H_max shown was {} s and the approval was for {} s",
+            "{name} shown was {} s and the approval was for {} s",
             shown.as_secs_f64(),
             approved.as_secs_f64()
         )
@@ -126,24 +161,26 @@ impl fmt::Display for NoRoom {
 
 impl std::error::Error for NoRoom {}
 
-/// The settings, checked, with `H_max` not yet approved. All times are time
+/// The settings, checked, with the limits not yet approved. All times are time
 /// past the meridian, as the hour angle `H` counts it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proposal {
     h_min: Duration,
     h_max: Duration,
+    h_end: Duration,
     lead: Duration,
     hold: Duration,
 }
 
 impl Proposal {
-    /// `h_max` and `lead` have no default: `None` refuses. `hold` is how long
-    /// both axes have to stay stopped after tracking is turned off, which has
+    /// `h_max`, `h_end` and `lead` have no default: `None` refuses. `hold` is
+    /// how long both axes have to stay stopped after tracking is turned off, which has
     /// to be longer than the longest guide pulse the setup allows; the
     /// state machine's status timeout is that, by its own definition.
     pub fn new(
         h_min: Duration,
         h_max: Option<Duration>,
+        h_end: Option<Duration>,
         lead: Option<Duration>,
         hold: Duration,
     ) -> Result<Self, PlanRefusal> {
@@ -158,26 +195,45 @@ impl Proposal {
         if lead <= needed {
             return Err(PlanRefusal::LeadTooShort { needed });
         }
+        let h_end = h_end.ok_or(PlanRefusal::NoHEnd)?;
+        if h_end >= HALF_A_DAY {
+            return Err(PlanRefusal::HEndTooLate { h_end });
+        }
+        if h_end.checked_sub(lead).is_none_or(|starts| starts <= h_max) {
+            return Err(PlanRefusal::HEndNotAfterHMax { h_end, h_max, lead });
+        }
         Ok(Self {
             h_min,
             h_max,
+            h_end,
             lead,
             hold,
         })
     }
 
-    /// The value the operator is to approve.
+    /// The first side's limit, which the operator is to approve.
     pub fn h_max(&self) -> Duration {
         self.h_max
     }
 
-    /// The operator's approval of `H_max`, which has to be the value shown.
-    /// Only an operator's press may call it.
-    pub fn approve(self, approved: Duration) -> Result<Plan, ApprovalRefusal> {
-        if approved != self.h_max {
+    /// The second side's limit, which the operator is to approve.
+    pub fn h_end(&self) -> Duration {
+        self.h_end
+    }
+
+    /// The operator's approval of `H_max` and `H_end`, which have to be the
+    /// values shown. Only an operator's press may call it.
+    pub fn approve(self, h_max: Duration, h_end: Duration) -> Result<Plan, ApprovalRefusal> {
+        if h_max != self.h_max {
             return Err(ApprovalRefusal::Different {
                 shown: self.h_max,
-                approved,
+                approved: h_max,
+            });
+        }
+        if h_end != self.h_end {
+            return Err(ApprovalRefusal::DifferentHEnd {
+                shown: self.h_end,
+                approved: h_end,
             });
         }
         Ok(Plan(self))
@@ -186,7 +242,7 @@ impl Proposal {
 
 /// The approved settings. A sequence starts only with one, and the cutoff
 /// runs only from one.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan(Proposal);
 
 fn hours(time: Duration) -> f64 {
@@ -202,41 +258,188 @@ impl Plan {
         self.0.h_max
     }
 
+    pub fn h_end(&self) -> Duration {
+        self.0.h_end
+    }
+
     pub fn lead(&self) -> Duration {
         self.0.lead
     }
 
-    /// `H_max` in hours of hour angle.
-    fn h_max_hours(&self) -> f64 {
-        hours(self.0.h_max)
+    /// The limit of the side: `H_max` on the first, `H_end` on the second.
+    fn limit(&self, side: PierSide) -> Duration {
+        match side {
+            PierSide::West => self.0.h_max,
+            PierSide::East => self.0.h_end,
+        }
     }
 
-    /// `H_max − L` in hours of hour angle.
-    fn starts_hours(&self) -> f64 {
-        hours(self.0.h_max - self.0.lead)
+    /// The side's limit in hours of hour angle.
+    fn limit_hours(&self, side: PierSide) -> f64 {
+        hours(self.limit(side))
+    }
+
+    /// The side's limit less `L`, in hours of hour angle.
+    fn starts_hours(&self, side: PierSide) -> f64 {
+        hours(self.limit(side) - self.0.lead)
+    }
+
+    fn time_before(&self, side: PierSide, h: HourAngle) -> Option<Duration> {
+        let hours = self.starts_hours(side) - h.hours().get();
+        (hours > 0.0).then(|| Duration::from_secs_f64(hours * SECONDS_PER_HOUR_ANGLE_HOUR))
     }
 
     /// The clock time until `H` reaches `H_max − L`, or `None` when it has.
     pub fn time_before_cutoff(&self, h: HourAngle) -> Option<Duration> {
-        let hours = self.starts_hours() - h.hours().get();
-        (hours > 0.0).then(|| Duration::from_secs_f64(hours * SECONDS_PER_HOUR_ANGLE_HOUR))
+        self.time_before(PierSide::West, h)
     }
 
-    /// Whether an exposure of `exposure` may start with the mount at `h`:
-    /// only if it and `margin` fit before the cutoff begins. `margin` covers
-    /// the exposure's start latency and clock and poll error.
+    /// The clock time until `H` reaches `H_end − L`, or `None` when it has.
+    pub fn time_before_second_side_cutoff(&self, h: HourAngle) -> Option<Duration> {
+        self.time_before(PierSide::East, h)
+    }
+
+    /// Whether an exposure of `exposure` may start on the first side with the
+    /// mount at `h`: only if it and `margin` fit before the cutoff begins.
+    /// `margin` covers the exposure's start latency and clock and poll error.
     pub fn fits(
         &self,
         h: HourAngle,
         exposure: Duration,
         margin: Duration,
     ) -> Result<Duration, NoRoom> {
-        let left = self.time_before_cutoff(h).ok_or(NoRoom::None)?;
+        self.fits_on(PierSide::West, h, exposure, margin)
+    }
+
+    /// [`Plan::fits`] against the limit of `side`.
+    pub(crate) fn fits_on(
+        &self,
+        side: PierSide,
+        h: HourAngle,
+        exposure: Duration,
+        margin: Duration,
+    ) -> Result<Duration, NoRoom> {
+        let left = self.time_before(side, h).ok_or(NoRoom::None)?;
         let needed = exposure + margin;
         if needed <= left {
             Ok(left)
         } else {
             Err(NoRoom::Short { left, needed })
+        }
+    }
+}
+
+/// Whether a cutoff that has begun has seen tracking off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackingOff {
+    /// The cutoff's steps are still being taken.
+    Pending,
+    /// Tracking reads off and both axes stayed stopped.
+    Confirmed,
+    /// The cutoff ended without that: the mount may still be moving.
+    NotConfirmed,
+}
+
+/// What a cutoff that has begun has done, for whoever has to say it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CutReport {
+    /// The side whose limit was reached.
+    pub side: PierSide,
+    /// Counts the cutoffs of the gate that have begun, from 1.
+    pub number: u64,
+    pub tracking_off: TrackingOff,
+    /// PHD2 did not confirm that it stopped.
+    pub guider_unconfirmed: bool,
+    /// A command was sent with no synced record of it.
+    pub unrecorded: bool,
+}
+
+impl fmt::Display for CutReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let side = match self.side {
+            PierSide::West => "first",
+            PierSide::East => "second",
+        };
+        write!(
+            f,
+            "the tracking limit on the {side} side of the pier was reached: "
+        )?;
+        f.write_str(match self.tracking_off {
+            TrackingOff::Pending => "tracking is not confirmed off yet",
+            TrackingOff::Confirmed => "tracking was confirmed off",
+            TrackingOff::NotConfirmed => "tracking was not confirmed off, so check the mount",
+        })?;
+        if self.guider_unconfirmed {
+            f.write_str("; PHD2 did not confirm that it stopped")?;
+        }
+        if self.unrecorded {
+            f.write_str("; a command of the cutoff could not be recorded")?;
+        }
+        Ok(())
+    }
+}
+
+/// Why Postvorta will not stop tracking.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Unlimited {
+    /// The mount's state is unknown, and an unknown mount is sent nothing.
+    MountUnknown(Cause),
+    /// It is tracking on the second side with no approved `H_end` and `L`.
+    NoSettings,
+}
+
+/// What the operator sees about the second side of the pier (ADR 0037). It is
+/// the state now, not an event: it holds for as long as its condition does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SecondSide {
+    /// Nothing is tracking on the second side.
+    NotThere,
+    /// Tracking on the second side, with the limit watched.
+    Watched {
+        hour_angle: HourAngle,
+        h_end: Duration,
+        /// Before the cutoff begins. `None`: it is due or has begun.
+        left: Option<Duration>,
+    },
+    /// The persistent alert: the operator has to check the mount.
+    Unlimited(Unlimited),
+    /// The limit was reached and the mount is stopped.
+    CutOff(CutReport),
+}
+
+impl fmt::Display for SecondSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotThere => f.write_str("not tracking on the second side of the pier"),
+            Self::Watched {
+                hour_angle,
+                h_end,
+                left,
+            } => {
+                write!(
+                    f,
+                    "on the second side at hour angle {:.4} h, with the limit at {:.4} h: ",
+                    hour_angle.hours().get(),
+                    hours(*h_end)
+                )?;
+                match left {
+                    Some(left) => write!(f, "the cutoff begins in {} s", left.as_secs()),
+                    None => f.write_str("the cutoff is due"),
+                }
+            }
+            Self::Unlimited(why) => {
+                f.write_str("Postvorta will not stop tracking, so check the mount: ")?;
+                match why {
+                    Unlimited::MountUnknown(cause) => {
+                        write!(f, "its state is unknown: {cause}")
+                    }
+                    Unlimited::NoSettings => f.write_str(
+                        "it tracks on the second side of the pier and there is no approved H_end \
+                         and cutoff lead",
+                    ),
+                }
+            }
+            Self::CutOff(report) => report.fmt(f),
         }
     }
 }
@@ -251,10 +454,10 @@ pub enum Alert {
     /// The mount's state is unknown: nothing is sent. When the operator has
     /// confirmed the mount, a cutoff that had begun goes on, and one that had
     /// not is judged again.
-    MountUnknown { cause: Cause, past_h_max: bool },
-    /// PHD2's capture did not stop, or had not by `H_max`.
+    MountUnknown { cause: Cause, past_limit: bool },
+    /// PHD2's capture did not stop, or had not by the limit.
     GuiderNotStopped(String),
-    /// A guide pulse was still being timed, or not readable, at `H_max`.
+    /// A guide pulse was still being timed, or not readable, at the limit.
     PulsesNotFinished,
     /// A cutoff command was sent without a synced record of its intent.
     Unrecorded(StepKind),
@@ -275,11 +478,11 @@ impl fmt::Display for Alert {
             Self::CannotBeTimed => {
                 f.write_str("the sidereal time is not known: the tracking cutoff cannot be timed")
             }
-            Self::MountUnknown { cause, past_h_max } => write!(
+            Self::MountUnknown { cause, past_limit } => write!(
                 f,
                 "the tracking cutoff {} and the mount's state is unknown, so nothing is sent: \
                  {cause}",
-                if *past_h_max {
+                if *past_limit {
                     "is due"
                 } else {
                     "is about to begin"
@@ -289,8 +492,8 @@ impl fmt::Display for Alert {
                 write!(f, "PHD2 did not stop in time for the cutoff: {why}")
             }
             Self::PulsesNotFinished => f.write_str(
-                "a guide pulse was still being timed or not readable at H_max; tracking off was \
-                 sent anyway",
+                "a guide pulse was still being timed or not readable at the limit; tracking off \
+                 was sent anyway",
             ),
             Self::Unrecorded(kind) => write!(
                 f,
@@ -331,7 +534,7 @@ async fn once<T>(future: &mut Boxed<'_, T>) -> Option<T> {
 }
 
 /// A command whose intent is being synced. It is sent when the sync ends, or
-/// fails, or has not ended in [`JOURNAL_WAIT`], or `H_max` has come.
+/// fails, or has not ended in [`JOURNAL_WAIT`], or the limit has come.
 struct Intended<'g> {
     id: StepId,
     since: Instant,
@@ -354,7 +557,7 @@ impl<'g> Intended<'g> {
     }
 
     /// `Some` when the command is to be sent now, and how its intent stands.
-    async fn ready(&mut self, now: Instant, past_h_max: bool) -> Option<Sync> {
+    async fn ready(&mut self, now: Instant, past_limit: bool) -> Option<Sync> {
         let Some(written) = &mut self.written else {
             return Some(Sync::Synced);
         };
@@ -372,8 +575,8 @@ impl<'g> Intended<'g> {
         if now.saturating_duration_since(self.since) >= JOURNAL_WAIT {
             self.written = None;
             Some(Sync::Failed)
-        } else if past_h_max {
-            // Sent now, since `H_max` is not to be passed; the sync is
+        } else if past_limit {
+            // Sent now, since the limit is not to be passed; the sync is
             // watched, and the command is called unrecorded only if it does
             // not end in time.
             Some(Sync::Unsettled)
@@ -401,7 +604,7 @@ enum Sync {
     Synced,
     /// It failed, or had not ended in [`JOURNAL_WAIT`].
     Failed,
-    /// It had not ended yet, and `H_max` did not allow a wait.
+    /// It had not ended yet, and the limit did not allow a wait.
     Unsettled,
 }
 
@@ -452,11 +655,13 @@ impl Timed {
 }
 
 /// The cutoff's run. It follows the targets of the gate's go-tos that the
-/// mount may be on, unless a known mount reports the second side; of more than
-/// one, the one furthest past the meridian counts. With no
-/// target since the operator last confirmed the mount, it goes by the position
-/// a tracking mount reports (ADR 0044). While the mount is unknown it does not
-/// begin. Once it has begun it keeps the targets it began with.
+/// mount may be on; of more than one, the one furthest past the meridian
+/// counts. With no target since the operator last confirmed the mount, it goes
+/// by the position a tracking mount reports (ADR 0044). A known mount that
+/// reports the second side is limited by `H_end` while it tracks, and any
+/// other by `H_max` (ADR 0037). While the mount is unknown it does not begin.
+/// Once it has begun it keeps the targets and the limit it began with. After
+/// it has ended, a new confirmation of the mount makes it watch again.
 ///
 /// [`Cutoff::tick`] takes it a step further;
 /// call it at least as often as the mount reports, and at least once a second.
@@ -471,6 +676,8 @@ pub struct Cutoff<'g, M, J, S, C, G> {
     /// The gate's lapses when `given` was given.
     given_at: u64,
     targets: Vec<Timed>,
+    /// Whose limit the `targets` are timed against.
+    side: PierSide,
     /// The gate's confirmations when `targets` were read.
     confirmations: u64,
     hold: Duration,
@@ -502,12 +709,14 @@ where
         plan: Plan,
         given: impl Into<Option<OfDate>>,
     ) -> Cutoff<'_, M, J, S, C, G> {
+        self.set_plan(plan);
         Cutoff {
             gate: self,
             plan,
             given: given.into(),
             given_at: self.lapses(),
             targets: Vec::new(),
+            side: PierSide::West,
             confirmations: 0,
             hold: plan.0.hold,
             stage: Stage::Waiting,
@@ -529,7 +738,8 @@ where
 {
     /// Every alert raised so far, each once. One of an unknown mount, from
     /// before the cutoff began, goes when the operator confirms the mount, so
-    /// that the next is said again.
+    /// that the next is said again; all go when a cutoff that has ended
+    /// watches again.
     pub fn alerts(&self) -> &[Alert] {
         &self.raised
     }
@@ -585,14 +795,15 @@ where
 
     /// Takes on the targets the gate has now.
     fn follow(&mut self) {
-        let first_side = self.gate.first_side(self.given, self.given_at);
-        if self.confirmations != first_side.confirmations {
-            self.confirmations = first_side.confirmations;
+        let limited = self.gate.limited(self.given, self.given_at);
+        if self.confirmations != limited.confirmations {
+            self.confirmations = limited.confirmations;
             self.raised
                 .retain(|alert| !matches!(alert, Alert::MountUnknown { .. }));
         }
+        self.side = limited.side;
         let mut before = std::mem::take(&mut self.targets);
-        self.targets = first_side
+        self.targets = limited
             .targets
             .into_iter()
             .map(
@@ -614,8 +825,43 @@ where
             .reduce(f64::max)
     }
 
+    /// A cutoff that has ended watches again once the operator has confirmed
+    /// the mount: the limit is checked right after a confirmation (ADR 0037).
+    /// What the gate refuses since the cutoff began, it goes on refusing.
+    fn watch_again(&mut self) {
+        if matches!(self.stage, Stage::Done | Stage::Ended)
+            && self.gate.confirmations() != self.confirmations
+        {
+            self.stage = Stage::Waiting;
+            self.raised.clear();
+        }
+    }
+
+    /// Tells the gate how the cutoff stands, once it has begun.
+    fn tell(&self) {
+        let tracking_off = match self.stage {
+            Stage::Waiting => return,
+            Stage::Done => TrackingOff::Confirmed,
+            Stage::Ended => TrackingOff::NotConfirmed,
+            Stage::Guider { .. }
+            | Stage::Drain
+            | Stage::TrackingOff { .. }
+            | Stage::Confirm { .. } => TrackingOff::Pending,
+        };
+        let guider_unconfirmed = self
+            .raised
+            .iter()
+            .any(|alert| matches!(alert, Alert::GuiderNotStopped(_)));
+        let unrecorded = self
+            .raised
+            .iter()
+            .any(|alert| matches!(alert, Alert::Unrecorded(_)));
+        self.gate
+            .cutoff_stands(tracking_off, guider_unconfirmed, unrecorded);
+    }
+
     /// Takes the cutoff as far as it can go now. It sends nothing while the
-    /// mount's state is unknown, and sends tracking off by `H_max` whatever
+    /// mount's state is unknown, and sends tracking off by the limit whatever
     /// the earlier steps are doing. The alerts that are new are returned.
     pub async fn tick(&mut self) -> Vec<Alert> {
         let mut new = Vec::new();
@@ -628,6 +874,7 @@ where
         }
         let first = *self.first_tick.get_or_insert(now);
         self.watch_unsynced(now, &mut new).await;
+        self.watch_again();
         // Not after it has begun: the deadline it began with stays.
         if matches!(self.stage, Stage::Waiting) {
             self.follow();
@@ -646,16 +893,17 @@ where
         let Some(h) = self.latest_hour_angle(now) else {
             return new;
         };
-        let begun = h >= self.plan.starts_hours();
-        let past = h >= self.plan.h_max_hours();
+        let begun = h >= self.plan.starts_hours(self.side);
+        let past = h >= self.plan.limit_hours(self.side);
         let report = &report;
+        let had_ended = matches!(self.stage, Stage::Done | Stage::Ended);
         // One tick takes at most one step in each stage, so that a stage that
         // waits does not hold up the next one that does not.
         for _ in 0..8 {
             let state = self.gate.state();
             let before = std::mem::discriminant(&self.stage);
             // An unknown mount is said once the window is due, and again at
-            // H_max, whatever the guider or the pulses are doing.
+            // the limit, whatever the guider or the pulses are doing.
             if let State::Unknown(cause) = &state
                 && match self.stage {
                     Stage::Waiting => begun,
@@ -665,13 +913,13 @@ where
             {
                 let alert = Alert::MountUnknown {
                     cause: cause.clone(),
-                    past_h_max: past,
+                    past_limit: past,
                 };
                 self.raise(alert, &mut new);
             }
             match &mut self.stage {
                 Stage::Waiting => {
-                    if begun && self.gate.cutoff_begins(self.confirmations) {
+                    if begun && self.gate.cutoff_begins(self.confirmations, self.side) {
                         self.stage = Stage::Guider {
                             intent: None,
                             sending: None,
@@ -728,11 +976,16 @@ where
                 break;
             }
         }
+        // A confirmation from before the cutoff ended is not a new one.
+        if !had_ended && matches!(self.stage, Stage::Done | Stage::Ended) {
+            self.confirmations = self.gate.confirmations();
+        }
+        self.tell();
         new
     }
 
     /// Stops PHD2's capture. It is skipped without a guider and when PHD2
-    /// already reads `Stopped`. By `H_max` it is given up on, with an alert.
+    /// already reads `Stopped`. By the limit it is given up on, with an alert.
     async fn guider(&mut self, state: &State, past: bool, now: Instant, new: &mut Vec<Alert>) {
         let gate = self.gate;
         let Stage::Guider { intent, sending } = &mut self.stage else {
@@ -749,7 +1002,7 @@ where
             if let State::Unknown(cause) = state {
                 let alert = Alert::MountUnknown {
                     cause: cause.clone(),
-                    past_h_max: past,
+                    past_limit: past,
                 };
                 self.raise(alert, new);
                 return;
@@ -793,10 +1046,10 @@ where
                 // Given up on: the future is dropped, so the step ends here.
                 gate.record_cutoff_outcome(
                     id,
-                    &Outcome::Unknown("not finished by H_max; given up on".to_string()),
+                    &Outcome::Unknown("not finished by the limit; given up on".to_string()),
                 );
                 self.raise(
-                    Alert::GuiderNotStopped("it had not finished by H_max".to_string()),
+                    Alert::GuiderNotStopped("it had not finished by the limit".to_string()),
                     new,
                 );
                 self.stage = Stage::Drain;
@@ -823,7 +1076,7 @@ where
                 State::Unknown(cause) => {
                     let alert = Alert::MountUnknown {
                         cause: cause.clone(),
-                        past_h_max: past,
+                        past_limit: past,
                     };
                     self.raise(alert, new);
                     return;

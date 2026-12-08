@@ -134,12 +134,17 @@ data_root = "/Volumes/Astro/Postvorta"
 [meridian]
 # Time past the meridian, in seconds. The default of h_min_seconds is 300.
 #h_min_seconds = 300
-# h_max_seconds and cutoff_lead_seconds have no default. Measure them on your
-# rig: a session with [mount] needs both, and refuses to start without them, or if
-# h_min_seconds is not earlier than h_max_seconds minus the lead, or if the
-# lead is not longer than the longest guide pulse plus 4 seconds. You approve
-# h_max_seconds when the session starts. The numbers here only show the form.
+# h_max_seconds, h_end_seconds and cutoff_lead_seconds have no default.
+# h_max_seconds is the latest the rig may track before the flip (on PIER_WEST),
+# h_end_seconds the latest it may track after it (on PIER_EAST). Measure them on
+# your rig: a session with [mount] needs all three, and refuses to start without
+# them, or if h_min_seconds is not earlier than h_max_seconds minus the lead, if
+# h_end_seconds minus the lead is not later than h_max_seconds, or if the lead
+# is not longer than the longest guide pulse plus 4 seconds. Both limits are
+# below 43200 (12 hours). You approve h_max_seconds and h_end_seconds when the
+# session starts. The numbers here only show the form.
 #h_max_seconds = 600
+#h_end_seconds = 3600
 #cutoff_lead_seconds = 60
 # What has to be left, beyond an exposure's own time, before the cutoff begins:
 # it covers the exposure's start latency and clock and poll error. No default:

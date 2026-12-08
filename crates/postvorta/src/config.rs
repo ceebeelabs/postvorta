@@ -86,6 +86,7 @@ const KEYS: &[(&str, &[&str])] = &[
         &[
             "h_min_seconds",
             "h_max_seconds",
+            "h_end_seconds",
             "cutoff_lead_seconds",
             "exposure_margin_seconds",
         ],
@@ -219,6 +220,9 @@ pub struct Meridian {
     pub h_min: Duration,
     /// No default: measured on the rig.
     pub h_max: Option<Duration>,
+    /// The limit on the second side of the pier (ADR 0037). No default:
+    /// measured on the rig.
+    pub h_end: Option<Duration>,
     /// No default.
     pub cutoff_lead: Option<Duration>,
     /// What has to be left beyond an exposure's own time before the cutoff.
@@ -455,6 +459,7 @@ impl Config {
         let meridian = Meridian {
             h_min: meridian.hour_angle("h_min_seconds")?.unwrap_or(H_MIN),
             h_max: meridian.hour_angle("h_max_seconds")?,
+            h_end: meridian.hour_angle("h_end_seconds")?,
             cutoff_lead: match meridian.hour_angle("cutoff_lead_seconds")? {
                 Some(lead) if lead.is_zero() => {
                     return Err(meridian.refuse("cutoff_lead_seconds", "must be above 0"));
@@ -504,8 +509,8 @@ impl Config {
 
     /// What a session needs of a configured mount, `None` without a `[mount]`
     /// table, or the first key that is missing. None has a default: no figure
-    /// is measured on hardware. `h_max_seconds` and `cutoff_lead_seconds`
-    /// are among them, so a session with a mount has its tracking cutoff.
+    /// is measured on hardware. `h_max_seconds`, `h_end_seconds` and
+    /// `cutoff_lead_seconds` are among them, so a session with a mount has its tracking cutoff.
     pub fn mount_setup(&self) -> Result<Option<MountSetup>, ConfigError> {
         let Some(mount) = &self.mount else {
             return Ok(None);
@@ -558,6 +563,7 @@ impl Config {
             offset: need("centering", "offset", c.offset)?,
         };
         need("meridian", "h_max_seconds", self.meridian.h_max)?;
+        need("meridian", "h_end_seconds", self.meridian.h_end)?;
         need("meridian", "cutoff_lead_seconds", self.meridian.cutoff_lead)?;
         Ok(Some(MountSetup {
             device: mount.device.clone(),

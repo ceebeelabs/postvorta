@@ -65,7 +65,7 @@ fn configuration(
          [centering]\ntolerance_degrees = 0.05\nmax_attempts = 2\nexposure_seconds = 0.8\n\
          gain = 139\noffset = 21\n\
          [solver]\npath = '{}'\ndatabase_dir = '{}'\nfield_height_degrees = 1.34\n\
-         [meridian]\nh_max_seconds = 900\ncutoff_lead_seconds = 60\n\
+         [meridian]\nh_max_seconds = 900\nh_end_seconds = 3600\ncutoff_lead_seconds = 60\n\
          exposure_margin_seconds = 0.5\n\
          [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
          cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
@@ -170,6 +170,9 @@ impl Rig {
             json!({"plan": {"cooling": null, "blocks": blocks}}),
         );
         assert_eq!(said["outcome"], "needs_confirmation", "{said}");
+        let text = self.prompt("cutoff_limit")["text"].clone();
+        let text = text.as_str().unwrap();
+        assert!(text.contains("900 s") && text.contains("3600 s"), "{text}");
         let said = self.confirm("cutoff_limit");
         said["session"].as_str().unwrap().to_owned()
     }
@@ -575,6 +578,7 @@ fn darks_alone_do_not_run_while_phd2_cannot_be_reached() {
 fn a_session_with_a_mount_does_not_start_while_a_key_is_missing() {
     for (line, named) in [
         ("h_max_seconds", "meridian.h_max_seconds"),
+        ("h_end_seconds", "meridian.h_end_seconds"),
         ("cutoff_lead_seconds", "meridian.cutoff_lead_seconds"),
         ("gain", "centering.gain"),
         ("camera = 'ZWO", "phd2.camera"),
