@@ -393,8 +393,17 @@ struct Inner<C> {
     moves: u64,
     /// The targets of go-tos the mount may be on, the latest last. A go-to
     /// adds its own when it is begun; only reports that show it ended drop
-    /// the earlier ones.
+    /// the earlier ones. The operator's confirmation drops them all: the
+    /// mount was unknown since.
     pointed: Vec<OfDate>,
+    /// The position last read of a known mount that tracked, which stands in
+    /// when there is no target ([`MotionGate::first_side`]). A mount that is
+    /// known not to track has none.
+    reported: Option<OfDate>,
+    /// How many times the operator has confirmed the mount.
+    confirmations: u64,
+    /// `lapses` at the last of those.
+    confirmed_after: u64,
     /// Reports have shown a go-to of this gate end.
     arrived: bool,
     /// The pier side of the last report, if it was settled.
@@ -427,6 +436,29 @@ impl<C: Clock> Inner<C> {
         }
         self.was_unknown = unknown;
     }
+
+    /// Takes the position of a known mount that tracks, and forgets it for one
+    /// that is stopped. A mount under a command or unknown, and a position
+    /// that is not settled, leave what was read before.
+    fn keep_position(&mut self, report: &MountReport) {
+        match self.state.state() {
+            State::Known(Phase::Tracking) => {
+                self.reported = report.position.settled().copied().or(self.reported);
+            }
+            State::Known(Phase::Stopped) => self.reported = None,
+            State::Known(Phase::Goto | Phase::StartingTracking | Phase::Stopping)
+            | State::Unknown(_) => {}
+        }
+    }
+}
+
+/// What the first-side tracking limit goes by, read at one moment.
+pub(crate) struct FirstSide {
+    /// The right ascensions it is timed for: none while the mount is exempt,
+    /// or has no target and no position of a tracking mount to go by.
+    pub targets: Vec<OfDate>,
+    /// For [`MotionGate::cutoff_begins`].
+    pub confirmations: u64,
 }
 
 /// Frees the gate for the next command when a command ends or is dropped.
@@ -487,6 +519,9 @@ where
                 cutoff: false,
                 moves: 0,
                 pointed: Vec::new(),
+                reported: None,
+                confirmations: 0,
+                confirmed_after: 0,
                 arrived: false,
                 side: None,
                 left_second_side: false,
@@ -539,6 +574,7 @@ where
         // Kept with the state, so that the cutoff reads both from one report.
         inner.side = report.pier_side.settled().copied();
         inner.note_lapse();
+        inner.keep_position(&report);
         // A loss that the reports show withdraws every earlier confirmation,
         // also when the device is back in the next report.
         let linked = report.connection.settled() == Some(&Link::Connected);
@@ -694,6 +730,15 @@ where
         inner.epoch += 1;
         let confirmed = inner.state.confirm(prompt.prompt);
         inner.note_lapse();
+        if confirmed.is_ok() {
+            // The mount was unknown: no earlier target or position holds
+            // (ADR 0044).
+            inner.confirmations += 1;
+            inner.confirmed_after = inner.lapses;
+            inner.pointed.clear();
+            inner.reported = None;
+            inner.keep_position(&report);
+        }
         confirmed
     }
 
@@ -877,15 +922,29 @@ where
     }
 
     /// The cutoff has begun: from now on a go-to, tracking on, guide and
-    /// dither are refused.
+    /// dither are refused. It does not begin, and `false` is returned, while
+    /// the mount is unknown, or if the operator has confirmed it since the
+    /// [`FirstSide`] that `confirmations` is from: what the cutoff goes by is
+    /// then to be read again.
     ///
     /// Whatever awaits its own I/O is withdrawn: the epoch moves, so a
     /// command that checks it before it is queued is refused, and each
     /// final authorization checks the flag under the gate's lock.
-    pub(crate) fn cutoff_begins(&self) {
+    pub(crate) fn cutoff_begins(&self, confirmations: u64) -> bool {
         let mut inner = self.lock();
+        if matches!(inner.state.state(), State::Unknown(_)) || inner.confirmations != confirmations
+        {
+            return false;
+        }
         inner.cutoff = true;
         inner.epoch += 1;
+        true
+    }
+
+    /// How many times the mount has become unknown, without looking at a new
+    /// report.
+    pub(crate) fn lapses(&self) -> u64 {
+        self.lock().lapses
     }
 
     /// As [`Self::allowed`], but not held back by a command that is only
@@ -916,31 +975,43 @@ where
         }
     }
 
-    /// The targets the first-side tracking limit applies to, or `None` while
-    /// the mount is exempt from it. Only the reports exempt it, never the
-    /// side a go-to was expected to end on ([`Inner::second_side`]).
+    /// What the first-side tracking limit applies to. Only the reports exempt
+    /// the mount from it, never the side a go-to was expected to end on
+    /// ([`Inner::second_side`]).
     ///
-    /// While a go-to is under way its own target is not counted yet, and the
-    /// exemption is the one it began with. Otherwise a go-to to a target past
-    /// the limit would open the window, which withdraws it, before the mount
-    /// could report the second side. `given` counts until a go-to has ended.
-    pub(crate) fn first_side_targets(&self, given: Option<OfDate>) -> Option<Vec<OfDate>> {
+    /// The targets are those of the go-tos since the operator last confirmed
+    /// the mount. While a go-to is under way its own target is not counted
+    /// yet, and the exemption is the one it began with. Otherwise a go-to to a
+    /// target past the limit would open the window, which withdraws it, before
+    /// the mount could report the second side.
+    ///
+    /// `given` counts until a go-to has ended, and not once the mount, unknown
+    /// since `lapses`, is confirmed again. With no target at all, the position
+    /// the mount reports, or reported before the go-to, stands in (ADR 0044).
+    pub(crate) fn first_side(&self, given: Option<OfDate>, lapses: u64) -> FirstSide {
         let mut inner = self.lock();
-        let slewing = matches!(inner.state.state(), State::Known(Phase::Goto));
+        let state = inner.state.state();
+        let slewing = state == State::Known(Phase::Goto);
         let exempt = if slewing {
             inner.left_second_side
         } else {
             inner.second_side()
         };
-        if exempt {
-            return None;
+        let mut targets = Vec::new();
+        if !exempt {
+            let counted = inner.pointed.len().saturating_sub(usize::from(slewing));
+            targets.extend_from_slice(&inner.pointed[..counted]);
+            if !inner.arrived && inner.confirmed_after <= lapses {
+                targets.extend(given);
+            }
+            if targets.is_empty() {
+                targets.extend(inner.reported);
+            }
         }
-        let counted = inner.pointed.len().saturating_sub(usize::from(slewing));
-        let mut targets = inner.pointed[..counted].to_vec();
-        if !inner.arrived {
-            targets.extend(given);
+        FirstSide {
+            targets,
+            confirmations: inner.confirmations,
         }
-        Some(targets)
     }
 
     pub(crate) fn observe_report(&self) -> MountReport {

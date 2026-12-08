@@ -1507,19 +1507,27 @@ fn darks_and_bias_after_a_light_keep_the_limit_of_that_target() {
 }
 
 #[test]
-fn a_confirmed_mount_with_no_go_to_has_no_limit_and_the_alert_says_so() {
+fn a_confirmed_mount_with_no_go_to_is_cut_off_at_the_limit_of_its_reported_position() {
     runtime(async {
         // `bench` confirms the mount and turns tracking on, with no go-to.
         let (_seq, bench) = bench(&one_target(1, 1), with_cutoff()).await;
-        let deadline = Instant::now() + LONG;
-        while !bench.alerts.lock().unwrap().contains(&Alert::NoTarget) {
-            assert!(Instant::now() < deadline, "{:?}", bench.alerts);
-            sleep(Duration::from_millis(20)).await;
-        }
-        bench.at_hour_angle(first_target(), 850.0);
+        let ra = *bench
+            .client
+            .snapshot()
+            .number(MOUNT, "EQUATORIAL_EOD_COORD", "RA")
+            .settled()
+            .unwrap();
+        bench
+            .indi
+            .set_sidereal_time((ra + 700.0 / 3600.0).rem_euclid(24.0));
         sleep(Duration::from_millis(500)).await;
         assert_eq!(bench.tracking_offs(), 0);
         assert!(!bench.gate.cutoff_underway());
+        bench
+            .indi
+            .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+        wait_for_phase(&bench.gate, Phase::Stopped).await;
+        assert_eq!(bench.tracking_offs(), 1);
     });
 }
 

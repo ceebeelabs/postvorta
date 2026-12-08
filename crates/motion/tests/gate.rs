@@ -3240,8 +3240,8 @@ fn during_a_go_to_the_earlier_limit_holds_and_the_new_one_from_its_end() {
 }
 
 #[test]
-fn after_a_stop_mid_slew_both_targets_still_count() {
-    // The limit that comes first is the left target's, then the other's.
+fn after_a_stop_mid_slew_and_a_confirmation_the_reported_position_counts() {
+    // The mount is found between the two targets, and short of both.
     for (from, to) in [(6.0, 6.5), (6.5, 6.0)] {
         let rig = tracking_at(8.0, 40.0, PierSide::West);
         let mut cutoff = rig.gate.cutoff(plan(), None);
@@ -3256,13 +3256,16 @@ fn after_a_stop_mid_slew_both_targets_still_count() {
         rig.confirm();
         assert!(tick(&rig, &mut cutoff).is_empty());
         at_hour_angle(&rig, 6.0, 1141.0);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert_eq!(tracking_offs(&rig), 0, "{from} to {to}");
+        at_hour_angle(&rig, 7.0, 1141.0);
         let _ = tick(&rig, &mut cutoff);
         assert_eq!(tracking_offs(&rig), 1, "{from} to {to}");
     }
 }
 
 #[test]
-fn a_go_to_that_fails_keeps_both_limits_and_nothing_is_sent_until_the_mount_is_confirmed() {
+fn a_go_to_that_fails_keeps_both_limits_for_the_alert_and_sends_nothing_while_unknown() {
     // 6 h of right ascension is furthest past the meridian of the two: once
     // as the target that was left, once as the one never reached.
     for (from, to) in [(6.0, 6.5), (6.5, 6.0)] {
@@ -3281,8 +3284,8 @@ fn a_go_to_that_fails_keeps_both_limits_and_nothing_is_sent_until_the_mount_is_c
             "{alerts:?}"
         );
         assert_eq!(tracking_offs(&rig), 0);
-        // The operator finds the mount tracking and confirms it.
-        rig.mount.with(|sim| sim.arrive(from, 20.0, PierSide::West));
+        // The operator finds the mount tracking at 6 h and confirms it.
+        rig.mount.with(|sim| sim.arrive(6.0, 20.0, PierSide::West));
         rig.confirm();
         let _ = tick(&rig, &mut cutoff);
         assert_eq!(tracking_offs(&rig), 1, "{from} to {to}");
@@ -3345,28 +3348,29 @@ fn a_go_to_expected_east_that_ends_west_is_cut_off_once_the_mount_is_confirmed()
 
 #[test]
 fn a_pier_side_that_is_not_settled_leaves_the_first_side_limit_in_force() {
-    let rig = tracking_at(8.0, 40.0, PierSide::West);
-    let mut cutoff = rig.gate.cutoff(plan(), None);
-    pointed(&rig, 4.0, PierSide::East);
-    assert!(tick(&rig, &mut cutoff).is_empty());
-    assert!(!rig.gate.cutoff_underway());
-    // Such a reading makes the mount unknown too: the window opens, with an
-    // alert, and nothing is sent.
-    rig.mount.with(|sim| sim.report.pier_side = busy());
-    let alerts = tick(&rig, &mut cutoff);
-    assert!(
-        matches!(alerts[..], [Alert::MountUnknown { .. }]),
-        "{alerts:?}"
-    );
-    rig.unknown_cause();
-    assert!(rig.gate.cutoff_underway());
-    assert_eq!(tracking_offs(&rig), 0);
-    // The window stays open when the side reads east again.
-    rig.mount
-        .with(|sim| sim.report.pier_side = ok(PierSide::East));
-    rig.confirm();
-    let _ = tick(&rig, &mut cutoff);
-    assert_eq!(tracking_offs(&rig), 1);
+    // Confirmed again on the east side the mount is exempt as before; found
+    // on the west side it is cut off.
+    for (found, sent) in [(PierSide::East, 0), (PierSide::West, 1)] {
+        let rig = tracking_at(8.0, 40.0, PierSide::West);
+        let mut cutoff = rig.gate.cutoff(plan(), None);
+        pointed(&rig, 4.0, PierSide::East);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert!(!rig.gate.cutoff_underway());
+        // Such a reading makes the mount unknown too: the cutoff is due,
+        // with an alert, and nothing is sent.
+        rig.mount.with(|sim| sim.report.pier_side = busy());
+        let alerts = tick(&rig, &mut cutoff);
+        assert!(
+            matches!(alerts[..], [Alert::MountUnknown { .. }]),
+            "{alerts:?}"
+        );
+        rig.unknown_cause();
+        assert_eq!(tracking_offs(&rig), 0);
+        rig.mount.with(|sim| sim.report.pier_side = ok(found));
+        rig.confirm();
+        let _ = tick(&rig, &mut cutoff);
+        assert_eq!(tracking_offs(&rig), sent, "{found:?}");
+    }
 }
 
 #[test]
@@ -3387,21 +3391,183 @@ fn the_cutoff_goes_by_the_target_and_not_the_corrected_coordinates() {
     assert_eq!(tracking_offs(&rig), 1);
 }
 
+// With no target the gate can trust, the mount's reported right ascension
+// stands in for one (ADR 0044).
+
 #[test]
-fn a_mount_that_tracks_with_no_go_to_is_said_to_have_no_limit_and_is_sent_nothing() {
-    let rig = Rig::known(true);
+fn a_confirmed_mount_with_no_go_to_is_cut_off_at_the_limit_of_its_reported_position() {
+    let rig = tracking_at(6.0, 40.0, PierSide::West);
     let mut cutoff = rig.gate.cutoff(plan(), None);
-    assert_eq!(tick(&rig, &mut cutoff), [Alert::NoTarget]);
-    // Said once; no position is taken for a target, however long it tracks.
-    at_hour_angle(&rig, 1.0, 1300.0);
+    at_hour_angle(&rig, 6.0, 1000.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(rig.mount.received().is_empty());
+    at_hour_angle(&rig, 6.0, 1141.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert!(rig.gate.cutoff_underway());
+}
+
+#[test]
+fn a_mount_that_was_never_confirmed_gets_nothing_whatever_it_reports() {
+    let rig = Rig::new();
+    rig.mount.with(|sim| sim.arrive(3.0, 40.0, PierSide::West));
+    let mut cutoff = rig.gate.cutoff(plan(), None);
     assert!(tick(&rig, &mut cutoff).is_empty());
     assert!(!rig.gate.cutoff_underway());
     assert!(rig.mount.received().is_empty());
+    assert!(rig.log.steps().is_empty());
+}
 
-    // Nothing to say about a mount that does not track, or is not confirmed.
-    for rig in [Rig::known(false), Rig::new()] {
+#[test]
+fn after_unknown_then_confirmed_the_reported_position_counts_and_not_the_earlier_target() {
+    // Moved by hand while unknown: once to a position whose limit comes
+    // later than the earlier target's, once to one whose limit comes sooner.
+    for (target, moved) in [(6.0, 6.5), (6.5, 6.0)] {
+        let rig = tracking_at(8.0, 40.0, PierSide::West);
+        let mut cutoff = rig.gate.cutoff(plan(), None);
+        pointed(&rig, target, PierSide::West);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        rig.gate.connection_lost();
+        rig.mount
+            .with(|sim| sim.arrive(moved, 20.0, PierSide::West));
+        rig.confirm();
+        // 6 h is the first of the two to reach the limit.
+        at_hour_angle(&rig, 6.0, 1141.0);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert_eq!(tracking_offs(&rig), usize::from(moved == 6.0), "{moved}");
+        at_hour_angle(&rig, 6.5, 1141.0);
+        let _ = tick(&rig, &mut cutoff);
+        assert_eq!(tracking_offs(&rig), 1, "{moved}");
+    }
+}
+
+#[test]
+fn a_cutoff_that_falls_due_while_unknown_is_judged_again_when_the_mount_is_confirmed() {
+    // The target given for the cutoff, and one of a go-to.
+    for given in [true, false] {
+        let rig = tracking_at(6.0, 20.0, PierSide::West);
+        let mut cutoff = rig.gate.cutoff(plan(), given.then(|| of_date(6.0, 20.0)));
+        if !given {
+            pointed(&rig, 6.0, PierSide::West);
+        }
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        rig.gate.connection_lost();
+        at_hour_angle(&rig, 6.0, 1141.0);
+        let alerts = tick(&rig, &mut cutoff);
+        assert!(
+            matches!(alerts[..], [Alert::MountUnknown { .. }]),
+            "{alerts:?}"
+        );
+        assert!(rig.mount.received().iter().all(|sent| *sent == "goto"));
+        // Moved by hand short of the limit.
+        rig.mount.with(|sim| sim.arrive(7.0, 20.0, PierSide::West));
+        rig.confirm();
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert!(!rig.gate.cutoff_underway());
+        assert_eq!(tracking_offs(&rig), 0, "{given}");
+        at_hour_angle(&rig, 7.0, 1141.0);
+        let _ = tick(&rig, &mut cutoff);
+        assert_eq!(tracking_offs(&rig), 1, "{given}");
+    }
+}
+
+#[test]
+fn a_target_dropped_by_a_confirmation_does_not_come_back_when_the_mount_is_unknown_again() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), of_date(6.0, 20.0));
+    rig.gate.connection_lost();
+    rig.confirm();
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    rig.gate.connection_lost();
+    at_hour_angle(&rig, 6.0, 1141.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
+fn each_unknown_mount_that_the_cutoff_falls_due_on_is_said() {
+    let rig = tracking_at(6.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    for ra in [6.0, 6.5] {
+        rig.mount.with(|sim| sim.arrive(ra, 40.0, PierSide::West));
+        if ra != 6.0 {
+            rig.confirm();
+        }
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        rig.gate.connection_lost();
+        at_hour_angle(&rig, ra, 1141.0);
+        let alerts = tick(&rig, &mut cutoff);
+        assert!(
+            matches!(alerts[..], [Alert::MountUnknown { .. }]),
+            "{ra}: {alerts:?}"
+        );
+    }
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
+fn a_reported_position_that_is_not_settled_does_not_lift_the_limit_and_nothing_is_sent() {
+    for reading in [busy(), Reading::Unknown(Why::Stale)] {
+        let rig = tracking_at(6.0, 40.0, PierSide::West);
         let mut cutoff = rig.gate.cutoff(plan(), None);
         assert!(tick(&rig, &mut cutoff).is_empty());
+        rig.mount.with(|sim| sim.report.position = reading.clone());
+        rig.poll();
+        rig.unknown_cause();
+        // The limit of the position last read stays, and is said to be due.
+        at_hour_angle(&rig, 6.0, 1141.0);
+        let alerts = tick(&rig, &mut cutoff);
+        assert!(
+            matches!(alerts[..], [Alert::MountUnknown { .. }]),
+            "{reading:?}: {alerts:?}"
+        );
         assert!(rig.mount.received().is_empty());
+        assert!(rig.log.steps().is_empty());
     }
+}
+
+#[test]
+fn during_a_go_to_from_a_mount_with_no_target_the_position_it_left_counts() {
+    let rig = tracking_at(6.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    let _ = go_to(&rig, 6.5, 20.0, None).unwrap();
+    rig.mount.with(Sim::slew);
+    at_hour_angle(&rig, 6.0, 1141.0);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(rig.gate.cutoff_underway());
+    assert_eq!(tracking_offs(&rig), 0);
+    rig.mount.with(|sim| sim.arrive(6.5, 20.0, PierSide::West));
+    let _ = tick(&rig, &mut cutoff);
+    assert_eq!(tracking_offs(&rig), 1);
+}
+
+#[test]
+fn a_mount_that_does_not_track_has_no_limit_from_its_position_until_it_does() {
+    // The mock mount, stopped, reads an hour past the meridian.
+    let rig = Rig::known(false);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(!rig.gate.cutoff_underway());
+    assert!(rig.mount.received().is_empty());
+    let _ = tracking(&rig, Tracking::On).unwrap();
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(rig.mount.received(), ["tracking on", "tracking off"]);
+}
+
+#[test]
+fn a_confirmed_mount_on_the_east_side_is_exempt_only_after_a_go_to_has_ended() {
+    // 4 h of right ascension is an hour past the meridian.
+    let rig = tracking_at(4.0, 20.0, PierSide::East);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(tracking_offs(&rig), 1);
+
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    pointed(&rig, 4.0, PierSide::East);
+    rig.gate.connection_lost();
+    rig.confirm();
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(tracking_offs(&rig), 0);
 }
