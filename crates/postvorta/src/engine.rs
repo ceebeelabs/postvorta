@@ -26,8 +26,8 @@ use postvorta_indi::{
     Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus, IndiMountStatus,
 };
 use postvorta_model::{
-    Availability, DeviceEvent, FrameId, GuiderStatus, MountStatus, Outcome, PierSide, Reading,
-    SessionId, Solver, UtcSecond, for_operator,
+    Availability, DeviceEvent, FrameId, GuiderStatus, Link, MountStatus, Outcome, PierSide,
+    Reading, SessionId, Solver, UtcSecond, for_operator,
 };
 use postvorta_motion::{Plan as Meridian, Proposal, State, SyncData};
 use postvorta_phd2::Client as Phd2Client;
@@ -53,6 +53,7 @@ use crate::wiring::{
     centering, connect_camera, connect_devices, cutoff_proposal, new_session, open_session,
     resolve_step, start_solver,
 };
+use postvorta_core::Aside;
 
 /// How often the readings are looked at and a changed state is published. A
 /// choice, not a measurement.
@@ -933,8 +934,13 @@ impl Engine {
                 Ok(Next::Run(json!({})))
             }
             Ask::CalibrationSide(side) => {
-                let mount = self.mount.as_ref().ok_or(ANSWERED)?;
-                if let Err(why) = mount.gate().confirm_calibration_side(side) {
+                let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate().clone();
+                // The record is synced to disk: not on the runtime's thread,
+                // where a stalled disk would hold Stop and the cutoff.
+                let saving = BlockingThreads.run(move || gate.confirm_calibration_side(side));
+                let saved = self.during(saving).await;
+                let saved = saved.unwrap_or_else(|| Err("recording it failed".to_owned()));
+                if let Err(why) = saved {
                     self.view.ask(Ask::CalibrationSide(side), text);
                     return Err(why);
                 }
@@ -1373,7 +1379,7 @@ impl Engine {
                     State::Unknown(cause) => format!("unknown: {cause}"),
                 };
                 json!({
-                    "connected": report.connection.settled().is_some(),
+                    "connected": report.connection.settled() == Some(&Link::Connected),
                     "cutoff_running": true,
                     "h_max_seconds": mount.meridian.h_max().as_secs_f64(),
                     "note": CLAIMED_NOTE,

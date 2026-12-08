@@ -11,6 +11,7 @@ mod core_client;
 mod rig;
 
 use std::fs;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -257,6 +258,7 @@ fn a_session_points_centers_guides_and_dithers_and_asks_each_question_once() {
     rig.prompt("mount_connect");
     assert!(commanded(&rig.core.server, MOUNT).is_empty());
     let state = rig.core.state();
+    assert_eq!(state["mount"]["connected"], false, "{state:#}");
     assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
     rig.confirm("mount_connect");
     assert_eq!(rig.mount_sent("CONNECTION"), 1);
@@ -477,6 +479,81 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
     assert!(ended < at("\"kind\":\"tracking_off\""), "{journal}");
     // PHD2 was asked for nothing but what stops it.
     assert_eq!(rig.phd2_sent("guide") + rig.phd2_sent("set_connected"), 0);
+}
+
+/// Puts a FIFO at `name` in the support folder: opening it blocks until the
+/// other end is opened, as a disk that stalls would.
+fn stall(rig: &Rig, name: &str) -> PathBuf {
+    let path = rig.core.home.support().join(name);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    path
+}
+
+#[test]
+fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
+    let rig = Rig::start();
+    rig.open(json!([lights(1)]));
+    rig.to_calibration();
+    rig.confirm("recalibration");
+    let id = rig.prompt("calibration_side")["id"].clone();
+    let part = stall(&rig, "calibration.json.part");
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    thread::scope(|scope| {
+        let confirm = scope.spawn(|| rig.core.send(&body));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!confirm.is_finished(), "the save did not stall");
+
+        // The cutoff is due, and acts.
+        let state = rig.core.state();
+        let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+            .as_f64()
+            .unwrap();
+        let sent = rig.mount_sent(TRACK);
+        rig.core
+            .server
+            .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+        rig.core
+            .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
+        rig.core.stop();
+        rig.core.until("the stop", |state| {
+            state["stop"]["mount"]["state"] == "done"
+        });
+        assert_eq!(rig.mount_sent(ABORT), 1);
+        assert!(!confirm.is_finished());
+
+        // Lets the save end.
+        fs::read(&part).unwrap();
+        confirm.join().unwrap();
+    });
+}
+
+#[test]
+fn a_stalled_read_of_the_calibration_record_does_not_hold_stop() {
+    let rig = Rig::start();
+    // So that the Stop's abort is answered at once.
+    rig.connect_mount_elsewhere(false);
+    let record = stall(&rig, "calibration.json");
+    rig.core.done(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": [darks(1)]}}),
+    );
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    thread::scope(|scope| {
+        let confirm = scope.spawn(|| rig.core.send(&body));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!confirm.is_finished(), "the read did not stall");
+        rig.core.stop();
+        rig.core.until("what became of the stop", |state| {
+            state["stop"]["guider"]["state"] == "done"
+        });
+        fs::write(&record, b"").unwrap();
+        confirm.join().unwrap();
+    });
 }
 
 #[test]

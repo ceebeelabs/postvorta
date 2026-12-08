@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use postvorta_core::Aside;
 use postvorta_core::center;
 use postvorta_core::pointing::{Pointed, Settings};
 use postvorta_indi::{Client, IndiMountControl, IndiMountStatus};
@@ -145,20 +146,27 @@ pub(crate) async fn attach(
         deadlines: setup.guider,
         support,
     };
-    let (running, phd2) = start_guided_mount_with_cutoff(
-        client.clone(),
-        handle,
-        journal,
-        setup.deadlines,
-        setup.settle,
-        setup.limits,
-        KEEP_EVERY,
-        guider,
-        meridian,
-        move |alert| {
-            let _ = news.send(News::Alert(alert));
-        },
-    );
+    // The calibration record is read here: not on the runtime's thread, where a
+    // stalled disk would hold Stop.
+    let (deadlines, settle, limits) = (setup.deadlines, setup.settle, setup.limits);
+    let claimed = client.clone();
+    let started = BlockingThreads.run(move || {
+        start_guided_mount_with_cutoff(
+            claimed,
+            handle,
+            journal,
+            deadlines,
+            settle,
+            limits,
+            KEEP_EVERY,
+            guider,
+            meridian,
+            move |alert| {
+                let _ = news.send(News::Alert(alert));
+            },
+        )
+    });
+    let (running, phd2) = started.await.ok_or("claiming the mount failed")?;
     Ok(Mount {
         setup,
         meridian,
