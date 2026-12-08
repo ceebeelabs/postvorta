@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use common::*;
 use postvorta_model::{CoolerSetting, DeviceRole, ExposureRequest, FrameType, Intent};
-use postvorta_model::{IntentJournal, Settle, Step, StepId, StepResult};
+use postvorta_model::{IntentJournal, Settle, Step, StepId, StepResult, live_only};
 use postvorta_store::journal::*;
 
 fn intent(step: Step) -> Intent {
@@ -369,4 +369,49 @@ fn an_existing_journal_is_not_created_over() {
     let before = root.bytes();
     assert!(root.create(disk()).is_err());
     assert_eq!(root.bytes(), before);
+}
+
+#[test]
+fn text_marked_as_from_outside_is_left_out_of_every_record_with_free_text() {
+    let said = format!("our words: {}", live_only("EXAMPLE-SN-0001"));
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    for entry in [
+        Entry::StepOutcome {
+            step: 1,
+            outcome: RecordedResult::Failed,
+            reported: said.clone(),
+        },
+        Entry::FrameNotSaved {
+            frame: frame(1),
+            attempt: 1,
+            reason: said.clone(),
+            kept_path: None,
+        },
+        Entry::ImageNotKept {
+            reason: said.clone(),
+            kept_path: None,
+        },
+        Entry::GuidingInterrupted {
+            frame: frame(1),
+            attempt: 1,
+            reason: said.clone(),
+            pauses: true,
+        },
+        Entry::SequencePaused {
+            reason: said.clone(),
+        },
+        Entry::SessionEnded { reason: said },
+    ] {
+        wait(journal.append(entry)).unwrap();
+    }
+    // What the running core says of the attempt is the record's text too.
+    let (_, last) = journal.last_attempt(frame(1)).unwrap();
+    assert!(!last.contains("EXAMPLE"), "{last}");
+    drop(journal);
+
+    let text = String::from_utf8(root.bytes()).unwrap();
+    assert!(!text.contains("EXAMPLE"), "{text}");
+    let kept = "our words: (left out of the journal)";
+    assert_eq!(text.matches(kept).count(), 6, "{text}");
 }

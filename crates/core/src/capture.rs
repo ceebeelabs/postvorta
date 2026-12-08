@@ -21,7 +21,7 @@ use crate::budget::Fits;
 use postvorta_fits::{Bayer, BayerPattern, Expected, Kind, Text};
 use postvorta_model::{
     Camera, CameraReport, CoolerSetting, ExposureRequest, FilterWheel, FilterWheelReport, FrameId,
-    FrameType, Intent, IntentJournal, Link, Outcome, Reading, Step, StepResult, Why,
+    FrameType, Intent, IntentJournal, Link, Outcome, Reading, Step, StepResult, Why, for_operator,
 };
 use postvorta_store::commit::{Frames, Saved};
 use postvorta_store::journal::Journal;
@@ -168,8 +168,8 @@ pub enum CaptureError {
 impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(why) => write!(f, "no exposure was started: {why}"),
-            Self::Stopped(why) => write!(f, "capture stopped: {why}"),
+            Self::Refused(why) => write!(f, "no exposure was started: {}", for_operator(why)),
+            Self::Stopped(why) => write!(f, "capture stopped: {}", for_operator(why)),
         }
     }
 }

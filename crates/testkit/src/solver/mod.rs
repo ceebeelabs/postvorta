@@ -15,6 +15,8 @@
 //!   for `-o <base>`.
 //! - The script's own errors (nothing scripted, no `-o`, a file it cannot
 //!   write) exit 64, which is not one of ASTAP's documented codes.
+//! - After [`FakeSolver::say_on_stderr`], a solving call writes that text to
+//!   stderr.
 //! - After [`FakeSolver::flood_output`], a solving call writes
 //!   [`FLOOD_BYTES`] to stdout and then as many to stderr before anything
 //!   else.
@@ -156,6 +158,11 @@ impl FakeSolver {
     /// From now on `-h` prints nothing and stays until it is killed.
     pub fn hang_on_help(&self) {
         write(&self.directory.join("help-hangs"), "");
+    }
+
+    /// From now on a solving call writes `text` to stderr.
+    pub fn say_on_stderr(&self, text: &str) {
+        write(&self.directory.join("stderr"), text);
     }
 
     /// From now on a solving call first fills stdout and then stderr with

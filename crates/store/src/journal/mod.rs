@@ -438,7 +438,8 @@ struct Writer {
 }
 
 impl Writer {
-    fn write(&mut self, entry: Entry) -> Result<(), JournalError> {
+    fn write(&mut self, mut entry: Entry) -> Result<(), JournalError> {
+        entry.leave_out_outside_text();
         if let Some(first) = &self.failed {
             return Err(JournalError(format!("an earlier write failed: {first}")));
         }

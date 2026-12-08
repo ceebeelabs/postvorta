@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{Degrees, J2000, OfDate, Reading, Shown, SiderealTime, Why};
+use crate::{Degrees, J2000, OfDate, Reading, Shown, SiderealTime, Why, live_only};
 
 /// How a device command ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -478,9 +478,11 @@ impl fmt::Display for RecalibrationOffer {
             Self::NoRecord => f.write_str(
                 "Postvorta has no record of a calibration it made and the operator checked",
             ),
+            // The parser's message can quote the file, which holds PHD2's text.
             Self::RecordUnreadable { why } => write!(
                 f,
-                "the stored calibration record cannot be read ({why}), so there is no record"
+                "the stored calibration record cannot be read ({}), so there is no record",
+                live_only(why)
             ),
             Self::OtherProfile { .. } => {
                 f.write_str("the record is for another profile than PHD2's current one")

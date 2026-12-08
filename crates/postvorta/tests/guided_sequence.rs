@@ -1690,3 +1690,74 @@ fn a_driver_restart_or_a_hot_plug_pauses_and_says_to_check_guiding() {
         });
     }
 }
+
+// What the journal holds of text from outside.
+
+/// The journal, once it has the pause after the approval's.
+async fn journal_after_the_pause(bench: &Bench) -> String {
+    let deadline = Instant::now() + LONG;
+    while bench.written("sequence_paused").await.len() < 2 {
+        assert!(Instant::now() < deadline, "no second pause");
+        sleep(Duration::from_millis(10)).await;
+    }
+    bench.journal().join("\n")
+}
+
+#[test]
+fn a_solver_failure_leaves_no_stderr_or_path_in_the_journal() {
+    runtime(async {
+        let (mut seq, bench) = bench(&one_target(1, 0), Options::default()).await;
+        let (_send, mut events) = events();
+        bench._solver.script(&[Run {
+            ini: None,
+            exit_code: 2,
+            hang: false,
+        }]);
+        // Made up, and put together here so that no home path is in the source.
+        let path = format!("/{}/example-operator/stars/d50", "home");
+        bench
+            ._solver
+            .say_on_stderr(&format!("cannot open {path}\n"));
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NotCentered(_)), "{pause}");
+        // The operator is told what the solver said.
+        assert!(pause.to_string().contains(&path), "{pause}");
+        let journal = journal_after_the_pause(&bench).await;
+        assert!(!journal.contains("example-operator"), "{journal}");
+        assert!(!journal.contains("cannot open"), "{journal}");
+        assert!(
+            journal.contains("the solver failed: exit code 2"),
+            "{journal}"
+        );
+    });
+}
+
+#[test]
+fn a_phd2_error_leaves_none_of_its_text_in_the_journal() {
+    const SERIAL: &str = "EXAMPLE-SN-0001";
+    // An error reply to the command, one to a read before it, a failed
+    // settle and a failed calibration.
+    for fault in ["guide", "get_settling", "settle", "calibration"] {
+        runtime(async {
+            let (mut seq, bench) = bench(&one_target(1, 0), Options::default()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let message = format!("camera {SERIAL} did not respond");
+            match fault {
+                "settle" => bench.phd2.fail_next_settle(&message),
+                "calibration" => {
+                    bench.phd2.fail_next_calibration(&message);
+                    seq.pointing_mut().approve_recalibration().unwrap();
+                }
+                method => bench.phd2.fail_next(method, &message),
+            }
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(pause.to_string().contains(&message), "{fault}: {pause}");
+            let journal = journal_after_the_pause(&bench).await;
+            assert!(!journal.contains(SERIAL), "{fault}: {journal}");
+            assert!(!journal.contains("did not respond"), "{fault}: {journal}");
+            assert!(journal.contains("left out of the journal"), "{journal}");
+        });
+    }
+}

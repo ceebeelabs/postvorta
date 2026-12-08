@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use postvorta_model::{
     CoolerSetting, DeviceRole, FrameId, FrameType, ImagingRole, Settle, Step, StepResult,
+    for_journal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,8 +33,10 @@ pub type Durations = BTreeMap<String, u64>;
 
 /// What a record says. The variant is the record's `type`.
 ///
-/// Nothing here may hold site coordinates or device serial numbers. That
-/// includes the free text and the plan, which the journal does not inspect.
+/// Nothing here may hold site coordinates or device serial numbers. The
+/// journal leaves out of the free text what its author marked
+/// ([`live_only`](postvorta_model::live_only)) and inspects nothing else, the
+/// plan included.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Entry {
@@ -134,6 +137,29 @@ pub enum Entry {
         block: u64,
         cover: CoverWord,
     },
+}
+
+impl Entry {
+    /// Takes the marked parts out of the free text, before it is written.
+    pub(super) fn leave_out_outside_text(&mut self) {
+        let text = match self {
+            Self::StepOutcome { reported: text, .. }
+            | Self::FrameNotSaved { reason: text, .. }
+            | Self::SessionEnded { reason: text }
+            | Self::ImageNotKept { reason: text, .. }
+            | Self::GuidingInterrupted { reason: text, .. }
+            | Self::SequencePaused { reason: text } => text,
+            Self::SessionStarted { .. }
+            | Self::RunStarted {}
+            | Self::StepIntent { .. }
+            | Self::CommitIntent { .. }
+            | Self::FrameSaved { .. }
+            | Self::OperatorResolved { .. }
+            | Self::FindingAccepted { .. }
+            | Self::CoverConfirmed { .. } => return,
+        };
+        *text = for_journal(text);
+    }
 }
 
 /// What the operator said about the cover.

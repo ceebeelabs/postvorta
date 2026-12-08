@@ -71,6 +71,8 @@ if [ -e "$here/flood" ]; then
     { /bin/dd if=/dev/zero bs=65536 count=64 2>/dev/null; } >&2
 fi
 
+[ -f "$here/stderr" ] && /bin/cat "$here/stderr" >&2
+
 if [ -f "$run/ini" ]; then
     [ -n "$base" ] || fail "no -o, so nowhere to write the .ini"
     /bin/cat "$run/ini" >"$base.ini" || fail "cannot write $base.ini"
