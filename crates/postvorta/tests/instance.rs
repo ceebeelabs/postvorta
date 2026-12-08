@@ -11,7 +11,7 @@ use postvorta::{StartError, start};
 #[test]
 fn a_second_instance_is_refused() {
     let home = TempHome::new();
-    home.configure(&home.data_root_line());
+    home.configure(&home.serving_lines());
     let first = start(home.path(), None).unwrap();
 
     assert!(matches!(
@@ -33,7 +33,10 @@ fn a_second_instance_is_refused() {
     }
     assert!(home.log_text().contains("another instance holds the lock"));
 
-    drop(first);
-    let output = home.run(&[]);
+    // The token command is not a core: it needs no lock.
+    let output = home.run(&["token"]);
     assert!(output.status.success(), "{}", stderr(&output));
+
+    drop(first);
+    home.serve(&[]);
 }

@@ -8,10 +8,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::SystemTime;
 
 use crate::config::ConfigError;
+use crate::token::TokenError;
 
 const NAME: &str = "postvorta.log";
 
@@ -23,6 +25,12 @@ pub(crate) enum Event<'a> {
     /// Written as [`ConfigError::for_log`] gives it.
     ConfigRefused(&'a ConfigError),
     ConfigRead,
+    NotLoopback,
+    /// Written as [`TokenError::for_log`] gives it.
+    TokenFailed(&'a TokenError),
+    ListenFailed(ErrorKind),
+    /// A loopback address and a port.
+    Listening(SocketAddr),
 }
 
 #[derive(Debug)]
@@ -52,6 +60,12 @@ impl Log {
             }
             Event::ConfigRefused(error) => format!("stopped: configuration: {}", error.for_log()),
             Event::ConfigRead => "configuration read".to_string(),
+            Event::NotLoopback => {
+                "stopped: the listen address is not a loopback address".to_string()
+            }
+            Event::TokenFailed(error) => format!("stopped: the token: {}", error.for_log()),
+            Event::ListenFailed(kind) => format!("stopped: could not listen: {kind}"),
+            Event::Listening(address) => format!("listening on {address}"),
         };
         self.0.write_all(format!("{at} {what}\n").as_bytes())
     }
