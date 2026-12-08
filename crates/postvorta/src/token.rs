@@ -4,15 +4,22 @@
 //! the lists nor, without `unsafe`, the system's calls for them, so the
 //! system's `ls` and `chmod` read and remove them.
 //!
-//! The server reads the file for each request, so a rotation takes effect
-//! without restarting the core.
+//! The server looks at the file's metadata for each request and reads it, with
+//! its list, again when that has changed, so a rotation takes effect without
+//! restarting the core. It does so on a thread of its own ([`Checker`]): a
+//! request makes neither the executor nor the capture path's blocking threads
+//! wait.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, mpsc};
+use std::thread;
+
+use tokio::sync::oneshot;
 
 const NAME: &str = "token";
 const DIGITS: usize = 32;
@@ -105,6 +112,83 @@ pub(crate) fn read(folder: &Path) -> Result<Token, TokenError> {
     Ok(Token(digits.iter().map(|&b| char::from(b)).collect()))
 }
 
+/// What changes when the file at the token's path, or what may be done with
+/// it, does: which file it is, its size, owner and mode, and the times of the
+/// last change of its content and of its metadata, a list among them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp([u64; 5], [i64; 4]);
+
+fn stamp(folder: &Path) -> io::Result<Stamp> {
+    // A link is followed, so that the file behind it is what is watched.
+    let data = fs::metadata(path(folder))?;
+    Ok(Stamp(
+        [
+            data.dev(),
+            data.ino(),
+            data.len(),
+            u64::from(data.uid()),
+            u64::from(data.mode()),
+        ],
+        [
+            data.mtime(),
+            data.mtime_nsec(),
+            data.ctime(),
+            data.ctime_nsec(),
+        ],
+    ))
+}
+
+/// The token, or `None` if the file cannot be used.
+type Checked = Option<Arc<Token>>;
+
+/// Reads the token for the server, on one thread of its own.
+#[derive(Clone)]
+pub(crate) struct Checker(mpsc::Sender<oneshot::Sender<Checked>>);
+
+impl Checker {
+    /// Starts the thread, which ends with the last clone.
+    pub(crate) fn start(folder: PathBuf) -> io::Result<Self> {
+        let (asked, asking) = mpsc::channel::<oneshot::Sender<Checked>>();
+        thread::Builder::new()
+            .name("token".to_owned())
+            .spawn(move || {
+                let mut kept: Option<(Stamp, Checked)> = None;
+                while let Ok(first) = asking.recv() {
+                    // All who are waiting get the answer of one look, made
+                    // after each of them asked.
+                    let waiting: Vec<_> = [first].into_iter().chain(asking.try_iter()).collect();
+                    let now = look(&folder, &mut kept);
+                    for one in waiting {
+                        let _ = one.send(now.clone());
+                    }
+                }
+            })?;
+        Ok(Self(asked))
+    }
+
+    /// The token as the file has it now.
+    pub(crate) async fn current(&self) -> Checked {
+        let (answer, answered) = oneshot::channel();
+        self.0.send(answer).ok()?;
+        answered.await.ok().flatten()
+    }
+}
+
+fn look(folder: &Path, kept: &mut Option<(Stamp, Checked)>) -> Checked {
+    // Taken before the file is read, so that a change during the read is seen
+    // at the next look.
+    let now = stamp(folder).ok()?;
+    match kept {
+        Some((before, token)) if *before == now => token.clone(),
+        _ => {
+            let token = read(folder).ok().map(Arc::new);
+            // A failure may pass without the file changing, so it is not kept.
+            *kept = token.clone().map(|token| (now, Some(token)));
+            token
+        }
+    }
+}
+
 /// Whether the access control list of the file at `path`, which is no link,
 /// allows anyone anything. An entry that denies does not count. Only macOS has these lists:
 /// elsewhere the mode's group bits bound what a POSIX list grants.
@@ -161,7 +245,7 @@ pub(crate) fn rotate(folder: &Path) -> Result<Token, TokenError> {
     read(folder)
 }
 
-fn random() -> io::Result<String> {
+pub(crate) fn random() -> io::Result<String> {
     let mut bytes = [0; DIGITS / 2];
     getrandom::fill(&mut bytes)
         .map_err(|error| io::Error::other(format!("no random bytes: {error}")))?;

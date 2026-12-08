@@ -1,12 +1,16 @@
 //! The Postvorta binary's parts: where it keeps its files, its configuration,
-//! the instance lock and the log (ADR 0036), and the server and its token
-//! (ADR 0032). The binary is a library too so that tests can reach them.
+//! the instance lock and the log (ADR 0036), the server and its token (ADR
+//! 0032), and the core's task that takes the interface's commands (ADR 0030,
+//! ADR 0031). The binary is a library too so that tests can reach them.
 //! [`wiring`] puts the capture path together.
 
+mod commands;
 pub mod config;
+mod engine;
 mod lock;
 mod log;
 mod server;
+mod snapshot;
 mod token;
 pub mod wiring;
 
@@ -15,10 +19,13 @@ use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use commands::Commands;
 use config::{Config, ConfigError};
 use lock::InstanceLock;
 use log::{Event, Log};
+pub use server::Limits;
 pub use token::TokenError;
 
 /// Under the user's home: configuration, locks and the token.
@@ -133,7 +140,9 @@ pub fn start(home: &Path, config_file: Option<&Path>) -> Result<Running, StartEr
 pub struct Server {
     listener: TcpListener,
     address: SocketAddr,
-    router: axum::Router,
+    config: Arc<Config>,
+    support: PathBuf,
+    limits: Limits,
 }
 
 impl Running {
@@ -167,7 +176,9 @@ impl Running {
         Ok(Server {
             listener,
             address,
-            router: server::router(self.support.clone(), address.ip()),
+            config: Arc::new(self.config.clone()),
+            support: self.support.clone(),
+            limits: Limits::default(),
         })
     }
 }
@@ -177,14 +188,36 @@ impl Server {
         self.address
     }
 
-    /// Answers requests until the process ends.
+    /// Other bounds on what clients may take than the usual ones.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Starts the core's task and answers requests until the process ends.
     pub fn run(self) -> io::Result<()> {
+        // A new one at each start (ADR 0009).
+        let run_id = token::random()?;
+        let checker = token::Checker::start(self.support)?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(self.listener)?;
-                axum::serve(listener, self.router).await
+                let (commands, inbox) = Commands::new(run_id.clone());
+                let (core, snapshots) =
+                    engine::Engine::new(self.config, run_id, commands.clone(), inbox);
+                let ip = self.address.ip();
+                let router = server::router(checker, ip, commands, snapshots, self.limits);
+                // The server does not go on without its core, which would
+                // leave the last state it published standing as the truth.
+                tokio::select! {
+                    ended = tokio::spawn(core.run()) => Err(io::Error::other(match ended {
+                        Ok(()) => "the core ended".to_owned(),
+                        Err(error) => format!("the core failed: {error}"),
+                    })),
+                    () = server::serve(listener, router, self.limits) => Ok(()),
+                }
             })
     }
 }

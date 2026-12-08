@@ -1,0 +1,878 @@
+//! The API (ADR 0009, ADR 0031; docs/07-architecture.md, section 5): the
+//! binary on a loopback port chosen at start, against the fake INDI server.
+//!
+//! A fake shows that the code and its assumptions agree, not how a camera, a
+//! cooler or a wheel behaves.
+
+mod common;
+mod rig;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{Answer, Served, TempHome};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State};
+use rig::{CAMERA_SERIAL, WHEEL_SERIAL, delivery, exposures, fake};
+use serde_json::{Value, json};
+
+const LONG: Duration = Duration::from_secs(20);
+
+fn configuration(home: &TempHome, server: &FakeIndiServer) -> String {
+    format!(
+        "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
+         [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
+         [mount]\ndevice = '{MOUNT}'\n\
+         [indi]\naddress = '{}'\n\
+         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
+         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+        home.serving_lines(),
+        server.address()
+    )
+}
+
+/// The binary, its home and the fake it talks to.
+struct Core {
+    served: Served,
+    token: String,
+    server: FakeIndiServer,
+    home: TempHome,
+    ids: AtomicU32,
+}
+
+impl Core {
+    fn start() -> Self {
+        let (home, server) = (TempHome::new(), fake());
+        home.configure(&configuration(&home, &server));
+        let served = home.serve(&[]);
+        let token = fs::read_to_string(home.support().join("token")).unwrap();
+        Self {
+            served,
+            token: token.trim().to_owned(),
+            server,
+            home,
+            ids: AtomicU32::new(0),
+        }
+    }
+
+    /// Kills the core, as a crash would, and starts it again.
+    fn restart_after_kill(self) -> Self {
+        let Self {
+            served,
+            token,
+            server,
+            home,
+            ids,
+        } = self;
+        served.stop();
+        Self {
+            served: home.serve(&[]),
+            token,
+            server,
+            home,
+            ids,
+        }
+    }
+
+    fn bearer(&self) -> String {
+        format!("Authorization: Bearer {}", self.token)
+    }
+
+    fn post(&self, path: &str, body: &str) -> Answer {
+        let line = format!("POST {path} HTTP/1.1");
+        self.served
+            .send(&[&line, "Host: localhost", &self.bearer()], body)
+    }
+
+    fn id(&self) -> String {
+        format!("command-{}", self.ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// A command's body with a new ID and the current run ID.
+    fn body(&self, kind: &str, more: Value) -> Value {
+        let mut body = json!({
+            "command_id": self.id(),
+            "run_id": self.state()["run_id"],
+            "type": kind,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    }
+
+    fn send(&self, body: &Value) -> (u16, Value) {
+        reply(&self.post("/api/commands", &body.to_string()))
+    }
+
+    fn command(&self, kind: &str, more: Value) -> (u16, Value) {
+        self.send(&self.body(kind, more))
+    }
+
+    fn done(&self, kind: &str, more: Value) -> Value {
+        let (status, said) = self.command(kind, more);
+        assert_eq!(status, 200, "{kind}: {said}");
+        said
+    }
+
+    fn start_plan(&self, blocks: Value) -> String {
+        let said = self.done(
+            "start",
+            json!({"plan": {"cooling": null, "blocks": blocks}}),
+        );
+        said["session"].as_str().unwrap().to_owned()
+    }
+
+    fn stop(&self) {
+        assert_eq!(self.post("/api/stop", "").status(), 200);
+    }
+
+    fn events(&self) -> Events {
+        let mut stream = TcpStream::connect(self.served.address).unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        let request = format!(
+            "GET /api/events HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
+            self.bearer()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        Events(BufReader::new(stream))
+    }
+
+    /// The first event of a new stream.
+    fn state(&self) -> Value {
+        self.events().next().expect("a first event")
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let state = self.state();
+            if done(&state) {
+                return state;
+            }
+            assert!(Instant::now() < deadline, "{what}: {state:#}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn until_status(&self, status: &str) -> Value {
+        self.until(status, |state| state["status"] == status)
+    }
+
+    /// The frame files of a session, by name.
+    fn files(&self, session: &str) -> Vec<String> {
+        fn walk(folder: &std::path::Path, found: &mut Vec<String>) {
+            for entry in fs::read_dir(folder).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "fits") {
+                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.home.path().join("data").join(session), &mut found);
+        found.sort();
+        found
+    }
+
+    fn journal(&self, session: &str) -> String {
+        let path = self.home.path().join("data").join(session);
+        fs::read_to_string(path.join("journal.jsonl")).unwrap()
+    }
+
+    fn sessions(&self) -> usize {
+        self.state()["sessions"].as_array().unwrap().len()
+    }
+}
+
+fn reply(answer: &Answer) -> (u16, Value) {
+    let body = answer.0.split_once("\r\n\r\n").unwrap().1;
+    let value = serde_json::from_str(body).unwrap_or_else(|_| Value::from(body));
+    (answer.status(), value)
+}
+
+struct Events(BufReader<TcpStream>);
+
+impl Events {
+    /// The next snapshot, `None` once the stream has ended.
+    fn next(&mut self) -> Option<Value> {
+        loop {
+            let mut line = String::new();
+            if self.0.read_line(&mut line).unwrap() == 0 || line == "0\r\n" {
+                return None;
+            }
+            if let Some(data) = line.strip_prefix("data: ") {
+                return Some(serde_json::from_str(data.trim_end()).unwrap());
+            }
+        }
+    }
+}
+
+fn lights(count: u32) -> Value {
+    json!({"type": "light", "target": "Test Target", "filter_slot": 2, "seconds": 0.05,
+        "count": count, "gain": 139, "offset": 21})
+}
+
+fn darks(count: u32) -> Value {
+    json!({"type": "dark", "seconds": 0.05, "count": count, "gain": 139, "offset": 21})
+}
+
+/// The delivered image of a dark: the card has the same length.
+fn dark_image() -> Vec<u8> {
+    let mut bytes = delivery();
+    let at = bytes
+        .windows(11)
+        .position(|window| window == b"Light Frame")
+        .unwrap();
+    bytes[at..at + 11].copy_from_slice(b"Dark Frame ");
+    bytes
+}
+
+fn frame_states(state: &Value) -> Vec<&str> {
+    state["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| frame["state"].as_str().unwrap())
+        .collect()
+}
+
+fn saved(state: &Value) -> usize {
+    frame_states(state)
+        .iter()
+        .filter(|s| **s == "saved")
+        .count()
+}
+
+fn prompt_of<'a>(state: &'a Value, kind: &str) -> &'a str {
+    assert_eq!(state["prompt"]["kind"], kind, "{state:#}");
+    state["prompt"]["id"].as_str().unwrap()
+}
+
+// The rows of the table in docs/06-session-journal.md, "Commands that are safe
+// to send twice". "Same ID, still running" and "old run_id" are here too.
+
+#[test]
+fn a_new_command_with_the_current_run_id_acts() {
+    let core = Core::start();
+    let blocks = json!([lights(2)]);
+    let body = core.body(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": blocks}}),
+    );
+    let (status, said) = core.send(&body);
+    assert_eq!((status, &said["status"]), (200, &json!("done")), "{said}");
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved", "saved"]);
+    assert_eq!(core.files(said["session"].as_str().unwrap()).len(), 2);
+}
+
+#[test]
+fn the_same_id_and_content_returns_the_stored_result_and_does_nothing() {
+    let core = Core::start();
+    let plan = json!({"cooling": null, "blocks": [lights(1)]});
+    let body = core.body("start", json!({"plan": plan}));
+    let first = core.send(&body);
+    assert_eq!(first.0, 200, "{}", first.1);
+    core.until_status("finished");
+    assert_eq!(core.send(&body), first);
+    assert_eq!(core.sessions(), 1);
+    assert_eq!(exposures(&core.server), 1);
+}
+
+#[test]
+fn the_same_id_while_it_runs_is_in_progress() {
+    let core = Core::start();
+    // The role check waits for an answer that does not come.
+    core.server.ignore_next(CAMERA, "CONNECTION");
+    let plan = json!({"cooling": null, "blocks": [lights(1)]});
+    let body = core.body("start", json!({"plan": plan}));
+    thread::scope(|scope| {
+        let first = scope.spawn(|| core.send(&body));
+        core.until_status("starting");
+        let (status, said) = core.send(&body);
+        assert_eq!((status, &said["status"]), (409, &json!("in_progress")));
+        // Its result, once there is one, is the first request's.
+        let first = first.join().unwrap();
+        assert_ne!(first.1["status"], "in_progress", "{first:?}");
+        assert_eq!(core.send(&body), first);
+    });
+    assert_eq!(core.sessions(), 1);
+}
+
+#[test]
+fn the_same_id_with_other_content_is_refused() {
+    let core = Core::start();
+    let plan = json!({"cooling": null, "blocks": [lights(1)]});
+    let mut body = core.body("start", json!({"plan": plan}));
+    assert_eq!(core.send(&body).0, 200);
+    core.until_status("finished");
+    body["plan"]["blocks"][0]["count"] = json!(3);
+    assert_eq!(core.send(&body).0, 422);
+    assert_eq!(core.sessions(), 1);
+    assert_eq!(exposures(&core.server), 1);
+}
+
+#[test]
+fn an_old_run_id_is_refused() {
+    let core = Core::start();
+    let plan = json!({"cooling": null, "blocks": [lights(1)]});
+    let queued = core.body("start", json!({"plan": plan}));
+    let core = core.restart_after_kill();
+    assert_ne!(core.state()["run_id"], queued["run_id"]);
+    let (status, said) = core.send(&queued);
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(
+        said["reason"],
+        "the core restarted; check the current state"
+    );
+    assert_eq!(core.sessions(), 0);
+    assert_eq!(rig::commands(&core.server), 0);
+}
+
+#[test]
+fn a_prompt_answered_or_withdrawn_is_refused() {
+    let core = Core::start();
+    core.server.set_image(dark_image());
+    core.start_plan(json!([darks(1), darks(1)]));
+    let state = core.until_status("paused");
+    let first = prompt_of(&state, "cover").to_owned();
+    assert_eq!(state["pause"]["kind"], "needs_cover");
+
+    // A second device answers the question the first one has answered.
+    core.done("confirm", json!({"prompt_id": first}));
+    let state = core.until_status("paused");
+    let second = prompt_of(&state, "cover").to_owned();
+    assert_ne!(first, second);
+    let (status, said) = core.command("confirm", json!({"prompt_id": first}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(exposures(&core.server), 1);
+
+    // Withdrawn by a Stop.
+    core.stop();
+    let state = core.until_status("stopped");
+    assert_eq!(state["prompt"], Value::Null);
+    let (status, said) = core.command("confirm", json!({"prompt_id": second}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(exposures(&core.server), 1);
+
+    // Resumed, it asks again.
+    core.done("resume", json!({}));
+    let state = core.until_status("paused");
+    let third = prompt_of(&state, "cover");
+    core.done("confirm", json!({"prompt_id": third}));
+    core.until_status("finished");
+    assert_eq!(exposures(&core.server), 2);
+}
+
+#[test]
+fn a_device_change_is_confirmed_before_the_sequence_goes_on() {
+    let core = Core::start();
+    core.server.set_image(dark_image());
+    core.start_plan(json!([darks(1)]));
+    let state = core.until_status("paused");
+    let cover = prompt_of(&state, "cover").to_owned();
+    core.server.add_filter_wheel("Another Wheel");
+    // The event is looked at when the sequence next runs.
+    thread::sleep(Duration::from_millis(200));
+    core.done("confirm", json!({"prompt_id": cover}));
+    let state = core.until("the change", |state| {
+        state["pause"]["kind"] == "devices_changed"
+    });
+    let changed = prompt_of(&state, "devices_changed").to_owned();
+    assert_eq!(exposures(&core.server), 0);
+    core.done("confirm", json!({"prompt_id": changed}));
+    core.until_status("finished");
+}
+
+#[test]
+fn a_lost_connection_is_resumed_by_connecting_again() {
+    let core = Core::start();
+    core.server.set_image(dark_image());
+    let session = core.start_plan(json!([darks(1)]));
+    let state = core.until_status("paused");
+    let cover = prompt_of(&state, "cover").to_owned();
+    core.server.drop_connections();
+    core.until("the loss", |state| {
+        state["readings"]["camera"]["connection"]["value"] != "connected"
+    });
+    core.done("confirm", json!({"prompt_id": cover}));
+    let state = core.until("the pause", |state| {
+        state["pause"]["kind"] == "devices_changed"
+    });
+    assert_eq!(state["prompt"], Value::Null);
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    let cover = prompt_of(&state, "cover");
+    core.done("confirm", json!({"prompt_id": cover}));
+    core.until_status("finished");
+}
+
+#[test]
+fn a_plan_with_far_too_many_frames_is_refused() {
+    let core = Core::start();
+    let plan = json!({"cooling": null, "blocks": [lights(1_000_000_000)]});
+    let (status, said) = core.command("start", json!({"plan": plan}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(core.sessions(), 0);
+}
+
+#[test]
+fn the_start_command_carries_the_whole_plan() {
+    let core = Core::start();
+    let plan = json!({
+        "cooling": {"target_celsius": -10.0, "tolerance_celsius": 1.0},
+        "blocks": [lights(2), darks(3)],
+    });
+    let said = core.done("start", json!({"plan": plan}));
+    let state = core.until_status("paused");
+    let mut recorded = plan.clone();
+    recorded["blocks"][0]["dither_every"] = json!(0);
+    assert_eq!(state["plan"], recorded);
+    assert_eq!(state["frames"].as_array().unwrap().len(), 5);
+    let journal = core.journal(said["session"].as_str().unwrap());
+    let first: Value = serde_json::from_str(&journal.lines().next().unwrap()[9..]).unwrap();
+    assert_eq!(first["plan"], recorded);
+}
+
+#[test]
+fn a_plan_that_asks_for_pointing_or_dithering_is_refused() {
+    let core = Core::start();
+    let mut pointed = lights(1);
+    pointed["position"] = json!({"ra_hours": 1.0, "dec_degrees": 2.0});
+    let mut dithered = lights(1);
+    dithered["dither_every"] = json!(1);
+    for block in [pointed, dithered] {
+        let plan = json!({"cooling": null, "blocks": [block]});
+        let (status, said) = core.command("start", json!({"plan": plan}));
+        assert_eq!(status, 409, "{said}");
+    }
+    assert_eq!(core.sessions(), 0);
+    assert_eq!(rig::commands(&core.server), 0);
+}
+
+#[test]
+fn stop_works_with_an_old_run_id_and_sends_the_mount_nothing() {
+    let core = Core::start();
+    core.server.ok_before_image(Duration::from_millis(300));
+    let session = core.start_plan(json!([lights(8)]));
+    core.until("a saved frame", |state| saved(state) >= 1);
+    let old = json!({"command_id": "stop-1", "run_id": "an-old-run"});
+    let answer = core.post("/api/stop", &old.to_string());
+    assert_eq!(answer.status(), 200);
+    let state = core.until_status("stopped");
+    assert_eq!(state["pause"]["kind"], "stopped");
+    // The exposure under way was finished and saved, and none followed.
+    let taken = exposures(&core.server);
+    assert!(taken < 8);
+    assert_eq!(saved(&state), taken);
+    assert_eq!(core.files(&session).len(), taken);
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(exposures(&core.server), taken);
+    assert!(rig::commanded(&core.server, MOUNT).is_empty());
+    assert!(
+        rig::commanded(&core.server, CAMERA)
+            .iter()
+            .all(|name| name != "CCD_ABORT_EXPOSURE")
+    );
+
+    core.done("resume", json!({}));
+    core.until_status("finished");
+    assert_eq!(core.files(&session).len(), 8);
+}
+
+#[test]
+fn a_stop_while_the_session_opens_leaves_no_exposure() {
+    let core = Core::start();
+    // The role check waits for an answer that does not come.
+    core.server.ignore_next(CAMERA, "CONNECTION");
+    let plan = json!({"cooling": null, "blocks": [lights(3)]});
+    let body = core.body("start", json!({"plan": plan}));
+    thread::scope(|scope| {
+        let start = scope.spawn(|| core.send(&body));
+        core.until_status("starting");
+        core.stop();
+        start.join().unwrap();
+    });
+    let state = core.until("the end of the start", |state| {
+        state["status"] != "starting" && state["status"] != "stopping"
+    });
+    assert_eq!(exposures(&core.server), 0, "{state:#}");
+}
+
+#[test]
+fn the_first_event_after_reconnect_is_the_whole_state_with_unknown_and_busy() {
+    let core = Core::start();
+    let before = core.state();
+    assert_eq!(
+        before["readings"]["camera"]["temperature_celsius"],
+        json!({"state": "unknown", "why": "never_reported"})
+    );
+
+    core.server.set_image(dark_image());
+    core.start_plan(json!([darks(1)]));
+    core.until_status("paused");
+    let mut earlier = core.events();
+    earlier.next().unwrap();
+    core.server.update(
+        CAMERA,
+        "CCD_TEMPERATURE",
+        State::Busy,
+        &[("CCD_TEMPERATURE_VALUE", "5")],
+    );
+    core.server.delete(CAMERA, Some("CCD_COOLER"));
+    core.until("the readings", |state| {
+        state["readings"]["camera"]["temperature_celsius"]["state"] == "busy"
+            && state["readings"]["camera"]["cooler"]["state"] == "unknown"
+    });
+    drop(earlier);
+
+    let state = core.state();
+    let camera = &state["readings"]["camera"];
+    assert_eq!(
+        camera["temperature_celsius"],
+        json!({"state": "busy", "last": "5.0"})
+    );
+    assert_eq!(
+        camera["cooler"],
+        json!({"state": "unknown", "why": "deleted"})
+    );
+    assert_eq!(camera["connection"]["state"], "settled");
+    assert_eq!(
+        state["readings"]["filter_wheel"]["slot"]["state"],
+        "settled"
+    );
+    for member in [
+        "version", "run_id", "revision", "status", "session", "sessions", "plan", "frames",
+        "readings", "mount", "pause", "prompt", "messages",
+    ] {
+        assert!(!state[member].is_null(), "{member}: {state:#}");
+    }
+    assert_eq!(state["mount"]["connected"], false);
+    // No serial is sent.
+    let text = state.to_string();
+    assert!(!text.contains(CAMERA_SERIAL) && !text.contains(WHEEL_SERIAL));
+}
+
+#[test]
+fn every_frame_is_saved_with_one_client_never_reading_and_one_flooding() {
+    let core = Core::start();
+    // Connected, asking, and never read.
+    let never = core.events();
+    let finished = AtomicBool::new(false);
+    let run_id = core.state()["run_id"].clone();
+    thread::scope(|scope| {
+        let session = core.start_plan(json!([lights(20)]));
+        let flood = scope.spawn(|| {
+            let mut sent = 0_u32;
+            while !finished.load(Ordering::Relaxed) {
+                let kind = ["resume", "confirm", "start"][sent as usize % 3];
+                let mut body = json!({
+                    "command_id": format!("flood-{sent}"), "run_id": run_id, "type": kind,
+                });
+                if kind == "confirm" {
+                    body["prompt_id"] = json!("none");
+                }
+                if kind == "start" {
+                    body["plan"] = json!({"cooling": null, "blocks": [lights(1)]});
+                }
+                // Once the run ends, a start would be taken: only the other
+                // two go on.
+                if kind != "start" || sent < 6 {
+                    let status = core.send(&body).0;
+                    assert!([409, 503].contains(&status), "{status}");
+                }
+                sent += 1;
+            }
+            sent
+        });
+        let state = core.until_status("finished");
+        finished.store(true, Ordering::Relaxed);
+        assert!(flood.join().unwrap() > 20);
+        assert_eq!(saved(&state), 20);
+        assert_eq!(core.files(&session).len(), 20);
+    });
+    drop(never);
+}
+
+#[test]
+fn no_endpoint_answers_without_the_token() {
+    let core = Core::start();
+    core.server.ok_before_image(Duration::from_millis(200));
+    core.start_plan(json!([lights(10)]));
+    let body = core.body("resume", json!({})).to_string();
+    for line in [
+        "GET /api/events HTTP/1.1",
+        "POST /api/commands HTTP/1.1",
+        "POST /api/stop HTTP/1.1",
+        "GET /api/stop HTTP/1.1",
+        "GET /api/preview/x.png HTTP/1.1",
+    ] {
+        for wrong in [
+            "X-Nothing: here".to_owned(),
+            format!("Authorization: Bearer {}", "0".repeat(32)),
+        ] {
+            let answer = core.served.send(&[line, "Host: localhost", &wrong], &body);
+            assert_eq!(answer.status(), 401, "{line} {wrong}");
+        }
+    }
+    // The refused Stop stopped nothing.
+    core.until_status("finished");
+}
+
+#[test]
+fn a_rotated_token_ends_the_streams_of_the_old_one() {
+    let core = Core::start();
+    core.server.set_image(dark_image());
+    let mut events = core.events();
+    events.next().unwrap();
+    assert!(core.home.run(&["token", "--rotate"]).status.success());
+    // A change of the state would be the next event.
+    assert_eq!(core.post("/api/stop", "").status(), 401);
+    let token = fs::read_to_string(core.home.support().join("token")).unwrap();
+    let new = format!("Authorization: Bearer {}", token.trim());
+    let answer = core
+        .served
+        .send(&["POST /api/stop HTTP/1.1", "Host: localhost", &new], "");
+    assert_eq!(answer.status(), 200);
+    assert_eq!(events.next(), None);
+}
+
+#[test]
+fn a_change_of_who_may_read_the_token_file_is_seen_while_serving() {
+    let core = Core::start();
+    let file = core.home.support().join("token");
+    let probe = || {
+        let head = ["GET /api/probe HTTP/1.1", "Host: localhost", &core.bearer()];
+        core.served.send(&head, "").status()
+    };
+    assert_eq!(probe(), 404);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(probe(), 500);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(probe(), 404);
+    if cfg!(target_os = "macos") {
+        let granted = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(granted.success());
+        assert_eq!(probe(), 500);
+    }
+}
+
+#[test]
+fn after_a_kill_during_an_exposure_the_saved_frames_stay_and_the_rest_are_taken() {
+    let core = Core::start();
+    core.server.ok_before_image(Duration::from_millis(400));
+    let session = core.start_plan(json!([lights(4)]));
+    // Killed with one frame committed and the camera exposing the next.
+    let deadline = Instant::now() + LONG;
+    while exposures(&core.server) < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let before = core.files(&session);
+    let first = fs::read(frame_file(&core, &session, &before[0])).unwrap();
+    let core = core.restart_after_kill();
+    let state = core.state();
+    assert_eq!(state["status"], "idle");
+    assert_eq!(state["sessions"], json!([session]));
+
+    // The exposure the killed core started goes on in the fake camera, whose
+    // exposure reads idle once it is over.
+    thread::sleep(Duration::from_millis(800));
+    core.done("resume", json!({"session": session}));
+    // Whether the cover is on was not recorded, so it is asked.
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "uncover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    let state = core.until_status("finished");
+    assert_eq!(saved(&state), 4);
+    assert_eq!(core.files(&session).len(), 4);
+    assert_eq!(
+        fs::read(frame_file(&core, &session, &before[0])).unwrap(),
+        first
+    );
+}
+
+fn frame_file(core: &Core, session: &str, name: &str) -> std::path::PathBuf {
+    let data = core.home.path().join("data").join(session);
+    data.join("Test-Target/Green/lights").join(name)
+}
+
+#[test]
+fn an_unknown_cooler_step_is_resolved_with_the_state_shown() {
+    let core = Core::start();
+    core.server.set_image(dark_image());
+    core.server.ignore_next(CAMERA, "CCD_TEMPERATURE");
+    let plan = json!({
+        "cooling": {"target_celsius": -10.0, "tolerance_celsius": 1.0},
+        "blocks": [darks(1)],
+    });
+    let said = core.done("start", json!({"plan": plan}));
+    let session = said["session"].as_str().unwrap().to_owned();
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "cover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    // Killed once the camera has the command, which it does not answer.
+    assert!(
+        core.server
+            .wait_for(LONG, |received| received.iter().any(|r| {
+                r.element.name.starts_with("new")
+                    && r.element.attribute("name") == Some("CCD_TEMPERATURE")
+            }))
+    );
+    let core = core.restart_after_kill();
+
+    let said = core.done("resume", json!({"session": session}));
+    assert_eq!(said["outcome"], "needs_resolution");
+    let state = core.state();
+    assert_eq!(state["status"], "needs_resolution");
+    let prompt = prompt_of(&state, "unknown_step").to_owned();
+    assert!(
+        state["prompt"]["text"].as_str().unwrap().contains("camera"),
+        "{state:#}"
+    );
+    let sent = rig::commands(&core.server);
+    // Confirm does not answer it, and it stays open.
+    let (status, said) = core.command("confirm", json!({"prompt_id": prompt}));
+    assert_eq!(status, 409, "{said}");
+    core.done("resolve", json!({"prompt_id": prompt}));
+    let (status, said) = core.command("resolve", json!({"prompt_id": prompt}));
+    assert_eq!(status, 409, "{said}");
+    // Deciding sends nothing.
+    assert_eq!(rig::commands(&core.server), sent);
+    assert!(core.journal(&session).contains("operator_resolved"));
+
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "cover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    core.until_status("finished");
+}
+
+#[test]
+fn an_unknown_filter_move_is_resolved_before_the_session_goes_on() {
+    let core = Core::start();
+    core.server.ignore_next(FILTER_WHEEL, "FILTER_SLOT");
+    let session = core.start_plan(json!([lights(1)]));
+    assert!(
+        core.server
+            .wait_for(LONG, |received| received.iter().any(|r| {
+                r.element.name.starts_with("new")
+                    && r.element.attribute("name") == Some("FILTER_SLOT")
+            }))
+    );
+    let core = core.restart_after_kill();
+
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    let prompt = prompt_of(&state, "unknown_step");
+    assert_eq!(exposures(&core.server), 0);
+    core.done("resolve", json!({"prompt_id": prompt}));
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "uncover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    core.until_status("finished");
+    assert_eq!(core.files(&session).len(), 1);
+}
+
+#[test]
+fn a_finding_is_resolved_and_the_frame_taken_again_only_on_request() {
+    let core = Core::start();
+    let session = core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let name = core.files(&session).remove(0);
+    let core = core.restart_after_kill();
+    fs::remove_file(frame_file(&core, &session, &name)).unwrap();
+
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    let prompt = prompt_of(&state, "finding");
+    assert_eq!(frame_states(&state), ["needs_attention"]);
+    core.done("resolve", json!({"prompt_id": prompt}));
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "retake");
+    let frame = state["prompt"]["frames"][0].clone();
+    assert_eq!(exposures(&core.server), 1);
+    let (status, said) = core.command("resolve", json!({"prompt_id": prompt}));
+    assert_eq!(status, 409, "{said}");
+    core.done("resolve", json!({"prompt_id": prompt, "frame": frame}));
+    let state = core.until_status("paused");
+    // The cover's state is not known after a restart.
+    let prompt = prompt_of(&state, "uncover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    core.until_status("finished");
+    assert_eq!(core.files(&session), [name]);
+}
+
+#[test]
+fn idle_and_slow_connections_are_closed_and_streams_are_counted() {
+    use std::io::Read;
+
+    let (home, server) = (TempHome::new(), fake());
+    home.configure(&configuration(&home, &server));
+    let mut running = postvorta::start(home.path(), None).unwrap();
+    let limits = postvorta::Limits {
+        streams: 1,
+        head: Duration::from_millis(300),
+        body: Duration::from_millis(300),
+        ..postvorta::Limits::default()
+    };
+    let serving = running.listen().unwrap().with_limits(limits);
+    let address = serving.address();
+    thread::spawn(move || serving.run());
+    let token = Arc::new(fs::read_to_string(home.support().join("token")).unwrap());
+    let open = |request: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream
+    };
+    let authorized = format!(
+        "Host: localhost\r\nAuthorization: Bearer {}\r\n",
+        token.trim()
+    );
+    let all = |mut stream: TcpStream| {
+        let mut said = String::new();
+        stream.read_to_string(&mut said).unwrap();
+        said
+    };
+
+    // Nothing sent, and a head that never ends.
+    assert!(all(open("")).is_empty());
+    all(open("GET /api/events HTTP/1.1\r\nHost: "));
+    // A body that never comes.
+    let slow = format!("POST /api/commands HTTP/1.1\r\n{authorized}Content-Length: 5\r\n\r\n");
+    assert!(all(open(&slow)).starts_with("HTTP/1.1 408"));
+
+    // A stream outlives the head's limit, and a second one is refused.
+    let events = format!("GET /api/events HTTP/1.1\r\n{authorized}\r\n");
+    let mut first = Events(BufReader::new(open(&events)));
+    first.next().unwrap();
+    let mut second = BufReader::new(open(&events));
+    let mut status = String::new();
+    second.read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 503"), "{status}");
+    thread::sleep(Duration::from_millis(600));
+    let stop = format!("POST /api/stop HTTP/1.1\r\n{authorized}Content-Length: 0\r\n\r\n");
+    let mut stopping = BufReader::new(open(&stop));
+    let mut status = String::new();
+    stopping.read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    let state = first.next().unwrap();
+    assert_eq!(state["messages"].as_array().unwrap().len(), 1);
+}

@@ -249,6 +249,8 @@ pub struct Script {
     pub syncs: Vec<ThreadId>,
     /// What the volume reports as free, instead of what it does.
     pub free: Option<u64>,
+    /// The next question about the free space waits.
+    stall_free: Option<Stall>,
     /// The next sync of a frame file waits.
     stall_frame: Option<Stall>,
     /// The sync after an append holding this waits.
@@ -302,6 +304,12 @@ impl Spy {
     pub fn stall_frame_sync(&self) -> Held {
         let (stall, held) = stall();
         self.0.lock().unwrap().stall_frame = Some(stall);
+        held
+    }
+
+    pub fn stall_free_space(&self) -> Held {
+        let (stall, held) = stall();
+        self.0.lock().unwrap().stall_free = Some(stall);
         held
     }
 
@@ -381,6 +389,10 @@ impl FileSystem for Spy {
     }
 
     fn free_bytes(&self, path: &Path) -> io::Result<u64> {
+        let stall = self.0.lock().unwrap().stall_free.take();
+        if let Some(stall) = stall {
+            wait_out(stall);
+        }
         match self.0.lock().unwrap().free {
             Some(bytes) => Ok(bytes),
             None => Disk.free_bytes(path),

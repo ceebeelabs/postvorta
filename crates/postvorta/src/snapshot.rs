@@ -1,0 +1,157 @@
+//! The state as clients are sent it: one whole snapshot, never a change to an
+//! earlier one (ADR 0031; docs/07-architecture.md, section 5).
+//!
+//! A reading is sent with its state, so that a value cannot be shown without
+//! it. Serial numbers are not sent.
+
+use postvorta_core::sequence::FrameState;
+use postvorta_model::{
+    CameraReport, FilterWheelReport, FrameId, IdleOrOk, Reading, Why, for_operator,
+};
+use serde_json::{Value, json};
+
+/// The version of the snapshot's form.
+pub(crate) const VERSION: u32 = 1;
+
+/// One reading. `value` writes a settled value; a busy or alerting property
+/// has at most the text of its last report.
+fn reading<T: std::fmt::Debug>(reading: &Reading<T>, value: impl Fn(&T) -> Value) -> Value {
+    match reading {
+        Reading::Unknown(why) => json!({ "state": "unknown", "why": why_word(*why) }),
+        Reading::Busy(last) => json!({ "state": "busy", "last": last.described() }),
+        Reading::Alert(last) => json!({ "state": "alert", "last": last.described() }),
+        Reading::Settled(settled) => {
+            let property = match settled.state() {
+                IdleOrOk::Idle => "idle",
+                IdleOrOk::Ok => "ok",
+            };
+            json!({
+                "state": "settled",
+                "property": property,
+                "value": reading.settled().map(value),
+            })
+        }
+    }
+}
+
+fn why_word(why: Why) -> &'static str {
+    match why {
+        Why::NeverReported => "never_reported",
+        Why::Deleted => "deleted",
+        Why::Stale => "stale",
+        Why::Unreadable => "unreadable",
+        Why::ConnectionLost => "connection_lost",
+    }
+}
+
+/// A word for an enum that has no other text.
+fn word(value: &impl std::fmt::Debug) -> Value {
+    Value::from(format!("{value:?}").to_lowercase())
+}
+
+/// The camera's readings; each is unknown, never reported, without a camera.
+pub(crate) fn camera(report: Option<CameraReport>) -> Value {
+    let report = report.unwrap_or_else(|| {
+        let never = Why::NeverReported;
+        CameraReport {
+            connection: Reading::Unknown(never),
+            serial: Reading::Unknown(never),
+            size: Reading::Unknown(never),
+            pixel_size: Reading::Unknown(never),
+            bayer: Reading::Unknown(never),
+            gain: Reading::Unknown(never),
+            offset: Reading::Unknown(never),
+            temperature_celsius: Reading::Unknown(never),
+            cooler: Reading::Unknown(never),
+            exposure_seconds: Reading::Unknown(never),
+            unattributed: Vec::new(),
+        }
+    });
+    let number = |n: &f64| json!(n);
+    json!({
+        "connection": reading(&report.connection, word),
+        "size": reading(&report.size, |s| json!({ "width": s.width, "height": s.height })),
+        "pixel_size": reading(&report.pixel_size, |p| json!({ "x_um": p.x_um, "y_um": p.y_um })),
+        "bayer": reading(&report.bayer, |b| json!({
+            "pattern": b.pattern, "x_offset": b.x_offset, "y_offset": b.y_offset,
+        })),
+        "gain": reading(&report.gain, number),
+        "offset": reading(&report.offset, number),
+        "temperature_celsius": reading(&report.temperature_celsius, number),
+        "cooler": reading(&report.cooler, word),
+        "exposure_seconds": reading(&report.exposure_seconds, number),
+        "unattributed": report.unattributed,
+    })
+}
+
+/// As [`camera`], for the wheel.
+pub(crate) fn wheel(report: Option<FilterWheelReport>) -> Value {
+    let report = report.unwrap_or_else(|| {
+        let never = Why::NeverReported;
+        FilterWheelReport {
+            connection: Reading::Unknown(never),
+            serial: Reading::Unknown(never),
+            slot: Reading::Unknown(never),
+            slot_names: Reading::Unknown(never),
+        }
+    });
+    json!({
+        "connection": reading(&report.connection, word),
+        "slot": reading(&report.slot, |slot| json!(slot)),
+        "slot_names": reading(&report.slot_names, |names| json!(names)),
+    })
+}
+
+/// Every planned frame. `current` is the one being captured.
+pub(crate) fn frames(states: &[(FrameId, FrameState)], current: Option<FrameId>) -> Value {
+    states
+        .iter()
+        .map(|(frame, state)| {
+            let (word, attempts, detail) = match state {
+                FrameState::Saved => ("saved", None, None),
+                // Not saved until it is committed, whatever is going on.
+                FrameState::NotTaken { attempts, last } if current == Some(*frame) => {
+                    ("capturing", Some(*attempts), last.as_deref())
+                }
+                FrameState::NotTaken { attempts, last } => {
+                    ("not_taken", Some(*attempts), last.as_deref())
+                }
+                FrameState::NeedsAttention(why) => ("needs_attention", None, Some(why.as_str())),
+            };
+            json!({
+                "id": frame.to_string(),
+                "state": word,
+                "attempts": attempts,
+                "detail": detail.map(for_operator),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use postvorta_model::{CoolerState, Shown};
+
+    use super::*;
+
+    #[test]
+    fn a_value_is_never_sent_without_its_state() {
+        let word = |c: &CoolerState| word(c);
+        assert_eq!(
+            reading(&Reading::Unknown(Why::Stale), word),
+            json!({"state": "unknown", "why": "stale"})
+        );
+        assert_eq!(
+            reading(&Reading::Busy(Shown::last(CoolerState::On)), word),
+            json!({"state": "busy", "last": "On"})
+        );
+        assert_eq!(
+            reading(&Reading::Alert(Shown::<CoolerState>::nothing()), word),
+            json!({"state": "alert", "last": null})
+        );
+        assert_eq!(
+            reading(&Reading::reported(CoolerState::Off, IdleOrOk::Idle), word),
+            json!({"state": "settled", "property": "idle", "value": "off"})
+        );
+    }
+}

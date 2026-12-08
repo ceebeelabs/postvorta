@@ -146,6 +146,15 @@ impl<T> Shown<T> {
     pub fn nothing() -> Self {
         Self(None)
     }
+
+    /// The last report as text for the operator, `None` if there is none. It
+    /// is for serializing what is shown: the text is not the value.
+    pub fn described(&self) -> Option<String>
+    where
+        T: fmt::Debug,
+    {
+        self.0.as_ref().map(|value| format!("{value:?}"))
+    }
 }
 
 impl<T: fmt::Display> fmt::Display for Shown<T> {

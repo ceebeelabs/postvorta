@@ -3,10 +3,10 @@
 use postvorta_model::{Bayer, CameraReport, CoolerState, FrameSize, PixelSize, Reading};
 
 use super::{EXPOSURE, IndiCamera};
-use crate::Snapshot;
 use crate::mount::chosen;
 use crate::roles::serial_reading;
 use crate::state::{LightState, Property, Value, read};
+use crate::{Client, Snapshot};
 
 pub(super) const TEMPERATURE: (&str, &str) = ("CCD_TEMPERATURE", "CCD_TEMPERATURE_VALUE");
 pub(super) const COOLER: &str = "CCD_COOLER";
@@ -86,71 +86,104 @@ fn bayer(property: &Property) -> Option<Bayer> {
     })
 }
 
+fn exposure_reading(snapshot: &Snapshot, device: &str) -> Reading<f64> {
+    snapshot.number(device, EXPOSURE.0, EXPOSURE.1)
+}
+
+/// The base driver defines the temperature as an Idle 0 before the camera has
+/// been read, so that is not a value.
+fn temperature(snapshot: &Snapshot, device: &str) -> Reading<f64> {
+    snapshot.whole(device, TEMPERATURE.0, |property| {
+        let value = number(property, TEMPERATURE.1)?;
+        let unread = property.state == Some(LightState::Idle) && value == 0.0;
+        (!unread).then_some(value)
+    })
+}
+
+/// The ZWO driver leaves the cooler switch Busy for as long as the cooler is
+/// on, so Busy with it on says that it is on and not that something is in
+/// progress.
+fn cooler(snapshot: &Snapshot, device: &str) -> Reading<CoolerState> {
+    let mut property = match snapshot.property(device, COOLER) {
+        Ok(property) => property.clone(),
+        Err(why) => return Reading::Unknown(why),
+    };
+    let meanings = [
+        ("COOLER_ON", CoolerState::On),
+        ("COOLER_OFF", CoolerState::Off),
+    ];
+    let cooler = chosen(&property, &meanings);
+    if property.state == Some(LightState::Busy) && cooler == Some(CoolerState::On) {
+        property.state = Some(LightState::Ok);
+    }
+    read(&property, cooler)
+}
+
+/// The device's properties that are in none of [`KNOWN`].
+fn unattributed(snapshot: &Snapshot, device: &str) -> Vec<String> {
+    // The map is ordered by device and then name.
+    let found = snapshot.properties.keys();
+    let ours = found.filter(|(d, _)| d == device).map(|(_, name)| name);
+    ours.filter(|name| !KNOWN.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Every reading is taken from one snapshot.
+fn report(snapshot: &Snapshot, device: &str) -> CameraReport {
+    CameraReport {
+        connection: snapshot.device_link(device),
+        serial: serial_reading(snapshot, device),
+        size: snapshot.whole(device, INFO, size),
+        pixel_size: snapshot.whole(device, INFO, pixel_size),
+        bayer: snapshot.whole(device, BAYER, bayer),
+        gain: snapshot.number(device, CONTROLS, "Gain"),
+        offset: snapshot.number(device, CONTROLS, "Offset"),
+        temperature_celsius: temperature(snapshot, device),
+        cooler: cooler(snapshot, device),
+        exposure_seconds: exposure_reading(snapshot, device),
+        unattributed: unattributed(snapshot, device),
+    }
+}
+
+/// Reads the camera. It holds no send handle, so it cannot command it.
+pub struct IndiCameraStatus {
+    client: Client,
+    device: String,
+}
+
+impl IndiCameraStatus {
+    pub fn new(client: Client, device: &str) -> Self {
+        Self {
+            client,
+            device: device.to_string(),
+        }
+    }
+
+    /// What [`Camera::report`](postvorta_model::Camera::report) says.
+    pub fn report(&self) -> CameraReport {
+        report(&self.client.snapshot(), &self.device)
+    }
+}
+
 impl IndiCamera {
     pub(super) fn exposure_reading(&self, snapshot: &Snapshot) -> Reading<f64> {
-        snapshot.number(self.handle.device(), EXPOSURE.0, EXPOSURE.1)
+        exposure_reading(snapshot, self.handle.device())
     }
 
-    /// The base driver defines the temperature as an Idle 0 before the camera
-    /// has been read, so that is not a value.
     pub(super) fn temperature(&self, snapshot: &Snapshot) -> Reading<f64> {
-        let device = self.handle.device();
-        snapshot.whole(device, TEMPERATURE.0, |property| {
-            let value = number(property, TEMPERATURE.1)?;
-            let unread = property.state == Some(LightState::Idle) && value == 0.0;
-            (!unread).then_some(value)
-        })
+        temperature(snapshot, self.handle.device())
     }
 
-    /// The ZWO driver leaves the cooler switch Busy for as long as the cooler
-    /// is on, so Busy with it on says that it is on and not that something is
-    /// in progress.
     pub(super) fn cooler(&self, snapshot: &Snapshot) -> Reading<CoolerState> {
-        let mut property = match snapshot.property(self.handle.device(), COOLER) {
-            Ok(property) => property.clone(),
-            Err(why) => return Reading::Unknown(why),
-        };
-        let meanings = [
-            ("COOLER_ON", CoolerState::On),
-            ("COOLER_OFF", CoolerState::Off),
-        ];
-        let cooler = chosen(&property, &meanings);
-        if property.state == Some(LightState::Busy) && cooler == Some(CoolerState::On) {
-            property.state = Some(LightState::Ok);
-        }
-        read(&property, cooler)
+        cooler(snapshot, self.handle.device())
     }
 
     pub(super) fn ramp_threshold(&self, snapshot: &Snapshot) -> Reading<f64> {
         snapshot.number(self.handle.device(), RAMP.0, RAMP.1)
     }
 
-    /// The device's properties that are in none of [`KNOWN`].
-    fn unattributed(&self, snapshot: &Snapshot) -> Vec<String> {
-        let device = self.handle.device();
-        // The map is ordered by device and then name.
-        let found = snapshot.properties.keys();
-        let ours = found.filter(|(d, _)| d == device).map(|(_, name)| name);
-        ours.filter(|name| !KNOWN.contains(&name.as_str()))
-            .cloned()
-            .collect()
-    }
-
-    /// Every reading is taken from one snapshot.
     pub(super) fn read(&self, snapshot: &Snapshot) -> CameraReport {
-        let device = self.handle.device();
-        CameraReport {
-            connection: snapshot.device_link(device),
-            serial: serial_reading(snapshot, device),
-            size: snapshot.whole(device, INFO, size),
-            pixel_size: snapshot.whole(device, INFO, pixel_size),
-            bayer: snapshot.whole(device, BAYER, bayer),
-            gain: snapshot.number(device, CONTROLS, "Gain"),
-            offset: snapshot.number(device, CONTROLS, "Offset"),
-            temperature_celsius: self.temperature(snapshot),
-            cooler: self.cooler(snapshot),
-            exposure_seconds: self.exposure_reading(snapshot),
-            unattributed: self.unattributed(snapshot),
-        }
+        report(snapshot, self.handle.device())
     }
 }
