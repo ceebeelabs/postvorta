@@ -1877,9 +1877,9 @@ fn on_the_second_side_a_light_or_a_dark_that_does_not_fit_is_not_started() {
     }
 }
 
-/// [`image`] as the camera delivers a bias of the same length.
+/// [`image_of_800_ms`] as the camera delivers a bias of the same length.
 fn bias_image() -> Vec<u8> {
-    let mut bytes = image();
+    let mut bytes = image_of_800_ms();
     let light = b"Light Frame";
     let at = bytes.windows(light.len()).position(|w| w == light).unwrap();
     bytes[at..at + light.len()].copy_from_slice(b"Bias Frame ");
