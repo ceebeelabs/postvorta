@@ -1994,6 +1994,78 @@ fn a_dark_is_held_to_the_limit_again_if_tracking_starts_before_it_is_sent() {
 }
 
 #[test]
+fn a_dark_checked_while_tracking_goes_by_the_mount_as_it_is_when_sent() {
+    for stops in [true, false] {
+        runtime(async {
+            // A gain of its own, so that the camera has to be set for the dark.
+            let dark = Block::Dark {
+                seconds: EXPOSURE,
+                count: 1,
+                gain: 100,
+                offset: 21,
+            };
+            let plan = plan_of(vec![lights("East", east_target(), 1, 1), dark]);
+            let (mut seq, bench) = bench(&plan, Options::default()).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+            seq.confirm_covered(1).await.unwrap();
+            let mut delivered = dark_image();
+            let card = b"GAIN    =                  139";
+            let at = delivered.windows(card.len()).position(|w| w == card);
+            let at = at.unwrap();
+            delivered[at..at + card.len()].copy_from_slice(b"GAIN    =                  100");
+            bench.indi.set_image(delivered);
+            // 5 s before `H_end − L`: the dark fits, with a few seconds to
+            // spare.
+            bench.at_hour_angle(east_target(), 3535.0);
+            sleep(Duration::from_millis(300)).await;
+            let taken = exposures(&bench.indi);
+            let settings = || {
+                let sent = commanded(&bench.indi, CAMERA);
+                sent.iter().filter(|name| *name == "CCD_CONTROLS").count()
+            };
+            let set = settings();
+            bench.indi.ignore_next(CAMERA, "CCD_CONTROLS");
+            let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+                let deadline = Instant::now() + LONG;
+                while settings() == set {
+                    assert!(Instant::now() < deadline, "no setting");
+                    sleep(Duration::from_millis(5)).await;
+                }
+                if stops {
+                    let _ = bench.gate.set_tracking(Tracking::Off, None).await.unwrap();
+                    wait_for_phase(&bench.gate, Phase::Stopped).await;
+                }
+                // The time to spare when it was first checked runs out.
+                sleep(Duration::from_secs(5)).await;
+                bench.indi.update(
+                    CAMERA,
+                    "CCD_CONTROLS",
+                    postvorta_testkit::indi::State::Ok,
+                    &[("Gain", "100"), ("Offset", "21")],
+                );
+            });
+            if stops {
+                assert_eq!(bench.gate.state(), State::Known(Phase::Stopped));
+                assert_eq!(ended, Ended::Finished);
+                assert_eq!(exposures(&bench.indi), taken + 1);
+                assert!(all_saved(&seq));
+            } else {
+                assert_eq!(bench.gate.state(), State::Known(Phase::Tracking));
+                let pause = paused(ended);
+                assert!(
+                    matches!(&pause, Pause::Refused(why) if why.contains("cutoff")),
+                    "{pause}"
+                );
+                assert_eq!(exposures(&bench.indi), taken);
+            }
+        });
+    }
+}
+
+#[test]
 fn a_dark_with_an_unknown_mount_is_taken_and_nothing_is_sent_to_the_mount() {
     runtime(async {
         let plan = plan_of(vec![lights("East", east_target(), 1, 1), darks(EXPOSURE)]);
