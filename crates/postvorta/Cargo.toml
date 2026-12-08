@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+axum.workspace = true
+getrandom.workspace = true
 postvorta-astap = { path = "../astap" }
 postvorta-astro = { path = "../astro" }
 postvorta-core = { path = "../core" }
