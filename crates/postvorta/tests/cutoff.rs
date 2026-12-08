@@ -83,6 +83,15 @@ struct Cut {
 /// target that is `before` of hour angle from the meridian (negative) or
 /// `H` seconds past it.
 async fn tracking_cutoff(h_seconds: f64) -> Cut {
+    tracking_cutoff_with(h_seconds, DEADLINES, limits(), plan()).await
+}
+
+async fn tracking_cutoff_with(
+    h_seconds: f64,
+    deadlines: MountDeadlines,
+    limits: Limits,
+    plan: Plan,
+) -> Cut {
     let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
     let session = create(&root, &spy).await;
     // The driver connected, as by an earlier client.
@@ -116,11 +125,11 @@ async fn tracking_cutoff(h_seconds: f64) -> Cut {
         client.clone(),
         claims.take(MOUNT).unwrap(),
         session.journal.clone(),
-        DEADLINES,
+        deadlines,
         SETTLE,
-        limits(),
+        limits,
         Duration::from_millis(50),
-        plan(),
+        plan,
         target,
         move |alert| seen.lock().unwrap().push(alert),
     );
@@ -138,17 +147,15 @@ async fn tracking_cutoff(h_seconds: f64) -> Cut {
 }
 
 impl Cut {
-    /// The target's hour angle by the mount's own sidereal time, in seconds.
-    fn h_seconds(&self) -> f64 {
-        (self.server.sidereal_time() - self.target_ra + 12.0).rem_euclid(24.0) * 3600.0 - 43_200.0
-    }
-
-    async fn until_h(&self, seconds: f64) {
-        let deadline = Instant::now() + 4 * LONG;
-        while self.h_seconds() < seconds {
-            assert!(Instant::now() < deadline, "{}", self.h_seconds());
-            sleep(Duration::from_millis(20)).await;
-        }
+    /// Moves the mount's sidereal time so that the target is `seconds` past
+    /// the meridian. It is sent at once, since the driver reads nothing while
+    /// it times a pulse.
+    fn set_h(&self, seconds: f64) {
+        let lst = self.target_ra + seconds / 3600.0;
+        self.server.set_sidereal_time(lst);
+        let lst = self.server.sidereal_time().to_string();
+        self.server
+            .update(MOUNT, "TIME_LST", PropertyState::Ok, &[("LST", &lst)]);
     }
 
     fn gate(&self) -> &postvorta::wiring::MountGate {
@@ -225,8 +232,22 @@ impl Cut {
             .count()
     }
 
-    /// A guide pulse of `milliseconds` west, as PHD2 would send it. The
-    /// answer is not waited for.
+    /// Waits for the fake to receive a tracking off: a command is only
+    /// queued when the cutoff goes on, and is written and read later.
+    async fn until_tracking_off(&self) {
+        let deadline = Instant::now() + 2 * LONG;
+        while self.tracking_off() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{:?}",
+                self.alerts.lock().unwrap()
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A guide pulse of `milliseconds` west, as PHD2 would send it. It is
+    /// pending in the fake on return; its end is not waited for.
     async fn pulse(&self, milliseconds: f64) {
         let (other, mut claims) = Client::new(self.server.address());
         other.connect(LONG).await.unwrap();
@@ -241,13 +262,17 @@ impl Cut {
             ("TIMED_GUIDE_W".to_string(), milliseconds),
             ("TIMED_GUIDE_E".to_string(), 0.0),
         ]);
-        let _ = handle
-            .send(
-                "TELESCOPE_TIMED_GUIDE_WE",
-                command,
-                Duration::from_millis(100),
-            )
-            .await;
+        // Queued by the call; the answer, Busy, ends nothing.
+        drop(handle.send("TELESCOPE_TIMED_GUIDE_WE", command, LONG));
+        let deadline = Instant::now() + LONG;
+        while self
+            .server
+            .property(MOUNT, "TELESCOPE_TIMED_GUIDE_WE")
+            .is_none_or(|p| p.state != PropertyState::Busy)
+        {
+            assert!(Instant::now() < deadline, "the pulse did not start");
+            sleep(Duration::from_millis(20)).await;
+        }
         // Keeps the connection of the sender until the pulse is over.
         tokio::spawn(async move {
             sleep(Duration::from_millis(milliseconds as u64 + 500)).await;
@@ -277,15 +302,7 @@ fn the_cutoff_waits_for_a_pulse_then_turns_tracking_off_and_the_axes_stay_stoppe
         assert_eq!(cut.tracking_off(), 0);
 
         // Tracking off follows the pulse, not before it.
-        let deadline = Instant::now() + 2 * LONG;
-        while cut.tracking_off() == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "{:?}",
-                cut.alerts.lock().unwrap()
-            );
-            sleep(Duration::from_millis(20)).await;
-        }
+        cut.until_tracking_off().await;
         assert_eq!(cut.tracking_off(), 1);
         cut.until_state(State::Known(Phase::Stopped)).await;
         assert!(!cut.ra_running());
@@ -301,24 +318,54 @@ fn the_cutoff_waits_for_a_pulse_then_turns_tracking_off_and_the_axes_stay_stoppe
 #[test]
 fn a_pulse_still_pending_at_h_max_restarts_the_motor_and_tracking_off_is_not_repeated() {
     runtime(async {
-        // The window opens 4 s from now and H_max is 16 s from now.
-        let cut = tracking_cutoff(4.0).await;
+        // The test sets the sidereal time and ends the pulse, and the window,
+        // the status timeout and the command deadline are long: no step has to
+        // be quick.
+        let secs = Duration::from_secs;
+        // A command not written within its deadline is never sent.
+        let deadlines = MountDeadlines {
+            tracking: secs(5),
+            ..DEADLINES
+        };
+        let limits = Limits {
+            status_timeout: secs(60),
+            ..limits()
+        };
+        let meridian = Meridian {
+            h_min: secs(1),
+            h_max: Some(secs(7200)),
+            cutoff_lead: Some(secs(3600)),
+            exposure_margin: None,
+        };
+        let proposal = cutoff_proposal(&meridian, &limits).unwrap();
+        let plan = proposal.approve(proposal.h_max()).unwrap();
+        let cut = tracking_cutoff_with(-3000.0, deadlines, limits, plan).await;
         cut.track().await;
         // A pulse property that stays Busy, as with guiding that goes on: the
         // cutoff waits for it to end, and does not send tracking off yet.
         cut.server
             .update(MOUNT, "TELESCOPE_TIMED_GUIDE_NS", PropertyState::Busy, &[]);
-        cut.until_h(18.0).await;
+        cut.set_h(3700.0);
+        let deadline = Instant::now() + LONG;
+        while !cut.gate().cutoff_underway() {
+            assert!(Instant::now() < deadline, "the cutoff did not begin");
+            sleep(Duration::from_millis(20)).await;
+        }
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(cut.gate().state(), State::Known(Phase::Tracking));
         assert_eq!(cut.tracking_off(), 0, "{:?}", cut.alerts.lock().unwrap());
-        // A real pulse, with a timer, that is still pending when H_max (20 s)
-        // comes, and shorter than the status timeout.
+        // A real pulse, with a timer, that is still pending when H_max comes.
+        cut.server.hold_mount_pulses();
         cut.pulse(5000.0).await;
+        cut.set_h(7300.0);
         cut.until_alert(|a| matches!(a, Alert::PulsesNotFinished))
             .await;
+        cut.until_tracking_off().await;
         assert_eq!(cut.tracking_off(), 1);
         // The pulse's timer ends and the RA motor runs with tracking off. The
         // switch reads off, so another tracking off would send the motors
         // nothing: the cutoff alerts and the mount is unknown instead.
+        cut.server.end_mount_pulses();
         cut.until_alert(|a| matches!(a, Alert::MayStillBeMoving(_)))
             .await;
         assert!(matches!(cut.gate().state(), State::Unknown(_)));
