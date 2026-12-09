@@ -37,7 +37,8 @@ use postvorta_model::{
     Reading, SessionId, Solver, UtcSecond, for_operator,
 };
 use postvorta_motion::{
-    CutReport, FlipPrompt, Plan as Meridian, Proposal, SecondSide, State, SyncData, TrackingOff,
+    CutReport, FlipPrompt, NoStandDown, Plan as Meridian, Proposal, SecondSide, StandDownPrompt,
+    State, SyncData, TrackingOff,
 };
 use postvorta_phd2::Client as Phd2Client;
 use postvorta_store::DataLock;
@@ -172,6 +173,9 @@ enum Ask {
     Mount(Question),
     Recalibration,
     CalibrationSide(PierSide),
+    /// The stand-down offered after a plan with no lights (issue #367).
+    /// Nothing waits for it, and answering it runs nothing.
+    StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
     Flip(FlipPrompt),
     Target {
@@ -211,7 +215,7 @@ impl Ask {
             Self::CutoffLimit(_) | Self::HoldLimit => "cutoff_limit",
             Self::Mount(Question::Connect(_)) => "mount_connect",
             Self::Mount(Question::State(_)) => "mount_state",
-            Self::Mount(Question::StandDown(_)) => "cutoff_stand_down",
+            Self::Mount(Question::StandDown(_)) | Self::StandDown(_) => "cutoff_stand_down",
             Self::Mount(Question::GuiderConnect) => "guider_connect",
             Self::Mount(Question::Guiding) => "guiding",
             Self::Mount(Question::DitherScale) => "dither_scale",
@@ -512,7 +516,10 @@ impl Engine {
                     Some(job) => self.carry_out(job).await,
                     None => return,
                 },
-                _ = tick.tick() => self.offer_flip_when_due(),
+                _ = tick.tick() => {
+                    self.offer_flip_when_due();
+                    self.offer_stand_down_when_due();
+                }
             }
         }
     }
@@ -1275,6 +1282,41 @@ impl Engine {
         }
     }
 
+    /// A plan with no lights moves nothing, so it asks no stand-down before
+    /// it runs. Once it has finished, the stand-down is offered whenever the
+    /// gate has one to ask, and withdrawn when that no longer holds. A plan
+    /// whose lights were all skipped is not offered it (ADR 0056).
+    fn offer_stand_down_when_due(&mut self) {
+        if let Some(prompt) = &self.view.prompt
+            && let Ask::StandDown(asked) = &prompt.ask
+        {
+            let holds = self
+                .mount
+                .as_ref()
+                .is_some_and(|mount| mount.gate().stand_down_still_asked(asked));
+            if !holds {
+                self.view.prompt = None;
+                self.view.say(
+                    "the offer to stand the tracking cutoff down lapsed: something it depends \
+                     on changed",
+                );
+            }
+            return;
+        }
+        let darks_done =
+            self.view.status == "finished" && self.live.as_ref().is_some_and(|live| !live.lights);
+        if !darks_done || self.view.prompt.is_some() {
+            return;
+        }
+        let Some(mount) = self.mount.as_ref() else {
+            return;
+        };
+        if let Ok(prompt) = mount.gate().ask_stand_down() {
+            let text = stand_down_text(&prompt);
+            self.view.ask(Ask::StandDown(prompt), text);
+        }
+    }
+
     /// The operator's confirmation of the flip: the flip step, then the
     /// sequence goes on, which checks the calibration and starts guiding. A
     /// flip that does not complete pauses it, and the mount is then unknown
@@ -1385,6 +1427,11 @@ impl Engine {
                     return Err(why);
                 }
                 Ok(Next::Run(json!({})))
+            }
+            Ask::StandDown(prompt) => {
+                let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate();
+                gate.stand_down(prompt).map_err(not_stood_down)?;
+                Ok(Next::Answer(json!({})))
             }
             Ask::Flip(prompt) => self.flip(prompt, stops).await,
             Ask::CalibrationSide(side) => {
@@ -1511,10 +1558,7 @@ impl Engine {
                 }
                 Ok(())
             }
-            Question::StandDown(prompt) => mount
-                .gate()
-                .stand_down(prompt)
-                .map_err(|why| format!("the tracking cutoff was not stood down: {why}")),
+            Question::StandDown(prompt) => mount.gate().stand_down(prompt).map_err(not_stood_down),
             Question::GuiderConnect => {
                 self.may_begin(stops)?;
                 self.during(async { mount.connect_guider(command_id).await })
@@ -2167,11 +2211,7 @@ fn question_text(question: &Question, mount: &Mount, lost: Option<&Pause>) -> St
             }
             text
         }
-        Question::StandDown(prompt) => format!(
-            "{}. The mount reports that it is stopped. Look at it: confirming lets it be moved \
-             again, and a new tracking cutoff is timed for what it does next.",
-            prompt.cut()
-        ),
+        Question::StandDown(prompt) => stand_down_text(prompt),
         Question::GuiderConnect => {
             let expected = &mount.setup.expected;
             format!(
@@ -2191,6 +2231,18 @@ fn question_text(question: &Question, mount: &Mount, lost: Option<&Pause>) -> St
             lost.map_or_else(|| "guiding is lost".to_owned(), ToString::to_string)
         ),
     }
+}
+
+fn stand_down_text(prompt: &StandDownPrompt) -> String {
+    format!(
+        "{}. The mount reports that it is stopped. Look at it: confirming lets it be moved \
+         again, and a new tracking cutoff is timed for what it does next.",
+        prompt.cut()
+    )
+}
+
+fn not_stood_down(why: NoStandDown) -> String {
+    format!("the tracking cutoff was not stood down: {why}")
 }
 
 /// A reading's report in words: `None` if there is none.
