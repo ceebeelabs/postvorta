@@ -104,9 +104,10 @@ const NO_CUTOFF: &str = "Postvorta will not stop tracking, so check the mount: n
      cutoff is running";
 /// Said from the confirmation on, while a cutoff taken over from an earlier
 /// claim holds (ADR 0048, ADR 0052).
-const EARLIER_IN_FORCE: &str = "An earlier tracking cutoff is still in force: the mount was \
-     confirmed while it tracks, so go-to and tracking on are refused. Stop the mount and confirm \
-     it again to stand the cutoff down, or let a confirmed flip do so.";
+const EARLIER_IN_FORCE: &str = "The tracking cutoff of an earlier confirmation has not been \
+     stood down: the mount was confirmed while it tracked, so go-to and tracking on are refused. \
+     To stand it down, stop the mount if it still tracks and confirm the stopped mount when \
+     asked, or let a confirmed flip do so.";
 const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
      cutoff sends nothing while the mount's state is unknown.";
 
@@ -1866,8 +1867,8 @@ impl Engine {
             "cutoff_in_force": self
                 .mount
                 .as_ref()
-                .and_then(|mount| mount.earlier_cutoff_in_force())
-                .map(|cut| format!("{EARLIER_IN_FORCE} Earlier, {cut}.")),
+                .is_some_and(|mount| mount.earlier_cutoff_in_force())
+                .then_some(EARLIER_IN_FORCE),
             "second_side": {
                 "state": side_word,
                 "text": for_operator(&side.to_string()),

@@ -1581,10 +1581,14 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
 }
 
 /// The state says from the confirmation on that a cutoff of an earlier claim is
-/// in force, why, and how it is stood down; a go-to is refused meanwhile
-/// (issue #348).
+/// in force, why, and how it is stood down, also after the new claim's cutoff
+/// has acted on the mount (issues #348, #360). The order is forced: the cutoff
+/// acts again, and only then is the state read. Before it acts the note is up
+/// too, which the gate's tests pin
+/// (`an_inherited_cutoff_is_still_marked_after_it_has_acted_again`), as are the
+/// refusals.
 #[test]
-fn the_state_says_from_the_confirmation_on_that_an_earlier_cutoff_is_in_force() {
+fn an_earlier_cutoff_is_still_said_after_it_has_acted_again_and_until_it_is_stood_down() {
     let (rig, session) = Rig::tracking_darks();
     rig.confirm_mount();
     rig.lose_the_session(&session);
@@ -1609,32 +1613,37 @@ fn the_state_says_from_the_confirmation_on_that_an_earlier_cutoff_is_in_force() 
     });
     rig.core.done("resume", json!({"session": second}));
     rig.confirm("cutoff_limit");
+    let turned_off = rig.mount_sent(TRACK);
     rig.confirm("mount_state");
-    let state = rig.core.until("the note", |state| {
-        state["mount"]["cutoff_in_force"].is_string()
+    // The mount tracks past the limit, so the cutoff acts again: tracking off
+    // is sent, and the cutoff is seen to its end.
+    let state = rig.core.until("the cutoff finished again", |state| {
+        rig.mount_sent(TRACK) > turned_off
+            && state["mount"]["readings"]["tracking"]["value"] == "off"
+            && state["mount"]["cutoff"].as_str().is_some_and(|text| {
+                text.contains("tracking was confirmed off")
+                    && !text.contains("could not be recorded")
+            })
     });
-    let text = state["mount"]["cutoff_in_force"].as_str().unwrap();
+    let text = state["mount"]["cutoff_in_force"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no note: {state:#}"));
     assert!(
-        text.contains("earlier tracking cutoff is still in force")
-            && text.contains("Stop the mount and confirm it again")
+        text.contains("has not been stood down")
+            && text.contains("go-to and tracking on are refused")
+            && text.contains("confirm the stopped mount")
             && text.contains("flip"),
         "{text}"
     );
-    // The sequence reaches its go-to, and the gate refuses it while the mount
-    // tracks and the kept cutoff holds.
+    // The stopped mount is asked about before the sequence goes on, and the
+    // confirmation stands the cutoff down: the note goes with it.
     rig.confirm("guider_connect");
-    rig.confirm("guiding");
-    rig.confirm("dither_scale");
-    rig.confirm("uncover");
-    let state = rig.core.until("a pause for the refused go-to", |state| {
-        state["pause"]["kind"].is_string()
+    rig.prompt("cutoff_stand_down");
+    assert!(rig.core.state()["mount"]["cutoff_in_force"].is_string());
+    rig.confirm("cutoff_stand_down");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
     });
-    assert_eq!(rig.mount_sent(GOTO), 0, "{state:#}");
-    assert_eq!(state["pause"]["kind"], "refused", "{state:#}");
-    assert!(
-        state["pause"]["reason"]
-            .as_str()
-            .is_some_and(|text| text.contains("tracking cutoff has begun")),
-        "{state:#}"
-    );
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    assert_eq!(rig.mount_sent(GOTO), 0);
 }
