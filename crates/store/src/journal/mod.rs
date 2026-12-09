@@ -562,6 +562,7 @@ enum Marked {
     Exposure,
     Saved,
     Acceptance,
+    Flip,
     Other,
 }
 
@@ -592,6 +593,10 @@ impl Writer {
                 command: RecordedStep::Exposure { .. },
                 ..
             } => Marked::Exposure,
+            Entry::StepIntent {
+                command: RecordedStep::Flip { .. },
+                ..
+            } => Marked::Flip,
             Entry::FrameSaved { .. } => Marked::Saved,
             Entry::FindingAccepted { .. } => Marked::Acceptance,
             _ => Marked::Other,
@@ -630,6 +635,7 @@ impl Writer {
             Marked::Exposure => crash::reached(CrashPoint::AfterExposureIntent),
             Marked::Saved => crash::reached(CrashPoint::AfterSaved),
             Marked::Acceptance => crash::reached(CrashPoint::AfterAcceptance),
+            Marked::Flip => crash::reached(CrashPoint::AfterFlipIntent),
             Marked::Other => {}
         }
         self.length += line.len() as u64;

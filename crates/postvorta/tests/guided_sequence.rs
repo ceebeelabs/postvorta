@@ -28,6 +28,7 @@ use postvorta_core::goto;
 use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::pointing::{Pointed, Settings};
 use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
+use postvorta_core::stop::Presses;
 use postvorta_indi::{
     Client, Command, DeviceWatch, IndiCamera, IndiFilterWheel, IndiMountControl, IndiMountStatus,
     MountDeadlines,
@@ -42,7 +43,7 @@ use postvorta_phd2::{Client as Phd2Client, Control, Deadlines as Phd2Deadlines, 
 use postvorta_store::journal::SessionStart;
 use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
 use postvorta_testkit::phd2::FakePhd2Server;
-use postvorta_testkit::solver::{FakeSolver, Run};
+use postvorta_testkit::solver::{FakeSolver, NO_SOLUTION_INI, Run};
 use rig::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -2287,4 +2288,276 @@ fn a_cutoff_while_the_last_frame_is_committed_still_pauses_the_sequence() {
         // Said once: every frame is saved.
         assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
     });
+}
+
+// The meridian flip (ADR 0011, ADR 0026, ADR 0038, ADR 0048).
+
+/// Past `H_min` (300 s) and short of the window of the first side (900 s less
+/// the 60 s lead), in seconds past the meridian.
+const FLIP_H: f64 = 600.0;
+
+/// A sequence of three lights of `first_target`, paused by a Stop after the
+/// first, the mount tracking on the west side and the target `FLIP_H` past the
+/// meridian. Centering after the flip is solved on the target itself.
+async fn before_the_flip(
+    mut options: Options,
+) -> (Seq, Bench, UnboundedSender<DeviceEvent>, Events) {
+    options.solves = Some(vec![first_target(), first_target()]);
+    let (mut seq, bench) = bench(&one_target(3, 1), options).await;
+    let (send, mut events) = events();
+    approve(&mut seq, &mut events).await;
+    let presses = Presses::default();
+    seq.set_stop(presses.since(presses.count()));
+    let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+        bench.exposing(2).await;
+        presses.press();
+    });
+    assert_eq!(paused(ended), Pause::Stopped);
+    seq.set_stop(Presses::default().since(0));
+    bench.at_hour_angle(first_target(), FLIP_H);
+    (seq, bench, send, events)
+}
+
+/// Waits until the gate has read the sidereal time, and takes the question.
+async fn offered(seq: &Seq) -> postvorta_motion::FlipPrompt {
+    let deadline = Instant::now() + LONG;
+    loop {
+        match seq.offer_flip() {
+            Ok(prompt) => return prompt,
+            Err(why) => {
+                assert!(Instant::now() < deadline, "{why}");
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+fn flips(bench: &Bench) -> Vec<String> {
+    bench
+        .journal()
+        .into_iter()
+        .filter(|line| line.contains("\"kind\":\"flip\""))
+        .collect()
+}
+
+#[test]
+fn the_confirmed_flip_stops_phd2_slews_once_and_centers_from_zero_on_the_east_side() {
+    runtime(async {
+        let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+        let prompt = offered(&seq).await;
+        let (go_tos, stops) = (bench.go_tos(), bench.phd2_sent("stop_capture"));
+        seq.flip(prompt, &mut events).await.unwrap();
+
+        // PHD2 was stopped before the flip's go-to and again before the
+        // centering's, which starts from the target itself.
+        assert_eq!(bench.phd2_sent("stop_capture"), stops + 2);
+        assert_eq!(bench.go_tos(), go_tos + 2);
+        wait_for_phase(&bench.gate, Phase::Tracking).await;
+        assert!(matches!(
+            bench.gate.second_side(),
+            postvorta_motion::SecondSide::Watched { .. }
+        ));
+        // The flip's own step is recorded, and ended `done`.
+        let found = flips(&bench);
+        assert_eq!(found.len(), 1, "{found:?}");
+        bench
+            .written_saying("step_outcome", "\"outcome\":\"done\"")
+            .await;
+        // Neither guiding nor the sequence resumed by themselves.
+        assert_eq!(bench.phd2_sent("guide"), 1);
+        assert_eq!(bench.saved(), 1);
+        // The first side's cutoff did not begin, and nothing turned tracking
+        // off.
+        assert!(!bench.gate.cutoff_underway());
+        assert_eq!(bench.tracking_offs(), 0);
+    });
+}
+
+#[test]
+fn after_the_flip_guiding_is_started_by_the_next_step_and_the_sequence_goes_on() {
+    runtime(async {
+        let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+        let prompt = offered(&seq).await;
+        seq.flip(prompt, &mut events).await.unwrap();
+        let (guides, go_tos) = (bench.phd2_sent("guide"), bench.go_tos());
+        // The calibration made in this process is reused by PHD2 for the east
+        // side; one saved from before a restart is checked against the side
+        // (ADR 0016, tested in calibration_restart.rs).
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert_eq!(bench.saved(), 3);
+        assert_eq!(bench.phd2_sent("guide"), guides + 1);
+        // The target was not slewed to again, and nothing turned tracking off.
+        assert_eq!(bench.go_tos(), go_tos);
+        assert_eq!(bench.tracking_offs(), 0);
+    });
+}
+
+#[test]
+fn a_flip_is_not_offered_before_h_min_and_not_for_an_unknown_mount_and_sends_nothing() {
+    runtime(async {
+        let (seq, bench, _send, _events) = before_the_flip(with_cutoff()).await;
+        let (go_tos, commands) = (bench.go_tos(), bench.phd2_commands());
+        bench.at_hour_angle(first_target(), 100.0);
+        let deadline = Instant::now() + LONG;
+        loop {
+            match seq.offer_flip() {
+                Err(why) if why.too_early() => break,
+                other => {
+                    assert!(Instant::now() < deadline, "{:?}", other.map(|_| ()));
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        // Past `H_min` it is offered; a lost connection withdraws the mount's
+        // state and with it the offer.
+        bench.at_hour_angle(first_target(), FLIP_H);
+        let _ = offered(&seq).await;
+        bench.gate.connection_lost();
+        assert!(matches!(
+            seq.offer_flip(),
+            Err(postvorta_core::pointing::NoOffer::NotOnTarget(_)
+                | postvorta_core::pointing::NoOffer::Refused(_))
+        ));
+        assert_eq!(bench.go_tos(), go_tos);
+        assert_eq!(bench.phd2_commands(), commands);
+        assert!(flips(&bench).is_empty());
+    });
+}
+
+#[test]
+fn a_confirmation_for_a_mount_that_became_unknown_sends_nothing() {
+    runtime(async {
+        let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+        let prompt = offered(&seq).await;
+        bench.gate.connection_lost();
+        let (go_tos, commands) = (bench.go_tos(), bench.phd2_commands());
+        let refused = seq.flip(prompt, &mut events).await.unwrap_err();
+        assert!(matches!(refused, Pause::Refused(_)), "{refused}");
+        assert_eq!(bench.go_tos(), go_tos);
+        assert_eq!(bench.phd2_commands(), commands);
+        assert!(flips(&bench).is_empty());
+    });
+}
+
+#[test]
+fn a_flip_the_driver_rejects_makes_the_mount_unknown_and_is_not_repeated() {
+    runtime(async {
+        let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+        let prompt = offered(&seq).await;
+        // The driver rejects a go-to this far from the meridian and aborts.
+        bench.indi.set_mount_goto_limit(Some(0.05));
+        let go_tos = bench.go_tos();
+        let failed = seq.flip(prompt, &mut events).await.unwrap_err();
+        assert!(matches!(failed, Pause::FlipFailed(_)), "{failed}");
+        assert!(matches!(bench.gate.state(), State::Unknown(_)));
+        assert_eq!(bench.go_tos(), go_tos + 1);
+        // No retry and no centering; the next run sends nothing either.
+        let moved = (bench.mount_commands(), bench.phd2_commands());
+        let again = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(again, Pause::NotTracking(_)), "{again}");
+        assert!(seq.offer_flip().is_err());
+        assert_eq!((bench.mount_commands(), bench.phd2_commands()), moved);
+        // The step ended unknown or failed, never done.
+        let found = flips(&bench);
+        assert_eq!(found.len(), 1);
+        assert!(
+            !bench
+                .journal()
+                .iter()
+                .any(|line| line.contains("step_outcome")
+                    && line.contains("\"outcome\":\"done\"")
+                    && line.contains(&format!("\"step\":{}", step_of(&found[0])))),
+            "{:?}",
+            bench.journal()
+        );
+    });
+}
+
+/// The `step` number of an intent record.
+fn step_of(line: &str) -> u64 {
+    let start = line.find('{').unwrap();
+    let value: serde_json::Value = serde_json::from_str(&line[start..]).unwrap();
+    value["step"].as_u64().unwrap_or_else(|| panic!("{line}"))
+}
+
+#[test]
+fn a_solve_that_fails_after_the_flip_leaves_the_mount_known_and_nothing_resumes() {
+    runtime(async {
+        let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+        let prompt = offered(&seq).await;
+        bench._solver.script(&[Run::new(NO_SOLUTION_INI, 1)]);
+        let sent = bench.phd2_sent("guide");
+        let failed = seq.flip(prompt, &mut events).await.unwrap_err();
+        assert!(matches!(failed, Pause::NotCentered(_)), "{failed}");
+        // The flip is `done` and the mount stays known and tracking.
+        wait_for_phase(&bench.gate, Phase::Tracking).await;
+        let found = flips(&bench);
+        assert_eq!(found.len(), 1);
+        let flip_step = step_of(&found[0]);
+        let deadline = Instant::now() + LONG;
+        while !bench.journal().iter().any(|line| {
+            line.contains("step_outcome")
+                && line.contains("\"outcome\":\"done\"")
+                && line.contains(&format!("\"step\":{flip_step}"))
+        }) {
+            assert!(Instant::now() < deadline, "{:?}", bench.journal());
+            sleep(Duration::from_millis(10)).await;
+        }
+        // Guiding and the sequence did not resume.
+        assert_eq!(bench.phd2_sent("guide"), sent);
+        assert_eq!(bench.saved(), 1);
+    });
+}
+
+/// What goes wrong with the guide after the flip.
+#[derive(Clone, Copy, Debug)]
+enum GuideFault {
+    ErrorReply,
+    FailedSettle,
+    NoSettleDone,
+    DroppedConnection,
+}
+
+#[test]
+fn a_guide_that_fails_after_the_flip_pauses_sends_nothing_more_and_a_later_limit_still_cuts_off() {
+    for fault in [
+        GuideFault::ErrorReply,
+        GuideFault::FailedSettle,
+        GuideFault::NoSettleDone,
+        GuideFault::DroppedConnection,
+    ] {
+        runtime(async {
+            let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+            let prompt = offered(&seq).await;
+            seq.flip(prompt, &mut events).await.unwrap();
+            match fault {
+                GuideFault::ErrorReply => bench.phd2.fail_next("guide", "no star"),
+                GuideFault::FailedSettle => bench.phd2.fail_next_settle("timed-out waiting"),
+                GuideFault::NoSettleDone => bench.phd2.withhold_settle_done(),
+                GuideFault::DroppedConnection => bench.phd2.drop_before_reply("guide", true),
+            }
+            let pause = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(pause, Pause::GuiderLost(_)), "{fault:?}: {pause}");
+            // The flip stays done, the mount stays known, no exposure starts.
+            assert_eq!(bench.saved(), 1, "{fault:?}");
+            assert!(matches!(bench.gate.state(), State::Known(_)), "{fault:?}");
+            let sent = (bench.phd2_commands(), bench.mount_commands());
+            let again = paused(run(&mut seq, &mut events).await);
+            assert!(matches!(again, Pause::GuiderLost(_)), "{fault:?}: {again}");
+            assert_eq!(
+                (bench.phd2_commands(), bench.mount_commands()),
+                sent,
+                "{fault:?}"
+            );
+            assert_eq!(bench.saved(), 1, "{fault:?}");
+            // The limit of the second side still turns tracking off.
+            bench.at_hour_angle(first_target(), 3545.0);
+            let deadline = Instant::now() + LONG;
+            while bench.tracking_offs() == 0 {
+                assert!(Instant::now() < deadline, "{fault:?}: {:?}", bench.alerts);
+                sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(bench.tracking_offs(), 1, "{fault:?}");
+        });
+    }
 }

@@ -229,3 +229,55 @@ fn a_child_that_outlives_a_killed_core_does_not_hold_its_locks() {
     fs::remove_file(outlive).unwrap();
     until_gone(pid);
 }
+
+fn log_has(core: &Core, what: &str) -> bool {
+    core.home.log_text().contains(what)
+}
+
+#[test]
+fn a_failure_to_start_is_written_to_the_log_without_the_path() {
+    let core = Core::start_with(fake(), |home, server| {
+        let missing = home.path().join("no-such-program");
+        format!(
+            "{}[keep_awake]\npath = '{}'\n",
+            configuration(home, server),
+            missing.display()
+        )
+    });
+    core.server.set_image(dark_of(delivery()));
+    core.start_plan(darks());
+    core.until_status("paused");
+    until_awake(&core, "not_kept");
+    let log = core.home.log_text();
+    assert!(
+        log.contains(
+            "the Mac is not kept awake: caffeinate could not be started: entity not found"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("no-such-program"), "{log}");
+}
+
+#[test]
+fn an_early_exit_is_written_to_the_log() {
+    let core = start();
+    fs::write(core.home.keep_awake().join("exit-now"), "").unwrap();
+    core.start_plan(darks());
+    core.until_status("paused");
+    until_awake(&core, "not_kept");
+    let log = core.home.log_text();
+    assert!(
+        log.contains("the Mac is not kept awake: caffeinate ended early (exit status: 3)"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_child_that_keeps_running_writes_nothing_to_the_log() {
+    let core = start();
+    core.start_plan(darks());
+    core.until_status("paused");
+    until_awake(&core, "running");
+    thread::sleep(Duration::from_millis(400));
+    assert!(!log_has(&core, "caffeinate"), "{}", core.home.log_text());
+}
