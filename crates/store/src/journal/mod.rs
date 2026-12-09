@@ -745,6 +745,13 @@ impl Detachable {
         Self(Mutex::new(Some(journal)))
     }
 
+    /// A journal that was never there, for a claim made with no session
+    /// open: it records nothing and every write fails, as after
+    /// [`Self::detach`].
+    pub fn none() -> Self {
+        Self(Mutex::new(None))
+    }
+
     /// Lets go of the journal, and with it of the data root's lock once no one
     /// else holds it. The journal is returned so that the caller chooses where
     /// it is dropped, which waits for its writes.

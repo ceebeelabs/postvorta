@@ -813,6 +813,19 @@ fn a_signal_to_quit_ends_it_after_its_journal_is_written() {
     }
 }
 
+#[test]
+fn the_mount_is_not_confirmed_with_no_mount_configured() {
+    let core = start();
+    let (status, said) = core.command("mount", json!({}));
+    assert_eq!(status, 409, "{said}");
+    assert!(
+        said["reason"].as_str().unwrap().contains("no mount"),
+        "{said}"
+    );
+    let state = core.state();
+    assert!(state["prompt"].is_null(), "{state:#}");
+}
+
 /// The journal's records as JSON.
 fn records(journal: &str) -> Vec<Value> {
     journal
