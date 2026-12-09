@@ -61,6 +61,9 @@ pub(crate) enum Command {
     /// The paused sequence goes on, or the session `session` on disk is
     /// opened.
     Resume { session: Option<SessionId> },
+    /// The lights of the open session that are not saved are not to be taken
+    /// (ADR 0056).
+    SkipLights { session: SessionId },
     /// The operator's confirmation of the mount and approval of the tracking
     /// cutoff's limits with no session (ADR 0053).
     Mount,
@@ -262,9 +265,12 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
         "start" => &["plan"],
         "resume" => &["session"],
         "mount" => &[],
+        "skip_lights" => &["session"],
         "confirm" => &["prompt_id", "pier_side"],
         "resolve" => &["prompt_id", "frame"],
-        _ => return Err("type is start, resume, mount, confirm or resolve".to_owned()),
+        _ => {
+            return Err("type is start, resume, skip_lights, mount, confirm or resolve".to_owned());
+        }
     };
     let common = ["command_id", "run_id", "type"];
     if let Some(key) = request
@@ -298,6 +304,11 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
             },
         },
         "mount" => Command::Mount,
+        "skip_lights" => Command::SkipLights {
+            session: text(request, "session")
+                .and_then(|id| id.parse().ok())
+                .ok_or("a skip_lights command needs a session ID")?,
+        },
         "confirm" => Command::Confirm {
             prompt: prompt()?,
             pier_side: match request.get("pier_side").map(Value::as_str) {

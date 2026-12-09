@@ -99,6 +99,8 @@ pub enum NoOffer {
     /// it: there is no target to flip. The gate's flip goes to the
     /// target the mount points at, not to one the sequence names.
     NotOnTarget(String),
+    /// The operator skipped the lights and none is left (ADR 0056).
+    NoLights,
     /// The time is not known, so the target cannot be converted.
     Time(String),
     /// The gate does not allow it now.
@@ -118,6 +120,7 @@ impl std::fmt::Display for NoOffer {
         match self {
             Self::NoMount => f.write_str("the sequence commands no mount"),
             Self::NotOnTarget(why) => write!(f, "no target is held to flip: {why}"),
+            Self::NoLights => f.write_str("the lights were skipped and none is left to take"),
             Self::Time(why) => write!(f, "the time is not known: {why}"),
             Self::Refused(refusal) => refusal.fmt(f),
         }

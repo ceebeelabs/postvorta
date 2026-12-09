@@ -907,3 +907,58 @@ fn closing_the_terminal_takes_the_path_of_a_signal_to_quit() {
         .join("journal.jsonl");
     assert_eq!(fs::read_to_string(path).unwrap(), journal);
 }
+
+#[test]
+fn the_operator_skips_the_lights_and_the_session_finishes_without_them() {
+    let core = start();
+    let (status, said) = core.command("skip_lights", json!({"session": "none"}));
+    assert_eq!(status, 400, "{said}");
+    core.server.set_image(dark_image());
+    let session = core.start_plan(json!([darks(1), lights(2)]));
+    let state = core.until_status("paused");
+    assert_eq!(state["lights_to_skip"], 2, "{state:#}");
+    let cover = prompt_of(&state, "cover").to_owned();
+
+    // Only the open session's lights are skipped.
+    let other = "s20260101T000000Z-000000";
+    let (status, said) = core.command("skip_lights", json!({"session": other}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(frame_states(&core.state())[1], "not_taken");
+
+    let said = core.done("skip_lights", json!({"session": session}));
+    assert_eq!(said["skipped"], 2, "{said}");
+    let state = core.state();
+    assert_eq!(frame_states(&state), ["not_taken", "skipped", "skipped"]);
+    assert_eq!(state["lights_to_skip"], 0, "{state:#}");
+    // Nothing runs for it, and the darks still wait for their cover.
+    assert_eq!(state["status"], "paused");
+    assert_eq!(state["pause"], Value::Null, "{state:#}");
+    assert_eq!(exposures(&core.server), 0);
+    let (status, said) = core.command("skip_lights", json!({"session": session}));
+    assert_eq!(status, 409, "{said}");
+
+    core.done("confirm", json!({"prompt_id": cover}));
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved", "skipped", "skipped"]);
+    assert_eq!(exposures(&core.server), 1);
+    let messages = state["messages"].to_string();
+    assert!(messages.contains("2 skipped lights"), "{messages}");
+    assert!(
+        !messages.contains("every planned frame is saved"),
+        "{messages}"
+    );
+
+    // Opened again, the session has its lights back. The question about them
+    // is withdrawn by skipping them once more.
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    assert_eq!(frame_states(&state), ["saved", "not_taken", "not_taken"]);
+    let uncover = prompt_of(&state, "uncover").to_owned();
+    core.done("skip_lights", json!({"session": session}));
+    assert_eq!(core.state()["prompt"], Value::Null);
+    let (status, said) = core.command("confirm", json!({"prompt_id": uncover}));
+    assert_eq!(status, 409, "{said}");
+    core.done("resume", json!({}));
+    core.until_status("finished");
+    assert_eq!(exposures(&core.server), 1);
+}
