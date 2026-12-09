@@ -236,8 +236,8 @@ struct Resolving {
 struct View {
     status: &'static str,
     session: Option<SessionId>,
-    /// The sessions in the data root.
-    sessions: Vec<String>,
+    /// The sessions in the data root; `None` while they were never listed.
+    sessions: Option<Vec<String>>,
     plan: Value,
     frames: watch::Receiver<Progress>,
     sources: Option<Sources>,
@@ -347,8 +347,9 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    /// The core, and where its snapshots come out. The first is there at
-    /// once.
+    /// The core, and where its snapshots come out. The channel holds an empty
+    /// string until [`Self::run`] has listed the sessions on disk: a state
+    /// from before that could not say which there are.
     pub(crate) fn new(
         config: Arc<Config>,
         run_id: String,
@@ -358,7 +359,7 @@ impl Engine {
     ) -> (Self, watch::Receiver<Arc<str>>) {
         let (out, snapshots) = watch::channel(Arc::from(""));
         let (news, heard) = unbounded_channel();
-        let mut engine = Self {
+        let engine = Self {
             config,
             support,
             mount: None,
@@ -377,7 +378,7 @@ impl Engine {
             view: View {
                 status: "idle",
                 session: None,
-                sessions: Vec::new(),
+                sessions: None,
                 plan: Value::Null,
                 frames: no_frames(),
                 sources: None,
@@ -392,7 +393,6 @@ impl Engine {
             resolving: None,
             path_stopped: false,
         };
-        engine.publish();
         (engine, snapshots)
     }
 
@@ -1373,7 +1373,7 @@ impl Engine {
 
     fn listed(&mut self, found: Result<Vec<String>, String>) {
         match found {
-            Ok(found) => self.view.sessions = found,
+            Ok(found) => self.view.sessions = Some(found),
             Err(why) => self
                 .view
                 .say(format!("the sessions could not be listed: {why}")),

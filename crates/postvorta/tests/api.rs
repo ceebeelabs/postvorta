@@ -477,7 +477,8 @@ fn a_change_of_who_may_read_the_token_file_is_seen_while_serving() {
 #[test]
 fn after_a_kill_during_an_exposure_the_saved_frames_stay_and_the_rest_are_taken() {
     let core = start();
-    core.server.ok_before_image(Duration::from_millis(400));
+    // The second exposure goes on until the test ends it.
+    core.server.hang_exposure_after(1);
     let session = core.start_plan(json!([lights(4)]));
     // Killed with one frame committed and the camera exposing the next.
     let deadline = Instant::now() + LONG;
@@ -486,15 +487,21 @@ fn after_a_kill_during_an_exposure_the_saved_frames_stay_and_the_rest_are_taken(
         thread::sleep(Duration::from_millis(5));
     }
     let before = core.files(&session);
+    assert_eq!(before.len(), 1);
     let first = fs::read(frame_file(&core, &session, &before[0])).unwrap();
     let core = core.restart_after_kill();
     let state = core.state();
     assert_eq!(state["status"], "idle");
     assert_eq!(state["sessions"], json!([session]));
 
-    // The exposure the killed core started goes on in the fake camera, whose
-    // exposure reads idle once it is over.
-    thread::sleep(Duration::from_millis(800));
+    // The exposure the killed core started goes on in the fake camera, until
+    // it is over.
+    core.server.update(
+        CAMERA,
+        "CCD_EXPOSURE",
+        State::Ok,
+        &[("CCD_EXPOSURE_VALUE", "0")],
+    );
     core.done("resume", json!({"session": session}));
     // Whether the cover is on was not recorded, so it is asked.
     let state = core.until_status("paused");
