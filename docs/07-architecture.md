@@ -180,13 +180,14 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 
 | Request | Meaning |
 | --- | --- |
-| `POST /api/login` | token in the body, as a JSON string; sets the session cookie |
+| `GET /`, `/app.js`, `/style.css` | [the interface](#7-the-interface); no token |
+| `POST /api/login` | token in the body, as a JSON string; sets the cookie |
 | `GET /api/events` | [server-sent events](https://docs.rs/axum/0.8.9/axum/response/sse/index.html), each a **full snapshot** |
 | `POST /api/commands` | `command_id`, `run_id`, `prompt_id` where needed, `type`, arguments |
 | `POST /api/stop` | Stop; needs the token, not `run_id` or `prompt_id` |
 | `GET /api/preview/<frame-id>.png` | reduced, stretched preview |
 
-- A snapshot holds the schema version, `run_id`, revision, status, session, the sessions on disk, plan, every frame's status, readings (including unknown and busy), the pause reason, the open prompt and the last 50 messages. It is sent on connect and on change; changes are looked for every 100 ms, and a client that is behind gets only the latest. A reading is `unknown` with why, `busy` or `alert` with the last value reported, or `settled` with its value. No device serial number is in it.
+- A snapshot holds the schema version, `run_id`, revision, status, session, the sessions on disk, plan, every frame's status, readings (including unknown and busy), the pause reason, the open prompt and the last 50 messages. It is sent on connect and on change; changes are looked for every 100 ms, and a client that is behind gets only the latest. A reading is `unknown` with why, `busy` or `alert` with the last value reported, or `settled` with its value. No device serial number is in it. For the interface it also holds `instrume` (the camera's device name, which the driver writes as `INSTRUME`), `unknown_steps`, `cutoff_alerts` (the last 20, apart from the messages) and, with a claimed mount, `mount.cutoff` and `mount.second_side`. No string in it, or in a command's reply, holds a control character: the marks around text from outside are dropped and any other becomes a space.
 - **Catching up** is reconnecting. Browsers [restart a dropped event stream](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events), and the first event is the whole state. No event log is replayed.
 - Command replies follow [ADR 0009](adr/0009-command-identity.md): the stored result for a repeat, 409 while in progress, 422 for a different body, and a refusal naming the restart for an old `run_id`. A body is `{"status": ..., "reason": ...}`: `done` (200), `refused` (409, or 400 for what is not a command), `in_progress` (409) and `busy` (503, not remembered, so it may be sent again).
 
@@ -195,7 +196,7 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 | `start` | `plan`, the whole of it | a new session, and runs it |
 | `resume` | `session`, or none | opens that session on disk, or goes on with the paused sequence |
 | `confirm` | `prompt_id`; `pier_side` (`east` or `west`) for a `target` with no predicted side | answers `cover`, `uncover`, `devices_changed`, `cutoff_limit`, `mount_connect`, `mount_state`, `sync_data`, `guider_connect`, `guiding`, `dither_scale`, `target`, `recalibration`, `guider_recovery` or `calibration_side` |
-| `resolve` | `prompt_id`, and `frame` for `retake` | `retake`: takes that frame again. `finding`, `unknown_step`: records the decision; `resume` the session afterwards |
+| `resolve` | `prompt_id`, and `frame` for `retake` | `retake`: takes that frame again. `finding`, `unknown_step`: records the decision; `resume` the session afterwards, which reconciles again. For a filter move the prompt gives the wheel's slot as read now |
 
 - A question the core has is the snapshot's one prompt, with a one-time ID, its kind, the command that answers it and its text. A later question is another kind of the same.
 - A step with an unknown outcome is resolved only with the state it needs [as read now](06-session-journal.md#resolving-an-unknown-step), shown in the prompt. For a mount or guider step it is read from the configured mount and PHD2, and nothing is sent to either that changes them.
@@ -212,13 +213,13 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 - **Default:** listen on `127.0.0.1` only, port 8080.
 - **Wider access:** the operator sets a listen address in the configuration or on the command line. It is never inferred. The startup message and the interface say that the core is reachable from the network. Not built yet: until it is, an address that is not loopback stops startup.
 - **Token:** 128 random bits from [`getrandom`](https://crates.io/crates/getrandom), kept in a file readable only by the user. `postvorta token` prints it; `--rotate` replaces it. It is never logged or put in a URL. The server looks at the file's metadata for each request and reads it again when that changed, on a thread of its own, so a rotation ends the old token and its cookies at once; a file that others can use, or that holds no token, is refused. Others can use it if its mode says so or, on macOS, if an entry of its access control list allows anything; a new token file takes no entry from its folder. The system's `ls -le` and `chmod -N` read and remove the lists.
-- **Required on every API request, loopback included** (design). The browser exchanges it for an [`HttpOnly`, `SameSite=Strict` cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie); scripts may send `Authorization: Bearer`. A cookie is used because the browser's `EventSource` API offers no way to set that header (general knowledge of the HTML standard; the MDN page does not say).
+- **Required on every API request, loopback included** (design). Only the login and a `GET` or `HEAD` of the interface's three files need none; `Host` and `Origin` are checked for those too. The browser exchanges it for an [`HttpOnly`, `SameSite=Strict` cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie); scripts may send `Authorization: Bearer`. The cookie lasts a year (a choice), so a browser restart does not ask again; rotating the token ends it sooner. A cookie is used because the browser's `EventSource` API offers no way to set that header (general knowledge of the HTML standard; the MDN page does not say).
 - **Browser attacks:** refuse a request whose `Host` is not a loopback name, the listen address or a configured name (against [DNS rebinding](https://github.com/nccgroup/singularity/wiki/Preventing-DNS-Rebinding-Attacks), a third-party wiki), and refuse any request whose `Origin`, if it sends one, is not `http://` followed by its `Host` (another port is another origin). A configured name has no key yet; it comes with wider access.
 - **Plain HTTP.** Anyone who can capture the network's traffic can read the token and use it. The cookie cannot be [`Secure`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie). The README and interface say: trusted network only, never forwarded to the internet.
 
 ## 7. The interface
 
-Static `index.html`, one stylesheet and plain JavaScript modules, included in the binary at compile time with `include_str!`. No framework, bundler or package manager.
+Static `index.html`, one stylesheet and one plain JavaScript file in `crates/postvorta/ui/`, included in the binary at compile time with `include_str!`. No framework, bundler or package manager.
 
 - **Adds to the build:** nothing beyond cargo.
 - **Adds to the worker policy:** nothing. The `rust` profile already suffices; no npm registry is needed.
@@ -226,7 +227,10 @@ Static `index.html`, one stylesheet and plain JavaScript modules, included in th
 - Command IDs come from [`crypto.getRandomValues`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues) ([ADR 0009](adr/0009-command-identity.md)).
 - Device and operator text is inserted as text, never as HTML, under a same-origin Content-Security-Policy.
 - Assets contain no secret and are served without the token; everything under `/api` except login needs it.
-- **Cost:** no automated JavaScript tests in the alpha. Rust tests cover the API; the page is checked by hand (bench A2).
+- A command that got no answer is not sent again by itself: the operator may send the same bytes again, until they press Stop on that page. A command that arrived late would otherwise be taken as a new wish to go on.
+- **Cost:** no automated JavaScript tests in the alpha. Rust tests cover the API; the page is checked by hand (bench A2). To walk through it against the fakes, run one of these, open the address it prints, and press Enter to end:
+  - `cargo test -p postvorta --test api -- --ignored --nocapture serve_for_a_walkthrough` (camera and wheel)
+  - `cargo test -p postvorta --test api_mount -- --ignored --nocapture serve_for_a_walkthrough` (mount, PHD2 and solver too)
 
 ## 8. The fakes and the tests
 

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Postvorta</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Postvorta</h1>
+    <p id="link" class="warn">Not connected yet.</p>
+    <button id="stop" type="button">Stop</button>
+  </header>
+  <p id="stop-said" class="alert" hidden></p>
+  <div id="stop-result" hidden></div>
+
+  <noscript><p class="alert">This page needs JavaScript. Without it nothing here works, Stop included.</p></noscript>
+
+  <form id="login" method="post" hidden>
+    <h2>Log in</h2>
+    <p>Run <code>postvorta token</code> on the Mac and enter what it prints.</p>
+    <label>Token <input id="token" type="password" autocomplete="off"></label>
+    <button type="submit">Log in</button>
+    <p id="login-said" class="warn"></p>
+  </form>
+
+  <section id="limits">
+    <h2>Known limitations: read before you start</h2>
+    <ul>
+      <li><strong>Supervised only.</strong> If the Mac sleeps, loses power or crashes, Postvorta cannot act. Assume nothing else stops the mount; the driver's horizon limits are not protection.</li>
+      <li><strong>A laptop must stay open and on mains power.</strong> Closing the lid still puts it to sleep.</li>
+      <li><strong>Verified with Siril only.</strong> Not tested with WBPP.</li>
+      <li><strong>Verified on one rig at most.</strong> Only equipment in the hardware table (docs/hardware.md) has been run on real hardware. The table has no entry yet.</li>
+      <li><strong>Cameras that cannot be told apart.</strong> Postvorta stops; two connected cameras of one model are unsupported, even with different serials.</li>
+      <li><strong>Plain HTTP.</strong> Anyone who can capture the traffic can use the token. Use a trusted network only, and never forward it to the internet.</li>
+      <li><strong>Extra tabs on one device can stall</strong>, their Stop button too. Keep one tab open.</li>
+    </ul>
+  </section>
+
+  <main id="app" hidden>
+    <p id="command-said" class="warn"></p>
+    <button id="again" type="button" hidden>Send the same command again</button>
+
+    <div id="alerts"></div>
+
+    <section id="prompt" hidden>
+      <h2>Waiting for you</h2>
+      <p id="prompt-text"></p>
+      <p id="finding-note" hidden>A decision stays in the journal. If the files later return to the state it described (for example a saved frame accepted as gone, restored, then deleted again), it applies again without a new stop. A decision is checked against the report in hand, so it has effect only while the files still match it.</p>
+      <div id="prompt-answer"></div>
+    </section>
+
+    <section>
+      <h2>Session</h2>
+      <div id="session"></div>
+      <button id="resume" type="button" hidden>Resume the sequence</button>
+    </section>
+
+    <section>
+      <h2>Frames</h2>
+      <div id="frames"></div>
+    </section>
+
+    <section>
+      <h2>Readings</h2>
+      <div id="readings"></div>
+    </section>
+
+    <section>
+      <h2>Mount and guider</h2>
+      <div id="mount"></div>
+    </section>
+
+    <section>
+      <h2>Messages</h2>
+      <div id="messages"></div>
+    </section>
+
+    <section>
+      <h2>New session</h2>
+      <p id="instrume"></p>
+      <form id="plan" method="post">
+        <fieldset>
+          <legend>Cooling (leave both empty for none)</legend>
+          <label>Target, °C <input id="cooling-target" inputmode="text"></label>
+          <label>Tolerance, °C <input id="cooling-tolerance" inputmode="decimal"></label>
+        </fieldset>
+        <p>Blocks are taken in order. A light's position is J2000, in decimal numbers; leave RA and Dec empty if no mount is configured. Leave the filter slot empty on a rig with no filter wheel.</p>
+        <div id="blocks"></div>
+        <button id="add-block" type="button">Add a block</button>
+        <button id="start" type="button">Start the session</button>
+        <p id="plan-said" class="warn"></p>
+      </form>
+    </section>
+
+    <section>
+      <h2>Sessions on disk</h2>
+      <p>Opening a session checks its files against its journal again.</p>
+      <label>Session <select id="sessions"></select></label>
+      <button id="open" type="button">Open the session</button>
+    </section>
+  </main>
+</body>
+</html>

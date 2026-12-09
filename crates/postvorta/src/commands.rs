@@ -44,7 +44,7 @@ impl Reply {
     }
 
     fn with(status: u16, word: &str, why: impl Into<String>) -> Self {
-        let reason = postvorta_model::for_operator(&why.into());
+        let reason = crate::snapshot::plain_text(&why.into());
         Self {
             status,
             body: json!({ "status": word, "reason": reason }),

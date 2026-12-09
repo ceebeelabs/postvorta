@@ -14,6 +14,27 @@ use serde_json::{Value, json};
 /// The version of the snapshot's form.
 pub(crate) const VERSION: u32 = 1;
 
+/// `text` as the interface is given it: without the marks of text from outside
+/// and without any other control character.
+pub(crate) fn plain_text(text: &str) -> String {
+    for_operator(text).replace(char::is_control, " ")
+}
+
+/// [`plain_text`] for every string in `value`, whoever put it there. The
+/// names of members are our own.
+pub(crate) fn plain(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains(char::is_control) {
+                *text = plain_text(text);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(plain),
+        Value::Object(members) => members.values_mut().for_each(plain),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// One reading. `value` writes a settled value; a busy or alerting property
 /// has at most the text of its last report.
 fn reading<T: std::fmt::Debug>(reading: &Reading<T>, value: impl Fn(&T) -> Value) -> Value {

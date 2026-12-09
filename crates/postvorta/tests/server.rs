@@ -131,9 +131,9 @@ fn bearer_works_and_no_token_or_a_wrong_one_is_refused() {
     // A token in the URL is not looked at.
     let url = format!("GET /api/probe?token={token} HTTP/1.1");
     assert_eq!(served.send(&[&url, HOST], "").status(), 401);
-    // Every path and method needs it, the login's other methods too.
+    // Every path and method needs it, the login's other methods too. The
+    // interface's own files do not (tests/interface.rs).
     for line in [
-        "GET / HTTP/1.1",
         "GET /api/login HTTP/1.1",
         "POST /api/stop HTTP/1.1",
         "OPTIONS /api/probe HTTP/1.1",
@@ -157,7 +157,8 @@ fn login_sets_a_cookie_that_works() {
     assert_eq!(pair, format!("postvorta_token={token}"));
     assert_eq!(
         parts.collect::<Vec<_>>(),
-        ["HttpOnly", "SameSite=Strict", "Path=/"]
+        // Once per browser (ADR 0032), so it outlives the browser.
+        ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=31536000"]
     );
 
     let cookie = format!("Cookie: other=1; {pair}");

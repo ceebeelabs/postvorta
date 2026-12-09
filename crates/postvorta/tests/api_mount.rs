@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use core_client::*;
 use postvorta_indi::{Client, Command};
 use postvorta_model::{Degrees, Hours, J2000, Outcome};
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State as PulseState};
 use postvorta_testkit::phd2::{FakePhd2Server, app_state};
 use postvorta_testkit::solver::{FakeSolver, Run};
 use rig::{CAMERA_SERIAL, WHEEL_SERIAL, commanded, exposures, fake, image_of_800_ms, solved};
@@ -231,6 +231,17 @@ impl Rig {
             }
         });
     }
+}
+
+/// For a walkthrough of the page by hand, with a mount: see
+/// docs/07-architecture.md, section 7.
+#[test]
+#[ignore = "serves the page against the fakes until Enter is pressed"]
+fn serve_for_a_walkthrough() {
+    let rig = Rig::start();
+    rig.core.walkthrough(
+        "a light: target First, RA 6, Dec 20, filter slot 2, 0.8 s, gain 139, offset 21",
+    );
 }
 
 fn lights(count: u32) -> Value {
@@ -456,6 +467,17 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
         .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(rig.mount_sent(TRACK), sent);
+    // The operator is told that the mount is not watched.
+    let state = rig.core.state();
+    let side = &state["mount"]["second_side"];
+    assert_eq!(side["state"], "alert", "{state:#}");
+    assert!(
+        side["text"]
+            .as_str()
+            .unwrap()
+            .contains("will not stop tracking"),
+        "{side}"
+    );
 
     // Confirmed: the cutoff acts. No sequence step does it.
     rig.confirm("mount_state");
@@ -463,6 +485,11 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
         .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
     rig.core.until("a mount that does not track", |state| {
         state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    rig.core.until("the cutoff's report", |state| {
+        state["mount"]["cutoff"]
+            .as_str()
+            .is_some_and(|report| report.contains("tracking was confirmed off"))
     });
     // PHD2's capture was stopped, and it was done before tracking off was
     // begun.
@@ -482,6 +509,35 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
     assert!(ended < at("\"kind\":\"tracking_off\""), "{journal}");
     // PHD2 was asked for nothing but what stops it.
     assert_eq!(rig.phd2_sent("guide") + rig.phd2_sent("set_connected"), 0);
+}
+
+#[test]
+fn an_alert_of_the_cutoff_stays_in_the_state_apart_from_the_messages() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(true);
+    rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    let state = rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+            && state["mount"]["readings"]["position"]["state"] == "settled"
+    });
+    let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+        .as_f64()
+        .unwrap();
+    assert_eq!(state["cutoff_alerts"], json!([]));
+    // A pulse property that stays Busy, as with guiding that goes on, and
+    // past `h_max_seconds`.
+    rig.core
+        .server
+        .update(MOUNT, "TELESCOPE_TIMED_GUIDE_NS", PulseState::Busy, &[]);
+    rig.core
+        .server
+        .set_sidereal_time((ra + 950.0 / 3600.0).rem_euclid(24.0));
+    rig.confirm("mount_state");
+    rig.core.until("the alert", |state| {
+        let alerts = state["cutoff_alerts"].to_string();
+        alerts.contains("a guide pulse was still being timed or not readable")
+    });
 }
 
 /// Puts a FIFO at `name` in the support folder: opening it blocks until the

@@ -61,6 +61,14 @@ fn dark_image() -> Vec<u8> {
     bytes
 }
 
+/// For a walkthrough of the page by hand, without a mount: see
+/// docs/07-architecture.md, section 7.
+#[test]
+#[ignore = "serves the page against the fakes until Enter is pressed"]
+fn serve_for_a_walkthrough() {
+    start().walkthrough("a light: any target, filter slot 2, 0.05 s, gain 139, offset 21");
+}
+
 // The rows of the table in docs/06-session-journal.md, "Commands that are safe
 // to send twice". "Same ID, still running" and "old run_id" are here too.
 
@@ -582,8 +590,16 @@ fn an_unknown_filter_move_is_resolved_before_the_session_goes_on() {
     core.done("resume", json!({"session": session}));
     let state = core.state();
     let prompt = prompt_of(&state, "unknown_step");
+    // The wheel's slot as read now, and the steps that wait.
+    let text = state["prompt"]["text"].as_str().unwrap();
+    assert!(text.contains("Wheel now: slot 1 (Red)."), "{text}");
+    let steps = state["unknown_steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{state:#}");
+    let command = steps[0]["command"].as_str().unwrap();
+    assert!(command.contains("Filter"), "{command}");
     assert_eq!(exposures(&core.server), 0);
     core.done("resolve", json!({"prompt_id": prompt}));
+    assert_eq!(core.state()["unknown_steps"], json!([]));
     core.done("resume", json!({"session": session}));
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "uncover");
