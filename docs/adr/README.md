@@ -85,4 +85,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0050](0050-cookie-and-other-ports-on-the-same-host.md) | The token cookie and other services on the same host name | Accepted |
 | [0051](0051-stop-and-the-token-file-check.md) | Stop and the token-file check | Accepted |
 | [0052](0052-finished-cutoff-carries-to-the-next-session.md) | A finished cutoff carries to the next session of the same run | Accepted |
-| [0053](0053-flip-after-a-restart-from-the-journals-centered-target.md) | Offer the flip after a restart for the target the journal records as centered | Proposed |
+| [0054](0054-flip-after-a-restart-from-the-journals-centered-target.md) | Offer the flip after a restart for the target the journal records as centered | Proposed |

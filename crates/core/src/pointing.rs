@@ -18,7 +18,7 @@
 //! tracking command that was not the sequence's. Nothing here is remembered
 //! across a restart, except that the flip may go to the target the journal
 //! records as centered once the operator has confirmed the mount and it
-//! still reports being on it (ADR 0053).
+//! still reports being on it (ADR 0054).
 //!
 //! How PHD2 and a mount behave rests on documentation and the fakes: not
 //! checked on hardware.
@@ -73,7 +73,7 @@ pub struct LightTarget<'a> {
 }
 
 /// A target the sequence has just centered, for the journal's record of it
-/// (ADR 0053).
+/// (ADR 0054).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Centered {
     pub target: String,
@@ -95,7 +95,7 @@ pub enum NoOffer {
     /// The sequence commands no mount.
     NoMount,
     /// The sequence has not centered a target in this run and the journal's
-    /// record of one was not adopted (ADR 0053), or the mount is no longer on
+    /// record of one was not adopted (ADR 0054), or the mount is no longer on
     /// it: there is no target to flip. The gate's flip goes to the
     /// target the mount points at, not to one the sequence names.
     NotOnTarget(String),
@@ -558,7 +558,7 @@ pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch = GS> {
     health: Mutex<Health>,
     held: Option<Held>,
     /// What the journal recorded as centered before the core started, until
-    /// the operator confirms the mount (ADR 0053).
+    /// the operator confirms the mount (ADR 0054).
     recorded: Option<CenteredRecord>,
     /// That target, once the operator confirmed the mount and it still
     /// reports being on it. The flip alone uses it: nothing else treats the
@@ -645,7 +645,7 @@ where
     /// journal's record of a centered target becomes the target the flip may
     /// go to only if the mount is known and tracking, and reports a settled
     /// position within the centering tolerance of where it was when the
-    /// record was made (ADR 0053). Otherwise the reason is kept for the
+    /// record was made (ADR 0054). Otherwise the reason is kept for the
     /// operator and returned. Only the confirmation of the mount may call it.
     pub fn adopt_recorded(&mut self) -> Result<(), String> {
         let Some(record) = self.recorded.take() else {

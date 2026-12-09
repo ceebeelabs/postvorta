@@ -1372,7 +1372,7 @@ impl Rig {
     }
 }
 
-/// Issue #334, ADR 0053: after a restart on the first side past the meridian
+/// Issue #334, ADR 0054: after a restart on the first side past the meridian
 /// the journal's record of the centered target is taken once the operator has
 /// confirmed the mount, and the flip is offered as before.
 #[test]
@@ -1447,7 +1447,7 @@ fn an_offer_made_from_the_journals_record_lapses_when_the_mount_becomes_unknown(
 
 /// The mount reports a position that is not where the journal recorded the
 /// target centered: the record is not taken, the flip is not offered and the
-/// interface says why (ADR 0053).
+/// interface says why (ADR 0054).
 #[test]
 fn the_flip_is_not_offered_after_a_restart_for_a_mount_that_is_not_where_it_was_centered() {
     let rig = Rig::start();

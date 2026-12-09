@@ -1284,7 +1284,7 @@ impl Engine {
                 self.earlier_cutoff = None;
                 self.points()?.acknowledge_sync(&sync)?;
                 // The operator has looked at the mount: the journal's record
-                // of a centered target may now be taken (ADR 0053).
+                // of a centered target may now be taken (ADR 0054).
                 let adopted = self.points()?.adopt_recorded();
                 match adopted {
                     Ok(()) => {}

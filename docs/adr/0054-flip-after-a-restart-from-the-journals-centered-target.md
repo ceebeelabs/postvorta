@@ -1,4 +1,4 @@
-# 0053. Offer the flip after a restart for the target the journal records as centered
+# 0054. Offer the flip after a restart for the target the journal records as centered
 
 - Status: Proposed
 - Date: 2026-12-09

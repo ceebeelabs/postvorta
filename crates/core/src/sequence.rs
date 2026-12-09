@@ -854,7 +854,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 // whatever it stopped.
                 self.look(events)?;
                 pointed?;
-                // What a restart may take as centered (ADR 0053). A record
+                // What a restart may take as centered (ADR 0054). A record
                 // that cannot be written is only a claim lost: after a
                 // restart no flip is offered for it.
                 if let Some(centered) = self.pointing.take_centered() {

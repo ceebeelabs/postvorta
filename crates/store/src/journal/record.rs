@@ -150,7 +150,7 @@ pub enum Entry {
     },
     /// The sequence centered a target: the mount is on it. Nothing
     /// recorded after it that moves the mount or changes its tracking leaves
-    /// it standing (ADR 0053). Since format version 9.
+    /// it standing (ADR 0054). Since format version 9.
     TargetCentered {
         /// The target's name in the plan.
         target: String,

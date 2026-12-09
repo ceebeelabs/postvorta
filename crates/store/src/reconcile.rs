@@ -69,7 +69,7 @@ pub struct Report {
     /// What the records settle about the cover.
     pub cover: Cover,
     /// The latest `target_centered` record, if nothing recorded after it moves
-    /// the mount or changes its tracking (ADR 0053). It is a claim about a
+    /// the mount or changes its tracking (ADR 0054). It is a claim about a
     /// mount the core has not confirmed: the core adopts it only after the
     /// operator has, and only if the mount still reports the position.
     pub centered: Option<CenteredRecord>,
