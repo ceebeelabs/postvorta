@@ -4251,3 +4251,690 @@ fn a_cutoff_keeps_its_deadline_when_the_mount_is_confirmed_at_another_position()
     assert_eq!(rig.mount.received(), ["tracking off"]);
     assert_eq!(rig.gate.cutoff_report().unwrap().number, 1);
 }
+
+// The meridian flip (ADR 0011, ADR 0026, ADR 0048)
+
+use postvorta_motion::{FlipRefusal, Flipped};
+
+/// With the mount's sidereal time at 5 h, this target is 0.3 h = 1080 s past
+/// the meridian: far enough for `H_min` (300 s), and before the cutoff's
+/// window (1140 s).
+const FLIP_RA: f64 = 4.7;
+const FLIP_DEC: f64 = 40.0;
+
+/// A guided mount tracking `FLIP_RA` on the west side with the approved
+/// settings, as it is when the operator is offered the flip.
+fn flip_rig() -> GRig {
+    let rig = tracking_guided_at(FLIP_RA, FLIP_DEC, PierSide::West);
+    rig.gate.set_plan(plan());
+    rig
+}
+
+fn flip_target() -> OfDate {
+    of_date(FLIP_RA, FLIP_DEC)
+}
+
+/// What the mount does while the flip waits for it: slewing, then tracking on
+/// the given side, one poll at each wait.
+fn sleeping(rig: &GRig, arrival: Option<PierSide>) -> impl Fn(Duration) -> std::future::Ready<()> {
+    let mount = rig.mount.clone();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    move |_| {
+        let step = count.fetch_add(1, Ordering::SeqCst);
+        mount.with(|sim| {
+            match (step, arrival) {
+                (0, _) => sim.slew(),
+                (1, Some(side)) => sim.arrive(FLIP_RA, FLIP_DEC, side),
+                _ => {}
+            }
+            sim.poll();
+        });
+        std::future::ready(())
+    }
+}
+
+fn flip_with(rig: &GRig, arrival: Option<PierSide>) -> Result<Flipped, Refusal> {
+    let prompt = rig.gate.ask_flip(flip_target())?;
+    block_on(rig.gate.flip_while(
+        prompt,
+        flip_target(),
+        Some("f1"),
+        &|| true,
+        sleeping(rig, arrival),
+    ))
+}
+
+/// The flip's reports made good: slewing, then tracking on the east side.
+fn flip(rig: &GRig) -> Result<Flipped, Refusal> {
+    flip_with(rig, Some(PierSide::East))
+}
+
+#[test]
+fn a_confirmed_flip_stops_guiding_sends_one_go_to_and_ends_when_the_reports_show_the_east_side() {
+    let rig = flip_rig();
+    let flipped = flip(&rig).unwrap();
+    assert_eq!(flipped.answer, Outcome::Done);
+    assert_eq!(flipped.ended, Ok(()));
+    // PHD2 first, then one go-to to the target, after the flip's own intent.
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
+    assert_eq!(rig.mount.with(|sim| sim.targets.clone()), [flip_target()]);
+    assert_eq!(
+        rig.log.steps(),
+        [
+            Step::GuideStop,
+            Step::Flip {
+                target: flip_target()
+            }
+        ]
+    );
+    assert_eq!(
+        rig.log.with(|w| w.intents[1].command_id.clone()).as_deref(),
+        Some("f1")
+    );
+    assert_eq!(rig.log.results(), [StepResult::Done, StepResult::Done]);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    assert_eq!(
+        rig.mount
+            .with(|sim| sim.report.pier_side.settled().copied()),
+        Some(PierSide::East)
+    );
+    // Nothing more was sent, and nothing is retried.
+    rig.poll();
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn the_flip_is_not_offered_before_h_min_and_a_confirmation_cannot_wait_for_it() {
+    // 0.05 h = 180 s past the meridian, short of H_min (300 s).
+    let rig = tracking_guided_at(4.95, FLIP_DEC, PierSide::West);
+    rig.gate.set_plan(plan());
+    let early = rig.gate.ask_flip(of_date(4.95, FLIP_DEC)).unwrap_err();
+    assert_eq!(early, Refusal::Flip(FlipRefusal::TooEarly));
+    rig.nothing_happened();
+    // Time passes until the target is past H_min. Nothing was queued: nothing
+    // is sent until a question is asked again and answered.
+    for _ in 0..200 {
+        rig.poll();
+    }
+    rig.nothing_happened();
+    assert!(rig.gate.ask_flip(of_date(4.95, FLIP_DEC)).is_ok());
+    rig.nothing_happened();
+}
+
+#[test]
+fn the_flip_is_not_offered_inside_the_meridian_margin_even_past_h_min() {
+    // H_min of 300 s is 0.083 h, inside a margin of 0.1 h.
+    let rig = tracking_guided_at(4.91, FLIP_DEC, PierSide::West);
+    rig.gate.set_plan(plan());
+    assert_eq!(
+        rig.gate.ask_flip(of_date(4.91, FLIP_DEC)).unwrap_err(),
+        Refusal::Flip(FlipRefusal::TooEarly)
+    );
+    rig.nothing_happened();
+}
+
+#[test]
+fn each_precondition_that_does_not_hold_refuses_the_question_and_sends_nothing() {
+    // Not on the west side.
+    let rig = tracking_guided_at(FLIP_RA, FLIP_DEC, PierSide::East);
+    rig.gate.set_plan(plan());
+    assert_eq!(
+        rig.gate.ask_flip(flip_target()).unwrap_err(),
+        Refusal::Flip(FlipRefusal::NotWest(PierSide::East))
+    );
+    rig.nothing_happened();
+    // `TARGETPIERSIDE` other than AUTO does not make the mount unknown.
+    for forced in [TargetPierSide::West, TargetPierSide::East] {
+        let rig = flip_rig();
+        rig.mount
+            .with(|sim| sim.report.target_pier_side = idle(forced));
+        rig.poll();
+        assert_eq!(
+            rig.gate.state(),
+            State::Known(Phase::Tracking),
+            "{forced:?}"
+        );
+        assert_eq!(
+            rig.gate.ask_flip(flip_target()).unwrap_err(),
+            Refusal::Flip(FlipRefusal::TargetPierSide(forced))
+        );
+        rig.nothing_happened();
+    }
+    // Not tracking.
+    let rig = GRig::of(Rig::known(false));
+    rig.gate.set_plan(plan());
+    assert_eq!(
+        rig.gate.ask_flip(flip_target()).unwrap_err(),
+        Refusal::Flip(FlipRefusal::NotTracking)
+    );
+    rig.nothing_happened();
+    // No approved settings: no H_min.
+    let rig = tracking_guided_at(FLIP_RA, FLIP_DEC, PierSide::West);
+    assert_eq!(
+        rig.gate.ask_flip(flip_target()).unwrap_err(),
+        Refusal::Flip(FlipRefusal::NoSettings)
+    );
+    rig.nothing_happened();
+    // Parked: the reports contradict tracking, so the mount is unknown.
+    let rig = flip_rig();
+    rig.mount.with(|sim| sim.report.park = ok(Park::Parked));
+    rig.poll();
+    assert!(matches!(
+        rig.gate.ask_flip(flip_target()).unwrap_err(),
+        Refusal::Mount(Refused::Unknown(_))
+    ));
+    rig.nothing_happened();
+}
+
+#[test]
+fn an_unknown_mount_is_offered_no_flip_and_sent_nothing() {
+    let rig = GRig::of(Rig::new());
+    rig.gate.set_plan(plan());
+    assert!(matches!(
+        rig.gate.ask_flip(flip_target()).unwrap_err(),
+        Refusal::Mount(Refused::Unknown(_))
+    ));
+    rig.nothing_happened();
+}
+
+#[test]
+fn a_confirmation_lapses_when_the_mount_becomes_unknown_or_anything_else_changes() {
+    type Change = Box<dyn Fn(&GRig)>;
+    let changes: Vec<(&str, Change)> = vec![
+        (
+            "a Stop",
+            Box::new(|rig| {
+                let _ = block_on(rig.gate.stop(None));
+            }),
+        ),
+        (
+            "a connection lost",
+            Box::new(|rig| rig.gate.connection_lost()),
+        ),
+        (
+            "TARGETPIERSIDE changed and changed back",
+            Box::new(|rig| {
+                rig.mount
+                    .with(|sim| sim.report.target_pier_side = idle(TargetPierSide::East));
+                rig.poll();
+                rig.mount
+                    .with(|sim| sim.report.target_pier_side = idle(TargetPierSide::Auto));
+                rig.poll();
+            }),
+        ),
+        (
+            "another go-to",
+            Box::new(|rig| {
+                let _ = block_on(rig.gate.goto(of_date(8.0, 20.0), None, None));
+            }),
+        ),
+        (
+            "tracking off",
+            Box::new(|rig| {
+                let _ = block_on(rig.gate.set_tracking(Tracking::Off, None));
+            }),
+        ),
+    ];
+    for (what, change) in changes {
+        let rig = flip_rig();
+        let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+        change(&rig);
+        let sent_before = rig.mount.received();
+        let steps_before = rig.log.steps();
+        let refused = block_on(rig.gate.flip_while(
+            prompt,
+            flip_target(),
+            None,
+            &|| true,
+            sleeping(&rig, Some(PierSide::East)),
+        ));
+        assert!(refused.is_err(), "{what}");
+        assert_eq!(rig.mount.received(), sent_before, "{what}");
+        assert_eq!(rig.log.steps(), steps_before, "{what}");
+    }
+}
+
+#[test]
+fn a_confirmation_made_by_another_gate_or_for_another_target_flips_nothing() {
+    let rig = flip_rig();
+    let other = flip_rig();
+    let prompt = other.gate.ask_flip(flip_target()).unwrap();
+    let refused =
+        block_on(
+            rig.gate
+                .flip_while(prompt, flip_target(), None, &|| true, sleeping(&rig, None)),
+        );
+    assert_eq!(refused.unwrap_err(), Refusal::Withdrawn);
+    rig.nothing_happened();
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let refused = block_on(rig.gate.flip_while(
+        prompt,
+        of_date(FLIP_RA - 2.0, FLIP_DEC),
+        None,
+        &|| true,
+        sleeping(&rig, None),
+    ));
+    assert_eq!(
+        refused.unwrap_err(),
+        Refusal::Flip(FlipRefusal::OtherTarget)
+    );
+    rig.nothing_happened();
+}
+
+#[test]
+fn a_flip_that_arrives_on_the_west_side_makes_the_mount_unknown_and_is_not_retried() {
+    let rig = flip_rig();
+    let flipped = flip_with(&rig, Some(PierSide::West)).unwrap();
+    assert_eq!(flipped.ended, Err(Cause::WrongArrival(Miss::Side)));
+    assert_eq!(rig.log.results(), [StepResult::Done, StepResult::Unknown]);
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 1);
+    rig.poll();
+    rig.poll();
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn a_flip_that_does_not_end_by_its_deadline_is_unknown_with_no_retry() {
+    let rig = flip_rig();
+    let mount = rig.mount.clone();
+    // The mount slews and never arrives: each wait is one poll, a second.
+    let sleeping = move |_| {
+        mount.with(|sim| {
+            sim.slew();
+            sim.poll();
+        });
+        std::future::ready(())
+    };
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let flipped = block_on(
+        rig.gate
+            .flip_while(prompt, flip_target(), None, &|| true, sleeping),
+    )
+    .unwrap();
+    assert_eq!(
+        flipped.ended,
+        Err(Cause::Command(Motion::Flip, Ending::TimedOut))
+    );
+    assert_eq!(rig.log.results(), [StepResult::Done, StepResult::Unknown]);
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn a_flip_the_driver_refuses_or_fails_makes_the_mount_unknown_and_sends_no_second_go_to() {
+    for answer in [
+        Outcome::Failed("driver error".to_string()),
+        Outcome::Refused("no".to_string()),
+        Outcome::Unknown("no reply".to_string()),
+    ] {
+        let rig = flip_rig();
+        rig.mount.with(|sim| sim.goto_answer = answer.clone());
+        let flipped = flip(&rig).unwrap();
+        assert!(flipped.ended.is_err(), "{answer:?}");
+        assert!(matches!(rig.gate.state(), State::Unknown(_)), "{answer:?}");
+        assert_eq!(rig.mount.received(), ["goto"], "{answer:?}");
+        assert_ne!(rig.log.results().last(), Some(&StepResult::Done));
+        rig.poll();
+        assert_eq!(rig.mount.received(), ["goto"], "{answer:?}");
+        // Unknown state sends nothing, a second flip included.
+        assert!(matches!(
+            rig.gate.ask_flip(flip_target()).unwrap_err(),
+            Refusal::Mount(Refused::Unknown(_))
+        ));
+        assert_eq!(rig.mount.received(), ["goto"], "{answer:?}");
+    }
+}
+
+#[test]
+fn an_axis_that_is_not_initialized_or_an_ra_axis_that_does_not_run_does_not_confirm_a_flip() {
+    // Not initialized: the reports are unusable, the mount is unknown.
+    let rig = flip_rig();
+    let mount = rig.mount.clone();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sleeping = move |_| {
+        let step = count.fetch_add(1, Ordering::SeqCst);
+        mount.with(|sim| {
+            match step {
+                0 => sim.slew(),
+                1 => {
+                    sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East);
+                    sim.report.dec_axis.initialized = ok(false);
+                }
+                _ => {}
+            }
+            sim.poll();
+        });
+        std::future::ready(())
+    };
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let flipped = block_on(
+        rig.gate
+            .flip_while(prompt, flip_target(), None, &|| true, sleeping),
+    )
+    .unwrap();
+    assert!(flipped.ended.is_err());
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    assert_eq!(rig.mount.received(), ["goto"]);
+    // The RA axis stopped while tracking is on: not confirmed, and the
+    // deadline ends it.
+    let rig = flip_rig();
+    let mount = rig.mount.clone();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sleeping = move |_| {
+        let step = count.fetch_add(1, Ordering::SeqCst);
+        mount.with(|sim| {
+            match step {
+                0 => sim.slew(),
+                1 => {
+                    sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East);
+                    sim.report.ra_axis.motor = ok(Motor::Stopped);
+                }
+                _ => *sim.clock.0.lock().unwrap() += Duration::from_secs(30),
+            }
+            sim.poll();
+        });
+        std::future::ready(())
+    };
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let flipped = block_on(
+        rig.gate
+            .flip_while(prompt, flip_target(), None, &|| true, sleeping),
+    )
+    .unwrap();
+    assert!(flipped.ended.is_err());
+    assert_eq!(rig.log.results().last(), Some(&StepResult::Unknown));
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn a_mount_that_becomes_unknown_between_the_two_messages_is_not_sent_the_coordinates() {
+    let rig = flip_rig();
+    rig.mount.with(|sim| sim.alert_between = true);
+    let flipped = flip(&rig).unwrap();
+    assert!(flipped.ended.is_err());
+    assert!(matches!(flipped.answer, Outcome::Refused(_)));
+    assert_eq!(rig.mount.with(|sim| sim.coordinates), 0);
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    assert_eq!(rig.mount.received(), ["goto"]);
+}
+
+#[test]
+fn a_flip_whose_intent_cannot_be_written_is_not_sent() {
+    let rig = flip_rig();
+    rig.log.with(|w| w.fail_intents = true);
+    let refused = flip(&rig).unwrap_err();
+    assert!(matches!(refused, Refusal::Journal(_)), "{refused:?}");
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn a_flip_goes_only_if_phd2_reads_stopped_and_sends_nothing_otherwise() {
+    let rig = flip_rig();
+    rig.guider.with(|g| g.stop_makes_stopped = false);
+    let refused = flip(&rig).unwrap_err();
+    assert!(matches!(refused, Refusal::Guider(_)), "{refused:?}");
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(rig.log.steps(), [Step::GuideStop]);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn the_flip_waits_for_the_guide_pulses_and_is_refused_if_they_do_not_end() {
+    // A pulse that ends: the flip goes.
+    let rig = flip_rig();
+    rig.mount.with(|sim| sim.report.guide_we = busy());
+    let mount = rig.mount.clone();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sleeping = move |_| {
+        let step = count.fetch_add(1, Ordering::SeqCst);
+        mount.with(|sim| {
+            match step {
+                // The pulse ends after three looks.
+                3 => sim.report.guide_we = idle(postvorta_model::NoPulse),
+                4 => sim.slew(),
+                5 => sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East),
+                _ => {}
+            }
+            sim.poll();
+        });
+        std::future::ready(())
+    };
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let flipped = block_on(
+        rig.gate
+            .flip_while(prompt, flip_target(), None, &|| true, sleeping),
+    )
+    .unwrap();
+    assert_eq!(flipped.ended, Ok(()));
+    // Not before the pulse was over.
+    assert_eq!(rig.mount.received(), ["goto"]);
+    // A pulse that never ends: nothing is sent, and no flip intent is written.
+    let rig = flip_rig();
+    rig.mount.with(|sim| sim.report.guide_ns = busy());
+    let mount = rig.mount.clone();
+    let sleeping = move |_| {
+        mount.with(|sim| {
+            sim.poll();
+            // The mount is polled, so it stays known while the pulse is timed.
+            sim.report.guide_ns = busy();
+        });
+        std::future::ready(())
+    };
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let refused = block_on(
+        rig.gate
+            .flip_while(prompt, flip_target(), None, &|| true, sleeping),
+    )
+    .unwrap_err();
+    assert_eq!(refused, Refusal::Flip(FlipRefusal::PulsesBusy));
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(rig.log.steps(), [Step::GuideStop]);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn a_flip_is_withdrawn_when_the_caller_no_longer_wants_it() {
+    let rig = flip_rig();
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let refused =
+        block_on(
+            rig.gate
+                .flip_while(prompt, flip_target(), None, &|| false, sleeping(&rig, None)),
+        );
+    assert_eq!(refused.unwrap_err(), Refusal::Withdrawn);
+    assert!(rig.mount.received().is_empty());
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn the_cutoff_that_is_being_carried_out_holds_the_flip_back() {
+    let rig = flip_rig();
+    rig.guider.with(|g| g.stop_polls = usize::MAX);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    rig.mount.with(|sim| sim.lst = FLIP_RA + 1141.0 / 3600.0);
+    let _ = run(&|| rig.poll(), &mut cutoff, 2);
+    assert!(rig.gate.cutoff_underway());
+    assert_eq!(
+        rig.gate.ask_flip(flip_target()).unwrap_err(),
+        Refusal::CutoffUnderway
+    );
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
+fn the_first_side_cutoff_does_not_fire_after_the_flip_is_confirmed() {
+    let rig = flip_rig();
+    let mut cutoff = rig.gate.cutoff(plan(), flip_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 5);
+    let flipped = flip(&rig).unwrap();
+    assert_eq!(flipped.ended, Ok(()));
+    // Past `H_max` of the first side (1200 s) by far, short of `H_end - L`.
+    let alerts = run(&|| rig.poll(), &mut cutoff, 300);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert!(!rig.gate.cutoff_underway());
+    assert!(!cutoff.cut_off());
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn a_slew_that_crosses_the_first_side_window_is_not_cut_off_and_arrives() {
+    let rig = flip_rig();
+    let cutoff = std::sync::Mutex::new(rig.gate.cutoff(plan(), flip_target()));
+    let alerts = std::sync::Mutex::new(Vec::new());
+    let mount = rig.mount.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let flipped =
+        block_on(
+            rig.gate
+                .flip_while(prompt, flip_target(), Some("f1"), &|| true, |_| {
+                    let step = count.fetch_add(1, Ordering::SeqCst);
+                    mount.with(|sim| {
+                        match step {
+                            // The window of the first side opens as the slew starts.
+                            0 => {
+                                sim.slew();
+                                sim.lst = FLIP_RA + 1141.0 / 3600.0;
+                            }
+                            3 => sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East),
+                            _ => {}
+                        }
+                        sim.poll();
+                    });
+                    alerts
+                        .lock()
+                        .unwrap()
+                        .extend(block_on(cutoff.lock().unwrap().tick()));
+                    std::future::ready(())
+                }),
+        )
+        .unwrap();
+    assert_eq!(flipped.ended, Ok(()));
+    let alerts = alerts.into_inner().unwrap();
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert!(!rig.gate.cutoff_underway());
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn a_stop_that_completes_while_the_flip_outcome_is_written_ends_the_wait() {
+    let rig = flip_rig();
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let mount = rig.mount.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let flipped =
+        block_on(
+            rig.gate
+                .flip_while(prompt, flip_target(), Some("f1"), &|| true, |_| {
+                    let step = count.fetch_add(1, Ordering::SeqCst);
+                    mount.with(|sim| match step {
+                        0 => {
+                            sim.slew();
+                            sim.poll();
+                        }
+                        1 => {
+                            sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East);
+                            sim.poll();
+                        }
+                        _ => {}
+                    });
+                    if step == 1 {
+                        // The operator's Stop completes: the mount is stopped.
+                        let _ = block_on(rig.gate.stop(None));
+                        mount.with(|sim| sim.poll());
+                    }
+                    std::future::ready(())
+                }),
+        )
+        .unwrap();
+    assert!(flipped.ended.is_err());
+    assert_eq!(
+        flipped.ended,
+        Err(Cause::Command(Motion::Flip, Ending::Aborted))
+    );
+    // The Stop leaves the mount known, and nothing is sent after it.
+    assert!(matches!(
+        rig.gate.state(),
+        State::Known(Phase::Stopping | Phase::Stopped)
+    ));
+}
+
+#[test]
+fn the_second_side_limit_still_turns_tracking_off_after_the_flip() {
+    let rig = flip_rig();
+    let mut cutoff = rig.gate.cutoff(plan(), flip_target());
+    let flipped = flip(&rig).unwrap();
+    assert_eq!(flipped.ended, Ok(()));
+    // `H_end - L` is 7140 s past the meridian; the target is at 1080 s now.
+    rig.mount.with(|sim| sim.lst = FLIP_RA + 7141.0 / 3600.0);
+    let _ = run(&|| rig.poll(), &mut cutoff, 2);
+    assert!(rig.gate.cutoff_underway());
+    let _ = run(&|| rig.poll(), &mut cutoff, 30);
+    assert_eq!(rig.mount.received(), ["goto", "tracking off"]);
+}
+
+#[test]
+fn a_finished_cutoff_is_stood_down_when_the_confirmed_flip_is_sent() {
+    let rig = flip_rig();
+    let mut cutoff = rig.gate.cutoff(plan(), flip_target());
+    // The window opens and tracking off is sent, which the mount ignores: the
+    // cutoff ends without a stopped mount.
+    rig.mount.with(|sim| sim.obeys = false);
+    rig.mount.with(|sim| sim.lst = FLIP_RA + 1141.0 / 3600.0);
+    let _ = run(&|| rig.poll(), &mut cutoff, 60);
+    assert!(rig.gate.cutoff_underway());
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    // The operator looks at the mount, which tracks, and confirms it.
+    rig.guider
+        .with(|g| g.report.state = ok(GuiderState::Guiding));
+    rig.mount.with(|sim| {
+        sim.obeys = true;
+        sim.report.tracking = ok(Tracking::On);
+    });
+    for _ in 0..3 {
+        rig.poll();
+    }
+    let prompt = rig.gate.ask_state().unwrap();
+    rig.gate.confirm_state(prompt, None).unwrap();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    assert!(rig.gate.cutoff_underway());
+    // Go-tos stay refused while it holds.
+    assert_eq!(
+        block_on(rig.gate.goto(of_date(9.0, 10.0), None, None)).unwrap_err(),
+        Refusal::CutoffUnderway
+    );
+    // The confirmed flip stands it down as it is sent.
+    let sent = rig.mount.received().len();
+    let flipped = flip(&rig).unwrap();
+    assert_eq!(flipped.ended, Ok(()));
+    assert!(!rig.gate.cutoff_underway());
+    assert_eq!(rig.mount.received().len(), sent + 1);
+}
+
+#[test]
+fn one_unsettled_pier_side_reading_makes_the_mount_unknown_and_does_not_open_the_window() {
+    // East side, 2.1 h = 7560 s past the meridian: `H_end - L` (7140 s) has
+    // passed. One report whose pier side is busy is enough to make the mount
+    // unknown, so the window does not open and nothing is sent: no second
+    // reading is needed before it counts.
+    let rig = tracking_guided_at(2.9, 40.0, PierSide::East);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    rig.mount.with(|sim| sim.report.pier_side = busy());
+    rig.mount.with(Sim::poll);
+    let alerts = block_on(cutoff.tick());
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    assert!(!rig.gate.cutoff_underway());
+    assert!(
+        alerts
+            .iter()
+            .all(|alert| matches!(alert, Alert::MountUnknown { .. })),
+        "{alerts:?}"
+    );
+    rig.nothing_happened();
+}

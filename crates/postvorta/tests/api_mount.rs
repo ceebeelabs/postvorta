@@ -1249,3 +1249,95 @@ fn a_signal_during_a_go_to_waits_for_the_outcome_and_starts_no_step() {
     // No step was begun after the signal: the session did not go on.
     assert!(!journal.contains("\"frame_saved\""), "{journal}");
 }
+
+/// The log line of the quit may stall (its disk may be the one that hangs),
+/// and the quit is already in force meanwhile: a go-to that finishes during
+/// the stall is followed by no centering exposure.
+#[test]
+fn a_stalled_log_does_not_let_a_finishing_go_to_start_an_exposure() {
+    let rig = Rig::start();
+    rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    let from = Instant::now();
+    while rig.mount_sent(GOTO) == 0 {
+        assert!(from.elapsed() < LONG, "no go-to");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let Rig { core, .. } = rig;
+    let Core {
+        served,
+        home,
+        server,
+        ..
+    } = core;
+    // A named pipe nobody reads: opening the log to append blocks.
+    let log = home.logs().join("postvorta.log");
+    fs::remove_file(&log).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&log)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (status, said) = served.quit("TERM");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        exposures(&server),
+        0,
+        "an exposure started after the signal"
+    );
+    assert_eq!(status.code(), Some(0), "{said}");
+}
+
+/// The flip is offered once the sequence has stopped for want of time, asked
+/// once, and the sequence goes on from the east side (issue #138; ADR 0011).
+#[test]
+fn a_light_that_does_not_fit_offers_the_flip_which_is_confirmed_once_and_the_session_goes_on() {
+    // A margin of 30 s makes the sequence stop 30 s before the window.
+    let rig = Rig::configured(&[], |text| {
+        text.replace(
+            "exposure_margin_seconds = 0.5",
+            "exposure_margin_seconds = 30",
+        )
+    });
+    let session = rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    // The mount tracks the target on the west side. Not asked yet: a
+    // confirmation could only be for a prompt that is there.
+    assert!(rig.core.state()["prompt"]["kind"] != "flip");
+    let (status, _) = rig.core.command("confirm", json!({"prompt_id": "made-up"}));
+    assert_eq!(status, 409);
+    let state = rig.core.state();
+    let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+        .as_f64()
+        .unwrap();
+    // 25 s before the window opens at 840 s past the meridian.
+    rig.core
+        .server
+        .set_sidereal_time((ra + 840.0 / 3600.0 - 25.0 / 3590.0).rem_euclid(24.0));
+    let go_tos = rig.mount_sent(GOTO);
+    rig.confirm("recalibration");
+
+    let prompt = rig.prompt("flip");
+    assert!(prompt["text"].as_str().unwrap().contains("east side"));
+    let state = rig.core.state();
+    assert_eq!(state["pause"]["kind"], "no_room", "{state:#}");
+    // Nothing is sent for the question.
+    assert_eq!(rig.mount_sent(GOTO), go_tos);
+    assert_eq!(saved(&state), 0);
+    rig.confirm("flip");
+
+    // The calibration made before the flip is still to be checked in PHD2:
+    // the sequence stops for that before it guides again.
+    rig.confirm("calibration_side");
+    rig.core.done("resume", json!({}));
+    let state = rig.core.until_status("finished");
+    assert_eq!(saved(&state), 2, "{state:#}");
+    // The flip's go-to and the centering after it.
+    assert_eq!(rig.mount_sent(GOTO), go_tos + 2);
+    let journal = rig.core.journal(&session);
+    assert_eq!(journal.matches("\"kind\":\"flip\"").count(), 1, "{journal}");
+    // Not tracking off, and not asked again.
+    assert_eq!(rig.mount_sent(TRACK), 0);
+    assert_eq!(rig.mount_sent(ABORT), 0);
+}

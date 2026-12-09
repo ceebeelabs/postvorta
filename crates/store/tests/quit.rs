@@ -291,3 +291,34 @@ fn a_step_reporting_as_quit_looks_is_never_lost_between_the_two_waits() {
         );
     }
 }
+
+/// An intent either is refused or is recorded and then has an outcome: no
+/// step slips in after quit has scanned and is left to run unrecorded.
+#[test]
+fn an_intent_admitted_as_quit_scans_is_always_given_an_outcome() {
+    for round in 0..60 {
+        let root = TempRoot::new();
+        let writers = Writers::default();
+        let journal = Arc::new(journal_with(&root, &writers));
+        let barrier = Arc::new(Barrier::new(2));
+        let admitting = {
+            let (journal, barrier) = (journal.clone(), barrier.clone());
+            thread::spawn(move || {
+                barrier.wait();
+                // Waited for here: the answer borrows the journal.
+                wait(journal.step_intent(intent(false)).1)
+            })
+        };
+        barrier.wait();
+        writers.quit(Duration::ZERO);
+        let _ = admitting.join().unwrap();
+        assert_eq!(writers.wait(BOUND), 0);
+        drop(journal);
+        let all = entries(&root);
+        let intents = all
+            .iter()
+            .filter(|entry| matches!(entry, Entry::StepIntent { .. }))
+            .count();
+        assert_eq!(outcomes(&root).len(), intents, "round {round}");
+    }
+}

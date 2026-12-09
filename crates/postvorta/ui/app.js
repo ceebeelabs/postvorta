@@ -338,6 +338,13 @@ function render() {
   const side = state.mount.second_side;
   const awake = state.keep_awake.alert;
   const network = state.access.reachable_from_network;
+  // Always in the header: whether other devices can reach the core.
+  draw("reach", network, () => {
+    byId("reach").textContent = network
+      ? "Reachable from the network, over plain HTTP."
+      : "Reachable from this Mac only.";
+    byId("reach").className = network ? "warn" : "";
+  });
   draw("alerts", [network, awake, state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
     const parts = [];
     // The operator switched this on; the token and this page travel unprotected.
@@ -424,6 +431,8 @@ function drawPrompt(runId, prompt) {
     label = "Record this decision";
   } else if (prompt.kind === "unknown_step") {
     label = "Treat the step as not done";
+  } else if (prompt.kind === "flip") {
+    label = "Flip the mount";
   }
   const button = el("button", label);
   button.type = "button";

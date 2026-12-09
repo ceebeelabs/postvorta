@@ -154,6 +154,8 @@ pub struct Server {
     listener: TcpListener,
     address: SocketAddr,
     network: bool,
+    /// `host_names` is set and the address is loopback.
+    names_unused: bool,
     /// What a request's `Host` may be.
     names: Vec<String>,
     config: Arc<Config>,
@@ -200,10 +202,17 @@ impl Running {
         self.log
             .write(event)
             .map_err(|error| StartError::Files(self.logs.clone(), error))?;
+        let names_unused = !network && !self.config.host_names.is_empty();
+        if names_unused {
+            self.log
+                .write(Event::HostNamesOnLoopback)
+                .map_err(|error| StartError::Files(self.logs.clone(), error))?;
+        }
         Ok(Server {
             listener,
             address,
             network,
+            names_unused,
             names,
             config: Arc::new(self.config.clone()),
             support: self.support.clone(),
@@ -227,6 +236,13 @@ impl Server {
             self.address,
             server::reach(self.network)
         )
+    }
+
+    /// The line to print after the startup message when `host_names` is set
+    /// and the core listens on loopback only.
+    pub fn startup_warning(&self) -> Option<String> {
+        self.names_unused
+            .then(|| format!("postvorta: warning: {}", server::HOST_NAMES_ON_LOOPBACK))
     }
 
     /// Other bounds on what clients may take than the usual ones.

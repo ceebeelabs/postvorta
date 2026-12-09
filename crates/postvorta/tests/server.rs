@@ -333,9 +333,28 @@ fn loopback_is_said_to_be_this_mac_only_and_the_command_line_wins_over_the_file(
     let said = served.stop();
     assert!(said.contains("reachable from this Mac only"), "{said}");
     assert!(!said.contains("network"), "{said}");
+    // No `host_names`: nothing to warn of.
+    assert!(!said.contains("warning"), "{said}");
     let log = home.log_text();
     assert!(log.contains(&format!(" listening on {address}\n")), "{log}");
     assert!(!log.contains("network"), "{log}");
+    assert!(!log.contains("host_names"), "{log}");
+}
+
+#[test]
+fn host_names_on_loopback_is_said_once_at_startup_and_in_the_log() {
+    let home = TempHome::new();
+    home.configure(&format!(
+        "{}host_names = ['mac.local']\n",
+        home.serving_lines()
+    ));
+    let served = home.serve(&[]);
+    let said = served.stop();
+    let warning = "only `listen` or `--listen` opens the core to other devices";
+    assert_eq!(said.matches(warning).count(), 1, "{said}");
+    assert!(said.contains("`host_names` is set"), "{said}");
+    let log = home.log_text();
+    assert_eq!(log.matches(warning).count(), 1, "{log}");
 }
 
 #[test]

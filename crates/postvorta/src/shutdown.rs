@@ -67,6 +67,8 @@ pub(crate) fn on_signals(writers: Writers, logs: PathBuf) -> io::Result<()> {
 /// What a signal does: waits for the work under way for `work`, then for the
 /// journals for `journals`. Returns the exit code: 1 if anything was left.
 fn quit(writers: &Writers, logs: &Path, work: Duration, journals: Duration) -> i32 {
+    // First: the log may stall, and nothing may start meanwhile.
+    writers.begin_quit();
     write_log(logs, Event::Quit);
     let left = writers.quit(work);
     if !left.none() {

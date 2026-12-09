@@ -158,6 +158,13 @@ impl Writers {
         self.work.quitting.clone()
     }
 
+    /// Sets the quit flag, and nothing more: what starts work looks at it
+    /// from now on. [`Writers::quit`] does this first, and a caller that has
+    /// something slow to do before it, a log line, calls this before that.
+    pub fn begin_quit(&self) {
+        self.work.quitting.store(true, Ordering::SeqCst);
+    }
+
     /// Counts a frame commit as under way until the result is dropped.
     pub fn busy(&self) -> Busy {
         self.work.commits.fetch_add(1, Ordering::SeqCst);
@@ -173,7 +180,7 @@ impl Writers {
     /// says one thing. The records are not waited for: that is
     /// [`Writers::wait`].
     pub fn quit(&self, within: Duration) -> Left {
-        self.work.quitting.store(true, Ordering::SeqCst);
+        self.begin_quit();
         let from = Instant::now();
         while !self.under_way().none() && from.elapsed() < within {
             thread::sleep(Duration::from_millis(10));
@@ -624,9 +631,17 @@ impl IntentJournal for Journal {
 
 impl Journal {
     fn intend(&self, intent: Intent) -> (StepId, Intended) {
-        // The cutoff stays: it only stops tracking, and a refusal here could
-        // leave a mount tracking past its limit.
+        // Under the lock quit takes, and the quit flag looked at under it, so
+        // that quit scans the steps after this one is in them, or this one
+        // sees the flag. The cutoff stays: it only stops tracking, and a
+        // refusal here could leave a mount tracking past its limit.
+        let mut sets = self
+            .steps
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.work.quitting.load(Ordering::SeqCst) && !intent.cutoff {
+            drop(sets);
             let (reply, written) = written();
             reply.send(Err(JournalError(
                 "the core is quitting and starts no step".into(),
@@ -635,14 +650,6 @@ impl Journal {
             return (StepId(0), Intended::refused(written));
         }
         let step = self.next_step.fetch_add(1, Ordering::Relaxed);
-        // Under the lock quit takes, so that quit sees the step open or sees
-        // its record queued, and not the quitting flag set with this step
-        // neither.
-        let mut sets = self
-            .steps
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         sets.open.insert(step);
         let written = self.submit(Entry::StepIntent {
             step,
@@ -825,6 +832,7 @@ enum Marked {
     Exposure,
     Saved,
     Acceptance,
+    Flip,
     Other,
 }
 
@@ -855,6 +863,10 @@ impl Writer {
                 command: RecordedStep::Exposure { .. },
                 ..
             } => Marked::Exposure,
+            Entry::StepIntent {
+                command: RecordedStep::Flip { .. },
+                ..
+            } => Marked::Flip,
             Entry::FrameSaved { .. } => Marked::Saved,
             Entry::FindingAccepted { .. } => Marked::Acceptance,
             _ => Marked::Other,
@@ -893,6 +905,7 @@ impl Writer {
             Marked::Exposure => crash::reached(CrashPoint::AfterExposureIntent),
             Marked::Saved => crash::reached(CrashPoint::AfterSaved),
             Marked::Acceptance => crash::reached(CrashPoint::AfterAcceptance),
+            Marked::Flip => crash::reached(CrashPoint::AfterFlipIntent),
             Marked::Other => {}
         }
         self.length += line.len() as u64;
