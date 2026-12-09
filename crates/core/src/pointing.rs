@@ -366,8 +366,7 @@ impl Health {
         }
     }
 
-    /// `frames` is the guider's count of locked frames now.
-    fn event(&mut self, event: GuiderEvent, frames: u64) {
+    fn event(&mut self, event: GuiderEvent) {
         match event {
             GuiderEvent::Lost { reason } => self.lose(format!(
                 "the connection to PHD2 closed or sent an unreadable line: {reason}"
@@ -376,9 +375,11 @@ impl Health {
             GuiderEvent::LoopingExposuresStopped => self.lose("PHD2 stopped its exposures"),
             GuiderEvent::LockPositionLost => self.lose("PHD2 lost the lock position"),
             GuiderEvent::Paused => self.lose("PHD2 is paused"),
-            GuiderEvent::StarLost => {
-                if self.star_gone.is_none_or(|noted| frames > noted) {
-                    self.star_gone = Some(frames);
+            // By the count when it arrived, not now: a star that has returned
+            // since does not make the events of one loss into several.
+            GuiderEvent::StarLost { locked_frames } => {
+                if self.star_gone.is_none_or(|noted| locked_frames > noted) {
+                    self.star_gone = Some(locked_frames);
                     self.marks.push(("a guide star was lost".to_owned(), false));
                 }
             }
@@ -446,10 +447,12 @@ struct Approval {
 /// The gate with PHD2 attached, which the sequence points through.
 pub type GuidedGate<M, J, S, K, GC, GS> = MotionGate<M, J, S, K, Guided<GC, GS>>;
 
-/// Points, centers, guides and dithers for a sequence.
-pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm> {
+/// Points, centers, guides and dithers for a sequence. `Watch` is what it
+/// watches the guider through: the gate's own `GS`, unless a test stands
+/// between.
+pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch = GS> {
     gate: Arc<GuidedGate<M, J, S, K, GC, GS>>,
-    guider: GS,
+    guider: Watch,
     solver: Sol,
     centering: Centering<A, Tm>,
     settings: Settings,
@@ -474,7 +477,7 @@ pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm> {
     said_cutoff: u64,
 }
 
-impl<M, J, S, K, GC, GS, Sol, A, Tm> Pointed<M, J, S, K, GC, GS, Sol, A, Tm>
+impl<M, J, S, K, GC, GS, Sol, A, Tm, Watch> Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch>
 where
     M: MountControl,
     J: IntentJournal,
@@ -485,12 +488,13 @@ where
     Sol: Solver,
     A: Aside,
     Tm: Time,
+    Watch: GuiderStatus,
 {
     /// `guider` reads the same PHD2 the gate commands, and this is the one
     /// consumer of its events. Nothing is sent.
     pub fn new(
         gate: Arc<GuidedGate<M, J, S, K, GC, GS>>,
-        guider: GS,
+        guider: Watch,
         solver: Sol,
         centering: Centering<A, Tm>,
         settings: Settings,
@@ -622,13 +626,8 @@ where
     /// Takes in the events that have arrived.
     fn take_events(&self) {
         while let Some(event) = now(&self.guider) {
-            self.take_event(event);
+            self.health().event(event);
         }
-    }
-
-    fn take_event(&self, event: GuiderEvent) {
-        let frames = self.guider.locked_frames();
-        self.health().event(event, frames);
     }
 
     /// Takes in what has arrived, and looks at the age of the star and, with
@@ -675,7 +674,7 @@ where
                     .await
                 };
                 if let Some(event) = event {
-                    self.take_event(event);
+                    self.health().event(event);
                 }
                 if timer.now() >= next {
                     next = timer.now() + self.poll;
@@ -788,7 +787,8 @@ where
     }
 }
 
-impl<C, M, J, S, K, GC, GS, Sol, A, Tm> Pointing<C> for Pointed<M, J, S, K, GC, GS, Sol, A, Tm>
+impl<C, M, J, S, K, GC, GS, Sol, A, Tm, Watch> Pointing<C>
+    for Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch>
 where
     C: Camera,
     M: MountControl,
@@ -800,6 +800,7 @@ where
     Sol: Solver,
     A: Aside,
     Tm: Time,
+    Watch: GuiderStatus,
 {
     fn commands_mount(&self) -> bool {
         true
@@ -1110,7 +1111,7 @@ where
     }
 }
 
-impl<M, J, S, K, GC, GS, Sol, A, Tm> Pointed<M, J, S, K, GC, GS, Sol, A, Tm>
+impl<M, J, S, K, GC, GS, Sol, A, Tm, Watch> Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch>
 where
     M: MountControl,
     J: IntentJournal,
@@ -1121,6 +1122,7 @@ where
     Sol: Solver,
     A: Aside,
     Tm: Time,
+    Watch: GuiderStatus,
 {
     /// What a go-to to the target would do, or why the sequence does not make
     /// one. A go-to that would be the meridian flip of a target being imaged

@@ -514,7 +514,13 @@ pub struct GuiderReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuiderEvent {
-    StarLost,
+    /// A guide frame had no star to lock on. Sent for each such frame.
+    StarLost {
+        /// [`GuiderStatus::locked_frames`] as it was when this arrived, which
+        /// may be long before it is read. Two with the same count had no
+        /// locked star between them.
+        locked_frames: u64,
+    },
     LockPositionLost,
     GuidingStopped,
     LoopingExposuresStopped,
