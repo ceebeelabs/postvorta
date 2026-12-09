@@ -706,9 +706,9 @@ fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
         let prompt = operator.stop_at_recalibration.take().unwrap();
         // Slow guide frames, so that the settle is still under way.
         phd2.set_frame_time(Duration::from_millis(300));
-        if matches!(loss, Loss::SettleDoneNeverSent) {
-            phd2.withhold_settle_done();
-        }
+        // The settle stays under way until the loss is injected: for the
+        // first two losses too, `SettleDone` is held back.
+        phd2.withhold_settle_done();
         let before = exposures(&core.server);
         let guides = |phd2: &FakePhd2Server| {
             phd2_commands(phd2)
@@ -718,16 +718,18 @@ fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
         };
         core.done("confirm", json!({"prompt_id": prompt}));
         let deadline = Instant::now() + Duration::from_secs(30);
-        while guides(phd2) == 0 {
-            assert!(Instant::now() < deadline, "{loss:?}: no guide");
-            thread::sleep(Duration::from_millis(5));
+        while !(guides(phd2) > 0 && phd2.state().settling) {
+            assert!(Instant::now() < deadline, "{loss:?}: never settling");
+            thread::sleep(Duration::from_millis(2));
         }
+        // The baseline is taken before the loss, so that a command sent in
+        // reply to it is counted.
+        let sent_at_the_loss = phd2_commands(phd2);
         match loss {
             Loss::ConnectionDropped => phd2.drop_connections(),
             Loss::GuidingStopped => phd2.stop_guiding(),
             Loss::SettleDoneNeverSent => {}
         }
-        let sent_at_the_loss = phd2_commands(phd2);
         let state = core.until(&format!("{loss:?}: a question"), |state| {
             state["prompt"]["kind"] == "guider_recovery" || state["status"] == "paused"
         });
