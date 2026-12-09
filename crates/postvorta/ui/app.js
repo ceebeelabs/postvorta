@@ -1,0 +1,503 @@
+// The page renders the core's latest snapshot and sends commands; it computes
+// no state of its own (docs/07-architecture.md, section 7). Text from the core
+// or a device is only ever inserted as text.
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+
+function el(tag, text, className) {
+  const made = document.createElement(tag);
+  if (text !== undefined) made.textContent = text;
+  if (className) made.className = className;
+  return made;
+}
+
+function option(value, text) {
+  const made = el("option", text);
+  made.value = value;
+  return made;
+}
+
+let state = null; // The latest snapshot.
+let connected = false;
+let source = null;
+let sending = false;
+let stops = 0; // Presses of Stop on this page.
+let unanswered = null; // A command that may be sent again, as it was.
+const drawn = new Map(); // What each part of the page was last made from.
+
+// Rebuilds a part only when what it shows changed, so that a snapshot does not
+// take away what the operator is choosing.
+function draw(name, from, build) {
+  const key = JSON.stringify(from) ?? "";
+  if (drawn.get(name) === key) return;
+  drawn.set(name, key);
+  build();
+}
+
+// ---- Commands (ADR 0009) ----
+
+function newId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Nothing is sent from a view that may be old.
+function enable() {
+  const off = !connected || sending;
+  for (const id of ["resume", "start", "open", "again"]) byId(id).disabled = off;
+  for (const button of answerButtons) button.disabled = off;
+}
+
+let answerButtons = [];
+
+function command(type, runId, more) {
+  const body = JSON.stringify({ command_id: newId(), run_id: runId, type, ...more });
+  deliver({ body, type, stops });
+}
+
+// There is no retry without the operator: a command that arrived late, after a
+// Stop, would be taken as a new wish to go on.
+async function deliver(one) {
+  if (sending) return;
+  sending = true;
+  unanswered = null;
+  byId("again").hidden = true;
+  byId("stop-said").hidden = true;
+  byId("command-said").textContent = `Sending ${one.type}…`;
+  enable();
+  let said;
+  let again = false;
+  try {
+    const answer = await fetch("/api/commands", { method: "POST", body: one.body });
+    const text = await answer.text();
+    let reply = {};
+    try { reply = JSON.parse(text); } catch { reply = { reason: text }; }
+    if (answer.status === 200) {
+      said = `${one.type}: done.`;
+    } else {
+      said = `${one.type}: ${reply.status ?? answer.status}: ${reply.reason ?? "no reason given"}`;
+      again = reply.status === "busy" || reply.status === "in_progress" || answer.status === 401;
+      if (answer.status === 401) showLogin();
+    }
+  } catch {
+    said = `${one.type}: no answer. It is not known whether Postvorta got the command.`;
+    again = true;
+  }
+  sending = false;
+  if (again && one.stops === stops) {
+    unanswered = one;
+    byId("again").hidden = false;
+  }
+  byId("command-said").textContent = said;
+  enable();
+}
+
+async function stop() {
+  stops += 1;
+  unanswered = null;
+  byId("again").hidden = true;
+  const said = byId("stop-said");
+  said.hidden = false;
+  said.textContent = "Sending Stop…";
+  const late = setTimeout(() => {
+    said.textContent = "Stop has NOT been answered. Check the equipment and stop it by hand.";
+  }, 5000);
+  try {
+    const answer = await fetch("/api/stop", { method: "POST" });
+    if (answer.status === 200) {
+      said.textContent = "Postvorta received Stop. This does not say that anything has stopped.";
+    } else {
+      said.textContent = `Stop was REFUSED (${answer.status}). Check the equipment and stop it by hand.`;
+      if (answer.status === 401) showLogin();
+    }
+  } catch {
+    said.textContent = "Stop did NOT reach Postvorta. Check the equipment and stop it by hand.";
+  }
+  clearTimeout(late);
+}
+
+// ---- The state ----
+
+function lost(text) {
+  connected = false;
+  byId("link").textContent = text;
+  byId("link").className = "alert";
+  enable();
+}
+
+function listen() {
+  if (source) source.close();
+  source = new EventSource("/api/events");
+  source.onmessage = (event) => {
+    state = JSON.parse(event.data);
+    connected = true;
+    byId("link").textContent = `Connected. Last change received at ${new Date().toLocaleTimeString()}.`;
+    byId("link").className = "";
+    byId("login").hidden = true;
+    byId("app").hidden = false;
+    render();
+  };
+  source.onerror = () => {
+    lost("Connection lost: what is shown may be old.");
+    // The browser gives up after a refusal, and reconnects by itself
+    // otherwise.
+    if (source.readyState === EventSource.CLOSED) ask();
+  };
+}
+
+// Why the stream was refused.
+async function ask() {
+  const abort = new AbortController();
+  try {
+    const answer = await fetch("/api/events", { signal: abort.signal });
+    abort.abort();
+    if (answer.status === 401) {
+      lost("Not logged in.");
+      showLogin();
+      return;
+    }
+    if (answer.status !== 200) {
+      lost(`The state cannot be read (${answer.status}). Close other tabs of this page.`);
+    }
+  } catch {
+    lost("Postvorta does not answer: what is shown may be old.");
+  }
+  setTimeout(listen, 2000);
+}
+
+function showLogin() {
+  byId("login").hidden = false;
+}
+
+async function logIn(event) {
+  event.preventDefault();
+  const token = byId("token").value.trim();
+  const said = byId("login-said");
+  try {
+    const answer = await fetch("/api/login", { method: "POST", body: JSON.stringify(token) });
+    if (answer.status !== 204) {
+      said.textContent = answer.status === 401 ? "Wrong token." : `Refused (${answer.status}).`;
+      return;
+    }
+  } catch {
+    said.textContent = "Postvorta does not answer.";
+    return;
+  }
+  said.textContent = "";
+  byId("token").value = "";
+  byId("login").hidden = true;
+  listen();
+}
+
+// ---- Rendering ----
+
+function words(value) {
+  if (value === null || value === undefined) return "nothing";
+  if (Array.isArray(value)) return value.map(words).join(", ");
+  if (typeof value === "object") {
+    return Object.entries(value).map(([k, v]) => `${k.replaceAll("_", " ")} ${words(v)}`).join(", ");
+  }
+  return String(value);
+}
+
+// A value is never shown without its state, and none is filled in.
+function reading(r) {
+  if (!r) return "unknown";
+  if (r.state === "unknown") return `unknown (${words(r.why).replaceAll("_", " ")})`;
+  if (r.state === "settled") return words(r.value);
+  return `${r.state} (last reported: ${words(r.last)})`;
+}
+
+function table(headings, rows) {
+  const made = el("table");
+  if (headings.length) {
+    const head = el("tr");
+    head.append(...headings.map((h) => el("th", h)));
+    made.append(head);
+  }
+  for (const cells of rows) {
+    const row = el("tr");
+    row.append(...cells.map((c) => el("td", c)));
+    made.append(row);
+  }
+  return made;
+}
+
+const readingRows = (device, readings) =>
+  Object.entries(readings).map(([name, r]) => [
+    `${device} ${name.replaceAll("_", " ")}`,
+    name === "unattributed" ? words(r) : reading(r),
+  ]);
+
+function render() {
+  draw("session", [state.status, state.session, state.pause, state.plan, state.unknown_steps], () => {
+    const parts = [el("p", `Status: ${state.status.replaceAll("_", " ")}`, "warn")];
+    parts.push(el("p", state.session ? `Session ${state.session}` : "No session is open."));
+    if (state.pause) parts.push(el("p", `Paused: ${state.pause.reason}`, "alert"));
+    if (state.unknown_steps.length) {
+      parts.push(el("h3", "Steps with an unknown outcome"));
+      parts.push(table(["Step", "What was asked"],
+        state.unknown_steps.map((s) => [String(s.step), s.command])));
+    }
+    if (state.plan) {
+      parts.push(el("h3", "Plan"));
+      const rows = (state.plan.blocks ?? []).map((b, i) => [String(i + 1), words(b)]);
+      if (state.plan.cooling) rows.push(["cooling", words(state.plan.cooling)]);
+      parts.push(table([], rows));
+    }
+    byId("session").replaceChildren(...parts);
+  });
+  byId("resume").hidden = !(state.status === "paused" || state.status === "stopped");
+
+  draw("frames", state.frames, () => {
+    const saved = state.frames.filter((f) => f.state.startsWith("saved")).length;
+    const wrap = el("div", undefined, "scrolls");
+    wrap.append(table(["Frame", "State", "Attempts", "Detail"], state.frames.map((f) =>
+      [f.id, f.state.replaceAll("_", " "), f.attempts === null ? "" : String(f.attempts), f.detail ?? ""])));
+    byId("frames").replaceChildren(el("p", `${saved} of ${state.frames.length} saved.`), wrap);
+  });
+
+  draw("readings", state.readings, () => {
+    const { camera, filter_wheel: wheel } = state.readings;
+    const rows = readingRows("Camera", camera);
+    if (wheel.absent_by_configuration) rows.push(["Filter wheel", "none, by the configuration"]);
+    else rows.push(...readingRows("Filter wheel", wheel));
+    byId("readings").replaceChildren(table([], rows));
+  });
+
+  draw("mount", state.mount, () => {
+    const mount = state.mount;
+    const parts = [el("p", mount.note)];
+    if (mount.state) parts.push(el("p", `Mount state: ${mount.state}`, "warn"));
+    if (mount.cutoff_running) {
+      parts.push(el("p", `Tracking cutoff: ${mount.h_max_seconds} s past the meridian on the first side of the pier, ${mount.h_end_seconds} s on the second.`));
+    }
+    // With no claim on the mount there are its readings and none of PHD2's.
+    const rows = [];
+    if (mount.readings) rows.push(...readingRows("Mount", mount.readings));
+    if (mount.guider) rows.push(...readingRows("PHD2", mount.guider));
+    if (rows.length) parts.push(table([], rows));
+    byId("mount").replaceChildren(...parts);
+  });
+
+  const side = state.mount.second_side;
+  draw("alerts", [state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
+    const parts = [];
+    // That Postvorta will not stop the mount's tracking.
+    if (state.mount.alert) parts.push(el("p", state.mount.alert, "alert"));
+    if (state.mount.cutoff) parts.push(el("p", `Tracking cutoff: ${state.mount.cutoff}`, "alert"));
+    // Its "alert" is the one above.
+    if (side?.state === "watched") parts.push(el("p", side.text, "warn"));
+    if (side?.state === "cut_off") parts.push(el("p", side.text, "alert"));
+    for (const one of [...state.cutoff_alerts].reverse()) {
+      parts.push(el("p", `Tracking cutoff alert ${one.number}: ${one.text}`, "alert"));
+    }
+    byId("alerts").replaceChildren(...parts);
+  });
+
+  draw("stop-result", state.stop, () => {
+    const result = byId("stop-result");
+    result.hidden = !state.stop;
+    if (!state.stop) return;
+    result.replaceChildren(...[["the mount", state.stop.mount], ["PHD2", state.stop.guider]].map(([who, one]) =>
+      el("p", one.state === "sending" ? `Stop is being sent to ${who}.` : one.text,
+        one.state === "done" ? "warn" : "alert")));
+  });
+
+  draw("prompt", [state.run_id, state.prompt?.id], () => drawPrompt(state.run_id, state.prompt));
+
+  draw("messages", state.messages, () => {
+    const wrap = el("div", undefined, "scrolls");
+    wrap.append(table([], [...state.messages].reverse().map((m) => [String(m.number), m.text])));
+    byId("messages").replaceChildren(wrap);
+  });
+
+  draw("instrume", state.instrume, () => {
+    byId("instrume").textContent = state.instrume === null
+      ? "INSTRUME: no camera is configured."
+      : `INSTRUME to be written into every frame: "${state.instrume}". This is the camera's INDI device name, as the driver is expected to send it; a nickname you gave the camera goes into your files.`;
+  });
+
+  draw("sessions", [state.sessions, state.session], () => {
+    // null: the folder could not be listed, which is not that it is empty.
+    byId("sessions-said").textContent = state.sessions === null
+      ? "The sessions on disk could not be listed; Messages says why. There may be some."
+      : "";
+    const sessions = state.sessions ?? [];
+    const select = byId("sessions");
+    const chosen = select.value;
+    select.replaceChildren(option("", "choose…"), ...[...sessions].reverse().map((id) => option(id, id)));
+    const keep = state.status === "needs_resolution" ? state.session : chosen;
+    select.value = sessions.includes(keep) ? keep : "";
+  });
+  enable();
+}
+
+// The buttons answer the prompt that was drawn, in the run it was drawn from.
+function drawPrompt(runId, prompt) {
+  answerButtons = [];
+  byId("prompt").hidden = !prompt;
+  if (!prompt) return;
+  byId("prompt-text").textContent = prompt.text;
+  byId("finding-note").hidden = prompt.kind !== "finding";
+  const parts = [];
+  let choice = null;
+  const pick = (label, values) => {
+    choice = el("select");
+    choice.append(option("", "choose…"), ...values.map((v) => option(v, v)));
+    const wrap = el("label", `${label} `);
+    wrap.append(choice);
+    parts.push(wrap);
+  };
+  let label = "Confirm";
+  let key = null;
+  if (prompt.kind === "target") {
+    if (prompt.pier_side) parts.push(el("p", `Expected pier side: ${prompt.pier_side}`));
+    else { key = "pier_side"; pick("Pier side you expect", ["east", "west"]); }
+  } else if (prompt.kind === "retake") {
+    key = "frame";
+    label = "Take this frame again";
+    pick("Frame", prompt.frames);
+  } else if (prompt.kind === "finding") {
+    label = "Record this decision";
+  } else if (prompt.kind === "unknown_step") {
+    label = "Treat the step as not done";
+  }
+  const button = el("button", label);
+  button.type = "button";
+  button.addEventListener("click", () => {
+    if (key && !choice.value) {
+      byId("command-said").textContent = "Choose a value first.";
+      return;
+    }
+    command(prompt.answer, runId, { prompt_id: prompt.id, ...(key ? { [key]: choice.value } : {}) });
+  });
+  answerButtons.push(button);
+  parts.push(button);
+  byId("prompt-answer").replaceChildren(...parts);
+}
+
+// ---- The plan ----
+
+const FIELDS = [
+  ["target", "Target name", "light"],
+  ["ra", "RA, hours (J2000)", "light"],
+  ["dec", "Dec, degrees (J2000)", "light"],
+  ["filter_slot", "Filter slot", "light"],
+  ["dither_every", "Dither every N lights", "light"],
+  ["seconds", "Exposure, s", "all"],
+  ["count", "Count", "all"],
+  ["gain", "Gain", "all"],
+  ["offset", "Offset", "all"],
+];
+
+const blocks = [];
+
+function addBlock() {
+  const box = el("fieldset");
+  const type = el("select");
+  type.append(option("light", "light"), option("dark", "dark"), option("bias", "bias"));
+  const inputs = {};
+  const lightOnly = [];
+  const kind = el("label", "Frames ");
+  kind.append(type);
+  box.append(kind);
+  for (const [name, text, used] of FIELDS) {
+    const label = el("label", `${text} `);
+    inputs[name] = el("input");
+    label.append(inputs[name]);
+    box.append(label);
+    if (used === "light") lightOnly.push(label);
+  }
+  const remove = el("button", "Remove");
+  remove.type = "button";
+  const block = { box, type, inputs };
+  remove.addEventListener("click", () => {
+    blocks.splice(blocks.indexOf(block), 1);
+    byId("blocks").replaceChildren(...blocks.map((b) => b.box));
+  });
+  type.addEventListener("change", () => {
+    for (const label of lightOnly) label.hidden = type.value !== "light";
+  });
+  box.append(remove);
+  type.value = "light";
+  blocks.push(block);
+  byId("blocks").append(box);
+}
+
+// An empty or mistyped field is never read as a number: Number("") is 0.
+function number(text, what, whole) {
+  const form = whole ? /^[+-]?\d+$/ : /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
+  const typed = text.trim();
+  if (!form.test(typed)) {
+    throw new Error(`${what}: ${typed === "" ? "is empty" : `"${typed}" is not a ${whole ? "whole number" : "decimal number"}`}`);
+  }
+  return Number(typed);
+}
+
+function plan() {
+  const target = byId("cooling-target").value.trim();
+  const tolerance = byId("cooling-tolerance").value.trim();
+  const cooling = target === "" && tolerance === "" ? null : {
+    target_celsius: number(target, "Cooling target", false),
+    tolerance_celsius: number(tolerance, "Cooling tolerance", false),
+  };
+  if (!blocks.length) throw new Error("The plan has no block.");
+  return {
+    cooling,
+    blocks: blocks.map(({ type, inputs }, index) => {
+      const at = `Block ${index + 1}`;
+      const text = (name) => inputs[name].value.trim();
+      const made = {
+        type: type.value,
+        seconds: number(text("seconds"), `${at}, exposure`, false),
+        count: number(text("count"), `${at}, count`, true),
+        gain: number(text("gain"), `${at}, gain`, true),
+        offset: number(text("offset"), `${at}, offset`, true),
+      };
+      if (type.value !== "light") return made;
+      made.target = text("target");
+      if (text("filter_slot") !== "") made.filter_slot = number(text("filter_slot"), `${at}, filter slot`, true);
+      if (text("dither_every") !== "") made.dither_every = number(text("dither_every"), `${at}, dither`, true);
+      if (text("ra") !== "" || text("dec") !== "") {
+        made.position = {
+          ra_hours: number(text("ra"), `${at}, RA`, false),
+          dec_degrees: number(text("dec"), `${at}, Dec`, false),
+        };
+      }
+      return made;
+    }),
+  };
+}
+
+function start() {
+  if (!connected || sending) return;
+  let made;
+  try {
+    made = plan();
+  } catch (error) {
+    byId("plan-said").textContent = error.message;
+    return;
+  }
+  byId("plan-said").textContent = "";
+  command("start", state.run_id, { plan: made });
+}
+
+byId("stop").addEventListener("click", stop);
+byId("login").addEventListener("submit", logIn);
+// Only the button starts a session: Enter in a field must not.
+byId("plan").addEventListener("submit", (event) => event.preventDefault());
+byId("start").addEventListener("click", start);
+byId("add-block").addEventListener("click", addBlock);
+byId("again").addEventListener("click", () => {
+  if (unanswered) deliver(unanswered);
+});
+byId("resume").addEventListener("click", () => command("resume", state.run_id, {}));
+byId("open").addEventListener("click", () => {
+  const session = byId("sessions").value;
+  if (session) command("resume", state.run_id, { session });
+});
+addBlock();
+enable();
+listen();

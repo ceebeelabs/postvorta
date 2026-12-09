@@ -2,8 +2,11 @@
 //! and 6).
 //!
 //! Every request passes [`guard`]: its `Host`, its `Origin` and, but for the
-//! login, its token. So an endpoint added to [`router`] is behind all three.
-//! Requests are not logged.
+//! login and for reading the interface's own files, its token. So an endpoint
+//! added to [`router`] is behind all three. Requests are not logged.
+//!
+//! The interface is the files of `ui/`, compiled in (ADR 0033). They are the
+//! same for everyone and hold no secret.
 //!
 //! No client may hold the server up: [`Limits`] bounds how many connections
 //! and event streams there are and how long each may take.
@@ -42,6 +45,33 @@ const LOGIN: &str = "/api/login";
 const COOKIE: &str = "postvorta_token";
 /// The longest request body. A plan is far shorter.
 const LONGEST_BODY: usize = 64 * 1024;
+/// How long a browser keeps the cookie, in seconds: the operator logs in once
+/// per browser (ADR 0032). A year is a choice; rotating the token ends the
+/// cookie sooner.
+const COOKIE_SECONDS: u32 = 365 * 24 * 60 * 60;
+
+/// The interface: its paths, their types and their text.
+const ASSETS: [(&str, &str, &str); 3] = [
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_str!("../ui/index.html"),
+    ),
+    (
+        "/app.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/app.js"),
+    ),
+    (
+        "/style.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/style.css"),
+    ),
+];
+/// The page loads and asks only from where it came, is in no frame, and no
+/// form of it is sent anywhere, so the token cannot end up in a URL.
+const POLICY: &str = "default-src 'self'; base-uri 'none'; form-action 'none'; \
+                      frame-ancestors 'none'; object-src 'none'";
 
 /// Bounds on what clients may take. The figures are choices, not
 /// measurements.
@@ -141,7 +171,12 @@ pub(crate) fn router(
         streams: Arc::new(Semaphore::new(limits.streams)),
         limits,
     });
-    Router::new()
+    let interface = ASSETS
+        .into_iter()
+        .fold(Router::new(), |router, (path, kind, text)| {
+            router.route(path, get(move || async move { asset(kind, text) }))
+        });
+    interface
         .route(LOGIN, post(login))
         .route("/api/commands", post(command))
         .route("/api/stop", post(stop))
@@ -166,7 +201,11 @@ async fn guard(State(access): State<Arc<Access>>, request: Request, next: Next) 
     {
         return (StatusCode::FORBIDDEN, "refused: Origin\n").into_response();
     }
-    if request.method() == Method::POST && request.uri().path() == LOGIN {
+    let path = request.uri().path();
+    let reads = [Method::GET, Method::HEAD].contains(request.method());
+    if (request.method() == Method::POST && path == LOGIN)
+        || (reads && ASSETS.iter().any(|(asset, ..)| *asset == path))
+    {
         return next.run(request).await;
     }
     let token = match access.token().await {
@@ -178,6 +217,17 @@ async fn guard(State(access): State<Arc<Access>>, request: Request, next: Next) 
         return (StatusCode::UNAUTHORIZED, challenge, "token required\n").into_response();
     }
     next.run(request).await
+}
+
+fn asset(kind: &'static str, text: &'static str) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::CONTENT_SECURITY_POLICY, POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        // So that a newer Postvorta's page is the one shown.
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    (headers, text).into_response()
 }
 
 /// The header's value, if there is exactly one and it is text.
@@ -245,7 +295,7 @@ async fn login(State(access): State<Arc<Access>>, body: Body) -> Response {
         return (StatusCode::UNAUTHORIZED, "wrong token\n").into_response();
     }
     let cookie = format!(
-        "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+        "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_SECONDS}",
         token.reveal()
     );
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
