@@ -35,7 +35,7 @@ use postvorta_model::{
     Reading, SessionId, Solver, UtcSecond, for_operator,
 };
 use postvorta_motion::{
-    FlipPrompt, Plan as Meridian, Proposal, SecondSide, State, SyncData, TrackingOff,
+    CutReport, FlipPrompt, Plan as Meridian, Proposal, SecondSide, State, SyncData, TrackingOff,
 };
 use postvorta_phd2::Client as Phd2Client;
 use postvorta_store::DataLock;
@@ -359,6 +359,9 @@ pub(crate) struct Engine {
     /// The mount of an earlier session, confirmed there, whose cutoff goes on
     /// until another is confirmed.
     held: Option<Arc<Mount>>,
+    /// The report of a finished cutoff of a claim that Stop let go beside a
+    /// new session, until that session's mount is confirmed (ADR 0052).
+    earlier_cutoff: Option<CutReport>,
     /// The mount as read from startup. It cannot command it.
     watched: Option<IndiMountStatus>,
     news: UnboundedSender<News>,
@@ -410,6 +413,7 @@ impl Engine {
             support,
             mount: None,
             held: None,
+            earlier_cutoff: None,
             watched: None,
             news,
             heard,
@@ -541,7 +545,10 @@ impl Engine {
                 // gate, which so knows of it. Beside an open session's claim
                 // it would not be told, so it is let go.
                 if self.mount.is_some() {
-                    self.held = None;
+                    // What its cutoff finished is not forgotten with it.
+                    if let Some(report) = self.held.take().and_then(|h| h.gate().cutoff_report()) {
+                        self.earlier_cutoff = Some(report);
+                    }
                 }
                 mounted::stop(
                     self.config.clone(),
@@ -650,6 +657,7 @@ impl Engine {
             mount.leave_session();
             if mount.confirmed() {
                 self.held = Some(mount);
+                self.earlier_cutoff = None;
             }
         }
         self.resolving = None;
@@ -1264,9 +1272,16 @@ impl Engine {
             Question::State(prompt) => {
                 // Exactly what was shown is acknowledged.
                 let sync = prompt.sync().clone();
-                mount.confirm_state(prompt, &sync)?;
+                // A cutoff that ran for the kept claim is not forgotten with it.
+                let earlier = self
+                    .held
+                    .as_ref()
+                    .and_then(|held| held.gate().cutoff_report())
+                    .or(self.earlier_cutoff);
+                mount.confirm_state(prompt, &sync, earlier)?;
                 // This claim's cutoff watches from here on.
                 self.held = None;
+                self.earlier_cutoff = None;
                 self.points()?.acknowledge_sync(&sync)
             }
             Question::StandDown(prompt) => mount
