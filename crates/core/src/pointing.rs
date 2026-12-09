@@ -34,8 +34,8 @@ use postvorta_model::{
     MountControl, MountStatus, Outcome, PierSide, Reading, Settle, Solver, Tracking,
 };
 use postvorta_motion::{
-    Clock, GotoRefusal, Guided, MotionGate, Phase, Plan as Meridian, Prediction, Refusal, State,
-    SyncData, TrackingOff,
+    Clock, FlipPrompt, FlipRefusal, GotoRefusal, Guided, MotionGate, Phase, Plan as Meridian,
+    Prediction, Refusal, State, SyncData, TrackingOff,
 };
 use postvorta_store::journal::{Entry, Journal};
 
@@ -74,6 +74,40 @@ pub struct LightTarget<'a> {
 pub struct Watched {
     pub frame: FrameId,
     pub attempt: u32,
+}
+
+/// Why the meridian flip is not offered now. Nothing was sent.
+#[derive(Debug, PartialEq)]
+pub enum NoOffer {
+    /// The sequence commands no mount.
+    NoMount,
+    /// The sequence has not centered a target in this run, or the mount is no
+    /// longer on it: there is no target to flip. The gate's flip goes to the
+    /// target the mount points at, not to one the sequence names.
+    NotOnTarget(String),
+    /// The time is not known, so the target cannot be converted.
+    Time(String),
+    /// The gate does not allow it now.
+    Refused(Refusal),
+}
+
+impl NoOffer {
+    /// The only reason that is waited out: the target is not yet far enough
+    /// past the meridian.
+    pub fn too_early(&self) -> bool {
+        matches!(self, Self::Refused(Refusal::Flip(FlipRefusal::TooEarly)))
+    }
+}
+
+impl std::fmt::Display for NoOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoMount => f.write_str("the sequence commands no mount"),
+            Self::NotOnTarget(why) => write!(f, "no target is held to flip: {why}"),
+            Self::Time(why) => write!(f, "the time is not known: {why}"),
+            Self::Refused(refusal) => refusal.fmt(f),
+        }
+    }
 }
 
 /// What a sequence does about the mount and the guider around its frames.
@@ -126,6 +160,28 @@ pub trait Pointing<C: Camera>: Send + Sync {
     /// said yet: each is said once. It waits, no longer than the cutoff lead,
     /// for the cutoff to say whether tracking is off.
     fn limit_reached(&mut self, timer: &impl Timer) -> impl Future<Output = Option<Pause>> + Send;
+
+    /// The question whether the mount may be flipped now, for the target it
+    /// was centered on. Only the gate makes it, and only if every
+    /// precondition of the flip holds. It sends nothing.
+    fn offer_flip(&self) -> Result<FlipPrompt, NoOffer> {
+        Err(NoOffer::NoMount)
+    }
+
+    /// The meridian flip the operator confirmed with `prompt`, then centering
+    /// from a zero offset on the second side. Guiding and the sequence are
+    /// not resumed here: the sequence's next step checks the calibration and
+    /// starts guiding as for any target (ADR 0016). `Ok` means the reports
+    /// showed the flip and the target is centered.
+    fn flip(
+        &mut self,
+        _camera: &C,
+        _prompt: FlipPrompt,
+        _go_on: GoOn<'_>,
+        _timer: &impl Timer,
+    ) -> impl Future<Output = Result<(), Pause>> + Send {
+        async { Err(Pause::Refused("the sequence commands no mount".to_owned())) }
+    }
 
     /// The last look right before the exposure is sent.
     fn ready(&self) -> Result<(), String>;
@@ -235,6 +291,23 @@ impl<C: Camera, P: Pointing<C>> Pointing<C> for Option<P> {
 
     fn needs_positions(&self) -> bool {
         self.as_ref().is_some_and(P::needs_positions)
+    }
+
+    fn offer_flip(&self) -> Result<FlipPrompt, NoOffer> {
+        self.as_ref().map_or(Err(NoOffer::NoMount), P::offer_flip)
+    }
+
+    async fn flip(
+        &mut self,
+        camera: &C,
+        prompt: FlipPrompt,
+        go_on: GoOn<'_>,
+        timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        match self {
+            Some(pointing) => pointing.flip(camera, prompt, go_on, timer).await,
+            None => Err(Pause::Refused("the sequence commands no mount".to_owned())),
+        }
     }
 
     fn rest(&mut self) {
@@ -583,6 +656,17 @@ where
         self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The settings of a centering run, with the time budget of the cutoff.
+    fn centering_settings(&self) -> center::Settings {
+        center::Settings {
+            limit: Some(center::Limit {
+                plan: self.settings.meridian,
+                margin: self.settings.exposure_margin,
+            }),
+            ..self.settings.centering
+        }
+    }
+
     /// Why the mount is not tracking where the sequence put it.
     fn off_target(&self) -> Option<String> {
         let held = self.held.as_ref()?;
@@ -806,6 +890,98 @@ where
         true
     }
 
+    fn offer_flip(&self) -> Result<FlipPrompt, NoOffer> {
+        let held = self
+            .held
+            .as_ref()
+            .ok_or_else(|| NoOffer::NotOnTarget("the sequence has not centered one".to_owned()))?;
+        if let Some(why) = self.off_target() {
+            return Err(NoOffer::NotOnTarget(why));
+        }
+        let at = self.centering.time().utc().map_err(NoOffer::Time)?;
+        self.gate
+            .ask_flip(to_of_date(held.position, at))
+            .map_err(NoOffer::Refused)
+    }
+
+    async fn flip(
+        &mut self,
+        camera: &C,
+        prompt: FlipPrompt,
+        go_on: GoOn<'_>,
+        timer: &impl Timer,
+    ) -> Result<(), Pause> {
+        let refused = |why: String| Pause::Refused(format!("the flip was not sent: {why}"));
+        let held = self
+            .held
+            .clone()
+            .ok_or_else(|| refused("the sequence has not centered a target".to_owned()))?;
+        if let Some(why) = self.off_target() {
+            return Err(refused(why));
+        }
+        let at = self
+            .centering
+            .time()
+            .utc()
+            .map_err(|why| refused(format!("the time is not known: {why}")))?;
+        let go_on = Mutex::new(go_on);
+        let still = || (go_on.lock().unwrap_or_else(PoisonError::into_inner))().is_ok();
+        // PHD2's capture is stopped by the flip, so guiding is not expected,
+        // and its answer is not a loss.
+        self.guiding = false;
+        self.dither_due = false;
+        self.approval = None;
+        let flipped = self
+            .gate
+            .flip_while(
+                prompt,
+                to_of_date(held.position, at),
+                None,
+                &still,
+                |wait| timer.sleep(wait),
+            )
+            .await;
+        while now(&self.guider).is_some() {}
+        *self.health() = Health::default();
+        // Refused before anything was sent to the mount: the target is still
+        // where the sequence put it.
+        let flipped = flipped.map_err(|refusal| refused(refusal.to_string()))?;
+        if let Err(cause) = flipped.ended {
+            self.held = None;
+            return Err(Pause::FlipFailed(format!(
+                "{cause}. The mount's state is unknown; the flip is not repeated"
+            )));
+        }
+        // The reports show the east side. The pointing error differs between
+        // the sides, so centering starts from a zero offset (`center_while`
+        // begins with none), and its errors are not the flip's: the flip has
+        // ended `done`, and the mount stays known (ADR 0026).
+        self.held = None;
+        let centered = self
+            .centering
+            .center_while(
+                &*self.gate,
+                camera,
+                &self.solver,
+                held.position,
+                Some(PierSide::East),
+                &self.centering_settings(),
+                &mut || (go_on.lock().unwrap_or_else(PoisonError::into_inner))(),
+            )
+            .await;
+        while now(&self.guider).is_some() {}
+        *self.health() = Health::default();
+        let centered = centered.map_err(|stopped| Pause::NotCentered(stopped.marked()))?;
+        self.sides.insert(held.target.clone(), PierSide::East);
+        self.held = Some(Held {
+            target: held.target,
+            position: held.position,
+            interruptions: self.gate.interruptions(),
+            moves: centered.moves,
+        });
+        Ok(())
+    }
+
     fn rest(&mut self) {
         // The cover goes on for what follows, so the star is expected to go.
         self.guiding = false;
@@ -886,13 +1062,7 @@ where
         self.held = None;
         self.guiding = false;
         self.dither_due = false;
-        let centering = center::Settings {
-            limit: Some(center::Limit {
-                plan: self.settings.meridian,
-                margin: self.settings.exposure_margin,
-            }),
-            ..self.settings.centering
-        };
+        let centering = self.centering_settings();
         let centered = self
             .centering
             .center_while(

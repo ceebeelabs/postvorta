@@ -114,6 +114,10 @@ pub enum Pause {
     NotCentered(String),
     /// Only the meridian flip step may move to this target (ADR 0011).
     FlipNeeded(String),
+    /// The meridian flip did not end as the reports had to show it: the mount
+    /// is unknown, and the operator confirms it before anything is sent. The
+    /// flip is not repeated (ADR 0011).
+    FlipFailed(String),
     /// The mount is not known to be tracking the target.
     NotTracking(String),
     /// The guider counts as lost (ADR 0015). It stays until the operator
@@ -206,6 +210,7 @@ impl fmt::Display for Marked<'_> {
             }
             Pause::NotCentered(why) => write!(f, "the target is not centered: {why}"),
             Pause::FlipNeeded(why) => write!(f, "a meridian flip is needed: {why}"),
+            Pause::FlipFailed(why) => write!(f, "the meridian flip did not complete: {why}"),
             Pause::NotTracking(why) => write!(f, "the mount is not tracking the target: {why}"),
             Pause::GuiderLost(why) => write!(
                 f,
@@ -578,6 +583,33 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// What the operator answers the pointing's pauses through.
     pub fn pointing_mut(&mut self) -> &mut P {
         &mut self.pointing
+    }
+
+    /// The question whether the mount may be flipped now (ADR 0011). It sends
+    /// nothing, and it is for a sequence that is not running: no exposure is
+    /// under way.
+    pub fn offer_flip(&self) -> Result<postvorta_motion::FlipPrompt, crate::pointing::NoOffer> {
+        self.pointing.offer_flip()
+    }
+
+    /// The meridian flip the operator confirmed with `prompt`, and centering
+    /// on the second side. The sequence is not resumed: call [`Sequence::run`]
+    /// after it, which checks the calibration and starts guiding. A Stop
+    /// during it is seen by the centering that follows; the flip's own go-to
+    /// is ended by the Stop reaching the mount.
+    pub async fn flip(
+        &mut self,
+        prompt: postvorta_motion::FlipPrompt,
+        events: &mut impl DeviceEvents,
+    ) -> Result<(), Pause> {
+        let mut unchanged = unchanged(events, &mut self.changed, &self.stop);
+        let flipped = self
+            .pointing
+            .flip(self.capture.camera(), prompt, &mut unchanged, &self.timer)
+            .await;
+        drop(unchanged);
+        self.look(events)?;
+        flipped
     }
 
     /// How often the temperature is read while waiting.

@@ -294,7 +294,7 @@ The browser must make IDs with `crypto.getRandomValues`. [`crypto.randomUUID`](h
 
 ## How tests stop the core on each side of the commit
 
-**Named crash points:** `before_exposure_intent`, `after_exposure_intent`, `during_download`, `mid_temp_write`, `after_temp_sync`, `after_folder_create`, `after_quarantine_rename`, `after_commit_intent`, `after_rename`, `after_dir_sync`, `mid_saved_append`, `after_saved`, `before_acceptance`, `after_acceptance` (the last two are on each side of `finding_accepted`).
+**Named crash points:** `before_exposure_intent`, `after_exposure_intent`, `during_download`, `mid_temp_write`, `after_temp_sync`, `after_folder_create`, `after_quarantine_rename`, `after_commit_intent`, `after_rename`, `after_dir_sync`, `mid_saved_append`, `after_saved`, `before_acceptance`, `after_acceptance` (the last two are on each side of `finding_accepted`), `after_flip_intent` (after the flip's intent is synced, before the go-to) and `during_flip` (while the flip's slew runs). A stop at either leaves the mount unknown on restart; one go-to is sent only after the operator confirms.
 
 1. **Process death.** A test starts the core as a child, with a test-only build feature that calls [`std::process::abort`](https://doc.rust-lang.org/std/process/fn.abort.html) at a named point (no destructors or Rust buffers run). Then it restarts the core and checks the reconcile table. [`Child::kill`](https://doc.rust-lang.org/std/process/struct.Child.html) (SIGKILL on Unix) covers an external kill. The release build does not contain the hook.
 2. **Injected errors.** File operations go through a small trait, so a test can return `StorageFull` or a sync error at each step.
