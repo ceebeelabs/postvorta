@@ -160,3 +160,19 @@ fn a_file_of_another_kind_has_no_preview() {
     bytes[at + 10..at + 30].copy_from_slice(b"                   8");
     assert!(matches!(preview(&bytes), Err(PreviewError::Header(_))));
 }
+
+#[test]
+fn a_saturated_frame_stays_white() {
+    let got = preview(&file(16, 8, None, |_, _| 65535)).unwrap();
+    assert_eq!(got.pixels, [255; 8]);
+}
+
+#[test]
+fn a_mostly_saturated_frame_keeps_its_saturation_white() {
+    // Six of eight blocks saturated: the median is full scale.
+    let got = preview(&file(16, 8, None, |x, y| {
+        if (y / 4 * 4 + x / 4) < 6 { 65535 } else { 1000 }
+    }))
+    .unwrap();
+    assert_eq!(got.pixels, [255, 255, 255, 255, 255, 255, 0, 0]);
+}

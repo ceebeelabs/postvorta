@@ -238,11 +238,13 @@ fn stretch(values: &[f64]) -> Vec<u8> {
     values
         .iter()
         .map(|&v| {
-            let x = if range > 0.0 {
-                (v - black) / range
-            } else {
-                0.0
-            };
+            if range <= 0.0 {
+                // The black point is full scale (the median is saturated, so
+                // the spread is zero): saturated stays white, anything below
+                // it is black, so overexposure is not hidden.
+                return if v >= black { 255 } else { 0 };
+            }
+            let x = (v - black) / range;
             (midtones(balance, x.clamp(0.0, 1.0)) * 255.0).round() as u8
         })
         .collect()
