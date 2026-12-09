@@ -252,6 +252,7 @@ fn a_quarantined_file_is_kept() {
                     gain: 139,
                     offset: 21,
                 },
+                pier_side: None,
             },
             command_id: None,
             cutoff: false,

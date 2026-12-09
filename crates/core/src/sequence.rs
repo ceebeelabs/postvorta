@@ -412,6 +412,9 @@ pub struct Sequence<
     stop: StopSignal,
     /// The saved frames that were exposed while Stop was sent (ADR 0045).
     stopped_during: BTreeSet<FrameId>,
+    /// The side recorded with each target's latest light before this run, by
+    /// the target's name, where it has one (ADR 0055).
+    recorded_sides: BTreeMap<String, PierSide>,
     /// Told where the sequence stands.
     observer: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 }
@@ -452,6 +455,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             earlier: self.earlier,
             stop: self.stop,
             stopped_during: self.stopped_during,
+            recorded_sides: self.recorded_sides,
             observer: self.observer,
         })
     }
@@ -507,6 +511,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             earlier: BTreeMap::new(),
             stop: StopSignal::default(),
             stopped_during: BTreeSet::new(),
+            recorded_sides: BTreeMap::new(),
             observer: None,
         })
     }
@@ -556,6 +561,26 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             sequence.capture.note_attempt(frame, attempt);
         }
         sequence.cover = report.cover;
+        // The latest light decides: one with no side leaves its target with
+        // none, whatever an earlier one had.
+        for &(frame, side) in &report.light_sides {
+            let target = sequence
+                .shots
+                .iter()
+                .find_map(|(_, shot)| match &shot.subject {
+                    Subject::Light { target, .. } if shot.frame == frame => Some(target.clone()),
+                    _ => None,
+                });
+            match (target, side) {
+                (Some(target), Some(side)) => {
+                    sequence.recorded_sides.insert(target, side);
+                }
+                (Some(target), None) => {
+                    sequence.recorded_sides.remove(&target);
+                }
+                (None, _) => {}
+            }
+        }
         for (frame, state) in frame_states(sequence.shots.iter().map(|(_, s)| s.frame), report) {
             match state {
                 FrameState::NeedsAttention(why) => {
@@ -843,6 +868,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     name: target,
                     position,
                     imaged: self.imaged(target),
+                    recorded_side: self.recorded_sides.get(target).copied(),
                 };
                 let mut unchanged = unchanged(events, &mut self.changed, &self.stop);
                 let pointed = self
@@ -927,6 +953,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             };
             let capture = &mut self.capture;
             capture.mark_stop(!calibration && pointing.commands_mount());
+            capture.record_pier_side(if calibration {
+                None
+            } else {
+                pointing.pier_side()
+            });
             let taken = match fits {
                 Some(fits) => {
                     let work = capture.take_fitting(&shot, fits, || timer.now(), ready);

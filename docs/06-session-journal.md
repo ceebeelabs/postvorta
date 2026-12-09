@@ -76,7 +76,7 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | --- | --- |
 | `session_started` | the plan, with every frame ID |
 | `run_started` | a core start that opened this session |
-| `step_intent` | step ID, kind, parameters, command ID if any |
+| `step_intent` | step ID, kind, parameters, command ID if any. The `exposure` of a light has `pier_side`, `west` or `east`, where the mount reported a settled side as the frame was prepared ([ADR 0055](adr/0055-record-the-pier-side-with-each-light.md)) |
 | `step_outcome` | step ID, `done`, `failed` or `unknown`, and what the device reported |
 | `commit_intent` | frame ID, attempt, relative paths, length, CRC32, durations; `stop_during_exposure` when Stop was pressed on a light of a session with a mount before this record was written, which marks the frame for the operator's attention |
 | `frame_saved` | frame ID, attempt, `recovered` flag, durations |
@@ -92,7 +92,7 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 
 The `step_intent` kinds are `connect`, `disconnect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop` and `stop`. A cutoff adds `reason: "cutoff"`. A meridian flip is one `flip` step; its centering go-tos are separate `goto` steps. `connect` names the device's role. `disconnect` names `camera` or `filter_wheel`, never the mount, whose disconnect would stop both axes ([ADR 0004](adr/0004-device-identity-and-roles.md) disconnects a device whose serial does not match).
 
-The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 9 for a `target_centered`, 8 for a `cover_confirmed` with a `command_id`, 7 for a `commit_intent` with `stop_during_exposure`, 6 for `sequence_paused` and `cover_confirmed` without a `command_id`, 5 for `guiding_interrupted`, 4 for `image_not_kept`, 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
+The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 10 for an `exposure` with `pier_side`, 9 for a `target_centered`, 8 for a `cover_confirmed` with a `command_id`, 7 for a `commit_intent` with `stop_during_exposure`, 6 for `sequence_paused` and `cover_confirmed` without a `command_id`, 5 for `guiding_interrupted`, 4 for `image_not_kept`, 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
 
 ### The sequence's records
 
@@ -178,6 +178,8 @@ An image that arrives with no open exposure intent in the current run (for examp
 The core should not count on receiving the old image at all. In the [INDI protocol](https://docs.indilib.org/protocol/INDI.pdf), `enableBLOB` is `Never` on every new connection, a BLOB definition carries no value, and servers may drop BLOBs. What the real server and driver do is bench check 3.
 
 If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it. An exposure reading in alert, or unknown, blocks it too: only a settled one does not ([ADR 0028](adr/0028-device-interfaces-and-readings.md)).
+
+Reconcile also gives each light exposure the journal intends, in order, with the side recorded with it. After a restart the side of a target is the one with its latest light; if that one has none, no side is known for the target ([ADR 0055](adr/0055-record-the-pier-side-with-each-light.md)). It stops nothing.
 
 Reconcile also reads the `PVFRAME` card of each final file it lists. If it is missing or names another frame than the file name does, the file is listed as a name disagreement ([docs/05-fits.md](05-fits.md), section 6). This is only a note: it stops nothing, and no file is renamed or removed because of it. A header with no readable `PVFRAME` (no such card, a value with no closing quote, an `END` before it, or a file that is not FITS) counts as one that names no frame. Files under `quarantine/` and `unclaimed/` are not checked: a quarantined file's name has an attempt suffix, and an unclaimed file has no frame ID in its name or its header.
 

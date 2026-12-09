@@ -906,6 +906,11 @@ where
         self.observe().tracking
     }
 
+    /// What the mount reports as its side of the pier now.
+    pub fn pier_side_reading(&self) -> Reading<PierSide> {
+        self.observe().pier_side
+    }
+
     /// What the mount reports as its position now: Busy while it slews.
     pub fn position_reading(&self) -> Reading<OfDate> {
         self.observe().position

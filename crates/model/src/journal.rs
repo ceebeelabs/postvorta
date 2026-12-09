@@ -4,7 +4,7 @@
 use std::fmt;
 use std::future::Future;
 
-use crate::{CoolerSetting, ExposureRequest, FrameId, OfDate, Settle};
+use crate::{CoolerSetting, ExposureRequest, FrameId, OfDate, PierSide, Settle};
 
 /// Which device a connection step is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,10 @@ pub enum Step {
         frame: FrameId,
         attempt: u32,
         request: ExposureRequest,
+        /// The side of the pier the mount reported, settled, as the exposure
+        /// was prepared. `None` for a frame that is not a light, with no mount,
+        /// or where the report was not settled (ADR 0055).
+        pier_side: Option<PierSide>,
     },
     Goto {
         target: OfDate,

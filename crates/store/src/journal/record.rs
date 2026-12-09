@@ -1,8 +1,9 @@
-//! The records of format versions 1 to 9 (docs/06-session-journal.md,
+//! The records of format versions 1 to 10 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
 //! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
 //! the `guiding_interrupted` record and version 6 the `sequence_paused` and
-//! `cover_confirmed` records, and version 9 the `target_centered` record.
+//! `cover_confirmed` records, version 9 the `target_centered` record and
+//! version 10 `pier_side` to the `exposure` step.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -10,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use postvorta_model::{
-    CoolerSetting, DeviceRole, FrameId, FrameType, ImagingRole, Settle, Step, StepResult,
+    CoolerSetting, DeviceRole, FrameId, FrameType, ImagingRole, PierSide, Settle, Step, StepResult,
     for_journal,
 };
 use serde::{Deserialize, Serialize};
@@ -196,7 +197,7 @@ pub enum CoverWord {
     Off,
 }
 
-/// Every `type` of versions 1 to 9.
+/// Every `type` of versions 1 to 10.
 pub(super) const TYPES: [&str; 15] = [
     "session_started",
     "run_started",
@@ -240,6 +241,11 @@ pub enum RecordedStep {
         seconds: f64,
         gain: i32,
         offset: i32,
+        /// The side of the pier the mount reported as a light was prepared.
+        /// Absent where there was no settled report, and from the records of
+        /// format versions 1 to 9. Since format version 10 (ADR 0055).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pier_side: Option<RecordedPierSide>,
     },
     Goto {
         /// Epoch of date.
@@ -295,6 +301,31 @@ pub enum FrameKind {
     Light,
     Dark,
     Bias,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedPierSide {
+    West,
+    East,
+}
+
+impl From<PierSide> for RecordedPierSide {
+    fn from(side: PierSide) -> Self {
+        match side {
+            PierSide::West => Self::West,
+            PierSide::East => Self::East,
+        }
+    }
+}
+
+impl From<RecordedPierSide> for PierSide {
+    fn from(side: RecordedPierSide) -> Self {
+        match side {
+            RecordedPierSide::West => Self::West,
+            RecordedPierSide::East => Self::East,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -378,6 +409,7 @@ impl From<Step> for RecordedStep {
                 frame,
                 attempt,
                 request,
+                pier_side,
             } => Self::Exposure {
                 frame,
                 attempt,
@@ -389,6 +421,7 @@ impl From<Step> for RecordedStep {
                 seconds: request.seconds,
                 gain: request.gain,
                 offset: request.offset,
+                pier_side: pier_side.map(RecordedPierSide::from),
             },
             Step::Goto { target } => Self::Goto {
                 ra_hours: target.ra().get(),

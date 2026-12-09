@@ -234,6 +234,7 @@ fn run(options: &Options) -> Result<(), String> {
                     gain: 0,
                     offset: 0,
                 },
+                pier_side: None,
             },
             command_id: None,
             cutoff: false,

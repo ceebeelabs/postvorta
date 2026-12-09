@@ -14,6 +14,7 @@ use std::sync::Arc;
 use common::delivery::*;
 use common::stop::*;
 use common::*;
+use postvorta_model::PierSide;
 use postvorta_store::commit::Frames;
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::Disk;
@@ -50,6 +51,30 @@ fn assert_matches_intent(root: &TempRoot, name: &str, entries: &[Entry]) {
     });
     let bytes = fs::read(root.directory().join(name)).unwrap();
     assert_eq!(intent, Some((bytes.len() as u64, crc32fast::hash(&bytes))));
+}
+
+/// The pier side is part of the exposure's intent, so a stop on either side of
+/// the commit leaves it with the frame (ADR 0055).
+#[test]
+fn the_pier_side_is_there_on_each_side_of_the_commit() {
+    for (point, recorded) in [
+        (CrashPoint::BeforeExposureIntent, false),
+        (CrashPoint::AfterExposureIntent, true),
+        (CrashPoint::AfterTempSync, true),
+        (CrashPoint::AfterCommitIntent, true),
+        (CrashPoint::AfterRename, true),
+        (CrashPoint::MidSavedAppend, true),
+        (CrashPoint::AfterSaved, true),
+    ] {
+        let root = stopped_at(point);
+        let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+        let expected: &[_] = if recorded {
+            &[(frame(1), Some(PierSide::East))]
+        } else {
+            &[]
+        };
+        assert_eq!(report.light_sides, expected, "{point:?}");
+    }
 }
 
 #[test]
