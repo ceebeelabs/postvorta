@@ -309,6 +309,41 @@ fn an_image_narrower_than_the_camera_reads_is_quarantined_not_saved() {
     });
 }
 
+/// What the file must say is taken from the reports before the wheel moves.
+/// The wheel's answer is held here until the camera has reported another size,
+/// so the change always falls inside the move.
+#[test]
+fn a_size_that_changes_during_the_wheel_move_stops_the_path_with_nothing_exposed() {
+    runtime(async {
+        let mut rig = rig().await;
+        rig.server.ignore_next(FILTER_WHEEL, "FILTER_SLOT");
+        let server = &rig.server;
+        let during_the_move = async {
+            let deadline = Instant::now() + LONG;
+            while !commanded(server, FILTER_WHEEL).contains(&"FILTER_SLOT".to_owned()) {
+                assert!(Instant::now() < deadline, "the wheel was not told to move");
+                sleep(Duration::from_millis(5)).await;
+            }
+            for (name, member) in [("CCD_INFO", "CCD_MAX_X"), ("CCD_FRAME", "WIDTH")] {
+                server.update(CAMERA, name, State::Ok, &[(member, "6")]);
+            }
+            let slot = [("FILTER_SLOT_VALUE", "2")];
+            server.update(FILTER_WHEEL, "FILTER_SLOT", State::Ok, &slot);
+        };
+        let light = light(1);
+        let (taken, ()) = tokio::join!(rig.path.light(&light), during_the_move);
+        let error = why(taken.unwrap_err());
+        assert!(
+            error.contains("what the camera or the wheel reports changed"),
+            "{error}"
+        );
+        assert_eq!(exposures(&rig.server), 0);
+        sends_nothing_more(&mut rig).await;
+        drop(rig.path);
+        nothing_saved(&rig.root);
+    });
+}
+
 /// Neither stops the store's frames by itself, so the path has to.
 #[test]
 fn a_taken_name_or_a_differing_read_back_stops_the_path() {
