@@ -4939,7 +4939,7 @@ fn one_unsettled_pier_side_reading_makes_the_mount_unknown_and_does_not_open_the
     rig.nothing_happened();
 }
 
-// A cutoff that ended on an earlier claim of the mount (ADR 0048, ADR 0051).
+// A cutoff that ended on an earlier claim of the mount (ADR 0048, ADR 0052).
 
 /// The report of a cutoff that ran to its end on a gate of its own.
 fn earlier_cutoff() -> postvorta_motion::CutReport {

@@ -809,7 +809,7 @@ where
 
     /// Takes over a cutoff that ran on an earlier claim of the same mount and
     /// has ended, so that this gate refuses what that gate did until the
-    /// operator stands it down (ADR 0048, ADR 0051). Call it before the
+    /// operator stands it down (ADR 0048, ADR 0052). Call it before the
     /// operator's first confirmation of the mount at this gate: that
     /// confirmation then stands the cutoff down if the mount is stopped, and
     /// otherwise leaves it. Nothing is sent. A cutoff still under way is not
