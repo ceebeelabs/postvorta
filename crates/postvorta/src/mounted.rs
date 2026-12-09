@@ -135,11 +135,13 @@ pub(crate) struct Needs {
 /// Claims the mount and starts its gate with the tracking cutoff, which runs
 /// until the [`Mount`] is dropped. There is no other way to a `Mount`, so none
 /// is without it. PHD2's client is made and not connected. Nothing is sent.
+/// With no `journal` (no session is open) the claim is made as a session's
+/// is after it closed: every command that needs a record is refused (ADR 0053).
 pub(crate) async fn attach(
     config: &Config,
     setup: MountSetup,
     meridian: Meridian,
-    journal: Arc<Journal>,
+    journal: Option<Arc<Journal>>,
     support: PathBuf,
     news: UnboundedSender<News>,
 ) -> Result<Mount, String> {
@@ -177,7 +179,7 @@ pub(crate) async fn attach(
     // stalled disk would hold Stop.
     let (deadlines, settle, limits) = (setup.deadlines, setup.settle, setup.limits);
     let claimed = client.clone();
-    let journal = Arc::new(Detachable::new(journal));
+    let journal = Arc::new(journal.map_or_else(Detachable::none, Detachable::new));
     let recording = journal.clone();
     let started = BlockingThreads.run(move || {
         start_guided_mount_with_cutoff(

@@ -1031,6 +1031,161 @@ fn only_one_cutoff_acts_once_the_new_sessions_mount_is_confirmed() {
     assert!(rig.core.journal(&session).contains("tracking_off"));
 }
 
+impl Rig {
+    /// Asks to confirm the mount with no session and approves the limits.
+    fn claim_with_no_session(&self) {
+        let said = self.core.done("mount", json!({}));
+        assert_eq!(said["outcome"], "needs_confirmation", "{said}");
+        let text = self.prompt("cutoff_limit")["text"].clone();
+        let text = text.as_str().unwrap();
+        assert!(text.contains("900 s") && text.contains("3600 s"), "{text}");
+        assert!(text.contains("no session"), "{text}");
+        self.confirm("cutoff_limit");
+    }
+
+    /// A tracking mount with PHD2 guiding, as after a restart of the core.
+    fn tracking_with_no_session() -> Self {
+        let rig = Rig::start();
+        rig.connect_mount_elsewhere(true);
+        rig.phd2.change(|phd2| {
+            phd2.connected = true;
+            phd2.app_state = app_state::GUIDING.to_string();
+        });
+        rig
+    }
+}
+
+#[test]
+fn the_operator_confirms_the_mount_with_no_session_and_the_cutoff_acts() {
+    let rig = Rig::tracking_with_no_session();
+    rig.alerted(false);
+    rig.claim_with_no_session();
+    // Nothing was sent to the mount, and the limits are approved but the
+    // mount is not yet confirmed: nothing may be sent at the limit.
+    rig.prompt("mount_state");
+    assert_eq!(commanded(&rig.core.server, MOUNT), ["CONNECTION", TRACK]);
+    rig.is_sent_nothing_at_the_limit();
+    rig.core.server.set_sidereal_time(LST);
+    rig.confirm("mount_state");
+    let state = rig.core.until("a running cutoff", |state| {
+        state["mount"]["cutoff_running"] == true && state["prompt"].is_null()
+    });
+    assert_eq!(state["status"], "idle", "{state:#}");
+    assert_eq!(state["session"], Value::Null, "{state:#}");
+    assert_eq!(state["mount"]["alert"], Value::Null, "{state:#}");
+    assert_eq!(rig.core.sessions(), 0);
+    let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    assert_eq!(rig.mount_sent(TRACK), tracking + 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    // There is no journal to record it in, which is said.
+    rig.core.until("the unrecorded command", |state| {
+        state["messages"]
+            .to_string()
+            .contains("no synced record of it")
+    });
+    // A confirmation does not survive a restart.
+    let rig = rig.restart();
+    rig.alerted(false);
+}
+
+#[test]
+fn a_mount_not_confirmed_with_no_session_is_sent_nothing_and_stop_withdraws_the_question() {
+    let rig = Rig::tracking_with_no_session();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    rig.core.stop();
+    // The driver reports the abort's tracking off only at its next poll, and
+    // takes tracking on sent before that for a repeat: it is waited for.
+    rig.core.until("the question withdrawn", |state| {
+        state["prompt"].is_null()
+            && state["stop"]["mount"]["state"] == "done"
+            && state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    rig.connect_mount_elsewhere(true);
+    rig.alerted(false);
+    rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_stop_while_the_mount_is_claimed_or_asked_about_leaves_no_claim_and_no_question() {
+    // The Stop falls at different points of the wait for the claim and for
+    // the question.
+    for after in [0, 10, 40, 120] {
+        let rig = Rig::tracking_with_no_session();
+        rig.core.done("mount", json!({}));
+        let id = rig.prompt("cutoff_limit")["id"].clone();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                rig.core.command("confirm", json!({"prompt_id": id}));
+            });
+            thread::sleep(Duration::from_millis(after));
+            rig.core.stop();
+        });
+        rig.core.until("the stop", |state| {
+            state["stop"]["mount"]["state"] == "done"
+                && state["mount"]["readings"]["tracking"]["value"] == "off"
+        });
+        thread::sleep(Duration::from_millis(500));
+        let state = rig.core.state();
+        assert!(state["prompt"].is_null(), "{after}: {state:#}");
+        assert_eq!(
+            state["mount"]["cutoff_running"], false,
+            "{after}: {state:#}"
+        );
+        // Only what the other client sent, and the abort.
+        assert_eq!(rig.mount_sent(TRACK), 1, "{after}");
+    }
+}
+
+#[test]
+fn a_mount_whose_driver_is_not_connected_is_not_connected_with_no_session() {
+    let rig = Rig::start();
+    rig.core.done("mount", json!({}));
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": id}));
+    assert_eq!(status, 409, "{said}");
+    assert!(said["reason"].as_str().unwrap().contains("not connected"));
+    let state = rig.core.until("the reason", |state| {
+        state["messages"].to_string().contains("not connected")
+    });
+    assert!(state["prompt"].is_null(), "{state:#}");
+    assert_eq!(state["mount"]["cutoff_running"], false, "{state:#}");
+    // The connection is a command, and a command needs a session's record.
+    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+}
+
+#[test]
+fn the_mount_is_not_confirmed_with_no_session_while_a_session_is_open() {
+    let (rig, _) = Rig::tracking_darks();
+    let (status, said) = rig.core.command("mount", json!({}));
+    assert_eq!(status, 409, "{said}");
+    let state = rig.core.state();
+    assert_eq!(state["prompt"]["kind"], "mount_state", "{state:#}");
+}
+
+#[test]
+fn a_mount_confirmed_with_no_session_is_replaced_by_the_next_sessions() {
+    let rig = Rig::tracking_with_no_session();
+    rig.claim_with_no_session();
+    rig.confirm("mount_state");
+    rig.core
+        .until("a running cutoff", |s| s["mount"]["cutoff_running"] == true);
+    rig.open(json!([darks(1)]));
+    rig.confirm_mount();
+    let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(rig.mount_sent(TRACK), tracking + 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+}
+
 /// The state says the stand-in runs, and the one started last does.
 fn kept_awake(rig: &Rig) -> u32 {
     let state = until_awake(&rig.core, "running");
