@@ -96,6 +96,14 @@ pub(crate) struct Commands {
     run_id: String,
     hashes: [RandomState; 2],
     /// Every command of this run (ADR 0009: it need not survive a restart).
+    ///
+    /// It is not bounded, on purpose. An entry is made only for a command the
+    /// core took, which a person sends with the token, one at a time, and
+    /// holds an ID of at most [`LONGEST_ID`] bytes, two hashes and a short
+    /// reply, so some hundreds of bytes: a night's commands are a few
+    /// kilobytes. Forgetting an entry would let a repeat of that command be
+    /// carried out a second time, which is what the ledger is there to stop,
+    /// so there is no safe order to forget in. A run that ends clears it.
     seen: Mutex<HashMap<String, Seen>>,
     jobs: mpsc::Sender<Job>,
     presses: Presses,
@@ -395,6 +403,74 @@ mod tests {
             assert_eq!(answered(commands.submit(bad)).status, 400);
         }
         assert!(commands.seen().is_empty());
+    }
+
+    // Every key is looked at, whatever the order the members are in and
+    // however many are wrong.
+    #[test]
+    fn every_key_of_a_request_is_validated() {
+        let (commands, _inbox) = Commands::new("run".to_owned());
+        let wrong = |more: &str| {
+            let reply = answered(commands.submit(&body("a", "run", more)));
+            assert_eq!(reply.status, 400, "{more}: {reply:?}");
+        };
+        // A key that no type has, before and after the valid ones in order,
+        // and with more than one of them.
+        wrong(r#","type":"resume","aaa":1"#);
+        wrong(r#","type":"resume","zzz":1"#);
+        wrong(r#","type":"resume","aaa":1,"zzz":2"#);
+        wrong(r#","type":"resume","session":null,"aaa":1"#);
+        // A key that another type has.
+        wrong(r#","type":"resume","prompt_id":"p""#);
+        wrong(r#","type":"confirm","prompt_id":"p","frame":"f""#);
+        wrong(r#","type":"resolve","prompt_id":"p","pier_side":"east""#);
+        wrong(r#","type":"start","plan":{"blocks":[]},"session":"s""#);
+        // A key of the type with a value that is not one.
+        wrong(r#","type":"resume","session":1"#);
+        wrong(r#","type":"resume","session":null"#);
+        wrong(r#","type":"confirm","prompt_id":1"#);
+        wrong(r#","type":"confirm","prompt_id":"p","pier_side":null"#);
+        wrong(r#","type":"confirm","prompt_id":"p","pier_side":"up""#);
+        wrong(r#","type":"resolve","prompt_id":"p","frame":7"#);
+        wrong(r#","type":"resolve","prompt_id":"p","frame":"nonsense""#);
+        wrong(r#","type":"start","plan":[]"#);
+        wrong(r#","type":"start","plan":{"blocks":[],"zzz":1}"#);
+        wrong(r#","type":7"#);
+        // The common keys too.
+        for bad in [
+            &br#"{"command_id":7,"run_id":"run","type":"resume"}"#[..],
+            br#"{"command_id":"a","run_id":7,"type":"resume"}"#,
+        ] {
+            assert_eq!(answered(commands.submit(bad)).status, 400);
+        }
+        assert!(commands.seen().is_empty());
+    }
+
+    // The ledger is not bounded (see `Commands::seen`): a command sent again
+    // is answered from it, however many came between.
+    #[test]
+    fn a_repeat_is_answered_however_many_commands_came_between() {
+        let (commands, mut inbox) = Commands::new("run".to_owned());
+        let first = body("first", "run", r#","type":"resume""#);
+        let Submitted::Waiting(_) = commands.submit(&first) else {
+            panic!("a new command goes to the core");
+        };
+        let (id, _, _, answer) = inbox.jobs.try_recv().unwrap().split();
+        commands.finish(&id, answer, Reply::done(json!({"n": 0})));
+        for number in 0..1000 {
+            let next = body(&format!("n-{number}"), "run", r#","type":"resume""#);
+            assert!(matches!(commands.submit(&next), Submitted::Waiting(_)));
+            let (id, _, _, answer) = inbox.jobs.try_recv().unwrap().split();
+            commands.finish(&id, answer, Reply::done(json!({})));
+        }
+        assert_eq!(
+            answered(commands.submit(&first)),
+            Reply::done(json!({"n": 0}))
+        );
+        assert!(
+            inbox.jobs.try_recv().is_err(),
+            "it was not carried out again"
+        );
     }
 
     #[test]

@@ -195,7 +195,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":8");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":9");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -402,7 +402,8 @@ fn a_pause_and_a_cover_word_are_version_6_records() {
         opened.records[6].entry,
         Entry::CoverConfirmed {
             block: 2,
-            cover: CoverWord::On
+            cover: CoverWord::On,
+            command_id: None,
         }
     );
     drop(opened);
@@ -421,6 +422,36 @@ fn a_pause_and_a_cover_word_are_version_6_records() {
         changed.extend(line(&covered.replacen(from, to, 1)));
         refused(&changed, 7, Damage::NotARecord);
     }
+}
+
+#[test]
+fn a_cover_word_carries_its_command_id_from_version_8() {
+    let rest = "\"type\":\"cover_confirmed\",\"block\":2,\"cover\":\"off\",\"command_id\":\"c-1\"";
+    let eighth = |v: u64| sixth_version(6, rest).replacen("\"v\":6", &format!("\"v\":{v}"), 1);
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&eighth(8)));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(
+        opened.records[5].entry,
+        Entry::CoverConfirmed {
+            block: 2,
+            cover: CoverWord::Off,
+            command_id: Some("c-1".into()),
+        }
+    );
+    drop(opened);
+    // Content of version 8 under an older number is refused, and so is a
+    // number nobody has defined yet.
+    for v in [6, 7] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&eighth(v)));
+        refused(&changed, 6, Damage::NotARecord);
+    }
+    let mut changed = FIXTURE.to_vec();
+    changed.extend(line(&eighth(9)));
+    refused(&changed, 6, Damage::UnknownVersion);
 }
 
 /// What reconcile derives from the fixture with these records after it.
