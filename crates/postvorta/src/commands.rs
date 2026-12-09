@@ -61,6 +61,9 @@ pub(crate) enum Command {
     /// The paused sequence goes on, or the session `session` on disk is
     /// opened.
     Resume { session: Option<SessionId> },
+    /// The operator's confirmation of the mount and approval of the tracking
+    /// cutoff's limits with no session (ADR 0051).
+    Mount,
     /// The answer "yes, it is so" to the prompt `prompt`. `pier_side` is for
     /// the approval of a target.
     Confirm {
@@ -253,9 +256,10 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
     let own: &[&str] = match kind {
         "start" => &["plan"],
         "resume" => &["session"],
+        "mount" => &[],
         "confirm" => &["prompt_id", "pier_side"],
         "resolve" => &["prompt_id", "frame"],
-        _ => return Err("type is start, resume, confirm or resolve".to_owned()),
+        _ => return Err("type is start, resume, mount, confirm or resolve".to_owned()),
     };
     let common = ["command_id", "run_id", "type"];
     if let Some(key) = request
@@ -288,6 +292,7 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
                 ),
             },
         },
+        "mount" => Command::Mount,
         "confirm" => Command::Confirm {
             prompt: prompt()?,
             pier_side: match request.get("pier_side").map(Value::as_str) {
@@ -422,6 +427,8 @@ mod tests {
         wrong(r#","type":"resume","session":null,"aaa":1"#);
         // A key that another type has.
         wrong(r#","type":"resume","prompt_id":"p""#);
+        wrong(r#","type":"mount","session":"s""#);
+        wrong(r#","type":"mount","prompt_id":"p""#);
         wrong(r#","type":"confirm","prompt_id":"p","frame":"f""#);
         wrong(r#","type":"resolve","prompt_id":"p","pier_side":"east""#);
         wrong(r#","type":"start","plan":{"blocks":[]},"session":"s""#);
@@ -471,6 +478,17 @@ mod tests {
             inbox.jobs.try_recv().is_err(),
             "it was not carried out again"
         );
+    }
+
+    #[test]
+    fn a_mount_command_takes_no_arguments() {
+        let (commands, mut inbox) = Commands::new("run".to_owned());
+        assert!(matches!(
+            commands.submit(&body("m", "run", r#","type":"mount""#)),
+            Submitted::Waiting(_)
+        ));
+        let (_, command, _, _) = inbox.jobs.try_recv().unwrap().split();
+        assert_eq!(command, Command::Mount);
     }
 
     #[test]

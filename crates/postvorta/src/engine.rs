@@ -12,6 +12,8 @@
 //! operator approved the tracking cutoff, points, guides and dithers, and Stop
 //! is sent to both, with or without a session. The mount is read from startup,
 //! and the cutoff of a confirmed mount goes on after its session (ADR 0047).
+//! The operator can also approve the limits and confirm the mount with no
+//! session at all (ADR 0051).
 //!
 //! While a session is active or paused, or a tracking cutoff may still act,
 //! the Mac is kept awake ([`crate::keep_awake`]).
@@ -154,6 +156,8 @@ enum Ask {
     /// The hour angle the tracking cutoff stops at, before a session with a
     /// mount is opened.
     CutoffLimit(Opening),
+    /// The same, with no session: only the mount is claimed (ADR 0051).
+    HoldLimit,
     /// A question about the mount or PHD2 before the sequence goes on.
     Mount(Question),
     Recalibration,
@@ -194,7 +198,7 @@ impl Ask {
             Self::Cover { .. } => "cover",
             Self::Uncover { .. } => "uncover",
             Self::DevicesChanged => "devices_changed",
-            Self::CutoffLimit(_) => "cutoff_limit",
+            Self::CutoffLimit(_) | Self::HoldLimit => "cutoff_limit",
             Self::Mount(Question::Connect(_)) => "mount_connect",
             Self::Mount(Question::State(_)) => "mount_state",
             Self::Mount(Question::StandDown(_)) => "cutoff_stand_down",
@@ -359,6 +363,10 @@ pub(crate) struct Engine {
     /// The mount of an earlier session, confirmed there, whose cutoff goes on
     /// until another is confirmed.
     held: Option<Arc<Mount>>,
+    /// The mount claimed with no session, whose limits the operator approved
+    /// and which they have not yet confirmed. It replaces `held` only once
+    /// confirmed; until then it sends nothing (ADR 0051).
+    claiming: Option<Arc<Mount>>,
     /// The mount as read from startup. It cannot command it.
     watched: Option<IndiMountStatus>,
     news: UnboundedSender<News>,
@@ -410,6 +418,7 @@ impl Engine {
             support,
             mount: None,
             held: None,
+            claiming: None,
             watched: None,
             news,
             heard,
@@ -517,7 +526,7 @@ impl Engine {
         let (id, command, _, answer) = job.split();
         let why = match command {
             Command::Confirm { .. } | Command::Resolve { .. } => ANSWERED.to_owned(),
-            Command::Start { .. } | Command::Resume { .. } => format!(
+            Command::Start { .. } | Command::Resume { .. } | Command::Mount => format!(
                 "the core is busy: the state is \"{}\"; press Stop first, or wait",
                 self.view.status
             ),
@@ -540,13 +549,19 @@ impl Engine {
                 // With no session the Stop goes through an earlier claim's
                 // gate, which so knows of it. Beside an open session's claim
                 // it would not be told, so it is let go.
-                if self.mount.is_some() {
+                // A claim made with no session and not yet confirmed is the
+                // same: the Stop goes through it, and it is let go after.
+                let unconfirmed = self.claiming.take();
+                if self.mount.is_some() || unconfirmed.is_some() {
                     self.held = None;
                 }
                 mounted::stop(
                     self.config.clone(),
                     role.device.clone(),
-                    self.mount.clone().or_else(|| self.held.clone()),
+                    self.mount
+                        .clone()
+                        .or(unconfirmed)
+                        .or_else(|| self.held.clone()),
                     press,
                     self.news.clone(),
                 );
@@ -595,6 +610,7 @@ impl Engine {
         let (id, command, stops, answer) = job.split();
         let done = match command {
             Command::Start { plan, undithered } => self.start(plan, &undithered, stops).await,
+            Command::Mount => self.hold_mount(stops),
             Command::Resume { session: None } => self.go_on(stops),
             Command::Resume {
                 session: Some(session),
@@ -716,6 +732,108 @@ impl Engine {
         Next::Answer(json!({ "outcome": "needs_confirmation" }))
     }
 
+    /// The operator asks to confirm the mount and approve the limits with no
+    /// session (ADR 0051). Like a session's, the limits are asked first, so
+    /// that nothing holds the mount without its cutoff. Nothing is sent.
+    fn hold_mount(&mut self, stops: u64) -> Result<Next, String> {
+        if self.presses.count() != stops {
+            return Err("Stop was pressed after this command was sent".to_owned());
+        }
+        self.no_session_open()?;
+        let Some((_, proposal)) = self.mount_settings()? else {
+            return Err("no mount is configured here".to_owned());
+        };
+        let text = format!(
+            "approve the tracking cutoff with no session: tracking is stopped by {} s past the \
+             meridian on the first side of the pier (meridian.h_max_seconds), and by {} s past \
+             it on the second (meridian.h_end_seconds). No session is opened: the mount is \
+             claimed and you are asked to confirm it, and only then does the cutoff act.",
+            proposal.h_max().as_secs_f64(),
+            proposal.h_end().as_secs_f64()
+        );
+        self.view.ask(Ask::HoldLimit, text);
+        Ok(Next::Answer(json!({ "outcome": "needs_confirmation" })))
+    }
+
+    /// A claim with no session would sit beside a session's: refused.
+    fn no_session_open(&self) -> Result<(), String> {
+        if self.live.is_some() || self.resolving.is_some() || self.view.session.is_some() {
+            return Err(
+                "a session is open: it claims the mount, and its own questions confirm \
+                        it"
+                .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The limits were approved: claims the mount with no journal and asks
+    /// about it. Nothing is sent to the mount.
+    async fn claim_without_session(&mut self, stops: u64) -> Result<Next, String> {
+        if self.presses.count() != stops {
+            return Err("Stop was pressed after this command was sent".to_owned());
+        }
+        self.no_session_open()?;
+        let (setup, proposal) = self.mount_settings()?.ok_or(ANSWERED)?;
+        let meridian = proposal
+            .approve(proposal.h_max(), proposal.h_end())
+            .map_err(|refusal| refusal.to_string())?;
+        self.claiming = None;
+        self.openings += 1;
+        let config = self.config.clone();
+        let (support, news) = (self.support.clone(), self.news.clone());
+        let attached = self
+            .during(mounted::attach(
+                &config, setup, meridian, None, support, news,
+            ))
+            .await;
+        let mount = attached.map_err(|why| self.not_opened("the mount was not claimed", why))?;
+        self.claiming = Some(Arc::new(mount));
+        self.claim_question().await?;
+        Ok(Next::Answer(json!({})))
+    }
+
+    /// The next question about the mount claimed with no session. Only the
+    /// mount's state is asked: a driver that is not connected would have to be
+    /// connected by a command, which needs a session's record, and PHD2 and the
+    /// pointing are a session's.
+    async fn claim_question(&mut self) -> Result<(), String> {
+        let Some(mount) = self.claiming.clone() else {
+            return Ok(());
+        };
+        let needs = Needs {
+            lights: false,
+            dithers: false,
+            lost: false,
+        };
+        let asking = mount.clone();
+        let question = self
+            .during(async move { asking.question(needs).await })
+            .await;
+        let why = match question {
+            Ok(Some(question @ Question::State(_))) => {
+                let text = question_text(&question, &mount, None);
+                self.view.ask(Ask::Mount(question), text);
+                return Ok(());
+            }
+            Ok(None) if mount.confirmed() => {
+                self.held = self.claiming.take();
+                return Ok(());
+            }
+            Ok(Some(Question::Connect(_))) => "the mount's driver is not connected, and \
+                 connecting it is a command that needs a session's record: connect it \
+                 where it is controlled, or open a session"
+                .to_owned(),
+            Ok(_) => "the mount asks something that only a session can answer".to_owned(),
+            Err(why) => why,
+        };
+        self.claiming = None;
+        self.view.say(format!(
+            "the mount cannot be confirmed with no session: {why}"
+        ));
+        Err(why)
+    }
+
     /// Opens a session, new or on disk, and with `mount` claims it and PHD2.
     async fn open(
         &mut self,
@@ -723,6 +841,8 @@ impl Engine {
         mount: Option<(MountSetup, Meridian)>,
     ) -> Result<Next, String> {
         let deadlines = ready_to_start(&self.config)?;
+        // The session's claim takes over; one not confirmed sent nothing.
+        self.claiming = None;
         self.close();
         // The last frame of the session before is not this session's.
         self.previews.clear();
@@ -1146,12 +1266,22 @@ impl Engine {
         }
         let Prompt { ask, text, .. } = self.take_prompt(id, "confirm")?;
         match ask {
+            Ask::HoldLimit => self.claim_without_session(stops).await,
             Ask::CutoffLimit(opening) => {
                 let (setup, proposal) = self.mount_settings()?.ok_or(ANSWERED)?;
                 let meridian = proposal
                     .approve(proposal.h_max(), proposal.h_end())
                     .map_err(|refusal| refusal.to_string())?;
                 self.open(opening, Some((setup, meridian))).await
+            }
+            Ask::Mount(question) if self.mount.is_none() && self.claiming.is_some() => {
+                // With no session nothing runs on: the answer is all.
+                if let Err(why) = self.answer(question, command_id, stops).await {
+                    // Asked anew, from what holds now.
+                    let _ = self.claim_question().await;
+                    return Err(why);
+                }
+                Ok(Next::Answer(json!({})))
             }
             Ask::Mount(question) => {
                 let answered = self.answer(question, command_id, stops).await;
@@ -1255,6 +1385,9 @@ impl Engine {
         command_id: &str,
         stops: u64,
     ) -> Result<(), String> {
+        if self.mount.is_none() && self.claiming.is_some() {
+            return self.answer_without_session(question).await;
+        }
         let mount = self.mount.clone().ok_or(ANSWERED)?;
         match question {
             Question::Connect(prompt) => {
@@ -1282,6 +1415,23 @@ impl Engine {
             Question::DitherScale => mount.gate().confirm_dither_scale(),
             Question::GuiderRecovery => self.points()?.confirm_guiding_recovery(),
         }
+    }
+
+    /// The answer to a question about the mount claimed with no session. Only
+    /// the state is asked.
+    async fn answer_without_session(&mut self, question: Question) -> Result<(), String> {
+        let mount = self.claiming.clone().ok_or(ANSWERED)?;
+        let Question::State(prompt) = question else {
+            return Err(ANSWERED.to_owned());
+        };
+        // Exactly what was shown is acknowledged.
+        let sync = prompt.sync().clone();
+        mount.confirm_state(prompt, &sync)?;
+        // This claim's cutoff watches from here on, in place of the earlier.
+        self.held = self.claiming.take();
+        self.view
+            .say("the mount is confirmed and its tracking cutoff is running; no session is open");
+        Ok(())
     }
 
     async fn resolve(
@@ -2145,7 +2295,7 @@ async fn assemble(
             &config,
             with.setup,
             with.meridian,
-            session.journal.clone(),
+            Some(session.journal.clone()),
             with.support,
             with.news,
         )
