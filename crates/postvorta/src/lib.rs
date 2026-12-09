@@ -7,6 +7,7 @@
 mod commands;
 pub mod config;
 mod engine;
+mod keep_awake;
 mod lock;
 mod log;
 mod mounted;
@@ -25,6 +26,7 @@ use std::sync::Arc;
 
 use commands::Commands;
 use config::{Config, ConfigError};
+use keep_awake::KeepAwake;
 use lock::InstanceLock;
 use log::{Event, Log};
 use postvorta_store::journal::Writers;
@@ -63,7 +65,12 @@ impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Files(path, error) => write!(f, "could not use {}: {error}", path.display()),
-            Self::AlreadyRunning => f.write_str("another Postvorta is running for this user"),
+            // A core killed while it was starting another program leaves the
+            // lock held for that moment.
+            Self::AlreadyRunning => f.write_str(
+                "another Postvorta is running for this user; if you have just stopped it, \
+                 try again in a moment",
+            ),
             Self::ConfigUnreadable(path, error) => write!(
                 f,
                 "could not read the configuration {}: {error}",
@@ -218,6 +225,7 @@ impl Server {
         // Made before the runtime, so dropped after it: also when the core
         // ends or panics, what it recorded is waited for.
         let _written = shutdown::WaitOnDrop(self.writers.clone(), self.logs);
+        let awake = KeepAwake::new(self.config.keep_awake.clone())?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -231,6 +239,7 @@ impl Server {
                     inbox,
                     calibration_folder,
                     self.writers,
+                    awake,
                 );
                 let ip = self.address.ip();
                 let router = server::router(checker, ip, commands, snapshots, self.limits);
@@ -340,6 +349,7 @@ mod tests {
                     inbox,
                     folder.0.clone(),
                     writers,
+                    KeepAwake::new(folder.0.join("no-caffeinate")).unwrap(),
                 );
                 if let Some(lister) = lister {
                     core.list_with(lister);

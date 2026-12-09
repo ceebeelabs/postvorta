@@ -25,11 +25,11 @@ fn a_second_instance_is_refused() {
     for args in [vec![], vec!["--config", other.to_str().unwrap()]] {
         let output = home.run(&args);
         assert_eq!(output.status.code(), Some(1));
-        assert!(
-            stderr(&output).contains("another Postvorta is running"),
-            "{}",
-            stderr(&output)
-        );
+        let said = stderr(&output);
+        assert!(said.contains("another Postvorta is running"), "{said}");
+        // A core killed while it started another program holds the lock for
+        // that moment.
+        assert!(said.contains("try again"), "{said}");
     }
     assert!(home.log_text().contains("another instance holds the lock"));
 

@@ -282,8 +282,10 @@ function render() {
   });
 
   const side = state.mount.second_side;
-  draw("alerts", [state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
+  const awake = state.keep_awake.alert;
+  draw("alerts", [awake, state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
     const parts = [];
+    if (awake) parts.push(el("p", awake, "alert"));
     // That Postvorta will not stop the mount's tracking.
     if (state.mount.alert) parts.push(el("p", state.mount.alert, "alert"));
     if (state.mount.cutoff) parts.push(el("p", `Tracking cutoff: ${state.mount.cutoff}`, "alert"));

@@ -279,7 +279,9 @@ impl Inner {
                 };
                 return;
             }
-            "StarLost" => GuiderEvent::StarLost,
+            "StarLost" => GuiderEvent::StarLost {
+                locked_frames: self.locked_frames,
+            },
             // A guide step is a frame with a star to correct on; a settle's
             // frame says so itself (docs/03-guiding.md, section 2).
             "GuideStep" => {
