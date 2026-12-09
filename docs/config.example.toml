@@ -12,9 +12,19 @@
 data_root = "/Volumes/Astro/Postvorta"
 
 # The address the server listens on, as an IP address and a port. This is the
-# default. It must be a loopback address: access from other devices is not
-# built yet, and another address stops startup.
+# default: this Mac only. Any other address lets other devices on the network
+# reach the core, over plain HTTP: anyone who can capture that network's
+# traffic can read the token and command the rig. `--listen <address:port>` on
+# the command line says the same and wins over this. The startup message and
+# the interface say when the core is reachable from the network.
 #listen = "127.0.0.1:8080"
+
+# Names, besides localhost and the listen address, that a request may be sent
+# to: the names other devices reach this Mac by, such as a Bonjour name. A
+# request for any other name is refused (against DNS rebinding). Names only,
+# no scheme or port. An address that names no device, 0.0.0.0 or [::], needs
+# at least one. Listing names does not widen access: only `listen` does.
+#host_names = ["mac.local"]
 
 # The devices, by their INDI names, and their serials where they publish one.
 # Serials are private: they stay in this file. The guide camera belongs to

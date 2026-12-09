@@ -175,6 +175,15 @@ pub(crate) fn frames(states: &[(FrameId, FrameState)], current: Option<FrameId>)
         .collect()
 }
 
+/// Whether other devices can reach the core: the listen address the operator
+/// set is not loopback. The core speaks plain HTTP either way.
+pub(crate) fn access(listen: Option<std::net::SocketAddr>) -> Value {
+    json!({
+        "reachable_from_network": listen.is_some_and(|address| !address.ip().is_loopback()),
+        "transport": "http",
+    })
+}
+
 /// The preview of the last frame, for the interface: which frame, and that
 /// the picture is gray. A color frame says so, so that the picture is not
 /// taken for its colors (ADR 0031). `None` until one has been made.
@@ -198,6 +207,18 @@ mod tests {
     use postvorta_model::{CoolerState, Shown};
 
     use super::*;
+
+    #[test]
+    fn the_state_says_the_core_is_on_the_network_only_for_an_address_that_is_not_loopback() {
+        let said = |listen: Option<&str>| access(listen.map(|text| text.parse().unwrap()));
+        let network = |on: bool| json!({"reachable_from_network": on, "transport": "http"});
+        for off in [None, Some("127.0.0.1:1"), Some("[::1]:1")] {
+            assert_eq!(said(off), network(false), "{off:?}");
+        }
+        for on in ["0.0.0.0:1", "[::]:1", "192.0.2.1:1"] {
+            assert_eq!(said(Some(on)), network(true), "{on}");
+        }
+    }
 
     #[test]
     fn a_value_is_never_sent_without_its_state() {

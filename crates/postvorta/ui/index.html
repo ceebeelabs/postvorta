@@ -21,6 +21,7 @@
   <form id="login" method="post" hidden>
     <h2>Log in</h2>
     <p>Run <code>postvorta token</code> on the Mac and enter what it prints.</p>
+    <p class="warn">If this address is one other devices can reach, the page and the token travel over plain HTTP, and the browser sends the token cookie to every service on this host name, whatever its port (RFC 6265, section 8.5). Log in only on a network you trust, and only if you trust every service on this name.</p>
     <label>Token <input id="token" type="password" autocomplete="off"></label>
     <button type="submit">Log in</button>
     <p id="login-said" class="warn"></p>
