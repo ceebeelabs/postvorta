@@ -57,6 +57,11 @@ const BEFORE_WINDOW: f64 = 100.0;
 /// too; this one bounds their sum.
 const BUDGET: Duration = Duration::from_secs(150);
 
+/// How long the exposure that is held waits before it is let go, when the test
+/// wants the order forced: longer than the 5 s the core's download deadline
+/// was, so a slow runner and this are the same case.
+const HELD_LONGER_THAN_THE_OLD_DEADLINE: Duration = Duration::from_secs(7);
+
 /// A light's exposure, and the two cameras' shortest.
 const LIGHT: f64 = 0.8;
 
@@ -101,7 +106,7 @@ fn configuration(
          exposure_margin_seconds = 120\n\
          [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
          cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
+         exposure_start_seconds = 5\nexposure_download_seconds = 60\n\
          wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
         home.serving_lines(),
         indi.address(),
@@ -147,6 +152,8 @@ struct Operator<'a> {
     /// Stop at the recalibration's prompt, which is the test's to answer.
     stop_at_recalibration: Option<Value>,
     stop_at_recalibration_wanted: bool,
+    /// Wait this long, with the third light under way, before moving the night.
+    hold_the_light: Duration,
 }
 
 impl Operator<'_> {
@@ -213,6 +220,7 @@ impl Operator<'_> {
         if self.moved_to_the_window || exposures(self.indi) < before + 3 {
             return;
         }
+        thread::sleep(self.hold_the_light);
         // Not before the mount has reported where it is.
         let Some(ra) = state["mount"]["readings"]["position"]["value"]["ra_hours"].as_f64() else {
             return;
@@ -227,9 +235,17 @@ impl Operator<'_> {
 
     fn run(&mut self) -> Value {
         loop {
-            assert!(self.started.elapsed() < BUDGET, "the night took too long");
             let state = self.core.state();
+            if self.started.elapsed() >= BUDGET {
+                self.fail("the night took too long", &state);
+            }
             if state["status"] == "finished" && state["prompt"].is_null() {
+                if self.stop_at_flip_wanted && self.stop_at_flip.is_none() {
+                    self.fail("the night finished without offering the flip", &state);
+                }
+                if self.stop_at_recalibration_wanted && self.stop_at_recalibration.is_none() {
+                    self.fail("the night finished without the recalibration", &state);
+                }
                 return state;
             }
             self.near_the_window(&state);
@@ -243,12 +259,39 @@ impl Operator<'_> {
                 }
             } else if state["status"] == "paused" && state["pause"]["kind"] != "no_room" {
                 // A pause the operator's confirmation settled: go on.
-                assert!(self.resumes < 3, "{state:#}");
+                if self.resumes >= 3 {
+                    self.fail("the night paused again and again", &state);
+                }
                 self.resumes += 1;
-                self.core.done("resume", json!({}));
+                let (status, said) = self.core.command("resume", json!({}));
+                if status != 200 {
+                    self.fail(&format!("resume was refused ({status}): {said}"), &state);
+                }
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Ends the test, saying what the operator saw: the state of the core, what
+    /// the operator has done, and the last records of the session's journal.
+    fn fail(&self, why: &str, state: &Value) -> ! {
+        let journal = state["session"]
+            .as_str()
+            .and_then(|session| {
+                let path = self.core.home.path().join("data").join(session);
+                fs::read_to_string(path.join("journal.jsonl")).ok()
+            })
+            .unwrap_or_else(|| "(no journal)".into());
+        let records: Vec<&str> = journal.lines().collect();
+        let tail = records[records.len().saturating_sub(12)..].join("\n");
+        panic!(
+            "{why} after {:?}: resumes {}, confirmed {:?}, exposures {}\nstate: {state:#}\n\
+             last journal records:\n{tail}",
+            self.started.elapsed(),
+            self.resumes,
+            self.confirmed,
+            exposures(self.indi),
+        );
     }
 
     /// The flip's confirmation again, with the same ID: the same answer, and
@@ -334,6 +377,7 @@ impl Night {
             stop_at_flip_wanted: false,
             stop_at_recalibration: None,
             stop_at_recalibration_wanted: false,
+            hold_the_light: Duration::ZERO,
         }
     }
 }
@@ -550,6 +594,7 @@ fn a_restart_during_the_flip_leaves_the_mount_unknown_and_sends_nothing_until_co
     assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
     let mut operator = night.operator();
     operator.stop_at_flip_wanted = true;
+    operator.hold_the_light = HELD_LONGER_THAN_THE_OLD_DEADLINE;
     let state = operator.run();
     let session = state["session"].as_str().unwrap().to_owned();
     let (before, prompt) = operator.stop_at_flip.take().unwrap();
