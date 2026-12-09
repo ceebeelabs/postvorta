@@ -1257,7 +1257,12 @@ impl Engine {
             Question::State(prompt) => {
                 // Exactly what was shown is acknowledged.
                 let sync = prompt.sync().clone();
-                mount.confirm_state(prompt, &sync)?;
+                // A cutoff that ran for the kept claim is not forgotten with it.
+                let earlier = self
+                    .held
+                    .as_ref()
+                    .and_then(|held| held.gate().cutoff_report());
+                mount.confirm_state(prompt, &sync, earlier)?;
                 // This claim's cutoff watches from here on.
                 self.held = None;
                 self.points()?.acknowledge_sync(&sync)

@@ -1231,3 +1231,34 @@ fn a_light_that_does_not_fit_offers_the_flip_which_is_confirmed_once_and_the_ses
     assert_eq!(rig.mount_sent(TRACK), 0);
     assert_eq!(rig.mount_sent(ABORT), 0);
 }
+
+/// ADR 0048 across sessions (issue #316): a cutoff that ran for a kept claim
+/// is known to the next session, and the operator's confirmation of the
+/// stopped mount stands it down. The refusal for a mount confirmed tracking is
+/// pinned at the gate, in `an_inherited_cutoff_holds_when_the_mount_is_confirmed_tracking`:
+/// the kept claim's own cutoff turns tracking off again until then.
+#[test]
+fn a_cutoff_of_a_kept_claim_is_known_to_the_next_session_and_stood_down_by_its_confirmation() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    rig.core.server.set_sidereal_time(LST);
+
+    rig.open(json!([lights(1)]));
+    rig.prompt("mount_state");
+    let shown = rig.core.state();
+    assert!(shown["mount"]["cutoff"].is_string(), "{shown:#}");
+    rig.confirm("mount_state");
+    rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    rig.confirm("guider_connect");
+    rig.confirm("guiding");
+    rig.confirm("dither_scale");
+    rig.confirm("target");
+    rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > 0);
+}
