@@ -210,6 +210,43 @@ fn a_device_change_is_confirmed_before_the_sequence_goes_on() {
     core.until_status("finished");
 }
 
+/// The state says that the capture path has
+/// stopped, why, and that a restart is needed, and it says so until then.
+#[test]
+fn a_stopped_capture_path_is_in_the_state_with_why_and_that_a_restart_is_needed() {
+    let core = Core::start_with(fake(), |home, server| {
+        configuration(home, server)
+            .replace("filter_change_seconds = 5", "filter_change_seconds = 1")
+    });
+    let state = core.until("the first state", |state| state["status"] == "idle");
+    assert_eq!(
+        state["capture_path"],
+        json!({"stopped": false, "why": null, "restart_needed": false})
+    );
+    core.server.ignore_next(FILTER_WHEEL, "FILTER_SLOT");
+    core.start_plan(json!([lights(1)]));
+    let state = core.until("the stop", |state| state["pause"]["kind"] == "path_stopped");
+    let path = &state["capture_path"];
+    assert_eq!(path["stopped"], true, "{state}");
+    assert_eq!(path["restart_needed"], true, "{state}");
+    assert!(
+        path["why"]
+            .as_str()
+            .unwrap()
+            .contains("selecting filter slot 2"),
+        "{state}"
+    );
+    assert_eq!(exposures(&core.server), 0);
+    // It stays in the state, whatever the session does next, and is cleared
+    // by the restart the state asks for.
+    core.stop();
+    let state = core.until_status("stopped");
+    assert_eq!(state["capture_path"]["stopped"], true, "{state}");
+    let core = core.restart_after_kill();
+    let state = core.until("the new run", |state| state["status"] == "idle");
+    assert_eq!(state["capture_path"]["stopped"], false, "{state}");
+}
+
 #[test]
 fn a_lost_connection_is_resumed_by_connecting_again() {
     let core = start();

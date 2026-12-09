@@ -383,8 +383,9 @@ pub(crate) struct Engine {
     /// How many sessions were opened, or tried, in this run. Keeping the Mac
     /// awake is asked for by this number.
     openings: u64,
-    /// The capture path stopped: nothing more is captured until a restart.
-    path_stopped: bool,
+    /// Why the capture path stopped: nothing more is captured until a
+    /// restart. Shown in the state, so that the operator is told.
+    path_stopped: Option<String>,
     /// The preview of the last saved frame, made off the capture path.
     previews: Previews,
 }
@@ -443,7 +444,7 @@ impl Engine {
             resolving: None,
             awake,
             openings: 0,
-            path_stopped: false,
+            path_stopped: None,
             previews: Previews::new(),
         };
         (engine, snapshots)
@@ -627,7 +628,7 @@ impl Engine {
 
     /// Whether capture may begin, or go on.
     fn may_begin(&self, stops: u64) -> Result<(), String> {
-        if self.path_stopped {
+        if self.path_stopped.is_some() {
             return Err(
                 "the capture path stopped in this run: restart Postvorta, look at the devices, \
                  then resume the session"
@@ -938,7 +939,7 @@ impl Engine {
             })
             .await;
         if let Some(why) = live.sequence.capture().stopped() {
-            self.path_stopped = true;
+            self.path_stopped = Some(why.to_owned());
             self.view.say(format!(
                 "{why}. Nothing more is captured until Postvorta is restarted."
             ));
@@ -958,7 +959,7 @@ impl Engine {
                 self.view.status = if stopped { "stopped" } else { "paused" };
                 self.view.pause = Some((pause_kind(&pause), text.clone()));
                 self.view.say(&text);
-                if !stopped && !self.path_stopped {
+                if !stopped && self.path_stopped.is_none() {
                     self.ask_after(pause, text).await;
                 }
             }
@@ -1093,7 +1094,7 @@ impl Engine {
                 self.view.status = if stopped { "stopped" } else { "paused" };
                 self.view.pause = Some((pause_kind(&pause), text.clone()));
                 self.view.say(&text);
-                if !stopped && !self.path_stopped {
+                if !stopped && self.path_stopped.is_none() {
                     self.ask_after(pause, text).await;
                 }
                 Ok(Next::Answer(json!({})))
@@ -1808,6 +1809,11 @@ impl Engine {
             },
             "mount": mount,
             "keep_awake": keep_awake,
+            "capture_path": json!({
+                "stopped": self.path_stopped.is_some(),
+                "why": self.path_stopped,
+                "restart_needed": self.path_stopped.is_some(),
+            }),
             "access": snapshot::access(self.config.listen),
             "stop": stop,
             "pause": view.pause.as_ref().map(|(kind, reason)| {
