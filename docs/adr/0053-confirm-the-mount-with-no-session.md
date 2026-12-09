@@ -1,6 +1,6 @@
 # 0053. Confirm the mount and approve the cutoff's limits with no session
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-09
 
 ## Context
