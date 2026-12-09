@@ -169,3 +169,26 @@ fn frames_are_saved_with_no_client_asking_for_a_preview() {
     assert!(started.elapsed() < Duration::from_secs(60));
     assert_eq!(saved(&core.state()), 5);
 }
+
+#[test]
+fn a_new_session_does_not_show_the_last_frame_of_the_one_before() {
+    let core = start();
+    core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let first = core.until("a preview of the first session", |state| {
+        state["preview"]["state"] == "ready"
+    });
+    let old = first["preview"]["frame"].as_str().unwrap().to_owned();
+    let (head, _) = fetch(&core, &format!("/api/preview/{old}.png"), true);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    // The second session is open and has saved nothing yet.
+    let second = core.start_plan(json!([{"type": "light", "target": "Test Target",
+        "filter_slot": 2, "seconds": 30.0, "count": 1, "gain": 139, "offset": 21}]));
+    let state = core.state();
+    assert_eq!(state["session"], second.as_str(), "{state:#}");
+    assert_eq!(state["preview"], Value::Null, "{state:#}");
+    let (head, _) = fetch(&core, &format!("/api/preview/{old}.png"), true);
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    core.stop();
+}

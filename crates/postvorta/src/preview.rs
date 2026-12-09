@@ -18,6 +18,8 @@ use postvorta_fits::preview as reduce;
 struct Job {
     frame: String,
     path: PathBuf,
+    /// The generation at submission; see [`Previews::clear`].
+    generation: u64,
 }
 
 /// A made picture.
@@ -42,6 +44,8 @@ type Make = dyn Fn(&Path) -> Result<Made, String> + Send + Sync;
 struct State {
     waiting: Option<Job>,
     closed: bool,
+    /// Counts the clears; a picture made for an older one is dropped.
+    generation: u64,
 }
 
 struct Shared {
@@ -102,8 +106,26 @@ impl Previews {
     /// Asks for the preview of the committed file at `path`. Does not wait.
     pub(crate) fn submit(&self, frame: String, path: PathBuf) {
         let shared = &self.0.0;
-        locked(&shared.state).waiting = Some(Job { frame, path });
+        let mut state = locked(&shared.state);
+        let generation = state.generation;
+        state.waiting = Some(Job {
+            frame,
+            path,
+            generation,
+        });
+        drop(state);
         shared.wake.notify_one();
+    }
+
+    /// Forgets the held preview and any frame waiting, for a session that
+    /// opens: the last frame of the one before is not this session's. A
+    /// picture still being made for an earlier frame is dropped when done.
+    pub(crate) fn clear(&self) {
+        let shared = &self.0.0;
+        let mut state = locked(&shared.state);
+        state.generation += 1;
+        state.waiting = None;
+        *locked(&shared.held) = None;
     }
 
     /// The last preview made, or why there is none for the last frame.
@@ -139,10 +161,14 @@ fn work(shared: &Shared) {
             }
         };
         let made = (shared.make)(&job.path);
-        *locked(&shared.held) = Some(Shown {
-            frame: job.frame,
-            made,
-        });
+        let current = locked(&shared.state).generation;
+        let mut held = locked(&shared.held);
+        if job.generation == current {
+            *held = Some(Shown {
+                frame: job.frame,
+                made,
+            });
+        }
     }
 }
 
@@ -325,6 +351,32 @@ mod tests {
         assert_eq!(&*previews.png("f100").unwrap(), b"n100");
         assert!(previews.png("f1").is_none());
         assert!(begun.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_cleared_preview_is_gone_and_one_in_the_making_is_dropped() {
+        let (started, begun) = mpsc::channel::<()>();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let previews = Previews::with(move |_| {
+            started.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+            Ok(Made {
+                png: Arc::from(b"x".to_vec()),
+                color: false,
+            })
+        });
+        previews.submit("old".into(), "x".into());
+        begun.recv_timeout(Duration::from_secs(20)).unwrap();
+        previews.clear();
+        release.send(()).unwrap();
+        previews.submit("new".into(), "y".into());
+        begun.recv_timeout(Duration::from_secs(20)).unwrap();
+        release.send(()).unwrap();
+        until("the new one is held", || previews.png("new").is_some());
+        assert!(previews.png("old").is_none());
+        previews.clear();
+        assert!(previews.shown().is_none());
     }
 
     #[test]
