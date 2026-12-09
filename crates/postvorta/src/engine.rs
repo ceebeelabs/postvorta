@@ -670,6 +670,14 @@ impl Engine {
         Ok(())
     }
 
+    /// Keeps a confirmed claim that has no session, in place of any earlier.
+    fn keep(&mut self, claim: Option<Arc<Mount>>) {
+        if let Some(mount) = &claim {
+            mount.keep_guider_connected();
+        }
+        self.held = claim;
+    }
+
     /// Closes what is open. Nothing is sent.
     fn close(&mut self) {
         self.live = None;
@@ -678,7 +686,7 @@ impl Engine {
         if let Some(mount) = self.mount.take() {
             mount.leave_session();
             if mount.confirmed() {
-                self.held = Some(mount);
+                self.keep(Some(mount));
                 self.earlier_cutoff = None;
             }
         }
@@ -841,7 +849,8 @@ impl Engine {
                 return Ok(());
             }
             Ok(None) if mount.confirmed() => {
-                self.held = self.claiming.take();
+                let claim = self.claiming.take();
+                self.keep(claim);
                 return Ok(());
             }
             Ok(Some(Question::Connect(_))) => "the mount's driver is not connected, and \
@@ -1475,7 +1484,8 @@ impl Engine {
             .or(self.earlier_cutoff);
         mount.confirm_state(prompt, &sync, earlier)?;
         // This claim's cutoff watches from here on, in place of the earlier.
-        self.held = self.claiming.take();
+        let claim = self.claiming.take();
+        self.keep(claim);
         self.earlier_cutoff = None;
         self.view
             .say("the mount is confirmed and its tracking cutoff is running; no session is open");

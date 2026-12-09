@@ -87,3 +87,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0052](0052-finished-cutoff-carries-to-the-next-session.md) | A finished cutoff carries to the next session of the same run | Accepted |
 | [0053](0053-confirm-the-mount-with-no-session.md) | Confirm the mount and approve the cutoff's limits with no session | Accepted |
 | [0054](0054-flip-after-a-restart-from-the-journals-centered-target.md) | Offer the flip after a restart for the target the journal records as centered | Accepted |
+| [0055](0055-connect-phd2-again-for-a-kept-claim.md) | Connect PHD2 again for a claim kept with no session | Proposed |

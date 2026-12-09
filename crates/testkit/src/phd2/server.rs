@@ -730,6 +730,11 @@ impl FakePhd2Server {
         self.address.port()
     }
 
+    /// How many connections are open.
+    pub fn connections(&self) -> usize {
+        self.shared.lock().connections.len()
+    }
+
     /// Every request from every connection, in the order it was read, those
     /// the fake did not run included.
     pub fn received(&self) -> Vec<Request> {
