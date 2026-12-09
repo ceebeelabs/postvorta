@@ -89,6 +89,9 @@ fn serve(home: &Path, config: Option<&Path>, listen: Option<SocketAddr>) -> Exit
         return ExitCode::FAILURE;
     }
     println!("{}", server.startup_message());
+    if let Some(warning) = server.startup_warning() {
+        println!("{warning}");
+    }
     match server.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

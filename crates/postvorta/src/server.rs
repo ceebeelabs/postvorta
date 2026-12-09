@@ -159,6 +159,12 @@ pub(crate) fn listening(
     })
 }
 
+/// Said at startup, and logged, when `host_names` is set and the address is
+/// loopback: `host_names` alone widens nothing.
+pub(crate) const HOST_NAMES_ON_LOOPBACK: &str = "`host_names` is set, but the core listens on \
+     loopback only, so other devices cannot reach it; only `listen` or `--listen` opens the core \
+     to other devices";
+
 /// What the startup message says of where the core can be reached.
 pub(crate) fn reach(network: bool) -> &'static str {
     if network {
