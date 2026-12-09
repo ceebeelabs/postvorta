@@ -252,15 +252,17 @@ A real full volume stays a bench check ([06, #2](06-session-journal.md#2-full-ap
 
 ## 9. Keeping the Mac awake
 
-While a session is active (including paused), the core runs `/usr/bin/caffeinate` (`[keep_awake] path` names another program):
+While a session is active (including paused), or a tracking cutoff may still act, the core runs `/usr/bin/caffeinate` (`[keep_awake] path` names another program):
 
 ```
 caffeinate -i -s -w <core process id>
 ```
 
-From the [man page](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8): `-i` prevents idle sleep; `-s` prevents system sleep and "is valid only when system is running on AC power"; `-w` releases the assertion when that process exits. The core ends the child when the session ends. If it cannot start, or exits early, the interface says the Mac is **not** being kept awake. CI uses a stand-in.
+From the [man page](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8): `-i` prevents idle sleep; `-s` prevents system sleep and "is valid only when system is running on AC power"; `-w` releases the assertion when that process exits. The core ends the child when neither holds any more. If it cannot start, or exits early, the interface says the Mac is **not** being kept awake. CI uses a stand-in.
 
-**In the server.** A session is active or paused from when it starts to open until its sequence finishes, it does not open, or another is opened in its place: opening, running, paused, stopped by the operator, and waiting for decisions on what reconcile found. Each opening gets its own child, and one that failed or ended is not replaced for that session. The state's `keep_awake` is `off`, `starting`, `running` or `not_kept`, the last with an alert. `running` says only that the program runs. Nothing keeps the Mac awake after a sequence has finished or with no session open, even while a tracking cutoff is still running ([ADR 0047](adr/0047-tracking-cutoff-outlives-the-session.md)).
+**In the server.** A session is active or paused from when it starts to open until its sequence finishes, it does not open, or another is opened in its place: opening, running, paused, stopped by the operator, and waiting for decisions on what reconcile found. Each opening gets its own child, and one that failed or ended is not replaced while it is still wanted for that opening. The state's `keep_awake` is `off`, `starting`, `running` or `not_kept`, the last with an alert. `running` says only that the program runs.
+
+**For the tracking cutoff** ([ADR 0048](adr/0048-keep-awake-while-a-cutoff-can-act.md)). After a sequence has finished, and with no session open ([ADR 0047](adr/0047-tracking-cutoff-outlives-the-session.md)), the child goes on while a claim's cutoff may still act: its mount is known and not stopped, or a cutoff that has begun has not ended. It ends once the mount is stopped with no cutoff under way, or is unknown, or the claim is dropped. The child of the last opening serves, so a session that ends with a cutoff keeps its child.
 
 **It cannot prevent** forced sleep: closing the lid, choosing Sleep from the Apple menu, a thermal emergency or a low battery ([Apple QA1340](https://developer.apple.com/library/archive/qa/qa1340/_index.html), archived, updated 2014). Nor power loss or a crash. QA1340 predates Apple silicon, so bench A1 checks it. The display may sleep.
 

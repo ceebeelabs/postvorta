@@ -1,6 +1,6 @@
 //! Keeping the Mac awake: `caffeinate -i -s -w <this process>` for as long as
-//! a session is active or paused (ADR 0035; docs/07-architecture.md, section
-//! 9).
+//! a session is active or paused, or a tracking cutoff may still act (ADR
+//! 0035, ADR 0048; docs/07-architecture.md, section 9).
 //!
 //! The child is owned by a thread of its own, so that starting or ending it
 //! delays nothing of the core's, a Stop and the tracking cutoff included. That
@@ -21,7 +21,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// What is known of the child.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Awake {
-    /// No session needs it.
+    /// Nothing needs it.
     Off,
     /// It has not yet been started.
     Starting,
@@ -31,15 +31,16 @@ pub(crate) enum Awake {
 }
 
 pub(crate) struct KeepAwake {
-    /// The session it is wanted for, by a number that is new for each opening.
+    /// What it is wanted for, by a number that is new for each opening of a
+    /// session; a cutoff that goes on has that of the last.
     wanted: Option<u64>,
     send: Sender<Option<u64>>,
-    /// What became of it, and for which session.
+    /// What became of it, and for which opening.
     heard: watch::Receiver<(Option<u64>, Awake)>,
 }
 
 impl KeepAwake {
-    /// `program` is run when [`Self::want`] first names a session.
+    /// `program` is run when [`Self::want`] first names an opening.
     pub(crate) fn new(program: PathBuf) -> io::Result<Self> {
         let (send, wanted) = mpsc::channel();
         let (report, heard) = watch::channel((None, Awake::Off));
@@ -53,8 +54,9 @@ impl KeepAwake {
         })
     }
 
-    /// Wants it for `session`, or not at all. It does not wait. A session gets
-    /// one child: one that failed or ended is not replaced.
+    /// Wants it for the opening `session`, or not at all. It does not wait. A
+    /// child that failed or ended is not replaced while it stays wanted for
+    /// the same one.
     pub(crate) fn want(&mut self, session: Option<u64>) {
         if session != self.wanted {
             self.wanted = session;

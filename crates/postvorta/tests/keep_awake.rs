@@ -1,6 +1,6 @@
 //! Keeping the Mac awake (ADR 0035; docs/07-architecture.md, section 9): the
 //! binary runs a stand-in for `caffeinate` while a session is active or
-//! paused.
+//! paused. That it also runs for the tracking cutoff is in `api_mount.rs`.
 //!
 //! The stand-in shows what is started and when it ends. It prevents no sleep:
 //! what macOS does is a bench check.
@@ -12,12 +12,12 @@ mod rig;
 use std::fs;
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::TempHome;
 use core_client::*;
 use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer};
-use rig::{CAMERA_SERIAL, WHEEL_SERIAL, delivery, fake};
+use rig::{CAMERA_SERIAL, WHEEL_SERIAL, dark_of, delivery, fake};
 use serde_json::{Value, json};
 
 fn configuration(home: &TempHome, server: &FakeIndiServer) -> String {
@@ -38,65 +38,12 @@ fn configuration(home: &TempHome, server: &FakeIndiServer) -> String {
 /// the prompt to cover the telescope.
 fn start() -> Core {
     let server = fake();
-    server.set_image(dark_image());
+    server.set_image(dark_of(delivery()));
     Core::start_with(server, configuration)
-}
-
-fn dark_image() -> Vec<u8> {
-    let mut image = delivery();
-    let at = image
-        .windows(11)
-        .position(|window| window == b"Light Frame")
-        .unwrap();
-    image[at..at + 11].copy_from_slice(b"Dark Frame ");
-    image
 }
 
 fn darks() -> Value {
     json!([{"type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21}])
-}
-
-/// Each start of the stand-in: its process ID and its arguments.
-fn runs(core: &Core) -> Vec<(u32, String)> {
-    let text = fs::read_to_string(core.home.keep_awake().join("runs")).unwrap_or_default();
-    text.lines()
-        .map(|line| {
-            let (pid, arguments) = line.split_once(' ').unwrap();
-            (pid.parse().unwrap(), arguments.to_owned())
-        })
-        .collect()
-}
-
-/// The start numbered `number`, waited for.
-fn run(core: &Core, number: usize) -> (u32, String) {
-    let deadline = Instant::now() + LONG;
-    loop {
-        if let Some(run) = runs(core).get(number) {
-            return run.clone();
-        }
-        assert!(Instant::now() < deadline, "no start {number}");
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn alive(pid: u32) -> bool {
-    let kill = Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .unwrap();
-    kill.status.success()
-}
-
-fn until_gone(pid: u32) {
-    let deadline = Instant::now() + LONG;
-    while alive(pid) {
-        assert!(Instant::now() < deadline, "process {pid} still runs");
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn until_awake(core: &Core, word: &str) -> Value {
-    core.until(word, |state| state["keep_awake"]["state"] == word)
 }
 
 fn documented(core: &Core) -> String {
@@ -231,7 +178,7 @@ fn a_failure_to_start_is_said_and_the_session_goes_on() {
     // The session is over, so there is nothing to keep it awake for.
     until_awake(&core, "off");
 
-    core.server.set_image(dark_image());
+    core.server.set_image(dark_of(delivery()));
     core.start_plan(darks());
     core.until_status("paused");
     let state = until_awake(&core, "not_kept");

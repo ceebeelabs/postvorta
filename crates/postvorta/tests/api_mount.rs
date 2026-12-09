@@ -21,7 +21,10 @@ use postvorta_model::{Degrees, Hours, J2000, Outcome};
 use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State as PulseState};
 use postvorta_testkit::phd2::{FakePhd2Server, app_state};
 use postvorta_testkit::solver::{FakeSolver, Run};
-use rig::{CAMERA_SERIAL, WHEEL_SERIAL, commanded, exposures, fake, image_of_800_ms, solved};
+use rig::{
+    CAMERA_SERIAL, WHEEL_SERIAL, commanded, dark_of, delivery, exposures, fake, image_of_800_ms,
+    solved,
+};
 use serde_json::{Value, json};
 
 /// The fake's sidereal time: the target is about an hour before the meridian.
@@ -981,4 +984,129 @@ fn only_one_cutoff_acts_once_the_new_sessions_mount_is_confirmed() {
     assert_eq!(rig.mount_sent(TRACK), tracking + 1);
     assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
     assert!(rig.core.journal(&session).contains("tracking_off"));
+}
+
+/// The state says the stand-in runs, and the one started last does.
+fn kept_awake(rig: &Rig) -> u32 {
+    let state = until_awake(&rig.core, "running");
+    assert_eq!(state["keep_awake"]["alert"], Value::Null, "{state:#}");
+    // Its record of the start may follow the state.
+    run(&rig.core, 0);
+    thread::sleep(Duration::from_millis(500));
+    let (pid, _) = *runs(&rig.core).last().unwrap();
+    assert!(alive(pid));
+    assert_eq!(rig.core.state()["keep_awake"]["state"], "running");
+    pid
+}
+
+#[test]
+fn the_mac_is_kept_awake_after_its_session_closed_until_the_cutoff_has_stopped_the_mount() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    let pid = kept_awake(&rig);
+    rig.past_the_limit();
+    // The cutoff is seen to its end, past the tracking off.
+    rig.core.until("tracking off, not yet confirmed", |state| {
+        state["mount"]["state"] == "stopped"
+            && state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|report| report.contains("not confirmed off yet"))
+    });
+    assert_eq!(rig.core.state()["keep_awake"]["state"], "running");
+    assert!(alive(pid));
+    let state = until_awake(&rig.core, "off");
+    let report = state["mount"]["cutoff"].as_str().unwrap();
+    assert!(report.contains("tracking was confirmed off"), "{state:#}");
+    // The claim and its cutoff are still there, with nothing left to send.
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    until_gone(pid);
+}
+
+#[test]
+fn the_mac_is_kept_awake_after_a_sequence_that_finished() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.core.server.set_image(dark_of(delivery()));
+    rig.confirm("mount_state");
+    rig.confirm("cover");
+    rig.core.until_status("finished");
+    let pid = kept_awake(&rig);
+    // Stopped by the operator, the mount is sent nothing more.
+    rig.core.stop();
+    until_awake(&rig.core, "off");
+    until_gone(pid);
+}
+
+#[test]
+fn it_ends_when_the_mount_becomes_unknown_with_no_session() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    let pid = kept_awake(&rig);
+    rig.core.server.drop_connections();
+    until_awake(&rig.core, "off");
+    until_gone(pid);
+    rig.is_sent_nothing_at_the_limit();
+    assert_eq!(rig.core.state()["keep_awake"]["state"], "off");
+}
+
+#[test]
+fn it_ends_when_the_kept_claim_is_dropped() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    let session = rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    // Lets the earlier claim go; the new one was never confirmed.
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    let pid = kept_awake(&rig);
+    rig.lose_the_session(&session);
+    until_awake(&rig.core, "off");
+    until_gone(pid);
+}
+
+#[test]
+fn a_mount_never_confirmed_does_not_keep_the_mac_awake_without_its_session() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.lose_the_session(&session);
+    until_awake(&rig.core, "off");
+}
+
+#[test]
+fn an_early_exit_is_said_while_only_the_cutoff_runs() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    let pid = kept_awake(&rig);
+    let killed = std::process::Command::new("/bin/kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let state = until_awake(&rig.core, "not_kept");
+    let alert = state["keep_awake"]["alert"].as_str().unwrap();
+    assert!(alert.contains("not being kept awake"), "{alert}");
+    assert!(alert.contains("ended early"), "{alert}");
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+}
+
+#[test]
+fn a_failure_to_start_is_said_while_only_the_cutoff_runs_and_the_cutoff_acts() {
+    let rig = Rig::configured(&[], |text| {
+        format!("{text}[keep_awake]\npath = '/no-such-directory/caffeinate'\n")
+    });
+    rig.connect_mount_elsewhere(true);
+    let session = rig.open(json!([darks(1)]));
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    let state = until_awake(&rig.core, "not_kept");
+    let alert = state["keep_awake"]["alert"].as_str().unwrap();
+    assert!(alert.contains("could not be started"), "{alert}");
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    let tracking = rig.mount_sent(TRACK);
+    rig.past_the_limit();
+    rig.core
+        .until("tracking off", |_| rig.mount_sent(TRACK) > tracking);
 }

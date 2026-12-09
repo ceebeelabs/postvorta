@@ -25,7 +25,8 @@ use postvorta_model::{
     Outcome, Reading, StepId, StepResult, Tracking,
 };
 use postvorta_motion::{
-    Alert, ConnectPrompt, Guided, MotionGate, Plan as Meridian, State, StatePrompt, SyncData,
+    Alert, ConnectPrompt, Guided, MotionGate, Phase, Plan as Meridian, State, StatePrompt,
+    SyncData, TrackingOff,
 };
 use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
@@ -226,6 +227,21 @@ impl Mount {
 
     pub(crate) fn confirmed(&self) -> bool {
         self.confirmed.load(Ordering::SeqCst)
+    }
+
+    /// Whether this claim's cutoff may still act, for which the Mac is kept
+    /// awake (ADR 0048). An unknown mount is sent nothing. Nor is a stopped
+    /// one, which is unknown if it starts to track without being told; but a
+    /// cutoff that has begun is seen to its end.
+    pub(crate) fn cutoff_can_act(&self) -> bool {
+        match self.gate().state() {
+            State::Unknown(_) => false,
+            State::Known(Phase::Stopped) => self
+                .gate()
+                .cutoff_report()
+                .is_some_and(|cut| cut.tracking_off == TrackingOff::Pending),
+            State::Known(_) => true,
+        }
     }
 
     /// The session is closed: its journal is let go. It is dropped on a thread
