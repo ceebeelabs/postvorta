@@ -1,6 +1,6 @@
 # 0054. Offer the flip after a restart for the target the journal records as centered
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-09
 
 ## Context
