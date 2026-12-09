@@ -89,4 +89,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0054](0054-flip-after-a-restart-from-the-journals-centered-target.md) | Offer the flip after a restart for the target the journal records as centered | Accepted |
 | [0055](0055-connect-phd2-again-for-a-kept-claim.md) | Connect PHD2 again for a claim kept with no session | Accepted |
 | [0056](0056-skip-the-remaining-lights.md) | The operator may skip the remaining lights | Accepted |
-| [0057](0057-connect-phd2-again-while-an-open-sessions-sequence-does-not-run.md) | Connect PHD2 again while an open session's sequence does not run | Proposed |
+| [0059](0059-connect-phd2-again-while-an-open-sessions-sequence-does-not-run.md) | Connect PHD2 again while an open session's sequence does not run | Proposed |

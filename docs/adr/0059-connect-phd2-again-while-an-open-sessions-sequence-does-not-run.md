@@ -1,4 +1,4 @@
-# 0057. Connect PHD2 again while an open session's sequence does not run
+# 0059. Connect PHD2 again while an open session's sequence does not run
 
 - Status: Proposed
 - Date: 2026-12-09
