@@ -296,9 +296,11 @@ pub enum InJournal {
     /// An `image_not_kept` record names the file as the one kept of an image
     /// that could not be kept whole. This is what its first such record said.
     NotKept { reason: String },
-    /// No record names it. The core writes none for an image it kept whole,
-    /// so this is a whole image or a file that came some other way: the
-    /// journal cannot tell which.
+    /// No record names it. The core writes none for an image it kept whole
+    /// (ADR 0056), which has its `.fits` name, so such a file is a whole image
+    /// or one that came some other way: the journal cannot tell which. A
+    /// `.part` file is never a whole image the core kept: it is one the core
+    /// did not finish keeping, or one that came some other way.
     NoRecord,
 }
 
@@ -308,6 +310,12 @@ impl fmt::Display for UnclaimedFile {
             InJournal::NotKept { reason } => write!(
                 f,
                 "Unclaimed image: {} was kept, not whole, and the journal records it: {reason}.",
+                self.path
+            ),
+            InJournal::NoRecord if self.path.ends_with(".part") => write!(
+                f,
+                "Unclaimed file: {} has no journal record. It is a temporary file of an image \
+                 the core did not finish keeping, or a file that came some other way.",
                 self.path
             ),
             InJournal::NoRecord => write!(

@@ -192,6 +192,87 @@ fn an_image_cut_short_keeps_its_unverified_file_and_says_so() {
     );
 }
 
+/// The delivery with a `GAIN` that fails its check.
+fn delivery_with_a_bad_gain() -> Vec<u8> {
+    let mut bytes = delivery();
+    let at = bytes.windows(8).position(|w| w == b"GAIN    ").unwrap();
+    bytes[at..at + 30].copy_from_slice(b"GAIN    =                  1.5");
+    bytes
+}
+
+const BOTH: &str = "; the delivered header also fails its checks, and the values that failed \
+                    were being left out: GAIN is not a whole number";
+
+/// The one record and the one notice of a lost image, which say the same.
+/// The keeper is dropped, so that the journal can be read.
+fn recorded_and_noticed(
+    root: &TempRoot,
+    frames: Arc<Frames>,
+    keeper: Unclaimed,
+) -> (String, Option<String>) {
+    let notices = keeper.take_notices();
+    drop((frames, keeper));
+    let (why, noticed) = match &notices[..] {
+        [Notice::NotWhole { path, why }] => (why, path.clone()),
+        [Notice::Dropped { why }] => (why, None),
+        other => panic!("{other:?}"),
+    };
+    match &entries(root)[..] {
+        [Entry::ImageNotKept { reason, kept_path }] => {
+            assert_eq!((reason, kept_path), (why, &noticed));
+        }
+        other => panic!("{other:?}"),
+    }
+    (why.clone(), noticed)
+}
+
+#[test]
+fn a_cut_short_image_whose_header_failed_records_both_causes() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    let whole = delivery_with_a_bad_gain();
+    let mut sink = keeper.sink().unwrap();
+    sink.begin(whole.len() as u64).unwrap();
+    sink.write(&whole[..HEADER + 100]).unwrap();
+    sink.fail("the connection was lost");
+    drop(sink);
+    let (why, path) = recorded_and_noticed(&root, frames, keeper);
+    assert_eq!(path.as_deref(), Some("unclaimed/image-0001.part"));
+    assert_eq!(
+        why,
+        format!("the delivery failed: the connection was lost{BOTH}")
+    );
+}
+
+#[test]
+fn both_causes_are_recorded_when_no_file_could_be_made_or_it_was_removed() {
+    for (operation, nth) in [(Op::CreateFrame, 0), (Op::Sync, 0)] {
+        let root = TempRoot::new();
+        let faults = Faulty::default();
+        let (frames, keeper) = keeper(&root, faults.clone());
+        faults.fail(operation, nth);
+        assert!(arrive(&keeper, &delivery_with_a_bad_gain()).is_err());
+        assert_eq!(faults.unused_faults(), 0);
+        let (why, path) = recorded_and_noticed(&root, frames, keeper);
+        assert_eq!(path, None, "{why}");
+        assert!(why.ends_with(BOTH), "{why}");
+    }
+}
+
+#[test]
+fn a_failed_image_whose_header_passed_names_one_cause() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    let whole = delivery();
+    let mut sink = keeper.sink().unwrap();
+    sink.begin(whole.len() as u64).unwrap();
+    sink.write(&whole[..HEADER + 100]).unwrap();
+    sink.fail("the connection was lost");
+    drop(sink);
+    let (why, _) = recorded_and_noticed(&root, frames, keeper);
+    assert_eq!(why, "the delivery failed: the connection was lost");
+}
+
 #[test]
 fn a_sink_dropped_mid_delivery_is_recorded() {
     let root = TempRoot::new();
@@ -268,6 +349,27 @@ fn a_stop_while_an_unclaimed_image_is_written_leaves_a_part_that_restart_lists()
     assert!(!report.must_stop(), "{report:?}");
     assert_eq!(report.set_aside, ["unclaimed/image-0001.part"]);
     assert_eq!(on_disk(&root), ["unclaimed/image-0001.part"]);
+    // It has no record, and it is not called a whole image (ADR 0056).
+    let said = report.unclaimed[0].to_string();
+    assert_eq!(report.unclaimed[0].journal, InJournal::NoRecord);
+    assert!(said.contains("did not finish keeping"), "{said}");
+    assert!(!said.contains("whole image or"), "{said}");
+}
+
+/// The other side of the rename: the image is whole, and has no record.
+#[test]
+fn a_stop_after_an_unclaimed_image_is_renamed_leaves_it_whole_without_a_record() {
+    let root = stopped_in(Scenario::Unclaimed, CrashPoint::AfterUnclaimedRename);
+    assert_eq!(on_disk(&root), ["unclaimed/image-0001.fits"]);
+    assert_eq!(kinds(&entries(&root)), [""; 0]);
+    let file = fs::read(root.directory().join("unclaimed/image-0001.fits")).unwrap();
+    assert_eq!(&file[2880..2880 + data().len()], data());
+
+    let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+    assert!(!report.must_stop(), "{report:?}");
+    assert_eq!(report.unclaimed[0].journal, InJournal::NoRecord);
+    let said = report.unclaimed[0].to_string();
+    assert!(said.contains("whole image or"), "{said}");
 }
 
 #[test]
@@ -303,6 +405,7 @@ fn reconcile_says_for_each_unclaimed_file_whether_the_journal_knows_it() {
     assert_eq!(alien.journal, InJournal::NoRecord);
     assert!(cut.to_string().contains("not whole"), "{cut}");
     assert!(alien.to_string().contains("no journal record"), "{alien}");
+    assert!(whole.to_string().contains("whole image or"), "{whole}");
     // The existing list is unchanged, and nothing was touched.
     assert_eq!(report.set_aside.len(), 3);
     assert_eq!(on_disk(&root).len(), 3);

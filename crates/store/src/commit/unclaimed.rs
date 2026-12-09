@@ -7,14 +7,17 @@
 //! (a temporary file, a sync, a rename that replaces nothing, a folder sync)
 //! but it never gets a `commit_intent` or a `frame_saved`: it is not a frame.
 //! An image that could not be kept, or not whole, is journaled as
-//! `image_not_kept` and reported; it is never dropped without a word.
+//! `image_not_kept` and reported; it is never dropped without a word. One
+//! kept whole is not journaled (ADR 0056).
 
 use std::fmt;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use postvorta_fits::{Data, Fault, HeaderReader, Progress, Source, Text, TextError, Writer};
+use postvorta_fits::{
+    Data, Fault, HeaderReader, Progress, Rejected, Source, Text, TextError, Writer,
+};
 use postvorta_model::{FrameSink, SinkError, UnclaimedImages};
 
 use super::{Cause, Contents, Frames, Part, Removal, Tally, io_cause, milliseconds, write_cause};
@@ -116,13 +119,27 @@ impl Shared {
 
     /// An image that is not kept whole: journaled, then reported. If the
     /// journal cannot say so, the report says that too and nothing more is
-    /// saved.
-    fn lost(&self, path: Option<String>, cause: &Cause, removal: Option<Removal>) {
+    /// saved. `faults` are the header checks that failed, which `cause` does
+    /// not say.
+    fn lost(
+        &self,
+        path: Option<String>,
+        cause: &Cause,
+        removal: Option<Removal>,
+        faults: &[Fault],
+    ) {
         let _in_order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         self.frames.stopped_by(cause);
         let mut why = cause.to_string();
         if let Some(removal) = &removal {
             why.push_str(&removal.to_string());
+        }
+        if !faults.is_empty() {
+            why.push_str(&format!(
+                "; the delivered header also fails its checks, and the values that failed \
+                 were being left out: {}",
+                Rejected::from(faults.to_vec())
+            ));
         }
         let recorded = self.frames.record(Entry::ImageNotKept {
             reason: why.clone(),
@@ -150,13 +167,14 @@ impl UnclaimedImages for Unclaimed {
     /// image.
     fn sink(&self) -> Result<Box<dyn FrameSink>, SinkError> {
         if let Err(cause) = self.0.frames.running() {
-            self.0.lost(None, &cause, None);
+            self.0.lost(None, &cause, None, &[]);
             return Err(SinkError(cause.to_string()));
         }
         Ok(Box::new(Stray {
             shared: self.0.clone(),
             state: State::Waiting,
             kept: None,
+            faults: Vec::new(),
         }))
     }
 }
@@ -175,6 +193,9 @@ struct Stray {
     /// The temporary file this image created, relative to the session
     /// directory, and then the final one.
     kept: Option<String>,
+    /// The header checks that failed, whose values are left out. Held here so
+    /// that a failure after the header does not lose them.
+    faults: Vec<Fault>,
 }
 
 impl Stray {
@@ -189,7 +210,8 @@ impl Stray {
                             .map_err(|error| Cause::Build(error.to_string()))?,
                     };
                     let salvage = delivered.salvage(source).map_err(Cause::Rejected)?;
-                    let mut part = self.create(salvage.header, salvage.data, salvage.faults)?;
+                    self.faults = salvage.faults;
+                    let mut part = self.create(salvage.header, salvage.data)?;
                     part.write(rest)?;
                     self.state = State::Data(part);
                 }
@@ -207,12 +229,7 @@ impl Stray {
 
     /// The folder, then the first temporary file whose name and final name
     /// are both free.
-    fn create(
-        &mut self,
-        header: postvorta_fits::Partial,
-        data: Data,
-        faults: Vec<Fault>,
-    ) -> Result<Box<Part>, Cause> {
+    fn create(&mut self, header: postvorta_fits::Partial, data: Data) -> Result<Box<Part>, Cause> {
         let frames = &self.shared.frames;
         frames.running()?;
         let start = Instant::now();
@@ -242,7 +259,7 @@ impl Stray {
             let writer = Writer::partial(Tally::new(file), &header).map_err(write_cause)?;
             return Ok(Box::new(Part {
                 writer,
-                contents: Contents::Unclaimed(faults),
+                contents: Contents::Unclaimed,
                 data,
                 folder,
                 started,
@@ -257,14 +274,10 @@ impl Stray {
     fn keep(&mut self, part: Part) -> Result<Notice, Cause> {
         let Part {
             writer,
-            contents,
             data,
             folder,
             ..
         } = part;
-        let Contents::Unclaimed(faults) = contents else {
-            unreachable!("an unclaimed image is kept as one");
-        };
         let frames = self.shared.frames.clone();
         let temporary = self.kept.clone().unwrap_or_default();
         let named = temporary.replace(".part", ".fits");
@@ -274,12 +287,12 @@ impl Stray {
             data,
             &folder,
             (&session.join(&temporary), &session.join(&named)),
-            None,
+            Some(CrashPoint::AfterUnclaimedRename),
             || self.kept = Some(named.clone()),
         )?;
         Ok(Notice::Kept {
             path: named,
-            left_out: faults.iter().map(ToString::to_string).collect(),
+            left_out: self.faults.iter().map(ToString::to_string).collect(),
         })
     }
 
@@ -290,7 +303,7 @@ impl Stray {
         let shared = self.shared.clone();
         let removal = shared.frames.remove_partial(&mut self.kept, &cause);
         let error = SinkError(cause.to_string());
-        shared.lost(self.kept.take(), &cause, removal);
+        shared.lost(self.kept.take(), &cause, removal, &self.faults);
         error
     }
 }
