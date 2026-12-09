@@ -99,7 +99,7 @@ pub enum NoOffer {
     /// it: there is no target to flip. The gate's flip goes to the
     /// target the mount points at, not to one the sequence names.
     NotOnTarget(String),
-    /// The operator skipped the lights and none is left (ADR 0055).
+    /// The operator skipped the lights and none is left (ADR 0056).
     NoLights,
     /// The time is not known, so the target cannot be converted.
     Time(String),

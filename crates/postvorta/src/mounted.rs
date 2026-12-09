@@ -1,7 +1,8 @@
 //! The mount and PHD2 of the core's task: claiming them for a session with the
 //! tracking cutoff, the operator's questions before the sequence may use them,
 //! and the Stop, which is sent with or without a session. A claim whose mount
-//! the operator confirmed outlives its session, cutoff and all (ADR 0047).
+//! the operator confirmed outlives its session, cutoff and all (ADR 0047),
+//! and connects PHD2 again when that connection is lost (ADR 0055).
 //!
 //! Every command to either goes through the motion gate (ADR 0029). A Stop
 //! without a session uses a gate of its own whose records go nowhere: the Stop
@@ -12,8 +13,8 @@
 
 use std::future::{Future, ready};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use postvorta_core::Aside;
@@ -34,6 +35,7 @@ use postvorta_phd2::{
 use postvorta_store::journal::{Detachable, Journal};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep};
 
 use crate::config::{Config, MountSetup};
@@ -50,7 +52,8 @@ const KEEP_EVERY: Duration = Duration::from_millis(200);
 /// became of the Stop, which is sent at once. A choice, not a measurement.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 const AGAIN: Duration = Duration::from_millis(50);
-/// How often a lost connection that only reads the mount is made again. A
+/// How long after a lost connection that sends nothing by itself it is tried
+/// again: the one that only reads the mount, and a kept claim's to PHD2. A
 /// choice, not a measurement.
 const WATCH_AGAIN: Duration = Duration::from_secs(1);
 
@@ -96,7 +99,8 @@ pub(crate) enum News {
     },
 }
 
-/// The mount and PHD2 as claimed for a session. Dropping it stops the cutoff.
+/// The mount and PHD2 as claimed for a session. Dropping it stops the cutoff
+/// and any further connecting to PHD2.
 pub(crate) struct Mount {
     pub(crate) setup: MountSetup,
     pub(crate) meridian: Meridian,
@@ -109,6 +113,16 @@ pub(crate) struct Mount {
     /// The PHD2 connection whose equipment was connected and checked; 0 for
     /// none.
     checked: AtomicU64,
+    /// The task that connects PHD2 again, once the claim has no session.
+    reconnecting: OnceLock<AbortHandle>,
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        if let Some(task) = self.reconnecting.get() {
+            task.abort();
+        }
+    }
 }
 
 /// What the operator has to answer before the sequence may go on.
@@ -207,6 +221,7 @@ pub(crate) async fn attach(
         phd2,
         client,
         checked: AtomicU64::new(0),
+        reconnecting: OnceLock::new(),
     })
 }
 
@@ -259,6 +274,25 @@ impl Mount {
                 .is_some_and(|cut| cut.tracking_off == TrackingOff::Pending),
             State::Known(_) => true,
         }
+    }
+
+    /// From here until the claim is dropped, PHD2 is connected again whenever
+    /// there is no connection, so that the cutoff can stop it (ADR 0055). It is
+    /// for a claim with no session, where no question will connect it. Only the
+    /// connection is made: nothing is asked of PHD2, and every confirmation
+    /// lapsed with the lost one.
+    pub(crate) fn keep_guider_connected(&self) {
+        self.reconnecting.get_or_init(|| {
+            let (phd2, within) = (self.phd2.clone(), self.setup.guider.connect);
+            tokio::spawn(async move {
+                loop {
+                    // It fails while connected, and while PHD2 is away.
+                    let _ = phd2.connect(within).await;
+                    sleep(WATCH_AGAIN).await;
+                }
+            })
+            .abort_handle()
+        });
     }
 
     /// The session is closed: its journal is let go. It is dropped on a thread

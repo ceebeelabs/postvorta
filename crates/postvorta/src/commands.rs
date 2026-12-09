@@ -62,7 +62,7 @@ pub(crate) enum Command {
     /// opened.
     Resume { session: Option<SessionId> },
     /// The lights of the open session that are not saved are not to be taken
-    /// (ADR 0055).
+    /// (ADR 0056).
     SkipLights { session: SessionId },
     /// The operator's confirmation of the mount and approval of the tracking
     /// cutoff's limits with no session (ADR 0053).

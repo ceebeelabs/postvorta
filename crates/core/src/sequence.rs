@@ -19,7 +19,7 @@
 //! (ADR 0045).
 //!
 //! The operator may skip the lights that are not saved
-//! ([`Sequence::skip_lights`], ADR 0055), so that a sequence stopped at one of
+//! ([`Sequence::skip_lights`], ADR 0056), so that a sequence stopped at one of
 //! them reaches the darks and bias after it. A skipped frame is not taken by
 //! this sequence; one made again from the journal takes it.
 //!

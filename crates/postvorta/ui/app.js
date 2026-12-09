@@ -286,7 +286,7 @@ function render() {
     byId("session").replaceChildren(...parts);
   });
   byId("resume").hidden = !(state.status === "paused" || state.status === "stopped");
-  // How many there are is the core's word (ADR 0055).
+  // How many there are is the core's word (ADR 0056).
   byId("skip-lights").hidden = byId("resume").hidden || !state.lights_to_skip;
   // Only where a mount is configured and no session is open (ADR 0053).
   byId("hold-mount").hidden = !(
