@@ -822,6 +822,7 @@ where
         inner.cutoffs += 1;
         inner.cutoff = Some(CutReport {
             number: inner.cutoffs,
+            inherited: true,
             ..earlier
         });
         inner.epoch += 1;
@@ -1194,7 +1195,9 @@ where
             return false;
         }
         inner.cutoffs += 1;
+        let inherited = inner.cutoff.is_some_and(|cut| cut.inherited);
         inner.cutoff = Some(CutReport {
+            inherited,
             side,
             number: inner.cutoffs,
             tracking_off: TrackingOff::Pending,

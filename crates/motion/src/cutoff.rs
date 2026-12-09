@@ -352,6 +352,10 @@ pub struct CutReport {
     pub guider_unconfirmed: bool,
     /// A command was sent with no synced record of it.
     pub unrecorded: bool,
+    /// A cutoff taken over from an earlier claim (ADR 0052) has not been stood
+    /// down since. It stays set when this gate's own cutoff acts on top of it.
+    /// It changes nothing the gate allows or refuses.
+    pub inherited: bool,
 }
 
 impl fmt::Display for CutReport {

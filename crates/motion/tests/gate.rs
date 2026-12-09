@@ -4981,6 +4981,41 @@ fn an_inherited_cutoff_holds_when_the_mount_is_confirmed_tracking() {
     assert!(rig.mount.received().is_empty());
 }
 
+/// The mark of an inherited cutoff, which the state's note goes by, in the
+/// order issue #360 saw: the new claim's cutoff acts before anyone reads. It
+/// lasts until the stand-down, and a later cutoff does not have it.
+#[test]
+fn an_inherited_cutoff_is_still_marked_after_it_has_acted_again() {
+    let earlier = earlier_cutoff();
+    assert!(!earlier.inherited);
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    assert!(rig.gate.inherit_cutoff(earlier));
+    let taken = rig.gate.cutoff_report().unwrap();
+    assert!(taken.inherited);
+    // No go-to is allowed, so the cutoff goes by the position it reads.
+    at_hour_angle(&rig, 8.0, 1141.0);
+    let _ = run(&|| rig.poll(), &mut cutoff, 15);
+    assert!(cutoff.cut_off());
+    let again = rig.gate.cutoff_report().unwrap();
+    assert!(again.number > taken.number, "{again:?}");
+    assert!(again.inherited);
+    assert_eq!(
+        tracking(&rig, Tracking::On).unwrap_err(),
+        Refusal::CutoffUnderway
+    );
+    let prompt = rig.gate.ask_stand_down().unwrap();
+    rig.gate.stand_down(prompt).unwrap();
+    assert_eq!(rig.gate.cutoff_report(), None);
+    assert!(tracking(&rig, Tracking::On).is_ok());
+    // Back before the meridian, for a go-to that the limit allows.
+    rig.mount.with(|sim| sim.lst = 5.0);
+    rig.poll();
+    let mut later = rig.gate.cutoff(plan(), None);
+    cut_off_after_a_go_to(&rig, &mut later);
+    assert!(!rig.gate.cutoff_report().unwrap().inherited);
+}
+
 #[test]
 fn a_cutoff_under_way_or_a_gate_with_its_own_cutoff_takes_none() {
     let mut earlier = earlier_cutoff();
