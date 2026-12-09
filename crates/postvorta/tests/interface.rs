@@ -221,6 +221,24 @@ fn the_script_holds_back_a_new_prompts_button() {
     }
 }
 
+/// RA and Dec may be typed as decimals or as sexagesimal, and are sent as
+/// numbers. As text only: this does not run the script.
+#[test]
+fn the_script_reads_sexagesimal_and_decimal_positions() {
+    let core = start();
+    let answer = get(&core.served, "/app.js");
+    let script = body(&answer);
+    for line in [
+        "function coordinate(text, what, hours) {",
+        "if (!/[\\s:]/.test(typed)) return number(typed, what, false);",
+        "ra_hours: coordinate(text(\"ra\"), `${at}, RA`, true),",
+        "dec_degrees: coordinate(text(\"dec\"), `${at}, Dec`, false),",
+        "has minutes or seconds of 60 or more",
+    ] {
+        assert!(script.contains(line), "not in the script: {line}");
+    }
+}
+
 #[test]
 fn the_state_gives_the_instrume_value_before_a_session() {
     let core = start();
