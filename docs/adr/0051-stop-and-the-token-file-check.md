@@ -1,6 +1,6 @@
 # 0051. Stop and the token-file check
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-09
 
 ## Context
