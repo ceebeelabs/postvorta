@@ -10,7 +10,8 @@
 //! wheel, and sends neither a mount nor PHD2 anything. With one, every session
 //! claims the mount and PHD2 ([`crate::mounted`]), starts only after the
 //! operator approved the tracking cutoff, points, guides and dithers, and Stop
-//! is sent to both, with or without a session.
+//! is sent to both, with or without a session. The mount is read from startup,
+//! and the cutoff of a confirmed mount goes on after its session (ADR 0047).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -29,7 +30,7 @@ use postvorta_model::{
     Availability, DeviceEvent, FrameId, GuiderStatus, Link, MountStatus, Outcome, PierSide,
     Reading, SessionId, Solver, UtcSecond, for_operator,
 };
-use postvorta_motion::{Plan as Meridian, Proposal, State, SyncData};
+use postvorta_motion::{Plan as Meridian, Proposal, SecondSide, State, SyncData};
 use postvorta_phd2::Client as Phd2Client;
 use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
@@ -72,9 +73,17 @@ const MOST_FRAMES: u64 = 10_000;
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
-/// With a mount configured, while no session holds it.
-const UNCLAIMED_NOTE: &str = "No session holds the mount: no tracking cutoff is running and \
-     Postvorta will not stop its tracking. Stop is still sent to the mount and PHD2.";
+/// With a mount configured and no tracking cutoff.
+const UNCLAIMED_NOTE: &str = "No tracking cutoff is running and Postvorta will not stop the \
+     mount's tracking. Start or resume a session and confirm the mount to have one. Stop is still \
+     sent to the mount and PHD2.";
+const HELD_NOTE: &str = "No session is open. The tracking cutoff of the mount as confirmed \
+     earlier is still running. A cutoff sends nothing while the mount's state is unknown.";
+const EARLIER_NOTE: &str = "The mount is not yet confirmed for this session. The tracking cutoff \
+     of the earlier confirmation is still running.";
+/// The alert for a mount with no cutoff.
+const NO_CUTOFF: &str = "Postvorta will not stop tracking, so check the mount: no tracking \
+     cutoff is running";
 const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
      cutoff sends nothing while the mount's state is unknown.";
 
@@ -315,6 +324,11 @@ pub(crate) struct Engine {
     support: PathBuf,
     /// The mount of the open session.
     mount: Option<Arc<Mount>>,
+    /// The mount of an earlier session, confirmed there, whose cutoff goes on
+    /// until another is confirmed.
+    held: Option<Arc<Mount>>,
+    /// The mount as read from startup. It cannot command it.
+    watched: Option<IndiMountStatus>,
     news: UnboundedSender<News>,
     heard: UnboundedReceiver<News>,
     run_id: String,
@@ -348,6 +362,8 @@ impl Engine {
             config,
             support,
             mount: None,
+            held: None,
+            watched: None,
             news,
             heard,
             run_id,
@@ -382,6 +398,8 @@ impl Engine {
 
     /// Takes commands until the server is gone.
     pub(crate) async fn run(mut self) {
+        let device = self.config.mount.as_ref();
+        self.watched = device.map(|role| mounted::watch(&self.config, &role.device));
         // Waited for here: a command that comes meanwhile waits its turn.
         let listed = sessions(self.config.data_root.clone()).await;
         self.listed(listed);
@@ -445,10 +463,16 @@ impl Engine {
                     press,
                     outcome: None,
                 });
+                // With no session the Stop goes through an earlier claim's
+                // gate, which so knows of it. Beside an open session's claim
+                // it would not be told, so it is let go.
+                if self.mount.is_some() {
+                    self.held = None;
+                }
                 mounted::stop(
                     self.config.clone(),
                     role.device.clone(),
-                    self.mount.clone(),
+                    self.mount.clone().or_else(|| self.held.clone()),
                     press,
                     self.news.clone(),
                 );
@@ -546,8 +570,14 @@ impl Engine {
     /// Closes what is open. Nothing is sent.
     fn close(&mut self) {
         self.live = None;
-        // Which stops the cutoff.
-        self.mount = None;
+        // A confirmed mount keeps its cutoff. Any other could be sent
+        // nothing, so its claim is dropped.
+        if let Some(mount) = self.mount.take() {
+            mount.leave_session();
+            if mount.confirmed() {
+                self.held = Some(mount);
+            }
+        }
         self.resolving = None;
         self.view.status = "idle";
         self.view.session = None;
@@ -685,9 +715,13 @@ impl Engine {
     fn not_opened(&mut self, what: &str, why: String) -> String {
         self.view.status = "idle";
         self.view.say(format!("{what}: {why}"));
-        if self.config.mount.is_some() {
+        let watched = self
+            .held
+            .as_ref()
+            .is_some_and(|mount| matches!(mount.gate().state(), State::Known(_)));
+        if self.config.mount.is_some() && !watched {
             self.view
-                .say("no tracking cutoff is running: check the mount");
+                .say("no tracking cutoff can act on the mount: check it");
         }
         why
     }
@@ -1028,10 +1062,9 @@ impl Engine {
             Question::State(prompt) => {
                 // Exactly what was shown is acknowledged.
                 let sync = prompt.sync().clone();
-                mount
-                    .gate()
-                    .confirm_state(prompt, Some(&sync))
-                    .map_err(|why| format!("the mount's state was not confirmed: {why:?}"))?;
+                mount.confirm_state(prompt, &sync)?;
+                // This claim's cutoff watches from here on.
+                self.held = None;
                 self.points()?.acknowledge_sync(&sync)
             }
             Question::GuiderConnect => {
@@ -1347,6 +1380,57 @@ impl Engine {
         }
     }
 
+    /// What the state says of a configured mount: its readings, whether a
+    /// tracking cutoff is running, and the alert if none will act.
+    fn mount_state(&self) -> Value {
+        let known = |mount: &Arc<Mount>| matches!(mount.gate().state(), State::Known(_));
+        // With no session the readings are the watching connection's, which
+        // is made again after a loss.
+        let watched = self.watched.as_ref().map(MountStatus::report);
+        let report = self.mount.as_ref().map(|mount| mount.report()).or(watched);
+        let linked = report
+            .as_ref()
+            .is_some_and(|r| r.connection.settled() == Some(&Link::Connected));
+        let Some(shown) = self.mount.as_ref().or(self.held.as_ref()) else {
+            return json!({
+                "connected": linked,
+                "cutoff_running": false,
+                "alert": NO_CUTOFF,
+                "note": UNCLAIMED_NOTE,
+                "readings": report.as_ref().map(snapshot::mount),
+            });
+        };
+        // The cutoff that can act, if either can.
+        let acting = [&self.mount, &self.held]
+            .into_iter()
+            .flatten()
+            .find(|mount| known(mount));
+        let alert = match acting.unwrap_or(shown).gate().second_side() {
+            SecondSide::Unlimited(why) => Some(SecondSide::Unlimited(why).to_string()),
+            _ => None,
+        };
+        let note = match (&self.mount, &self.held) {
+            (None, _) => HELD_NOTE,
+            (Some(mount), Some(_)) if !mount.confirmed() => EARLIER_NOTE,
+            _ => CLAIMED_NOTE,
+        };
+        let state = match shown.gate().state() {
+            State::Known(phase) => format!("{phase:?}").to_lowercase(),
+            State::Unknown(cause) => format!("unknown: {cause}"),
+        };
+        json!({
+            "connected": linked,
+            "cutoff_running": true,
+            "h_max_seconds": shown.meridian.h_max().as_secs_f64(),
+            "h_end_seconds": shown.meridian.h_end().as_secs_f64(),
+            "alert": alert.map(|text| for_operator(&text)),
+            "note": note,
+            "state": for_operator(&state),
+            "readings": report.as_ref().map(snapshot::mount),
+            "guider": snapshot::guider(&shown.phd2.report()),
+        })
+    }
+
     /// Publishes the state if it differs from what was published last. It
     /// waits for no one.
     fn publish(&mut self) {
@@ -1367,30 +1451,9 @@ impl Engine {
         } else {
             snapshot::wheel(wheel.map(IndiFilterWheelStatus::report))
         };
-        let mount = match (&self.config.mount, &self.mount) {
-            (None, _) => json!({ "connected": false, "note": MOUNT_NOTE }),
-            (Some(_), None) => json!({
-                "connected": false,
-                "cutoff_running": false,
-                "note": UNCLAIMED_NOTE,
-            }),
-            (Some(_), Some(mount)) => {
-                let report = mount.report();
-                let known = match mount.gate().state() {
-                    State::Known(phase) => format!("{phase:?}").to_lowercase(),
-                    State::Unknown(cause) => format!("unknown: {cause}"),
-                };
-                json!({
-                    "connected": report.connection.settled() == Some(&Link::Connected),
-                    "cutoff_running": true,
-                    "h_max_seconds": mount.meridian.h_max().as_secs_f64(),
-                    "h_end_seconds": mount.meridian.h_end().as_secs_f64(),
-                    "note": CLAIMED_NOTE,
-                    "state": for_operator(&known),
-                    "readings": snapshot::mount(&report),
-                    "guider": snapshot::guider(&mount.phd2.report()),
-                })
-            }
+        let mount = match &self.config.mount {
+            None => json!({ "connected": false, "note": MOUNT_NOTE }),
+            Some(_) => self.mount_state(),
         };
         let stop = view.stop.as_ref().map(|stopping| {
             let one = |who: &str, outcome: Option<&Outcome>| match outcome {
