@@ -243,7 +243,7 @@ pub enum RecordedStep {
         offset: i32,
         /// The side of the pier the mount reported as a light was prepared.
         /// Absent where there was no settled report, and from the records of
-        /// format versions 1 to 9. Since format version 10 (ADR 0055).
+        /// format versions 1 to 9. Since format version 10 (ADR 0057).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pier_side: Option<RecordedPierSide>,
     },

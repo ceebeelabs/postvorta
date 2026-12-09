@@ -76,7 +76,7 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | --- | --- |
 | `session_started` | the plan, with every frame ID |
 | `run_started` | a core start that opened this session |
-| `step_intent` | step ID, kind, parameters, command ID if any. The `exposure` of a light has `pier_side`, `west` or `east`, where the mount reported a settled side as the frame was prepared ([ADR 0055](adr/0055-record-the-pier-side-with-each-light.md)) |
+| `step_intent` | step ID, kind, parameters, command ID if any. The `exposure` of a light has `pier_side`, `west` or `east`, where the mount reported a settled side as the frame was prepared ([ADR 0057](adr/0057-record-the-pier-side-with-each-light.md)) |
 | `step_outcome` | step ID, `done`, `failed` or `unknown`, and what the device reported |
 | `commit_intent` | frame ID, attempt, relative paths, length, CRC32, durations; `stop_during_exposure` when Stop was pressed on a light of a session with a mount before this record was written, which marks the frame for the operator's attention |
 | `frame_saved` | frame ID, attempt, `recovered` flag, durations |
@@ -179,7 +179,7 @@ The core should not count on receiving the old image at all. In the [INDI protoc
 
 If the camera reports busy after a restart, the core starts no exposure. The operator may wait, or abort it. An exposure reading in alert, or unknown, blocks it too: only a settled one does not ([ADR 0028](adr/0028-device-interfaces-and-readings.md)).
 
-Reconcile also gives each light exposure the journal intends, in order, with the side recorded with it. After a restart the side of a target is the one with its latest light; if that one has none, no side is known for the target ([ADR 0055](adr/0055-record-the-pier-side-with-each-light.md)). It stops nothing.
+Reconcile also gives each light exposure the journal intends, in order, with the side recorded with it. After a restart the side of a target is the one with its latest light; if that one has none, no side is known for the target ([ADR 0057](adr/0057-record-the-pier-side-with-each-light.md)). It stops nothing.
 
 Reconcile also reads the `PVFRAME` card of each final file it lists. If it is missing or names another frame than the file name does, the file is listed as a name disagreement ([docs/05-fits.md](05-fits.md), section 6). This is only a note: it stops nothing, and no file is renamed or removed because of it. A header with no readable `PVFRAME` (no such card, a value with no closing quote, an `END` before it, or a file that is not FITS) counts as one that names no frame. Files under `quarantine/` and `unclaimed/` are not checked: a quarantined file's name has an attempt suffix, and an unclaimed file has no frame ID in its name or its header.
 

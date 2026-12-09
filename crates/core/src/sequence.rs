@@ -413,7 +413,7 @@ pub struct Sequence<
     /// The saved frames that were exposed while Stop was sent (ADR 0045).
     stopped_during: BTreeSet<FrameId>,
     /// The side recorded with each target's latest light before this run, by
-    /// the target's name, where it has one (ADR 0055).
+    /// the target's name, where it has one (ADR 0057).
     recorded_sides: BTreeMap<String, PierSide>,
     /// Told where the sequence stands.
     observer: Option<Box<dyn Fn(Progress) + Send + Sync>>,

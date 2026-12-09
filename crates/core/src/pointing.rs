@@ -14,7 +14,7 @@
 //! response: the only requests the watch makes read the app state.
 //!
 //! The side of the pier each light was taken on is recorded with its exposure,
-//! and used after a restart (ADR 0055).
+//! and used after a restart (ADR 0057).
 //!
 //! The approval of a target lapses with anything that makes the mount's
 //! position doubtful: a Stop, an unknown mount, tracking not on, or a go-to or
@@ -74,7 +74,7 @@ pub struct LightTarget<'a> {
     /// An exposure of this target was attempted in this session.
     pub imaged: bool,
     /// The side the journal recorded with the latest light of this target
-    /// before this run, if it recorded one (ADR 0055).
+    /// before this run, if it recorded one (ADR 0057).
     pub recorded_side: Option<PierSide>,
 }
 

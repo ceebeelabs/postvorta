@@ -69,7 +69,7 @@ pub struct Report {
     /// What the records settle about the cover.
     pub cover: Cover,
     /// Each light exposure the journal intends, in the journal's order, with
-    /// the side of the pier recorded with it, if any (ADR 0055).
+    /// the side of the pier recorded with it, if any (ADR 0057).
     pub light_sides: Vec<(FrameId, Option<PierSide>)>,
     /// The latest `target_centered` record, if nothing recorded after it moves
     /// the mount or changes its tracking (ADR 0054). It is a claim about a

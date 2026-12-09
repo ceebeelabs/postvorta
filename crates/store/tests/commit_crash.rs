@@ -54,7 +54,7 @@ fn assert_matches_intent(root: &TempRoot, name: &str, entries: &[Entry]) {
 }
 
 /// The pier side is part of the exposure's intent, so a stop on either side of
-/// the commit leaves it with the frame (ADR 0055).
+/// the commit leaves it with the frame (ADR 0057).
 #[test]
 fn the_pier_side_is_there_on_each_side_of_the_commit() {
     for (point, recorded) in [
