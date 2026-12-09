@@ -350,16 +350,18 @@ where
                 if begun.is_ok() {
                     inner.epoch += 1;
                     inner.moves += 1;
-                    // A finished cutoff is stood down by the confirmed flip:
-                    // the earlier targets, a target given to it among them, no
-                    // longer count, and it watches again.
+                    // The first side's watch ends with the flip, whatever its
+                    // cutoff has done: the earlier targets do not count while
+                    // the mount slews, or after it, and the second side's
+                    // limit takes over on arrival. A finished cutoff is also
+                    // stood down: it watches again.
                     if inner.cutoff.take().is_some() {
                         inner.confirmations += 1;
                         inner.confirmed_after = inner.lapses;
-                        inner.pointed.clear();
-                        inner.reported = None;
-                        inner.given_spent = true;
                     }
+                    inner.pointed.clear();
+                    inner.reported = None;
+                    inner.given_spent = true;
                     inner.left_second_side = inner.second_side();
                     inner.left_tracking = true;
                     inner.pointed.push(target);
@@ -441,7 +443,11 @@ where
             match self.state() {
                 State::Known(Phase::Tracking) => break Ok(()),
                 State::Unknown(cause) => break Err(cause),
-                State::Known(_) => sleep(LOOK_EVERY).await,
+                State::Known(Phase::Goto) => sleep(LOOK_EVERY).await,
+                // A Stop that completed while the outcome was written leaves
+                // the mount known and stopped: the go-to is over, and nothing
+                // is left to wait for.
+                State::Known(_) => break Err(Cause::Command(Motion::Flip, Ending::Aborted)),
             }
         };
         Ok(Flipped {

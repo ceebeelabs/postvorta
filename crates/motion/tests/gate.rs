@@ -4782,6 +4782,90 @@ fn the_first_side_cutoff_does_not_fire_after_the_flip_is_confirmed() {
 }
 
 #[test]
+fn a_slew_that_crosses_the_first_side_window_is_not_cut_off_and_arrives() {
+    let rig = flip_rig();
+    let cutoff = std::sync::Mutex::new(rig.gate.cutoff(plan(), flip_target()));
+    let alerts = std::sync::Mutex::new(Vec::new());
+    let mount = rig.mount.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let flipped =
+        block_on(
+            rig.gate
+                .flip_while(prompt, flip_target(), Some("f1"), &|| true, |_| {
+                    let step = count.fetch_add(1, Ordering::SeqCst);
+                    mount.with(|sim| {
+                        match step {
+                            // The window of the first side opens as the slew starts.
+                            0 => {
+                                sim.slew();
+                                sim.lst = FLIP_RA + 1141.0 / 3600.0;
+                            }
+                            3 => sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East),
+                            _ => {}
+                        }
+                        sim.poll();
+                    });
+                    alerts
+                        .lock()
+                        .unwrap()
+                        .extend(block_on(cutoff.lock().unwrap().tick()));
+                    std::future::ready(())
+                }),
+        )
+        .unwrap();
+    assert_eq!(flipped.ended, Ok(()));
+    let alerts = alerts.into_inner().unwrap();
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert!(!rig.gate.cutoff_underway());
+    assert_eq!(rig.mount.received(), ["goto"]);
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+}
+
+#[test]
+fn a_stop_that_completes_while_the_flip_outcome_is_written_ends_the_wait() {
+    let rig = flip_rig();
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let mount = rig.mount.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let flipped =
+        block_on(
+            rig.gate
+                .flip_while(prompt, flip_target(), Some("f1"), &|| true, |_| {
+                    let step = count.fetch_add(1, Ordering::SeqCst);
+                    mount.with(|sim| match step {
+                        0 => {
+                            sim.slew();
+                            sim.poll();
+                        }
+                        1 => {
+                            sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East);
+                            sim.poll();
+                        }
+                        _ => {}
+                    });
+                    if step == 1 {
+                        // The operator's Stop completes: the mount is stopped.
+                        let _ = block_on(rig.gate.stop(None));
+                        mount.with(|sim| sim.poll());
+                    }
+                    std::future::ready(())
+                }),
+        )
+        .unwrap();
+    assert!(flipped.ended.is_err());
+    assert_eq!(
+        flipped.ended,
+        Err(Cause::Command(Motion::Flip, Ending::Aborted))
+    );
+    // The Stop leaves the mount known, and nothing is sent after it.
+    assert!(matches!(
+        rig.gate.state(),
+        State::Known(Phase::Stopping | Phase::Stopped)
+    ));
+}
+
+#[test]
 fn the_second_side_limit_still_turns_tracking_off_after_the_flip() {
     let rig = flip_rig();
     let mut cutoff = rig.gate.cutoff(plan(), flip_target());
