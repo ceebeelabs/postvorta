@@ -1,6 +1,7 @@
 //! The mount and PHD2 of the core's task: claiming them for a session with the
 //! tracking cutoff, the operator's questions before the sequence may use them,
-//! and the Stop, which is sent with or without a session.
+//! and the Stop, which is sent with or without a session. A claim whose mount
+//! the operator confirmed outlives its session, cutoff and all (ADR 0047).
 //!
 //! Every command to either goes through the motion gate (ADR 0029). A Stop
 //! without a session uses a gate of its own whose records go nowhere: the Stop
@@ -12,7 +13,7 @@
 use std::future::{Future, ready};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use postvorta_core::Aside;
@@ -24,12 +25,13 @@ use postvorta_model::{
     Outcome, Reading, StepId, StepResult, Tracking,
 };
 use postvorta_motion::{
-    Alert, ConnectPrompt, Guided, MotionGate, Plan as Meridian, StandDownPrompt, State, StatePrompt,
+    Alert, ConnectPrompt, Guided, MotionGate, Plan as Meridian, StandDownPrompt, State,
+    StatePrompt, SyncData,
 };
 use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
 };
-use postvorta_store::journal::Journal;
+use postvorta_store::journal::{Detachable, Journal};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
@@ -48,11 +50,32 @@ const KEEP_EVERY: Duration = Duration::from_millis(200);
 /// became of the Stop, which is sent at once. A choice, not a measurement.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 const AGAIN: Duration = Duration::from_millis(50);
+/// How often a lost connection that only reads the mount is made again. A
+/// choice, not a measurement.
+const WATCH_AGAIN: Duration = Duration::from_secs(1);
+
+/// Reads the mount for as long as the core runs, with a session or without,
+/// over a connection of its own that claims no device, so nothing can be sent
+/// to the mount through it (ADR 0047).
+pub(crate) fn watch(config: &Config, device: &str) -> IndiMountStatus {
+    let (within, _) = config.stop_waits(STOP_WAIT);
+    let (client, _) = Client::new(config.indi_address);
+    let status = IndiMountStatus::new(client.clone(), device);
+    tokio::spawn(async move {
+        loop {
+            // It fails while connected, and while the server is away: the
+            // readings say which.
+            let _ = client.connect(within.connect).await;
+            sleep(WATCH_AGAIN).await;
+        }
+    });
+    status
+}
 
 /// What a session points, guides and dithers with.
 pub(crate) type Points = Pointed<
     IndiMountControl,
-    Arc<Journal>,
+    Arc<Detachable>,
     IndiMountStatus,
     MonotonicClock,
     Phd2Control,
@@ -73,11 +96,14 @@ pub(crate) enum News {
     },
 }
 
-/// The mount and PHD2 of an open session. Dropping it stops the cutoff.
+/// The mount and PHD2 as claimed for a session. Dropping it stops the cutoff.
 pub(crate) struct Mount {
     pub(crate) setup: MountSetup,
     pub(crate) meridian: Meridian,
-    running: RunningMount<Guided<Phd2Control, Phd2Client>>,
+    running: RunningMount<Guided<Phd2Control, Phd2Client>, Arc<Detachable>>,
+    journal: Arc<Detachable>,
+    /// The operator has confirmed the mount at this claim's gate.
+    confirmed: AtomicBool,
     pub(crate) phd2: Phd2Client,
     client: Client,
     /// The PHD2 connection whose equipment was connected and checked; 0 for
@@ -151,11 +177,13 @@ pub(crate) async fn attach(
     // stalled disk would hold Stop.
     let (deadlines, settle, limits) = (setup.deadlines, setup.settle, setup.limits);
     let claimed = client.clone();
+    let journal = Arc::new(Detachable::new(journal));
+    let recording = journal.clone();
     let started = BlockingThreads.run(move || {
         start_guided_mount_with_cutoff(
             claimed,
             handle,
-            journal,
+            recording,
             deadlines,
             settle,
             limits,
@@ -172,6 +200,8 @@ pub(crate) async fn attach(
         setup,
         meridian,
         running,
+        journal,
+        confirmed: AtomicBool::new(false),
         phd2,
         client,
         checked: AtomicU64::new(0),
@@ -179,8 +209,33 @@ pub(crate) async fn attach(
 }
 
 impl Mount {
-    pub(crate) fn gate(&self) -> &Arc<GuidedMountGate> {
+    pub(crate) fn gate(&self) -> &Arc<GuidedMountGate<Arc<Detachable>>> {
         &self.running.gate
+    }
+
+    /// The operator's confirmation of the mount, of exactly what was shown.
+    pub(crate) fn confirm_state(
+        &self,
+        prompt: StatePrompt,
+        acknowledged: &SyncData,
+    ) -> Result<(), String> {
+        self.gate()
+            .confirm_state(prompt, Some(acknowledged))
+            .map_err(|why| format!("the mount's state was not confirmed: {why:?}"))?;
+        self.confirmed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::SeqCst)
+    }
+
+    /// The session is closed: its journal is let go. It is dropped on a thread
+    /// that may block, since that waits for its writes.
+    pub(crate) fn leave_session(&self) {
+        if let Some(journal) = self.journal.detach() {
+            tokio::task::spawn_blocking(move || drop(journal));
+        }
     }
 
     pub(crate) fn report(&self) -> MountReport {
@@ -484,9 +539,10 @@ async fn stop_capture_unclaimed(config: &Config, device: &str) -> Outcome {
     stopped.unwrap_or_else(|| Outcome::Refused("nothing was sent to PHD2".to_owned()))
 }
 
-/// The operator's Stop. With a session it goes through the session's gate,
-/// which records it. What that gate cannot reach, or did not get done, and
-/// everything where there is no session, is sent over new connections. Neither
+/// The operator's Stop. With a claim it goes through the claim's gate, which
+/// records it while its session is open and knows the mount is unknown
+/// afterwards. What that gate cannot reach, or did not get done, and
+/// everything where there is no claim, is sent over new connections. Neither
 /// the mount nor PHD2 waits for the other, for the second attempt either. The
 /// result is sent as [`News::Stopped`]. It is spawned: the core's task does not
 /// wait for it.

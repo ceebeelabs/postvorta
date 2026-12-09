@@ -361,6 +361,21 @@ impl IntentJournal for Journal {
         StepId,
         impl Future<Output = Result<(), JournalError>> + Send,
     ) {
+        self.intend(intent)
+    }
+
+    fn step_outcome(
+        &self,
+        step: StepId,
+        result: StepResult,
+        reported: &str,
+    ) -> impl Future<Output = Result<(), JournalError>> + Send {
+        self.ended(step, result, reported)
+    }
+}
+
+impl Journal {
+    fn intend(&self, intent: Intent) -> (StepId, Written) {
         let step = self.next_step.fetch_add(1, Ordering::Relaxed);
         let written = self.submit(Entry::StepIntent {
             step,
@@ -371,17 +386,65 @@ impl IntentJournal for Journal {
         (StepId(step), written)
     }
 
+    fn ended(&self, step: StepId, result: StepResult, reported: &str) -> Written {
+        self.submit(Entry::StepOutcome {
+            step: step.0,
+            outcome: result.into(),
+            reported: reported.to_owned(),
+        })
+    }
+}
+
+/// A session's journal as held by something that may outlive the session: the
+/// mount's motion gate (ADR 0047). Once detached it records nothing and every
+/// write fails, so the gate sends no command that needs a record. It is never
+/// attached again.
+pub struct Detachable(Mutex<Option<Arc<Journal>>>);
+
+impl Detachable {
+    pub fn new(journal: Arc<Journal>) -> Self {
+        Self(Mutex::new(Some(journal)))
+    }
+
+    /// Lets go of the journal, and with it of the data root's lock once no one
+    /// else holds it. The journal is returned so that the caller chooses where
+    /// it is dropped, which waits for its writes.
+    pub fn detach(&self) -> Option<Arc<Journal>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn no_session() -> Written {
+        let (reply, written) = reply::pair(|| Err(JournalError("no session is open".into())));
+        drop(reply);
+        written
+    }
+}
+
+impl IntentJournal for Detachable {
+    fn step_intent(
+        &self,
+        intent: Intent,
+    ) -> (
+        StepId,
+        impl Future<Output = Result<(), JournalError>> + Send,
+    ) {
+        match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(journal) => journal.intend(intent),
+            // No journal has this step, so the ID names nothing.
+            None => (StepId(0), Self::no_session()),
+        }
+    }
+
     fn step_outcome(
         &self,
         step: StepId,
         result: StepResult,
         reported: &str,
     ) -> impl Future<Output = Result<(), JournalError>> + Send {
-        self.submit(Entry::StepOutcome {
-            step: step.0,
-            outcome: result.into(),
-            reported: reported.to_owned(),
-        })
+        match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(journal) => journal.ended(step, result, reported),
+            None => Self::no_session(),
+        }
     }
 }
 
