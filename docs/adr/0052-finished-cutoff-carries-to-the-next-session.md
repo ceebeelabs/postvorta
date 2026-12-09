@@ -1,6 +1,6 @@
 # 0052. A finished cutoff carries to the next session of the same run
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-09
 
 ## Context

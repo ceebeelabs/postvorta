@@ -83,4 +83,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0048](0048-standing-down-a-tracking-cutoff.md) | What stands a tracking cutoff down | Accepted |
 | [0049](0049-keep-awake-while-a-cutoff-can-act.md) | Keep the Mac awake while a tracking cutoff can act | Accepted |
 | [0050](0050-cookie-and-other-ports-on-the-same-host.md) | The token cookie and other services on the same host name | Accepted |
-| [0052](0052-finished-cutoff-carries-to-the-next-session.md) | A finished cutoff carries to the next session of the same run | Proposed |
+| [0052](0052-finished-cutoff-carries-to-the-next-session.md) | A finished cutoff carries to the next session of the same run | Accepted |
