@@ -11,6 +11,7 @@ mod keep_awake;
 mod lock;
 mod log;
 mod mounted;
+mod preview;
 mod server;
 mod snapshot;
 mod token;
@@ -216,6 +217,7 @@ impl Server {
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(self.listener)?;
                 let (commands, inbox) = Commands::new(run_id.clone());
+                let previews = preview::Previews::new();
                 let (core, snapshots) = engine::Engine::new(
                     self.config,
                     run_id,
@@ -223,9 +225,11 @@ impl Server {
                     inbox,
                     calibration_folder,
                     awake,
+                    previews.clone(),
                 );
                 let ip = self.address.ip();
-                let router = server::router(checker, ip, commands, snapshots, self.limits);
+                let router =
+                    server::router(checker, ip, commands, snapshots, previews, self.limits);
                 // The server does not go on without its core, which would
                 // leave the last state it published standing as the truth: a
                 // core that ends or panics ends this. The core is not spawned,
@@ -317,6 +321,7 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let (commands, inbox) = Commands::new("a-run".to_owned());
+                let previews = preview::Previews::new();
                 let (core, snapshots) = engine::Engine::new(
                     config,
                     "a-run".to_owned(),
@@ -324,10 +329,12 @@ mod tests {
                     inbox,
                     folder.0.clone(),
                     KeepAwake::new(folder.0.join("no-caffeinate")).unwrap(),
+                    previews.clone(),
                 );
                 let limits = Limits::default();
                 let seen = snapshots.clone();
-                let router = server::router(checker, address.ip(), commands, snapshots, limits);
+                let router =
+                    server::router(checker, address.ip(), commands, snapshots, previews, limits);
                 tokio::select! {
                     () = core.run() => panic!("the core ended"),
                     () = server::serve(listener, router, limits) => panic!("the server ended"),

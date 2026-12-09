@@ -20,6 +20,7 @@ png.workspace = true
 postvorta-astap = { path = "../astap" }
 postvorta-astro = { path = "../astro" }
 postvorta-core = { path = "../core" }
+postvorta-fits = { path = "../fits" }
 postvorta-indi = { path = "../indi" }
 postvorta-model = { path = "../model" }
 postvorta-motion = { path = "../motion" }
@@ -30,7 +31,6 @@ tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-postvorta-fits = { path = "../fits" }
 # With the crash hook, so that the capture path can be stopped at each side of
 # the commit.
 postvorta-store = { path = "../store", features = ["crash-points"] }

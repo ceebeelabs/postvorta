@@ -26,6 +26,7 @@ use tokio::time::{Duration, sleep};
 const ROOT: &str = "POSTVORTA_TEST_ROOT";
 const POINT: &str = "POSTVORTA_TEST_POINT";
 const INDI: &str = "POSTVORTA_TEST_INDI";
+const TOLD: &str = "POSTVORTA_TEST_TOLD";
 
 const POINTS: [CrashPoint; 11] = [
     CrashPoint::BeforeExposureIntent,
@@ -71,6 +72,11 @@ fn child() {
             .unwrap();
         homed(&devices.client).await;
         let mut path = capture(session, devices);
+        // What the preview is handed from: it must never run for a frame the
+        // core did not finish saving before it was stopped.
+        if let Ok(told) = env::var(TOLD) {
+            path.on_saved(move |_| fs::write(&told, b"told").unwrap());
+        }
         crash::arm(point);
         let _ = path.light(&light(1)).await;
     });
@@ -80,15 +86,22 @@ fn child() {
 /// found and asks for the frame again.
 fn stopped_at(point: CrashPoint) {
     let (server, root) = (fake(), TempRoot::new());
+    let marks = TempRoot::new();
+    let told = marks.path().join("told");
     let output = Command::new(env::current_exe().unwrap())
         .args(["child", "--exact", "--ignored", "--nocapture"])
         .env(ROOT, root.path())
         .env(POINT, format!("{point:?}"))
         .env(INDI, server.address().to_string())
+        .env(TOLD, &told)
         .output()
         .unwrap();
     // Aborted, not finished and not failed.
     assert_eq!(output.status.code(), None, "{point:?}: {output:?}");
+
+    // Stopped on either side of the commit, no frame was reported as saved,
+    // so none was handed to the preview.
+    assert!(!told.exists(), "{point:?}");
 
     use CrashPoint::*;
     let sent = usize::from(!matches!(point, BeforeExposureIntent | AfterExposureIntent));

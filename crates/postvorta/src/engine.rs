@@ -51,6 +51,7 @@ use crate::commands::{Command, Commands, Inbox, Job, Reply};
 use crate::config::{Config, MountSetup, StepDeadlines};
 use crate::keep_awake::{Awake, KeepAwake};
 use crate::mounted::{self, Mount, Needs, News, Points, Question};
+use crate::preview::Previews;
 use crate::snapshot;
 use crate::token;
 use crate::wiring::{
@@ -366,6 +367,8 @@ pub(crate) struct Engine {
     openings: u64,
     /// The capture path stopped: nothing more is captured until a restart.
     path_stopped: bool,
+    /// The preview of the last saved frame, made off the capture path.
+    previews: Previews,
 }
 
 impl Engine {
@@ -379,6 +382,7 @@ impl Engine {
         inbox: Inbox,
         support: PathBuf,
         awake: KeepAwake,
+        previews: Previews,
     ) -> (Self, watch::Receiver<Arc<str>>) {
         let (out, snapshots) = watch::channel(Arc::from(""));
         let (news, heard) = unbounded_channel();
@@ -419,6 +423,7 @@ impl Engine {
             awake,
             openings: 0,
             path_stopped: false,
+            previews,
         };
         (engine, snapshots)
     }
@@ -690,7 +695,14 @@ impl Engine {
         let (session, plan) = match opening {
             Opening::Start(plan) => {
                 let opened = self
-                    .during(open_new(config, deadlines, run, *plan, mount))
+                    .during(open_new(
+                        config,
+                        deadlines,
+                        run,
+                        *plan,
+                        mount,
+                        self.previews.clone(),
+                    ))
                     .await;
                 let root = self.config.data_root.clone();
                 let listed = self.during(sessions(root)).await;
@@ -702,7 +714,14 @@ impl Engine {
             }
             Opening::Reopen(session) => {
                 let opened = self
-                    .during(open_existing(config, deadlines, run, session, mount))
+                    .during(open_existing(
+                        config,
+                        deadlines,
+                        run,
+                        session,
+                        mount,
+                        self.previews.clone(),
+                    ))
                     .await;
                 match opened {
                     Ok(Reopened::Ready(opened)) => return Ok(Next::Run(self.adopt(*opened))),
@@ -1615,6 +1634,7 @@ impl Engine {
                 json!({ "number": number, "text": text })
             }).collect::<Vec<_>>(),
             "frames": snapshot::frames(&progress.frames, progress.current),
+            "preview": snapshot::preview(self.previews.shown()),
             "readings": {
                 "camera": snapshot::camera(camera.map(IndiCameraStatus::report)),
                 "filter_wheel": wheel,
@@ -1898,6 +1918,7 @@ async fn assemble(
     session: crate::wiring::Session,
     plan: Plan,
     mount: Option<WithMount>,
+    previews: Previews,
 ) -> Result<Opened, String> {
     let id = session.journal.session();
     // A session on disk is resumed with what reconcile found.
@@ -1930,7 +1951,12 @@ async fn assemble(
     }
     // After the role checks, as the sequence asks.
     let events = client.device_events();
-    let capture = capture_either(session, connected);
+    let mut capture = capture_either(session, connected);
+    // Each saved frame is handed to the preview thread, which reads the
+    // committed file; nothing here waits for it.
+    let folder = config.data_root.join(id.to_string());
+    capture
+        .on_saved(move |saved| previews.submit(saved.frame.to_string(), folder.join(&saved.path)));
     let mut pointing = None;
     let mut mount = None;
     if let Some((claimed, centering)) = pointed {
@@ -1973,6 +1999,7 @@ async fn open_new(
     run: String,
     plan: Plan,
     mount: Option<WithMount>,
+    previews: Previews,
 ) -> Result<Opened, String> {
     unlocked(&config.data_root).await?;
     let id = new_id()?;
@@ -1990,7 +2017,7 @@ async fn open_new(
     )
     .await
     .map_err(|error| error.to_string())?;
-    assemble(config, deadlines, session, plan, mount).await
+    assemble(config, deadlines, session, plan, mount, previews).await
 }
 
 async fn open_existing(
@@ -1999,6 +2026,7 @@ async fn open_existing(
     run: String,
     id: SessionId,
     mount: Option<WithMount>,
+    previews: Previews,
 ) -> Result<Reopened, String> {
     unlocked(&config.data_root).await?;
     let opened = open_session(
@@ -2031,7 +2059,7 @@ async fn open_existing(
     servable(&plan, config.mount.is_some())?;
     let report = session.report.as_ref().ok_or("the session has no report")?;
     let mut said = notes(report, session.repaired.is_some());
-    let mut opened = assemble(config, deadlines, session, plan, mount).await?;
+    let mut opened = assemble(config, deadlines, session, plan, mount, previews).await?;
     said.append(&mut opened.notes);
     opened.notes = said;
     Ok(Reopened::Ready(Box::new(opened)))
