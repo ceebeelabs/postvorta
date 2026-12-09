@@ -88,8 +88,30 @@ impl TempHome {
 
     /// Starts the binary and waits for it to say where it listens.
     pub fn serve(&self, args: &[&str]) -> Served {
-        let mut child = self
-            .command(args)
+        self.start(self.command(args))
+    }
+
+    /// As [`Self::serve`], with no file larger than `blocks` blocks (512 bytes
+    /// to POSIX, 1,024 to the shell of macOS): a write past that fails with "file too large" (the signal for it
+    /// is ignored, which a program started by the shell inherits). It is the
+    /// nearest thing to a full volume that needs no privilege, and not the
+    /// same error as one.
+    pub fn serve_with_file_limit(&self, blocks: u64) -> Served {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f \"$1\"; shift; exec \"$@\"",
+                "sh",
+            ])
+            .arg(blocks.to_string())
+            .arg(env!("CARGO_BIN_EXE_postvorta"))
+            .env("HOME", &self.0);
+        self.start(command)
+    }
+
+    fn start(&self, mut command: Command) -> Served {
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

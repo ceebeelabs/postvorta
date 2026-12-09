@@ -44,6 +44,25 @@ impl Core {
         }
     }
 
+    /// As [`Self::start_with`], with no file larger than `blocks` blocks (see `TempHome::serve_with_file_limit`).
+    pub fn start_with_file_limit(
+        server: FakeIndiServer,
+        blocks: u64,
+        configuration: impl FnOnce(&TempHome, &FakeIndiServer) -> String,
+    ) -> Self {
+        let home = TempHome::new();
+        home.configure(&configuration(&home, &server));
+        let served = home.serve_with_file_limit(blocks);
+        let token = fs::read_to_string(home.support().join("token")).unwrap();
+        Self {
+            served,
+            token: token.trim().to_owned(),
+            server,
+            home,
+            ids: AtomicU32::new(0),
+        }
+    }
+
     /// Kills the core, as a crash would, and starts it again.
     pub fn restart_after_kill(self) -> Self {
         let Self {
