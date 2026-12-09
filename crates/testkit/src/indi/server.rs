@@ -201,6 +201,8 @@ struct Inner {
     plain_blobs: bool,
     /// Ok is sent first, and the image this much later.
     ok_first: Option<Duration>,
+    /// How many exposures are still taken before one that does not end.
+    hang_after: Option<usize>,
     image: Vec<u8>,
     stopping: bool,
 }
@@ -499,6 +501,14 @@ impl Inner {
         };
         self.cancel(device, "CCD_EXPOSURE");
         self.update(device, "CCD_EXPOSURE", State::Busy, &[(member, value)]);
+        match self.hang_after {
+            Some(0) => {
+                self.hang_after = None;
+                return;
+            }
+            Some(left) => self.hang_after = Some(left - 1),
+            None => {}
+        }
         self.jobs.push(Job {
             due: Instant::now() + Duration::from_secs_f64(seconds),
             device: device.to_string(),
@@ -653,6 +663,7 @@ impl FakeIndiServer {
                 blob_fault: None,
                 plain_blobs: false,
                 ok_first: None,
+                hang_after: None,
                 image: blob::tiny_fits(),
                 stopping: false,
             }),
@@ -842,6 +853,12 @@ impl FakeIndiServer {
     /// after that.
     pub fn ok_before_image(&self, delay: Duration) {
         self.shared.lock().ok_first = Some(delay);
+    }
+
+    /// Fault: after `taken` more exposures, one stays Busy and delivers no
+    /// image, until a test updates its property.
+    pub fn hang_exposure_after(&self, taken: usize) {
+        self.shared.lock().hang_after = Some(taken);
     }
 
     /// Fault: the next image stops after `bytes` bytes inside the element, and

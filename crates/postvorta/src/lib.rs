@@ -245,3 +245,163 @@ pub fn token(home: &Path, rotate: bool) -> Result<String, StartError> {
         .map(|token| token.reveal().to_string())
         .map_err(|error| StartError::Token(token::path(&support), error))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use postvorta_model::{SessionId, UtcSecond};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// A folder with a data root, removed when dropped.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let name = format!("postvorta-listing-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(path.join("data")).unwrap();
+            Self(path)
+        }
+
+        fn config(&self) -> Arc<Config> {
+            let line = format!("data_root = '{}'\n", self.0.join("data").display());
+            Arc::new(Config::parse(&line).unwrap())
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs the core and its server on one thread, with one blocking thread,
+    /// which `before` may take to hold the listing back, while `client` looks.
+    fn serving<F: Future<Output = ()>>(
+        folder: &Folder,
+        config: Arc<Config>,
+        before: impl FnOnce(),
+        client: impl FnOnce(SocketAddr, String, watch::Receiver<Arc<str>>) -> F,
+    ) {
+        let token = token::read_or_create(&folder.0)
+            .unwrap()
+            .reveal()
+            .to_owned();
+        let checker = token::Checker::start(folder.0.clone()).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                before();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (commands, inbox) = Commands::new("a-run".to_owned());
+                let (core, snapshots) = engine::Engine::new(
+                    config,
+                    "a-run".to_owned(),
+                    commands.clone(),
+                    inbox,
+                    folder.0.clone(),
+                );
+                let limits = Limits::default();
+                let seen = snapshots.clone();
+                let router = server::router(checker, address.ip(), commands, snapshots, limits);
+                tokio::select! {
+                    () = core.run() => panic!("the core ended"),
+                    () = server::serve(listener, router, limits) => panic!("the server ended"),
+                    () = client(address, token, seen) => {}
+                }
+            });
+    }
+
+    /// An event stream, with the answer's head read.
+    async fn events(address: SocketAddr, token: &str) -> BufReader<TcpStream> {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /api/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+        }
+        stream
+    }
+
+    async fn snapshot(stream: &mut BufReader<TcpStream>) -> Value {
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if let Some(data) = line.strip_prefix("data: ") {
+                return serde_json::from_str(data.trim_end()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn no_state_is_sent_before_the_sessions_on_disk_are_listed() {
+        let folder = Folder::new("held");
+        let start = UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap();
+        let session = SessionId::new(start, [1, 2, 3]).to_string();
+        fs::create_dir(folder.0.join("data").join(&session)).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let hold = move || {
+            tokio::task::spawn_blocking(move || held.recv());
+        };
+        serving(
+            &folder,
+            folder.config(),
+            hold,
+            async move |address, token, published| {
+                let mut stream = events(address, &token).await;
+                let early = timeout(Duration::from_millis(300), snapshot(&mut stream)).await;
+                assert!(early.is_err(), "sent before the listing: {early:?}");
+                assert_eq!(&**published.borrow(), "");
+
+                release.send(()).unwrap();
+                let first = timeout(Duration::from_secs(20), snapshot(&mut stream)).await;
+                let first = first.unwrap();
+                assert_eq!(first["sessions"], json!([session]), "{first:#}");
+                assert_eq!(first["revision"], 1);
+            },
+        );
+    }
+
+    #[test]
+    fn sessions_that_could_not_be_listed_are_not_said_to_be_none() {
+        let folder = Folder::new("failed");
+        let config = folder.config();
+        // Gone after the configuration was checked, as a disk that is pulled.
+        fs::remove_dir(folder.0.join("data")).unwrap();
+        serving(
+            &folder,
+            config,
+            || {},
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                let first = timeout(Duration::from_secs(20), snapshot(&mut stream)).await;
+                let first = first.unwrap();
+                assert_eq!(first.get("sessions"), Some(&Value::Null), "{first:#}");
+                let said = first["messages"][0]["text"].as_str().unwrap();
+                assert!(
+                    said.starts_with("the sessions could not be listed"),
+                    "{said}"
+                );
+            },
+        );
+    }
+}

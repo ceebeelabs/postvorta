@@ -332,14 +332,16 @@ async fn stop(State(access): State<Arc<Access>>) -> Response {
     })
 }
 
-/// The state as server-sent events, each a whole snapshot, the first at once.
+/// The state as server-sent events, each a whole snapshot, the first as soon
+/// as there is one.
 async fn events(State(access): State<Arc<Access>>, headers: HeaderMap) -> Response {
     let Ok(permit) = access.streams.clone().try_acquire_owned() else {
         let said = "too many event streams are open\n";
         return (StatusCode::SERVICE_UNAVAILABLE, said).into_response();
     };
-    let mut snapshots = access.snapshots.clone();
-    snapshots.mark_changed();
+    // The receiver kept in `access` never reads, so to its clone the latest
+    // snapshot is new, and while there is none the stream waits.
+    let snapshots = access.snapshots.clone();
     let subscriber = Subscriber {
         snapshots,
         headers,

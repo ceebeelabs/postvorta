@@ -320,11 +320,16 @@ function render() {
   });
 
   draw("sessions", [state.sessions, state.session], () => {
+    // null: the folder could not be listed, which is not that it is empty.
+    byId("sessions-said").textContent = state.sessions === null
+      ? "The sessions on disk could not be listed; Messages says why. There may be some."
+      : "";
+    const sessions = state.sessions ?? [];
     const select = byId("sessions");
     const chosen = select.value;
-    select.replaceChildren(option("", "choose…"), ...[...state.sessions].reverse().map((id) => option(id, id)));
+    select.replaceChildren(option("", "choose…"), ...[...sessions].reverse().map((id) => option(id, id)));
     const keep = state.status === "needs_resolution" ? state.session : chosen;
-    select.value = state.sessions.includes(keep) ? keep : "";
+    select.value = sessions.includes(keep) ? keep : "";
   });
   enable();
 }
