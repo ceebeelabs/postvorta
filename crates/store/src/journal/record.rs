@@ -1,4 +1,4 @@
-//! The records of format versions 1 to 6 (docs/06-session-journal.md,
+//! The records of format versions 1 to 8 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
 //! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
 //! the `guiding_interrupted` record and version 6 the `sequence_paused` and
@@ -143,6 +143,10 @@ pub enum Entry {
         /// The block of the plan it was given for, counted from 1.
         block: u64,
         cover: CoverWord,
+        /// The ID of the operator's command that gave it. Absent from the
+        /// records of format versions 6 and 7. Since format version 8.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
     },
 }
 

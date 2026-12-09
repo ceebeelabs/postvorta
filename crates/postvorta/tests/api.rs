@@ -464,6 +464,17 @@ fn a_rotated_token_ends_the_streams_of_the_old_one() {
 }
 
 #[test]
+fn a_rotated_token_ends_an_open_stream_with_no_change_of_state() {
+    let core = start();
+    let mut events = core.events();
+    events.next().unwrap();
+    assert!(core.home.run(&["token", "--rotate"]).status.success());
+    // Nothing is done to the core: only the stream's own look at the token
+    // can end it.
+    assert_eq!(events.next(), None);
+}
+
+#[test]
 fn a_change_of_who_may_read_the_token_file_is_seen_while_serving() {
     let core = start();
     let file = core.home.support().join("token");
