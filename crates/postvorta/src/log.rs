@@ -34,6 +34,9 @@ pub(crate) enum Event<'a> {
     Listening(SocketAddr),
     /// An address other devices can reach, and a port.
     ListeningOnNetwork(SocketAddr),
+    /// `host_names` is set and the address is loopback: the names reach
+    /// nothing until `listen` opens the core to other devices.
+    HostNamesOnLoopback,
     /// A signal asked the core to quit.
     Quit,
     /// The wait for the journals ran out with this many records unwritten.
@@ -77,6 +80,7 @@ impl Log {
             Event::ListeningOnNetwork(address) => {
                 format!("listening on {address}, reachable from the network, over plain HTTP")
             }
+            Event::HostNamesOnLoopback => crate::server::HOST_NAMES_ON_LOOPBACK.to_string(),
             Event::Quit => "stopped: asked to by a signal".to_string(),
             Event::Unwritten(records, waited) => format!(
                 "journal records not written after {} s: {records}",

@@ -205,6 +205,26 @@ fn the_script_marks_a_quiet_stream_stale_and_sends_nothing_from_it() {
     }
 }
 
+/// The header says whether the core is reachable from the network, whichever
+/// it is. As text only: this does not run the script.
+#[test]
+fn the_header_says_whether_the_core_is_reachable_from_the_network() {
+    let core = start();
+    let page = get(&core.served, "/");
+    let page = body(&page);
+    let header = page.split("</header>").next().unwrap();
+    assert!(header.contains("id=\"reach\""), "{header}");
+    let script = get(&core.served, "/app.js");
+    let script = body(&script);
+    for line in [
+        "draw(\"reach\", network, () => {",
+        "Reachable from the network, over plain HTTP.",
+        "Reachable from this Mac only.",
+    ] {
+        assert!(script.contains(line), "not in the script: {line}");
+    }
+}
+
 #[test]
 fn the_script_holds_back_a_new_prompts_button() {
     let core = start();
