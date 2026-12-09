@@ -1721,11 +1721,22 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
     rig.core.done("resume", json!({"session": second}));
     rig.confirm("cutoff_limit");
     rig.confirm("mount_state");
-    // The report is the one the kept claim finished with, not a new cutoff's.
-    let state = rig.core.until("the cutoff shown", |state| {
-        state["mount"]["cutoff"].is_string()
+    // The mount tracks past the limit it was cut off at, so the confirmation
+    // does not stand the cutoff down (ADR 0048). The state shows, in turn, the
+    // report handed over (it says a command "could not be recorded", for the
+    // kept claim's journal had gone), then the new claim's cutoff as it
+    // begins ("not confirmed off yet"), then that cutoff finished. Which of
+    // the first two a read catches depends on when the cutoff's next tick
+    // comes, so the test waits for where they end: tracking off again, the
+    // cutoff finished and recorded. Nothing was sent to go to a target in
+    // between, as the cutoff holds that back from the first.
+    let state = rig.core.until("the cutoff finished again", |state| {
+        state["mount"]["cutoff"].as_str().is_some_and(|text| {
+            text.contains("tracking was confirmed off") && !text.contains("could not be recorded")
+        })
     });
     let text = state["mount"]["cutoff"].as_str().unwrap();
-    assert!(text.contains("tracking was confirmed off"), "{text}");
+    assert!(!text.contains("not confirmed off yet"), "{text}");
+    assert_eq!(state["mount"]["readings"]["tracking"]["value"], "off");
     assert_eq!(rig.mount_sent(GOTO), 0);
 }
