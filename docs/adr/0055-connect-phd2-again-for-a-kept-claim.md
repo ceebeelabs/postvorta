@@ -1,6 +1,6 @@
 # 0055. Connect PHD2 again for a claim kept with no session
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-09
 
 ## Context
