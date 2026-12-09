@@ -12,6 +12,9 @@
 //! operator approved the tracking cutoff, points, guides and dithers, and Stop
 //! is sent to both, with or without a session. The mount is read from startup,
 //! and the cutoff of a confirmed mount goes on after its session (ADR 0047).
+//!
+//! While a session is active or paused the Mac is kept awake
+//! ([`crate::keep_awake`]).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -46,6 +49,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
 
 use crate::commands::{Command, Commands, Inbox, Job, Reply};
 use crate::config::{Config, MountSetup, StepDeadlines};
+use crate::keep_awake::{Awake, KeepAwake};
 use crate::mounted::{self, Mount, Needs, News, Points, Question};
 use crate::snapshot;
 use crate::token;
@@ -358,6 +362,9 @@ pub(crate) struct Engine {
     view: View,
     live: Option<Box<Live>>,
     resolving: Option<Resolving>,
+    awake: KeepAwake,
+    /// How many sessions were opened, or tried, in this run.
+    openings: u64,
     /// The capture path stopped: nothing more is captured until a restart.
     path_stopped: bool,
 }
@@ -372,6 +379,7 @@ impl Engine {
         commands: Arc<Commands>,
         inbox: Inbox,
         support: PathBuf,
+        awake: KeepAwake,
     ) -> (Self, watch::Receiver<Arc<str>>) {
         let (out, snapshots) = watch::channel(Arc::from(""));
         let (news, heard) = unbounded_channel();
@@ -409,6 +417,8 @@ impl Engine {
             },
             live: None,
             resolving: None,
+            awake,
+            openings: 0,
             path_stopped: false,
         };
         (engine, snapshots)
@@ -669,6 +679,7 @@ impl Engine {
         let deadlines = ready_to_start(&self.config)?;
         self.close();
         self.view.status = "starting";
+        self.openings += 1;
         let config = self.config.clone();
         let run = self.run_id.clone();
         let mount = mount.map(|(setup, meridian)| WithMount {
@@ -1509,9 +1520,26 @@ impl Engine {
         })
     }
 
+    /// What the state says of keeping the Mac awake. It is asked for here, so
+    /// that it follows every change of the status.
+    fn awake_state(&mut self) -> Value {
+        // Opening, running, paused, stopped, or waiting for decisions.
+        let open = !matches!(self.view.status, "idle" | "finished");
+        self.awake.want(open.then_some(self.openings));
+        let (state, why) = match self.awake.state() {
+            Awake::Off => ("off", None),
+            Awake::Starting => ("starting", None),
+            Awake::Running => ("running", None),
+            Awake::Not(why) => ("not_kept", Some(why)),
+        };
+        let alert = why.map(|why| format!("This Mac is not being kept awake: {why}"));
+        json!({ "state": state, "alert": alert })
+    }
+
     /// Publishes the state if it differs from what was published last. It
     /// waits for no one.
     fn publish(&mut self) {
+        let keep_awake = self.awake_state();
         let notices = self
             .view
             .unclaimed
@@ -1597,6 +1625,7 @@ impl Engine {
                 "filter_wheel": wheel,
             },
             "mount": mount,
+            "keep_awake": keep_awake,
             "stop": stop,
             "pause": view.pause.as_ref().map(|(kind, reason)| {
                 json!({ "kind": kind, "reason": reason })

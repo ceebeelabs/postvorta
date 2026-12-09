@@ -187,7 +187,7 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 | `POST /api/stop` | Stop; needs the token, not `run_id` or `prompt_id` |
 | `GET /api/preview/<frame-id>.png` | reduced, stretched preview |
 
-- A snapshot holds the schema version, `run_id`, revision, status, session, the sessions on disk, plan, every frame's status, readings (including unknown and busy), the pause reason, the open prompt and the last 50 messages. It is sent on connect and on change. The first is made once the sessions on disk have been listed, so a client that connects sooner waits for it; if they could not be listed, they are `null`, not an empty list, and a message says why. Changes are looked for every 100 ms, and a client that is behind gets only the latest. A reading is `unknown` with why, `busy` or `alert` with the last value reported, or `settled` with its value. No device serial number is in it. For the interface it also holds `instrume` (the camera's device name, which the driver writes as `INSTRUME`), `unknown_steps`, `cutoff_alerts` (the last 20, apart from the messages) and, with a claimed mount, `mount.cutoff` and `mount.second_side`. No string in it, or in a command's reply, holds a control character: the marks around text from outside are dropped and any other becomes a space.
+- A snapshot holds the schema version, `run_id`, revision, status, session, the sessions on disk, plan, every frame's status, readings (including unknown and busy), the pause reason, the open prompt, `keep_awake` ([section 9](#9-keeping-the-mac-awake)) and the last 50 messages. It is sent on connect and on change. The first is made once the sessions on disk have been listed, so a client that connects sooner waits for it; if they could not be listed, they are `null`, not an empty list, and a message says why. Changes are looked for every 100 ms, and a client that is behind gets only the latest. A reading is `unknown` with why, `busy` or `alert` with the last value reported, or `settled` with its value. No device serial number is in it. For the interface it also holds `instrume` (the camera's device name, which the driver writes as `INSTRUME`), `unknown_steps`, `cutoff_alerts` (the last 20, apart from the messages) and, with a claimed mount, `mount.cutoff` and `mount.second_side`. No string in it, or in a command's reply, holds a control character: the marks around text from outside are dropped and any other becomes a space.
 - **Catching up** is reconnecting. Browsers [restart a dropped event stream](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events), and the first event is the whole state. No event log is replayed.
 - Command replies follow [ADR 0009](adr/0009-command-identity.md): the stored result for a repeat, 409 while in progress, 422 for a different body, and a refusal naming the restart for an old `run_id`. A body is `{"status": ..., "reason": ...}`: `done` (200), `refused` (409, or 400 for what is not a command), `in_progress` (409) and `busy` (503, not remembered, so it may be sent again).
 
@@ -252,13 +252,15 @@ A real full volume stays a bench check ([06, #2](06-session-journal.md#2-full-ap
 
 ## 9. Keeping the Mac awake
 
-While a session is active (including paused), the core runs:
+While a session is active (including paused), the core runs `/usr/bin/caffeinate` (`[keep_awake] path` names another program):
 
 ```
 caffeinate -i -s -w <core process id>
 ```
 
 From the [man page](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8): `-i` prevents idle sleep; `-s` prevents system sleep and "is valid only when system is running on AC power"; `-w` releases the assertion when that process exits. The core ends the child when the session ends. If it cannot start, or exits early, the interface says the Mac is **not** being kept awake. CI uses a stand-in.
+
+**In the server.** A session is active or paused from when it starts to open until its sequence finishes, it does not open, or another is opened in its place: opening, running, paused, stopped by the operator, and waiting for decisions on what reconcile found. Each opening gets its own child, and one that failed or ended is not replaced for that session. The state's `keep_awake` is `off`, `starting`, `running` or `not_kept`, the last with an alert. `running` says only that the program runs. Nothing keeps the Mac awake after a sequence has finished or with no session open, even while a tracking cutoff is still running ([ADR 0047](adr/0047-tracking-cutoff-outlives-the-session.md)).
 
 **It cannot prevent** forced sleep: closing the lid, choosing Sleep from the Apple menu, a thermal emergency or a low battery ([Apple QA1340](https://developer.apple.com/library/archive/qa/qa1340/_index.html), archived, updated 2014). Nor power loss or a crash. QA1340 predates Apple silicon, so bench A1 checks it. The display may sleep.
 
@@ -279,7 +281,7 @@ Apple describes [`Application Support` and `Logs`](https://developer.apple.com/l
 - **The data root has no default.** The operator creates and chooses it.
 - The configuration holds device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)), server addresses (INDI and PHD2 default to loopback), the PHD2 profile name and frame size, settle values, solver paths and field, `H_min`, `H_max`, `H_end` ([ADR 0037](adr/0037-second-side-tracking-limit.md)), cutoff lead, and listen address. No site coordinates. `H_max` and `H_end` have no default.
 - An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml).
-- The instance lock stops a second core for the same user from commanding the same equipment, in addition to the data lock of [06](06-session-journal.md#form).
+- The instance lock stops a second core for the same user from commanding the same equipment, in addition to the data lock of [06](06-session-journal.md#form). Both are unlocked outright when dropped. A program being started holds a copy of each open descriptor until it runs, so a core started just after one was killed at that moment is refused as already running, and the message says to try again.
 - **IDs (design):** session `s<UTC as YYYYMMDDTHHMMSSZ>-<6 random hex>`; frame `<session-id>-<4 digits or more>`, in planned order. This meets [05's requirement](05-fits.md#6-file-names-and-folders).
 - Logs never hold serials, the token, FITS header values, site coordinates or raw protocol messages.
 

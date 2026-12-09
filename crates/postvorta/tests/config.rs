@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::time::Duration;
 
 use common::TempHome;
@@ -55,6 +56,7 @@ fn the_smallest_configuration_gets_the_documented_defaults_and_no_others() {
     assert_eq!(config.solver.database, None);
     assert_eq!(config.solver.field_height_degrees, None);
     assert_eq!(config.solver.focal_length_mm, None);
+    assert_eq!(config.keep_awake, Path::new("/usr/bin/caffeinate"));
 }
 
 #[test]
@@ -240,6 +242,7 @@ fn an_unreadable_value_is_refused_by_name() {
         // A role without a device.
         ("[camera]\nserial = 's'", "camera.device"),
         ("[mount]", "mount.device"),
+        ("[keep_awake]\npath = 'caffeinate'", "keep_awake.path"),
         // Wrong types.
         ("camera = 'c'", "camera"),
         ("[[camera]]\ndevice = 'c'", "camera"),

@@ -47,9 +47,30 @@ impl TempHome {
         format!("{}listen = '127.0.0.1:0'\n", self.data_root_line())
     }
 
-    /// Writes the configuration at its default place.
+    /// Where the stand-in for caffeinate is run from and keeps its records.
+    pub fn keep_awake(&self) -> PathBuf {
+        self.0.join("keep-awake")
+    }
+
+    /// Writes the configuration at its default place. Unless `text` has a
+    /// `[keep_awake]` table, one is added that names the stand-in, so that no
+    /// test runs the real program.
     pub fn configure(&self, text: &str) {
         fs::create_dir_all(self.support()).unwrap();
+        let mut text = text.to_owned();
+        if !text.contains("[keep_awake]") {
+            let stand_in = self.keep_awake().join("caffeinate");
+            fs::create_dir_all(self.keep_awake()).unwrap();
+            // A link: a script written here could be busy when it is run.
+            let script = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake-caffeinate.sh"
+            );
+            if !stand_in.is_symlink() {
+                std::os::unix::fs::symlink(script, &stand_in).unwrap();
+            }
+            text += &format!("\n[keep_awake]\npath = '{}'\n", stand_in.display());
+        }
         fs::write(self.support().join("config.toml"), text).unwrap();
     }
 
@@ -122,6 +143,11 @@ pub struct Served {
 }
 
 impl Served {
+    /// The process ID of the binary.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Kills it and gives everything it printed.
     pub fn stop(mut self) -> String {
         self.child.kill().unwrap();
