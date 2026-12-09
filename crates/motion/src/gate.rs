@@ -68,7 +68,7 @@ pub enum Refusal {
     /// its own answer do not allow.
     Guider(GuiderRefusal),
     /// The tracking cutoff has begun, and nothing that would move the mount
-    /// is sent until the operator stands it down.
+    /// is sent until the operator stands it down (ADR 0048).
     CutoffUnderway,
     /// The time before the tracking cutoff does not allow the exposure.
     NoRoom(NoRoom),
@@ -323,6 +323,56 @@ pub struct ConnectPrompt {
     epoch: u64,
 }
 
+/// The question to the operator whether a stopped mount may be moved again
+/// after the tracking cutoff, from [`MotionGate::ask_stand_down`]. It is
+/// answered at most once, only by the gate that asked, and not after anything
+/// else has happened to the mount.
+#[derive(Debug)]
+#[must_use]
+pub struct StandDownPrompt {
+    gate: u64,
+    epoch: u64,
+    cut: CutReport,
+}
+
+impl StandDownPrompt {
+    /// How the cutoff to be stood down ended, to show the operator.
+    pub fn cut(&self) -> CutReport {
+        self.cut
+    }
+}
+
+/// Why a tracking cutoff cannot be stood down (ADR 0048).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoStandDown {
+    /// None has begun.
+    NoCutoff,
+    /// Its steps are still being taken.
+    UnderWay,
+    /// The mount is not known to be stopped.
+    NotStopped(State),
+    /// Something happened after the question was asked.
+    Withdrawn,
+}
+
+impl fmt::Display for NoStandDown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCutoff => f.write_str("no tracking cutoff has begun"),
+            Self::UnderWay => f.write_str("the tracking cutoff is still under way"),
+            Self::NotStopped(State::Unknown(cause)) => {
+                write!(f, "the mount's state is unknown: {cause}")
+            }
+            Self::NotStopped(State::Known(phase)) => {
+                write!(f, "the mount is {phase:?}, not stopped")
+            }
+            Self::Withdrawn => f.write_str("the confirmation is no longer valid"),
+        }
+    }
+}
+
+impl std::error::Error for NoStandDown {}
+
 /// The question to the operator whether the mount is as reported, from
 /// [`MotionGate::ask_state`]. It is answered at most once, and only by the
 /// gate that asked.
@@ -417,8 +467,9 @@ struct Inner<C> {
     confirmations: u64,
     /// `lapses` at the last of those.
     confirmed_after: u64,
-    /// Reports have shown a go-to of this gate end.
-    arrived: bool,
+    /// A target given to a cutoff no longer counts: reports have shown a
+    /// go-to of this gate end, or a cutoff has been stood down.
+    given_spent: bool,
     /// The pier side of the last report, if it was settled.
     side: Option<PierSide>,
     /// The latest go-to began on the second side ([`Inner::second_side`]).
@@ -433,7 +484,7 @@ impl<C: Clock> Inner<C> {
     fn go_to_ended(&mut self) {
         let earlier = self.pointed.len().saturating_sub(1);
         self.pointed.drain(..earlier);
-        self.arrived = true;
+        self.given_spent = true;
     }
 
     /// Whether the reports put the mount on the second side: it is known,
@@ -460,6 +511,40 @@ impl<C: Clock> Inner<C> {
         } else {
             self.pointed[..counted].to_vec()
         }
+    }
+
+    /// The cutoff to be stood down: one whose steps are over, with the mount
+    /// known to be stopped.
+    fn finished_cutoff(&mut self) -> Result<CutReport, NoStandDown> {
+        let cut = self.cutoff.ok_or(NoStandDown::NoCutoff)?;
+        if cut.tracking_off == TrackingOff::Pending {
+            return Err(NoStandDown::UnderWay);
+        }
+        match self.state.state() {
+            State::Known(Phase::Stopped) => Ok(cut),
+            state => Err(NoStandDown::NotStopped(state)),
+        }
+    }
+
+    /// Lifts the refusals of a finished cutoff, if the mount is known to be
+    /// stopped. Only after an operator's confirmation, which has dropped the
+    /// earlier targets: no other call.
+    fn stand_cutoff_down(&mut self) {
+        if self.finished_cutoff().is_ok() {
+            self.cutoff = None;
+            self.given_spent = true;
+        }
+    }
+
+    /// An operator's confirmation: no earlier target or position holds
+    /// (ADR 0044).
+    fn confirmed(&mut self, report: &MountReport) {
+        self.confirmations += 1;
+        self.confirmed_after = self.lapses;
+        self.pointed.clear();
+        self.reported = None;
+        self.keep_position(report);
+        self.stand_cutoff_down();
     }
 
     /// Counts a change of the state to unknown, which a later confirmation
@@ -562,7 +647,7 @@ where
                 reported: None,
                 confirmations: 0,
                 confirmed_after: 0,
-                arrived: false,
+                given_spent: false,
                 side: None,
                 left_second_side: false,
                 left_tracking: false,
@@ -671,6 +756,38 @@ where
     /// it moved, something else has commanded the mount since.
     pub fn moves(&self) -> u64 {
         self.lock().moves
+    }
+
+    /// The question whether the cutoff that has ended may be stood down, for
+    /// a mount that is known to be stopped (ADR 0048). A mount that is unknown
+    /// has none: [`MotionGate::ask_state`] is its question, and confirming it
+    /// stopped stands the cutoff down too.
+    pub fn ask_stand_down(&self) -> Result<StandDownPrompt, NoStandDown> {
+        self.observe();
+        let mut inner = self.lock();
+        let cut = inner.finished_cutoff()?;
+        Ok(StandDownPrompt {
+            gate: self.id,
+            epoch: inner.epoch,
+            cut,
+        })
+    }
+
+    /// The operator says that the mount is stopped and may be moved again.
+    /// The gate then allows what the cutoff refused, and the next cutoff is
+    /// timed from what counts after a confirmation. Nothing is sent. Only an
+    /// operator's press may call it.
+    pub fn stand_down(&self, prompt: StandDownPrompt) -> Result<(), NoStandDown> {
+        let report = self.observe();
+        let mut inner = self.lock();
+        let cut = inner.finished_cutoff()?;
+        if prompt.gate != self.id || prompt.epoch != inner.epoch || prompt.cut.number != cut.number
+        {
+            return Err(NoStandDown::Withdrawn);
+        }
+        inner.epoch += 1;
+        inner.confirmed(&report);
+        Ok(())
     }
 
     /// Whether the tracking cutoff has begun and has not been stood down.
@@ -806,7 +923,8 @@ where
         })
     }
 
-    /// The operator looked at the mount and says it is as reported.
+    /// The operator looked at the mount and says it is as reported. A mount
+    /// confirmed stopped stands a finished cutoff down (ADR 0048).
     ///
     /// If the driver holds sync data ([`SyncData::is_clear`] is false), the
     /// operator has to acknowledge exactly those values in `acknowledged`; a
@@ -833,13 +951,7 @@ where
         let confirmed = inner.state.confirm(prompt.prompt);
         inner.note_lapse();
         if confirmed.is_ok() {
-            // The mount was unknown: no earlier target or position holds
-            // (ADR 0044).
-            inner.confirmations += 1;
-            inner.confirmed_after = inner.lapses;
-            inner.pointed.clear();
-            inner.reported = None;
-            inner.keep_position(&report);
+            inner.confirmed(&report);
         }
         confirmed
     }
@@ -1091,10 +1203,6 @@ where
         }
     }
 
-    pub(crate) fn cutoff_ends(&self) {
-        self.lock().cutoff = None;
-    }
-
     fn not_cut_off(&self) -> Result<(), Refusal> {
         if self.lock().cutoff.is_some() {
             Err(Refusal::CutoffUnderway)
@@ -1132,7 +1240,7 @@ where
             (PierSide::East, inner.second_side_targets())
         } else {
             let mut targets = inner.pointed[..counted].to_vec();
-            if !inner.arrived && inner.confirmed_after <= lapses {
+            if !inner.given_spent && inner.confirmed_after <= lapses {
                 targets.extend(given);
             }
             if targets.is_empty() {

@@ -2887,12 +2887,6 @@ fn once_the_cutoff_has_begun_nothing_that_moves_the_mount_is_sent_but_stop_and_t
     assert!(rig.mount.received().is_empty());
     // The operator can still stop the mount, and turn tracking off.
     assert!(block_on(rig.gate.set_tracking(Tracking::Off, None)).is_ok());
-    // After standing down, motion is allowed again.
-    cutoff.stand_down();
-    assert!(!matches!(
-        block_on(rig.gate.set_tracking(Tracking::On, None)),
-        Err(Refusal::CutoffUnderway)
-    ));
 }
 
 #[test]
@@ -4056,4 +4050,204 @@ fn a_confirmation_during_a_cutoff_does_not_start_it_again_when_it_ends() {
     assert!(cutoff.cut_off());
     assert_eq!(rig.gate.cutoff_report().unwrap().number, 1);
     assert_eq!(rig.mount.received(), ["tracking off"]);
+}
+
+// Standing a finished cutoff down (ADR 0048).
+
+/// A go-to to 6 h, cut off at its limit: tracking off and confirmed stopped.
+fn cut_off_after_a_go_to(rig: &Rig, cutoff: &mut Following<'_>) {
+    pointed(rig, 6.0, PierSide::West);
+    at_hour_angle(rig, 6.0, 1141.0);
+    let _ = run(&|| rig.poll(), cutoff, 15);
+    assert!(cutoff.cut_off());
+    assert_eq!(rig.gate.state(), State::Known(Phase::Stopped));
+}
+
+fn stand_down(rig: &Rig) {
+    let prompt = rig.gate.ask_stand_down().unwrap();
+    rig.gate.stand_down(prompt).unwrap();
+}
+
+#[test]
+fn a_stood_down_cutoff_allows_commands_and_times_the_next_from_what_then_counts() {
+    // With no target given to the cutoff, and with one that is past its limit.
+    for given in [None, Some(of_date(6.0, 20.0))] {
+        let rig = tracking_at(8.0, 40.0, PierSide::West);
+        let mut cutoff = rig.gate.cutoff(plan(), given);
+        cut_off_after_a_go_to(&rig, &mut cutoff);
+        assert_eq!(
+            tracking(&rig, Tracking::On).unwrap_err(),
+            Refusal::CutoffUnderway
+        );
+        stand_down(&rig);
+        assert!(!rig.gate.cutoff_underway());
+        // The earlier target, past its limit, does not open the window again.
+        let sent = rig.mount.received();
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert!(!rig.gate.cutoff_underway(), "{given:?}");
+        assert!(!cutoff.cut_off());
+        assert!(cutoff.alerts().is_empty());
+        assert_eq!(rig.mount.received(), sent);
+
+        // A new go-to is sent, and the cutoff is timed for it.
+        pointed(&rig, 6.5, PierSide::West);
+        assert!(tick(&rig, &mut cutoff).is_empty());
+        assert_eq!(tracking_offs(&rig), 1);
+        at_hour_angle(&rig, 6.5, 1141.0);
+        let _ = run(&|| rig.poll(), &mut cutoff, 15);
+        assert_eq!(tracking_offs(&rig), 2);
+        assert_eq!(rig.gate.cutoff_report().unwrap().number, 2);
+    }
+}
+
+#[test]
+fn tracking_turned_on_after_a_stand_down_is_limited_from_the_reported_position() {
+    // The mock mount, stopped, reads an hour past the meridian.
+    let rig = Rig::known(false);
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 80);
+    assert!(cutoff.cut_off());
+    stand_down(&rig);
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(rig.mount.received().is_empty());
+    let _ = tracking(&rig, Tracking::On).unwrap();
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert_eq!(rig.mount.received(), ["tracking on", "tracking off"]);
+}
+
+#[test]
+fn confirming_an_unknown_mount_that_is_stopped_stands_a_finished_cutoff_down() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    cut_off_after_a_go_to(&rig, &mut cutoff);
+    rig.gate.connection_lost();
+    let _ = tick(&rig, &mut cutoff);
+    assert!(rig.gate.cutoff_underway());
+    rig.confirm();
+    assert!(!rig.gate.cutoff_underway());
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(!rig.gate.cutoff_underway());
+    assert_eq!(tracking_offs(&rig), 1);
+    let _ = go_to(&rig, 6.5, 20.0, Some(PierSide::West)).unwrap();
+}
+
+#[test]
+fn a_mount_confirmed_tracking_after_a_finished_cutoff_has_a_limit_and_an_alert_again() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    cut_off_after_a_go_to(&rig, &mut cutoff);
+    rig.gate.connection_lost();
+    let _ = tick(&rig, &mut cutoff);
+    rig.mount.with(|sim| sim.arrive(7.0, 20.0, PierSide::West));
+    rig.confirm();
+    // A tracking mount does not stand it down.
+    assert!(tick(&rig, &mut cutoff).is_empty());
+    assert!(rig.gate.cutoff_underway());
+    assert!(rig.gate.ask_stand_down().is_err());
+
+    rig.gate.connection_lost();
+    at_hour_angle(&rig, 7.0, 1141.0);
+    let alerts = tick(&rig, &mut cutoff);
+    assert!(
+        matches!(alerts[..], [Alert::MountUnknown { .. }]),
+        "{alerts:?}"
+    );
+    assert_eq!(tracking_offs(&rig), 1);
+    // Past the deadline of the earlier tracking off, which was never answered.
+    let _ = run(&|| rig.poll(), &mut cutoff, 30);
+    rig.confirm();
+    let _ = run(&|| rig.poll(), &mut cutoff, 15);
+    assert_eq!(tracking_offs(&rig), 2);
+    assert_eq!(rig.gate.cutoff_report().unwrap().number, 2);
+}
+
+#[test]
+fn an_unknown_mount_does_not_stand_a_cutoff_down_and_is_sent_nothing() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    cut_off_after_a_go_to(&rig, &mut cutoff);
+    // Asked while known, answered once unknown.
+    let prompt = rig.gate.ask_stand_down().unwrap();
+    rig.gate.connection_lost();
+    assert!(rig.gate.stand_down(prompt).is_err());
+    assert!(rig.gate.ask_stand_down().is_err());
+    assert!(rig.gate.cutoff_underway());
+    let sent = rig.mount.received();
+    assert!(go_to(&rig, 6.5, 20.0, Some(PierSide::West)).is_err());
+    assert!(tracking(&rig, Tracking::On).is_err());
+    let _ = tick(&rig, &mut cutoff);
+    assert_eq!(rig.mount.received(), sent);
+
+    // Nor is anything sent to a mount that is unknown after a stand-down.
+    rig.confirm();
+    assert!(!rig.gate.cutoff_underway());
+    rig.gate.connection_lost();
+    at_hour_angle(&rig, 6.0, 1300.0);
+    let _ = tick(&rig, &mut cutoff);
+    assert!(go_to(&rig, 6.5, 20.0, Some(PierSide::West)).is_err());
+    assert!(tracking(&rig, Tracking::On).is_err());
+    assert_eq!(rig.mount.received(), sent);
+}
+
+#[test]
+fn a_stand_down_is_asked_only_of_a_finished_cutoff_and_answered_only_while_it_holds() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    assert!(rig.gate.ask_stand_down().is_err());
+    cut_off_after_a_go_to(&rig, &mut cutoff);
+    // A Stop after the question withdraws it.
+    let prompt = rig.gate.ask_stand_down().unwrap();
+    let _ = block_on(rig.gate.stop(None));
+    let _ = tick(&rig, &mut cutoff);
+    assert!(rig.gate.stand_down(prompt).is_err());
+    assert!(rig.gate.cutoff_underway());
+    // Another gate's question answers nothing.
+    let other = Rig::known(false);
+    let mut theirs = other.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| other.poll(), &mut theirs, 80);
+    let foreign = other.gate.ask_stand_down().unwrap();
+    assert!(rig.gate.stand_down(foreign).is_err());
+    assert!(rig.gate.cutoff_underway());
+}
+
+#[test]
+fn a_cutoff_under_way_is_not_stood_down_by_a_confirmation_of_a_stopped_mount() {
+    let rig = tracking_guided_at(6.0, 20.0, PierSide::West);
+    rig.guider.with(|g| g.stop_polls = usize::MAX);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    rig.mount.with(|sim| sim.lst = 6.0 + 1141.0 / 3600.0);
+    let _ = run(&|| rig.poll(), &mut cutoff, 2);
+    assert!(rig.gate.cutoff_underway());
+    assert!(rig.gate.ask_stand_down().is_err());
+    rig.gate.connection_lost();
+    rig.mount.with(Sim::halt);
+    for _ in 0..3 {
+        rig.poll();
+    }
+    let prompt = rig.gate.ask_state().unwrap();
+    rig.gate.confirm_state(prompt, None).unwrap();
+    assert!(rig.gate.cutoff_underway());
+}
+
+#[test]
+fn a_cutoff_keeps_its_deadline_when_the_mount_is_confirmed_at_another_position() {
+    let rig = tracking_guided_at(6.0, 20.0, PierSide::West);
+    // PHD2's stop is held, so tracking off waits for H_max.
+    rig.guider.with(|g| g.stop_polls = usize::MAX);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    rig.mount.with(|sim| sim.lst = 6.0 + 1141.0 / 3600.0);
+    let _ = run(&|| rig.poll(), &mut cutoff, 2);
+    rig.gate.connection_lost();
+    // Far short of any limit of its own.
+    rig.mount.with(|sim| sim.arrive(9.0, 20.0, PierSide::West));
+    for _ in 0..3 {
+        rig.poll();
+    }
+    let prompt = rig.gate.ask_state().unwrap();
+    rig.gate.confirm_state(prompt, None).unwrap();
+    let _ = run(&|| rig.poll(), &mut cutoff, 40);
+    assert!(rig.mount.received().is_empty());
+    let _ = run(&|| rig.poll(), &mut cutoff, 40);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert_eq!(rig.gate.cutoff_report().unwrap().number, 1);
 }
