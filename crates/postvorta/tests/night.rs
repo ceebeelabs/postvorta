@@ -9,6 +9,12 @@
 //! starts an hour before the meridian and runs at the real rate; the cutoff
 //! limits are set in seconds, so no virtual clock is needed.
 //!
+//! The same harness runs the three fault tests of docs/07-architecture.md,
+//! section 8 (issue #146), against the real binary: a guider lost during a
+//! settle, a full disk during a frame's write, and a kill during the flip.
+//! The disk is made "full" with a limit on the size of a file (the error is
+//! "file too large", not "no space left"), since a test cannot fill a volume.
+//!
 //! A fake shows that the code and its assumptions agree, not how a mount, a
 //! camera, PHD2 or ASTAP behaves. Every figure here is made up and short.
 
@@ -28,7 +34,7 @@ use postvorta_store::DataLock;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Environment, Journal};
 use postvorta_store::reconcile::{Status, reconcile};
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State};
 use postvorta_testkit::phd2::FakePhd2Server;
 use postvorta_testkit::solver::{FakeSolver, Run};
 use rig::{
@@ -131,6 +137,13 @@ struct Operator<'a> {
     reconnected: bool,
     resumes: u32,
     confirmed: BTreeMap<String, u32>,
+    /// Stop at the flip's confirmation, saying how many messages the mount
+    /// had received by then.
+    stop_at_flip: Option<(usize, Value)>,
+    stop_at_flip_wanted: bool,
+    /// Stop at the recalibration's prompt, which is the test's to answer.
+    stop_at_recalibration: Option<Value>,
+    stop_at_recalibration_wanted: bool,
 }
 
 impl Operator<'_> {
@@ -139,6 +152,11 @@ impl Operator<'_> {
         let kind = state["prompt"]["kind"].as_str().unwrap().to_owned();
         let id = state["prompt"]["id"].clone();
         match kind.as_str() {
+            "recalibration" if self.stop_at_recalibration_wanted => {
+                self.before_lights = Some(exposures(self.indi));
+                self.stop_at_recalibration = Some(id);
+                return;
+            }
             "recalibration" => {
                 // The lights come next: after the first two exposures the
                 // third, the first of the second filter, stays under way until
@@ -158,6 +176,11 @@ impl Operator<'_> {
                 };
                 self.indi.set_image(delivered);
                 self.covers += 1;
+            }
+            "flip" if self.stop_at_flip_wanted => {
+                // The confirmation is the test's to send, and to cut short.
+                self.stop_at_flip = Some((commanded(&self.core.server, MOUNT).len(), id));
+                return;
             }
             "flip" => {
                 // One command, sent twice: first as it is, then again after the
@@ -209,6 +232,9 @@ impl Operator<'_> {
             self.near_the_window(&state);
             if !state["prompt"].is_null() {
                 self.answer(&state);
+                if self.stop_at_flip.is_some() || self.stop_at_recalibration.is_some() {
+                    return state;
+                }
                 if self.reconnected && self.flip.is_some() {
                     self.resend_the_flip();
                 }
@@ -261,31 +287,72 @@ fn files_under(folder: &Path, found: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// The fakes and the core of a night.
+struct Night {
+    core: Core,
+    phd2: FakePhd2Server,
+    solver: FakeSolver,
+}
+
+impl Night {
+    fn new(file_limit: Option<u64>) -> Self {
+        let indi = fake();
+        indi.set_image(image_of_800_ms());
+        indi.set_sidereal_time(LST);
+        let phd2 = FakePhd2Server::start().unwrap();
+        let solver = FakeSolver::new();
+        // The first centering exposure solves 0.3 degrees off; the correction
+        // lands. The centering after the flip solves true.
+        solver.script(&[
+            Run::new(&solved(off_target()), 0),
+            Run::new(&solved(target()), 0),
+            Run::new(&solved(target()), 0),
+        ]);
+        let configure = |home: &common::TempHome, indi: &FakeIndiServer| {
+            configuration(home, indi, &phd2, &solver)
+        };
+        let core = match file_limit {
+            Some(blocks) => Core::start_with_file_limit(indi, blocks, configure),
+            None => Core::start_with(indi, configure),
+        };
+        Self { core, phd2, solver }
+    }
+
+    fn operator(&self) -> Operator<'_> {
+        Operator {
+            core: &self.core,
+            indi: &self.core.server,
+            started: Instant::now(),
+            before_lights: None,
+            covers: 0,
+            moved_to_the_window: false,
+            flip: None,
+            reconnected: false,
+            resumes: 0,
+            confirmed: BTreeMap::new(),
+            stop_at_flip: None,
+            stop_at_flip_wanted: false,
+            stop_at_recalibration: None,
+            stop_at_recalibration_wanted: false,
+        }
+    }
+}
+
+/// The plan of the night: two filters with dithers, darks and bias.
+fn night_plan() -> Value {
+    json!({"plan": {"cooling": null, "blocks": [
+        light(1),
+        light(2),
+        {"type": "dark", "seconds": LIGHT, "count": 2, "gain": 139, "offset": 21},
+        {"type": "bias", "seconds": LIGHT, "count": 1, "gain": 139, "offset": 21},
+    ]}})
+}
+
 #[test]
 fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_commands() {
-    let indi = fake();
-    indi.set_image(image_of_800_ms());
-    indi.set_sidereal_time(LST);
-    let phd2 = FakePhd2Server::start().unwrap();
-    let solver = FakeSolver::new();
-    // The first centering exposure solves 0.3 degrees off; the correction
-    // lands. The centering after the flip solves true.
-    solver.script(&[
-        Run::new(&solved(off_target()), 0),
-        Run::new(&solved(target()), 0),
-        Run::new(&solved(target()), 0),
-    ]);
-    let core = Core::start_with(indi, |home, indi| configuration(home, indi, &phd2, &solver));
-
-    let body = core.body(
-        "start",
-        json!({"plan": {"cooling": null, "blocks": [
-            light(1),
-            light(2),
-            {"type": "dark", "seconds": LIGHT, "count": 2, "gain": 139, "offset": 21},
-            {"type": "bias", "seconds": LIGHT, "count": 1, "gain": 139, "offset": 21},
-        ]}}),
-    );
+    let night = Night::new(None);
+    let (core, phd2, solver) = (&night.core, &night.phd2, &night.solver);
+    let body = core.body("start", night_plan());
     let (status, said) = core.send(&body);
     assert_eq!(
         (status, said["outcome"].as_str()),
@@ -296,18 +363,7 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
     assert_eq!(core.send(&body), (status, said));
     assert_eq!(core.sessions(), 0);
 
-    let mut operator = Operator {
-        core: &core,
-        indi: &core.server,
-        started: Instant::now(),
-        before_lights: None,
-        covers: 0,
-        moved_to_the_window: false,
-        flip: None,
-        reconnected: false,
-        resumes: 0,
-        confirmed: BTreeMap::new(),
-    };
+    let mut operator = night.operator();
     let state = operator.run();
     let confirmed = operator.confirmed.clone();
     assert_eq!(confirmed.get("flip"), Some(&1), "{confirmed:?}");
@@ -460,8 +516,9 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
     assert_ne!(word(1, "-spd"), word(2, "-spd"));
 
     // The journal reconciles, once the core is gone.
-    let _ = core.served.stop();
-    let lock = DataLock::acquire(&core.home.path().join("data")).unwrap();
+    let home = core.home.path().join("data");
+    let _ = night.core.served.stop();
+    let lock = DataLock::acquire(&home).unwrap();
     let id = session.parse().unwrap();
     let opened = Journal::open(lock, Environment::default(), id, "reader".into()).unwrap();
     let (_journal, report) = reconcile(opened, &Disk).unwrap();
@@ -483,4 +540,369 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
         )),
         "{report:?}"
     );
+}
+
+#[test]
+fn a_restart_during_the_flip_leaves_the_mount_unknown_and_sends_nothing_until_confirmed() {
+    let night = Night::new(None);
+    let core = &night.core;
+    let body = core.body("start", night_plan());
+    assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
+    let mut operator = night.operator();
+    operator.stop_at_flip_wanted = true;
+    let state = operator.run();
+    let session = state["session"].as_str().unwrap().to_owned();
+    let (before, prompt) = operator.stop_at_flip.take().unwrap();
+    // The confirmation is answered when the flip is over, so it is sent from
+    // a thread, and the core is killed while the mount slews.
+    let confirmation = core.body("confirm", json!({"prompt_id": prompt}));
+    thread::scope(|scope| {
+        // The answer never comes: the connection ends with the core, and the
+        // thread ends in a panic that is the test's to expect.
+        let sender = scope.spawn(|| core.send(&confirmation));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while commanded(&core.server, MOUNT).len() < before + 2 {
+            assert!(Instant::now() < deadline, "the flip's go-to was not sent");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // As a crash would: no chance to say anything.
+        let killed = std::process::Command::new("kill")
+            .args(["-9", &core.served.pid().to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        assert!(sender.join().is_err(), "the flip was answered");
+    });
+    let Night { core, .. } = night;
+    let sent_before_the_crash = commanded(&core.server, MOUNT).len();
+    assert_eq!(sent_before_the_crash, before + 2, "one go-to for the flip");
+    let intents = |core: &Core| core.journal(&session).matches("\"kind\":\"flip\"").count();
+    assert_eq!(intents(&core), 1, "the flip's intent is in the journal");
+    let core = core.restart_after_kill();
+
+    // The restart alone sends nothing to the mount.
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(commanded(&core.server, MOUNT).len(), sent_before_the_crash);
+    let said = core.done("resume", json!({"session": session}));
+    assert_eq!(said["outcome"], "needs_confirmation");
+    let state = core.state();
+    core.done(
+        "confirm",
+        json!({"prompt_id": prompt_of(&state, "cutoff_limit")}),
+    );
+    // The flip's outcome is not known: the session waits for the operator.
+    let state = core.until_status("needs_resolution");
+    let prompt = prompt_of(&state, "unknown_step").to_owned();
+    let text = state["prompt"]["text"].as_str().unwrap();
+    assert!(text.contains("Flip"), "{text}");
+    let (status, said) = core.command("confirm", json!({"prompt_id": prompt}));
+    assert_eq!(status, 409, "{said}");
+    // Resolving, as the operator does once they have looked at the mount,
+    // sends nothing. The mount may have moved while the prompt was shown: the
+    // prompt is then new, and resolving the old one is refused.
+    let resolved = loop {
+        let state = core.until_status("needs_resolution");
+        let prompt = prompt_of(&state, "unknown_step").to_owned();
+        let (status, said) = core.command("resolve", json!({"prompt_id": prompt}));
+        if status == 200 {
+            break said;
+        }
+        assert_eq!(said["status"], "refused", "{said}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(resolved["status"], "done");
+    assert_eq!(commanded(&core.server, MOUNT).len(), sent_before_the_crash);
+    assert!(core.journal(&session).contains("operator_resolved"));
+
+    // The session goes on only as the operator asks, and each question about
+    // the mount is asked before anything is sent to it: nothing until the
+    // target is approved, and then one go-to.
+    core.until("nothing more to decide", |state| {
+        state["messages"]
+            .to_string()
+            .contains("nothing more waits for a decision")
+    });
+    core.done("resume", json!({"session": session}));
+    let started = Instant::now();
+    let mut asked = Vec::new();
+    let mut approved = false;
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(60), "{asked:?}");
+        let state = core.state();
+        let sent = commanded(&core.server, MOUNT).len();
+        if state["prompt"].is_null() {
+            if state["status"] == "paused" && approved {
+                break;
+            }
+            if state["status"] == "paused" {
+                core.done("resume", json!({}));
+            }
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let kind = state["prompt"]["kind"].as_str().unwrap().to_owned();
+        if kind == "recalibration" {
+            // Past the go-to: it was sent once, and only after the approval.
+            break;
+        }
+        if kind == "target" {
+            assert_eq!(sent, sent_before_the_crash, "{asked:?}");
+            approved = true;
+        } else {
+            assert_eq!(sent, sent_before_the_crash, "{kind}: {asked:?}");
+        }
+        asked.push(kind.clone());
+        core.done("confirm", json!({"prompt_id": state["prompt"]["id"]}));
+        if kind == "target" {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while commanded(&core.server, MOUNT).len() < sent_before_the_crash + 2 {
+                assert!(Instant::now() < deadline, "no go-to after the approval");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    assert!(asked.contains(&"mount_state".to_owned()), "{asked:?}");
+    assert!(asked.contains(&"target".to_owned()), "{asked:?}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        commanded(&core.server, MOUNT).len(),
+        sent_before_the_crash + 2,
+        "one go-to after the confirmations: {asked:?}"
+    );
+}
+
+/// How the guider is lost while the settle after the first guide is under way.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    ConnectionDropped,
+    GuidingStopped,
+    SettleDoneNeverSent,
+}
+
+/// What was sent to PHD2 that changes anything: every request that is not a
+/// question.
+fn phd2_commands(phd2: &FakePhd2Server) -> Vec<String> {
+    phd2.received()
+        .into_iter()
+        .map(|request| request.method)
+        .filter(|method| !method.starts_with("get_"))
+        .collect()
+}
+
+#[test]
+fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
+    for loss in [
+        Loss::ConnectionDropped,
+        Loss::GuidingStopped,
+        Loss::SettleDoneNeverSent,
+    ] {
+        let night = Night::new(None);
+        let (core, phd2) = (&night.core, &night.phd2);
+        let body = core.body("start", night_plan());
+        assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
+        let mut operator = night.operator();
+        operator.stop_at_recalibration_wanted = true;
+        operator.run();
+        let prompt = operator.stop_at_recalibration.take().unwrap();
+        // Slow guide frames, so that the settle is still under way.
+        phd2.set_frame_time(Duration::from_millis(300));
+        if matches!(loss, Loss::SettleDoneNeverSent) {
+            phd2.withhold_settle_done();
+        }
+        let before = exposures(&core.server);
+        let guides = |phd2: &FakePhd2Server| {
+            phd2_commands(phd2)
+                .iter()
+                .filter(|method| *method == "guide")
+                .count()
+        };
+        core.done("confirm", json!({"prompt_id": prompt}));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while guides(phd2) == 0 {
+            assert!(Instant::now() < deadline, "{loss:?}: no guide");
+            thread::sleep(Duration::from_millis(5));
+        }
+        match loss {
+            Loss::ConnectionDropped => phd2.drop_connections(),
+            Loss::GuidingStopped => phd2.stop_guiding(),
+            Loss::SettleDoneNeverSent => {}
+        }
+        let sent_at_the_loss = phd2_commands(phd2);
+        let state = core.until(&format!("{loss:?}: a question"), |state| {
+            state["prompt"]["kind"] == "guider_recovery" || state["status"] == "paused"
+        });
+        let _ = state;
+        // The core asks, and goes no further: no exposure, and nothing more to
+        // PHD2 or the camera, however long it waits.
+        thread::sleep(Duration::from_secs(1));
+        let state = core.state();
+        assert_eq!(
+            state["pause"]["kind"]
+                .as_str()
+                .map(|k| k.contains("guider")),
+            Some(true),
+            "{loss:?}: {state:#}"
+        );
+        assert!(!state["prompt"].is_null(), "{loss:?}: {state:#}");
+        assert_eq!(exposures(&core.server), before, "{loss:?}");
+        assert_eq!(saved(&state), 0, "{loss:?}");
+        let sent = phd2_commands(phd2);
+        let after: Vec<_> = sent[sent_at_the_loss.len()..].to_vec();
+        assert!(
+            !after.iter().any(|m| ["guide", "dither", "stop_capture", "set_connected"].contains(&m.as_str())),
+            "{loss:?}: {after:?}"
+        );
+    }
+}
+
+/// A delivery of 256 by 256 pixels: 132,480 bytes with the header.
+fn large_image() -> Vec<u8> {
+    let mut image = image_of_800_ms();
+    for (card, wanted) in [
+        (
+            "NAXIS1  =                    4",
+            "NAXIS1  =                  256",
+        ),
+        (
+            "NAXIS2  =                    4",
+            "NAXIS2  =                  256",
+        ),
+    ] {
+        let at = image
+            .windows(card.len())
+            .position(|window| window == card.as_bytes())
+            .unwrap();
+        image[at..at + card.len()].copy_from_slice(wanted.as_bytes());
+    }
+    image.truncate(2880);
+    image.resize(2880 + 46 * 2880, 0);
+    image
+}
+
+#[test]
+fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
+    // No file may pass 64 blocks. A block is 512 bytes to POSIX and 1,024 to
+    // the shell of macOS, so the limit is 32,768 or 65,536 bytes: the journal
+    // and a small frame (5,760 bytes) fit under either, and a large one
+    // (132,480 bytes) fits under neither.
+    let night = Night::new(Some(64));
+    let core = &night.core;
+    let body = core.body("start", night_plan());
+    assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
+    let mut operator = night.operator();
+    operator.stop_at_recalibration_wanted = true;
+    operator.run();
+    let prompt = operator.stop_at_recalibration.take().unwrap();
+    core.done("confirm", json!({"prompt_id": prompt}));
+    let state = core.until("the first light", |state| saved(state) == 1);
+    // The second light is the large one: the camera reports the larger sensor
+    // and delivers a frame of that size.
+    core.server.update(
+        CAMERA,
+        "CCD_INFO",
+        State::Ok,
+        &[("CCD_MAX_X", "256"), ("CCD_MAX_Y", "256")],
+    );
+    core.server.update(
+        CAMERA,
+        "CCD_FRAME",
+        State::Ok,
+        &[("WIDTH", "256"), ("HEIGHT", "256")],
+    );
+    core.server.set_image(large_image());
+    let session = state["session"].as_str().unwrap().to_owned();
+    let state = core.until("the failure", |state| {
+        state["status"] == "paused" || state["status"] == "stopped"
+    });
+    // The core stopped the capture and said why; it did not go on.
+    assert_eq!(state["pause"]["kind"], "path_stopped", "{state:#}");
+    let reason = state["pause"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("writing the temporary file failed")
+            && reason.contains("was removed")
+            && reason.contains("frame not saved"),
+        "{reason}"
+    );
+    let exposed = exposures(&core.server);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(exposures(&core.server), exposed, "no exposure follows");
+    let state = core.state();
+    let mut wanted = vec!["not_taken"; 7];
+    wanted[0] = "saved";
+    assert_eq!(frame_states(&state), wanted, "{state:#}");
+
+    // On disk: the first light, whole, and nothing else of the lights: no
+    // temporary file and no second frame.
+    let folder = core.home.path().join("data").join(&session);
+    let first = folder.join(format!("First/Red/lights/{session}-0001.fits"));
+    let first_bytes = fs::read(&first).unwrap();
+    assert_eq!(first_bytes.len(), 5760);
+    let kept = |core: &Core| {
+        let mut all = Vec::new();
+        files_under(&core.home.path().join("data").join(&session), &mut all);
+        all.sort();
+        all.iter()
+            .map(|path| path.strip_prefix(&folder).unwrap().display().to_string())
+            .collect::<Vec<_>>()
+    };
+    let before_restart = kept(core);
+    assert_eq!(
+        before_restart,
+        [
+            format!("First/Red/lights/{session}-0001.fits"),
+            "journal.jsonl".to_owned(),
+            "unclaimed/image-0001.fits".to_owned(),
+            "unclaimed/image-0002.fits".to_owned(),
+        ]
+    );
+    // The journal: one frame saved, the second not, and its step failed.
+    let journal = core.journal(&session);
+    assert_eq!(journal.matches("\"frame_saved\"").count(), 1);
+    assert_eq!(journal.matches("\"frame_not_saved\"").count(), 1);
+    assert!(journal.contains(&format!("\"frame\":\"{session}-0002\"")));
+
+    // The restart, with no limit: the same files, and the session opens with
+    // one frame saved and nothing to decide about the other.
+    let Night { core, .. } = night;
+    let core = core.restart_after_kill();
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    core.done(
+        "confirm",
+        json!({"prompt_id": prompt_of(&state, "cutoff_limit")}),
+    );
+    let state = core.state();
+    assert_eq!(frame_states(&state), wanted, "{state:#}");
+    assert_eq!(state["unknown_steps"], json!([]), "{state:#}");
+    assert!(
+        state["prompt"]["kind"] != "finding" && state["status"] != "needs_resolution",
+        "{state:#}"
+    );
+    assert_eq!(kept(&core), before_restart);
+    assert_eq!(
+        fs::read(&first).unwrap(),
+        first_bytes,
+        "the first frame is unchanged"
+    );
+
+    let data = core.home.path().join("data");
+    let _ = core.served.stop();
+    let lock = DataLock::acquire(&data).unwrap();
+    let opened = Journal::open(
+        lock,
+        Environment::default(),
+        session.parse().unwrap(),
+        "reader".into(),
+    )
+    .unwrap();
+    let (_journal, report) = reconcile(opened, &Disk).unwrap();
+    assert!(!report.must_stop(), "{report:?}");
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(report.unknown_steps.is_empty(), "{report:?}");
+    let saved: Vec<_> = report
+        .frames
+        .iter()
+        .filter(|f| matches!(f.status, Status::Saved { .. }))
+        .collect();
+    assert_eq!(saved.len(), 1, "{report:?}");
 }
