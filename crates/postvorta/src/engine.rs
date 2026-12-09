@@ -102,6 +102,11 @@ const EARLIER_NOTE: &str = "The mount is not yet confirmed for this session. The
 /// The alert for a mount with no cutoff.
 const NO_CUTOFF: &str = "Postvorta will not stop tracking, so check the mount: no tracking \
      cutoff is running";
+/// Said from the confirmation on, while a cutoff taken over from an earlier
+/// claim holds (ADR 0048, ADR 0052).
+const EARLIER_IN_FORCE: &str = "An earlier tracking cutoff is still in force: the mount was \
+     confirmed while it tracks, so go-to and tracking on are refused. Stop the mount and confirm \
+     it again to stand the cutoff down, or let a confirmed flip do so.";
 const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
      cutoff sends nothing while the mount's state is unknown.";
 
@@ -1868,6 +1873,11 @@ impl Engine {
         };
         json!({
             "cutoff": cutoff.map(|cut| cut.to_string()),
+            "cutoff_in_force": self
+                .mount
+                .as_ref()
+                .and_then(|mount| mount.earlier_cutoff_in_force())
+                .map(|cut| format!("{EARLIER_IN_FORCE} Earlier, {cut}.")),
             "second_side": {
                 "state": side_word,
                 "text": for_operator(&side.to_string()),

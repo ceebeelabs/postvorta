@@ -1740,3 +1740,62 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
     assert_eq!(state["mount"]["readings"]["tracking"]["value"], "off");
     assert_eq!(rig.mount_sent(GOTO), 0);
 }
+
+/// The state says from the confirmation on that a cutoff of an earlier claim is
+/// in force, why, and how it is stood down; a go-to is refused meanwhile
+/// (issue #348).
+#[test]
+fn the_state_says_from_the_confirmation_on_that_an_earlier_cutoff_is_in_force() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.past_the_limit();
+    rig.core.until("the cutoff finished", |state| {
+        state["mount"]["cutoff"]
+            .as_str()
+            .is_some_and(|text| text.contains("tracking was confirmed off"))
+    });
+    rig.core.server.set_sidereal_time(LST);
+    let second = rig.open(json!([lights(1)]));
+    rig.prompt("mount_state");
+    // Not before the confirmation.
+    assert!(rig.core.state()["mount"]["cutoff_in_force"].is_null());
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    rig.connect_mount_elsewhere(true);
+    rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+    });
+    rig.core.done("resume", json!({"session": second}));
+    rig.confirm("cutoff_limit");
+    rig.confirm("mount_state");
+    let state = rig.core.until("the note", |state| {
+        state["mount"]["cutoff_in_force"].is_string()
+    });
+    let text = state["mount"]["cutoff_in_force"].as_str().unwrap();
+    assert!(
+        text.contains("earlier tracking cutoff is still in force")
+            && text.contains("Stop the mount and confirm it again")
+            && text.contains("flip"),
+        "{text}"
+    );
+    // The sequence reaches its go-to, and the gate refuses it while the mount
+    // tracks and the kept cutoff holds.
+    rig.confirm("guider_connect");
+    rig.confirm("guiding");
+    rig.confirm("dither_scale");
+    rig.confirm("uncover");
+    let state = rig.core.until("a pause for the refused go-to", |state| {
+        state["pause"]["kind"].is_string()
+    });
+    assert_eq!(rig.mount_sent(GOTO), 0, "{state:#}");
+    assert_eq!(state["pause"]["kind"], "refused", "{state:#}");
+    assert!(
+        state["pause"]["reason"]
+            .as_str()
+            .is_some_and(|text| text.contains("tracking cutoff has begun")),
+        "{state:#}"
+    );
+}
