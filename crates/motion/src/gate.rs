@@ -807,6 +807,27 @@ where
         Ok(())
     }
 
+    /// Takes over a cutoff that ran on an earlier claim of the same mount and
+    /// has ended, so that this gate refuses what that gate did until the
+    /// operator stands it down (ADR 0048, ADR 0052). Call it before the
+    /// operator's first confirmation of the mount at this gate: that
+    /// confirmation then stands the cutoff down if the mount is stopped, and
+    /// otherwise leaves it. Nothing is sent. A cutoff still under way is not
+    /// taken, nor is one when this gate has its own.
+    pub fn inherit_cutoff(&self, earlier: CutReport) -> bool {
+        let mut inner = self.lock();
+        if earlier.tracking_off == TrackingOff::Pending || inner.cutoff.is_some() {
+            return false;
+        }
+        inner.cutoffs += 1;
+        inner.cutoff = Some(CutReport {
+            number: inner.cutoffs,
+            ..earlier
+        });
+        inner.epoch += 1;
+        true
+    }
+
     /// Whether the tracking cutoff has begun and has not been stood down.
     pub fn cutoff_underway(&self) -> bool {
         self.lock().cutoff.is_some()
