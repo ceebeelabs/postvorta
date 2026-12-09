@@ -276,6 +276,12 @@ impl Mount {
         }
     }
 
+    /// Whether there is a connection to PHD2, without which its capture cannot
+    /// be stopped through this claim.
+    pub(crate) fn guider_connected(&self) -> bool {
+        self.phd2.standing().is_some()
+    }
+
     /// From here until the claim is dropped, PHD2 is connected again whenever
     /// there is no connection, so that the cutoff can stop it (ADR 0055). It is
     /// for a claim with no session, where no question will connect it. Only the
