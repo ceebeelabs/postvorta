@@ -91,10 +91,13 @@ fn tend(
 ) {
     let mut session = None;
     let mut child: Option<Child> = None;
+    // Whether the current unreadable state has been written to the log.
+    let mut unknown_logged = false;
     loop {
         match wanted.recv_timeout(LOOK_EVERY) {
             Ok(next) => {
                 end(&mut child);
+                unknown_logged = false;
                 session = next;
                 if session.is_none() {
                     report.send_replace((None, Awake::Off));
@@ -129,7 +132,10 @@ fn tend(
                     continue;
                 };
                 let (why, line) = match running.try_wait() {
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        unknown_logged = false;
+                        continue;
+                    }
                     Ok(Some(status)) => {
                         child = None;
                         let status = status.to_string();
@@ -141,7 +147,9 @@ fn tend(
                     // Kept, to be ended with its session.
                     Err(error) => (
                         format!("whether caffeinate runs is not known: {error}"),
-                        Some(Event::AwakeUnknown(error.kind())),
+                        // Once for each stretch of it, not at every look.
+                        (!std::mem::replace(&mut unknown_logged, true))
+                            .then(|| Event::AwakeUnknown(error.kind())),
                     ),
                 };
                 report.send_replace((session, Awake::Not(why)));
