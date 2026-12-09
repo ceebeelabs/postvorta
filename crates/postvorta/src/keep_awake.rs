@@ -7,13 +7,15 @@
 //! it runs is all that is said of it: what it prevents is up to macOS.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
 use tokio::sync::watch;
+
+use crate::log::{Event, Log};
 
 /// How often a running child is looked at. A choice, not a measurement.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
@@ -40,13 +42,14 @@ pub(crate) struct KeepAwake {
 }
 
 impl KeepAwake {
-    /// `program` is run when [`Self::want`] first names an opening.
-    pub(crate) fn new(program: PathBuf) -> io::Result<Self> {
+    /// `program` is run when [`Self::want`] first names an opening. A failure
+    /// of it is written to the log in `logs`.
+    pub(crate) fn new(program: PathBuf, logs: PathBuf) -> io::Result<Self> {
         let (send, wanted) = mpsc::channel();
         let (report, heard) = watch::channel((None, Awake::Off));
         thread::Builder::new()
             .name("keep-awake".to_owned())
-            .spawn(move || tend(&program, &wanted, &report))?;
+            .spawn(move || tend(&program, &logs, &wanted, &report))?;
         Ok(Self {
             wanted: None,
             send,
@@ -81,7 +84,8 @@ impl KeepAwake {
 
 /// The thread: starts and ends the child as asked, until the core is gone.
 fn tend(
-    program: &std::path::Path,
+    program: &Path,
+    logs: &Path,
     wanted: &Receiver<Option<u64>>,
     report: &watch::Sender<(Option<u64>, Awake)>,
 ) {
@@ -108,7 +112,15 @@ fn tend(
                         child = Some(started);
                         Awake::Running
                     }
-                    Err(error) => Awake::Not(format!("caffeinate could not be started: {error}")),
+                    Err(error) => {
+                        // Said first: a log on a slow disk delays nothing.
+                        report.send_replace((
+                            session,
+                            Awake::Not(format!("caffeinate could not be started: {error}")),
+                        ));
+                        write_log(logs, Event::AwakeNotStarted(error.kind()));
+                        continue;
+                    }
                 };
                 report.send_replace((session, state));
             }
@@ -116,16 +128,26 @@ fn tend(
                 let Some(running) = child.as_mut() else {
                     continue;
                 };
-                let why = match running.try_wait() {
+                let (why, line) = match running.try_wait() {
                     Ok(None) => continue,
                     Ok(Some(status)) => {
                         child = None;
-                        format!("caffeinate ended early ({status})")
+                        let status = status.to_string();
+                        (
+                            format!("caffeinate ended early ({status})"),
+                            Some(Event::AwakeEndedEarly(status)),
+                        )
                     }
                     // Kept, to be ended with its session.
-                    Err(error) => format!("whether caffeinate runs is not known: {error}"),
+                    Err(error) => (
+                        format!("whether caffeinate runs is not known: {error}"),
+                        Some(Event::AwakeUnknown(error.kind())),
+                    ),
                 };
                 report.send_replace((session, Awake::Not(why)));
+                if let Some(line) = line {
+                    write_log(logs, line);
+                }
             }
             Err(RecvTimeoutError::Disconnected) => {
                 end(&mut child);
@@ -133,6 +155,12 @@ fn tend(
             }
         }
     }
+}
+
+/// A log that cannot be written is not a reason to stop keeping awake, and the
+/// interface says it anyway.
+fn write_log(logs: &Path, event: Event<'_>) {
+    let _ = Log::open(logs).and_then(|mut log| log.write(event));
 }
 
 fn end(child: &mut Option<Child>) {

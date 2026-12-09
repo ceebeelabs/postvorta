@@ -38,6 +38,12 @@ pub(crate) enum Event<'a> {
     Quit,
     /// The wait for the journals ran out with this many records unwritten.
     Unwritten(usize, Duration),
+    /// caffeinate could not be started.
+    AwakeNotStarted(ErrorKind),
+    /// caffeinate ended early, with its exit status as the system words it.
+    AwakeEndedEarly(String),
+    /// Whether caffeinate runs could not be found out.
+    AwakeUnknown(ErrorKind),
 }
 
 #[derive(Debug)]
@@ -81,6 +87,15 @@ impl Log {
             Event::Unwritten(records, waited) => format!(
                 "journal records not written after {} s: {records}",
                 waited.as_secs_f64()
+            ),
+            Event::AwakeNotStarted(kind) => {
+                format!("the Mac is not kept awake: caffeinate could not be started: {kind}")
+            }
+            Event::AwakeEndedEarly(status) => {
+                format!("the Mac is not kept awake: caffeinate ended early ({status})")
+            }
+            Event::AwakeUnknown(kind) => format!(
+                "the Mac may not be kept awake: whether caffeinate runs is not known: {kind}"
             ),
         };
         self.0.write_all(format!("{at} {what}\n").as_bytes())
