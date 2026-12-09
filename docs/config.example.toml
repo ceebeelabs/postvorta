@@ -131,8 +131,9 @@ data_root = "/Volumes/Astro/Postvorta"
 # field_height_degrees is used.
 #focal_length_mm = 500
 
-# The program run to keep the Mac awake while a session is active or paused
-# (docs/07-architecture.md, section 9). This is the default.
+# The program run to keep the Mac awake while a session is active or paused,
+# or a tracking cutoff can still act (docs/07-architecture.md, section 9). This
+# is the default.
 #[keep_awake]
 #path = "/usr/bin/caffeinate"
 

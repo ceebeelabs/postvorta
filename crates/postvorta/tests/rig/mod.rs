@@ -616,3 +616,13 @@ pub fn exposures(server: &FakeIndiServer) -> usize {
 pub fn commands(server: &FakeIndiServer) -> usize {
     commanded(server, CAMERA).len() + commanded(server, FILTER_WHEEL).len()
 }
+
+/// `image`, a light, said to be a dark.
+pub fn dark_of(mut image: Vec<u8>) -> Vec<u8> {
+    let at = image
+        .windows(11)
+        .position(|window| window == b"Light Frame")
+        .unwrap();
+    image[at..at + 11].copy_from_slice(b"Dark Frame ");
+    image
+}

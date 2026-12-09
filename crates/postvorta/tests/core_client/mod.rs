@@ -231,3 +231,46 @@ pub fn prompt_of<'a>(state: &'a Value, kind: &str) -> &'a str {
     assert_eq!(state["prompt"]["kind"], kind, "{state:#}");
     state["prompt"]["id"].as_str().unwrap()
 }
+
+/// Each start of the stand-in: its process ID and its arguments.
+pub fn runs(core: &Core) -> Vec<(u32, String)> {
+    let text = fs::read_to_string(core.home.keep_awake().join("runs")).unwrap_or_default();
+    text.lines()
+        .map(|line| {
+            let (pid, arguments) = line.split_once(' ').unwrap();
+            (pid.parse().unwrap(), arguments.to_owned())
+        })
+        .collect()
+}
+
+/// The start numbered `number`, waited for.
+pub fn run(core: &Core, number: usize) -> (u32, String) {
+    let deadline = Instant::now() + LONG;
+    loop {
+        if let Some(run) = runs(core).get(number) {
+            return run.clone();
+        }
+        assert!(Instant::now() < deadline, "no start {number}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn alive(pid: u32) -> bool {
+    let kill = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .unwrap();
+    kill.status.success()
+}
+
+pub fn until_gone(pid: u32) {
+    let deadline = Instant::now() + LONG;
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "process {pid} still runs");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn until_awake(core: &Core, word: &str) -> Value {
+    core.until(word, |state| state["keep_awake"]["state"] == word)
+}

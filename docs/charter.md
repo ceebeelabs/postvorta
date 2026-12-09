@@ -102,7 +102,8 @@ The alpha states these plainly in the README and in the interface.
   so assume nothing does. The driver's horizon limits work only while the
   driver runs and are not protection.
 - **A laptop must stay open and on mains power.** Postvorta asks macOS to stay
-  awake during a session, but closing the lid still puts the Mac to sleep.
+  awake during a session and while its tracking cutoff can still act, but
+  closing the lid still puts the Mac to sleep.
 - **Verified with Siril only.** Headers use the common keywords PixInsight
   users report WBPP reading. They are not tested with WBPP and not checked
   against its documentation.
