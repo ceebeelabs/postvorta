@@ -125,10 +125,15 @@ pub(crate) enum Submitted {
 }
 
 impl Commands {
+    #[cfg(test)]
     pub(crate) fn new(run_id: String) -> (Arc<Self>, Inbox) {
+        Self::quitting_with(run_id, Presses::default())
+    }
+
+    /// As [`Self::new`], with the presses a run of the sequence looks at.
+    pub(crate) fn quitting_with(run_id: String, presses: Presses) -> (Arc<Self>, Inbox) {
         let (jobs, received) = mpsc::channel(WAITING);
         let (pressed, noticed) = watch::channel(());
-        let presses = Presses::default();
         let commands = Arc::new(Self {
             run_id,
             hashes: [RandomState::new(), RandomState::new()],

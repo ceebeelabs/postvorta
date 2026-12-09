@@ -556,7 +556,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
             // No exposure is sent once Stop is pressed, so a press seen at the
             // commit came while this one was under way.
             let stop = self.parts.stop.clone();
-            sink.mark_if_stopped(move || stop.pressed());
+            sink.mark_if_stopped(move || stop.stop_pressed());
         }
 
         // From here a command may be sent. A caller that stops waiting leaves
