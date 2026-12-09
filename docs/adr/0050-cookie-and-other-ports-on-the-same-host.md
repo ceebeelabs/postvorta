@@ -1,6 +1,6 @@
 # 0050. The token cookie and other services on the same host name
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-09
 
 ## Context
