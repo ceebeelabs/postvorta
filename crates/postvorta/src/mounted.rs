@@ -25,8 +25,8 @@ use postvorta_model::{
     Outcome, Reading, StepId, StepResult, Tracking,
 };
 use postvorta_motion::{
-    Alert, ConnectPrompt, Guided, MotionGate, Phase, Plan as Meridian, StandDownPrompt, State,
-    StatePrompt, SyncData, TrackingOff,
+    Alert, ConnectPrompt, CutReport, Guided, MotionGate, Phase, Plan as Meridian, StandDownPrompt,
+    State, StatePrompt, SyncData, TrackingOff,
 };
 use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
@@ -214,11 +214,18 @@ impl Mount {
     }
 
     /// The operator's confirmation of the mount, of exactly what was shown.
+    /// `earlier` is the report of a finished cutoff of an earlier claim: it
+    /// stands down only as ADR 0048 allows, by this confirmation of a stopped
+    /// mount.
     pub(crate) fn confirm_state(
         &self,
         prompt: StatePrompt,
         acknowledged: &SyncData,
+        earlier: Option<CutReport>,
     ) -> Result<(), String> {
+        if let Some(earlier) = earlier {
+            self.gate().inherit_cutoff(earlier);
+        }
         self.gate()
             .confirm_state(prompt, Some(acknowledged))
             .map_err(|why| format!("the mount's state was not confirmed: {why:?}"))?;
