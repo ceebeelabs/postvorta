@@ -1808,3 +1808,119 @@ fn an_earlier_cutoff_is_still_said_after_it_has_acted_again_and_until_it_is_stoo
     assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
     assert_eq!(rig.mount_sent(GOTO), 0);
 }
+
+/// Issue #291: the lights are skipped while the flip is offered. The offer is
+/// withdrawn and not made again, and the darks are taken.
+#[test]
+fn skipping_the_lights_withdraws_the_flip_and_reaches_the_darks() {
+    let rig = Rig::configured(&[], |text| {
+        text.replace(
+            "exposure_margin_seconds = 0.5",
+            "exposure_margin_seconds = 30",
+        )
+    });
+    // The darks are as long as the image the fake delivers.
+    let mut long_darks = darks(1);
+    long_darks["seconds"] = json!(0.8);
+    let session = rig.open(json!([lights(2), long_darks]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    let state = rig.core.state();
+    let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+        .as_f64()
+        .unwrap();
+    rig.core
+        .server
+        .set_sidereal_time((ra + 840.0 / 3600.0 - 25.0 / 3590.0).rem_euclid(24.0));
+    rig.confirm("recalibration");
+    let flip = rig.prompt("flip")["id"].clone();
+    let sent = (rig.mount_sent(GOTO), rig.mount_sent(ABORT));
+
+    rig.core.done("skip_lights", json!({"session": session}));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": flip}));
+    assert_eq!(status, 409, "{said}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.core.state()["prompt"], Value::Null);
+
+    rig.core.server.set_image(dark_of(image_of_800_ms()));
+    rig.core.done("resume", json!({}));
+    rig.confirm("cover");
+    let state = rig.core.until_status("finished");
+    assert_eq!(frame_states(&state), ["skipped", "skipped", "saved"]);
+    assert!(state["prompt"]["kind"] != "flip", "{state:#}");
+    assert_eq!((rig.mount_sent(GOTO), rig.mount_sent(ABORT)), sent);
+    let journal = rig.core.journal(&session);
+    assert!(!journal.contains("\"kind\":\"flip\""), "{journal}");
+}
+
+/// The unknown state: after a restart skipping the lights sends the mount
+/// nothing and leaves the question of its state, which it does not answer.
+/// With no light left, no flip is offered once it is confirmed.
+#[test]
+fn skipping_the_lights_of_an_unconfirmed_mount_sends_it_nothing() {
+    let rig = Rig::start();
+    let (rig, session) = rig.restarted_past_the_meridian(600.0);
+    rig.prompt("mount_state");
+    let sent = (
+        rig.mount_sent(GOTO),
+        rig.mount_sent(TRACK),
+        rig.mount_sent(ABORT),
+    );
+    rig.core.done("skip_lights", json!({"session": session}));
+    assert_eq!(rig.core.state()["prompt"]["kind"], "mount_state");
+    thread::sleep(Duration::from_millis(500));
+    let now = || {
+        (
+            rig.mount_sent(GOTO),
+            rig.mount_sent(TRACK),
+            rig.mount_sent(ABORT),
+        )
+    };
+    assert_eq!(now(), sent);
+    rig.confirm("mount_state");
+    let state = rig.core.until_status("finished");
+    assert!(state["prompt"]["kind"] != "flip", "{state:#}");
+    assert_eq!(now(), sent);
+}
+
+/// A lost guider pauses darks too, so the question of its recovery stays after
+/// the lights are skipped.
+#[test]
+fn a_lost_guider_is_still_asked_about_after_the_lights_are_skipped() {
+    let rig = Rig::start();
+    rig.core.server.ok_before_image(Duration::from_millis(500));
+    let mut long_darks = darks(1);
+    long_darks["seconds"] = json!(0.8);
+    let session = rig.open(json!([lights(3), long_darks]));
+    rig.to_calibration();
+    rig.confirm("recalibration");
+    // The centering exposure and the first light.
+    rig.core
+        .until("the light's exposure", |_| exposures(&rig.core.server) >= 2);
+    rig.phd2.stop_guiding();
+    rig.prompt("guider_recovery");
+    rig.core.done("skip_lights", json!({"session": session}));
+    assert_eq!(rig.core.state()["prompt"]["kind"], "guider_recovery");
+    let guides = rig.phd2_sent("guide");
+    rig.confirm("guider_recovery");
+    rig.core.server.set_image(dark_of(image_of_800_ms()));
+    // The calibration made above may not be checked in PHD2 yet.
+    let state = rig.core.until("the darks' cover", |state| {
+        ["cover", "calibration_side"]
+            .iter()
+            .any(|kind| state["prompt"]["kind"] == *kind)
+    });
+    if state["prompt"]["kind"] == "calibration_side" {
+        rig.confirm("calibration_side");
+        rig.core.done("resume", json!({}));
+    }
+    rig.confirm("cover");
+    let state = rig.core.until_status("finished");
+    assert_eq!(
+        frame_states(&state),
+        ["saved", "skipped", "skipped", "saved"]
+    );
+    assert_eq!(rig.phd2_sent("guide"), guides);
+}

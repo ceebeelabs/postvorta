@@ -52,7 +52,9 @@ function newId() {
 // active at once.
 function enable() {
   const off = !connected || stale || sending;
-  for (const id of ["resume", "hold-mount", "start", "open", "again"]) byId(id).disabled = off;
+  for (const id of ["resume", "skip-lights", "hold-mount", "start", "open", "again"]) {
+    byId(id).disabled = off;
+  }
   // Stop is not among them. Start and Resume would be refused by the core.
   for (const id of ["resume", "start"]) byId(id).disabled = off || pathStopped;
   for (const button of answerButtons) button.disabled = off || button.isNew;
@@ -284,6 +286,8 @@ function render() {
     byId("session").replaceChildren(...parts);
   });
   byId("resume").hidden = !(state.status === "paused" || state.status === "stopped");
+  // How many there are is the core's word (ADR 0055).
+  byId("skip-lights").hidden = byId("resume").hidden || !state.lights_to_skip;
   // Only where a mount is configured and no session is open (ADR 0053).
   byId("hold-mount").hidden = !(
     (state.status === "idle" || state.status === "finished") &&
@@ -319,7 +323,9 @@ function render() {
     const wrap = el("div", undefined, "scrolls");
     wrap.append(table(["Frame", "State", "Attempts", "Detail"], state.frames.map((f) =>
       [f.id, f.state.replaceAll("_", " "), f.attempts === null ? "" : String(f.attempts), f.detail ?? ""])));
-    byId("frames").replaceChildren(el("p", `${saved} of ${state.frames.length} saved.`), wrap);
+    const skipped = state.frames.filter((f) => f.state === "skipped").length;
+    const said = `${saved} of ${state.frames.length} saved${skipped ? `, ${skipped} skipped` : ""}.`;
+    byId("frames").replaceChildren(el("p", said), wrap);
   });
 
   draw("readings", state.readings, () => {
@@ -612,6 +618,8 @@ byId("again").addEventListener("click", () => {
   if (unanswered) deliver(unanswered);
 });
 byId("resume").addEventListener("click", () => command("resume", state.run_id, {}));
+byId("skip-lights").addEventListener("click", () =>
+  command("skip_lights", state.run_id, { session: state.session }));
 byId("hold-mount").addEventListener("click", () => command("mount", state.run_id, {}));
 byId("open").addEventListener("click", () => {
   const session = byId("sessions").value;

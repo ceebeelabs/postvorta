@@ -164,6 +164,9 @@ pub(crate) fn frames(states: &[(FrameId, FrameState)], current: Option<FrameId>)
                     ("not_taken", Some(*attempts), last.as_deref())
                 }
                 FrameState::NeedsAttention(why) => ("needs_attention", None, Some(why.as_str())),
+                FrameState::Skipped { attempts, last } => {
+                    ("skipped", Some(*attempts), last.as_deref())
+                }
             };
             json!({
                 "id": frame.to_string(),
