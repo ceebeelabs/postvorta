@@ -187,6 +187,24 @@ fn the_page_labels_the_preview_as_gray() {
     assert!(body(&page).contains("id=\"preview\""));
 }
 
+/// A stream that goes quiet is shown as stale, and nothing is sent from it.
+/// As text only: this does not run the script.
+#[test]
+fn the_script_marks_a_quiet_stream_stale_and_sends_nothing_from_it() {
+    let core = start();
+    let answer = get(&core.served, "/app.js");
+    let script = body(&answer);
+    for line in [
+        "const STALE_MS = 15000;",
+        "source.addEventListener(\"alive\", heard);",
+        "const off = !connected || stale || sending;",
+        "setInterval(checkStale, 1000);",
+        "The view is STALE",
+    ] {
+        assert!(script.contains(line), "not in the script: {line}");
+    }
+}
+
 #[test]
 fn the_script_holds_back_a_new_prompts_button() {
     let core = start();

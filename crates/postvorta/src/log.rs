@@ -25,12 +25,15 @@ pub(crate) enum Event<'a> {
     /// Written as [`ConfigError::for_log`] gives it.
     ConfigRefused(&'a ConfigError),
     ConfigRead,
-    NotLoopback,
+    /// The listen address names no device and no `host_names` are set.
+    NoHostNames,
     /// Written as [`TokenError::for_log`] gives it.
     TokenFailed(&'a TokenError),
     ListenFailed(ErrorKind),
     /// A loopback address and a port.
     Listening(SocketAddr),
+    /// An address other devices can reach, and a port.
+    ListeningOnNetwork(SocketAddr),
     /// A signal asked the core to quit.
     Quit,
     /// The wait for the journals ran out with this many records unwritten.
@@ -64,12 +67,16 @@ impl Log {
             }
             Event::ConfigRefused(error) => format!("stopped: configuration: {}", error.for_log()),
             Event::ConfigRead => "configuration read".to_string(),
-            Event::NotLoopback => {
-                "stopped: the listen address is not a loopback address".to_string()
+            Event::NoHostNames => {
+                "stopped: the listen address names no device and `host_names` is not set"
+                    .to_string()
             }
             Event::TokenFailed(error) => format!("stopped: the token: {}", error.for_log()),
             Event::ListenFailed(kind) => format!("stopped: could not listen: {kind}"),
             Event::Listening(address) => format!("listening on {address}"),
+            Event::ListeningOnNetwork(address) => {
+                format!("listening on {address}, reachable from the network, over plain HTTP")
+            }
             Event::Quit => "stopped: asked to by a signal".to_string(),
             Event::Unwritten(records, waited) => format!(
                 "journal records not written after {} s: {records}",

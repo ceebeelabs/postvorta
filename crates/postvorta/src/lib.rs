@@ -32,6 +32,7 @@ use lock::InstanceLock;
 use log::{Event, Log};
 use postvorta_store::journal::Writers;
 pub use server::Limits;
+use server::Listening;
 pub use token::TokenError;
 
 /// Under the user's home: configuration, locks and the token.
@@ -57,7 +58,8 @@ pub enum StartError {
     AlreadyRunning,
     ConfigUnreadable(PathBuf, io::Error),
     ConfigRefused(PathBuf, ConfigError),
-    NotLoopback(SocketAddr),
+    /// An address that names no device, and no `host_names` to reach it by.
+    NoHostNames(SocketAddr),
     Token(PathBuf, TokenError),
     Listen(SocketAddr, io::Error),
 }
@@ -80,10 +82,10 @@ impl fmt::Display for StartError {
             Self::ConfigRefused(path, error) => {
                 write!(f, "configuration {}: {error}", path.display())
             }
-            Self::NotLoopback(address) => write!(
+            Self::NoHostNames(address) => write!(
                 f,
-                "`listen` is {address}, which is not a loopback address; access from other \
-                 devices is not built yet"
+                "`listen` is {address}, which no client can name in `Host`; set `host_names` \
+                 to the names this Mac is reached by"
             ),
             Self::Token(path, error) => write!(f, "{}: {error}", path.display()),
             Self::Listen(address, error) => write!(f, "could not listen on {address}: {error}"),
@@ -151,6 +153,9 @@ pub fn start(home: &Path, config_file: Option<&Path>) -> Result<Running, StartEr
 pub struct Server {
     listener: TcpListener,
     address: SocketAddr,
+    network: bool,
+    /// What a request's `Host` may be.
+    names: Vec<String>,
     config: Arc<Config>,
     support: PathBuf,
     limits: Limits,
@@ -162,9 +167,13 @@ impl Running {
     /// Listens where the configuration says, or on loopback, and makes the
     /// token if there is none.
     pub fn listen(&mut self) -> Result<Server, StartError> {
-        let address = server::address(self.config.listen).map_err(|refused| {
-            let _ = self.log.write(Event::NotLoopback);
-            StartError::NotLoopback(refused)
+        let Listening {
+            address,
+            network,
+            names,
+        } = server::listening(self.config.listen, &self.config.host_names).map_err(|refused| {
+            let _ = self.log.write(Event::NoHostNames);
+            StartError::NoHostNames(refused)
         })?;
         if let Err(error) = token::read_or_create(&self.support) {
             let _ = self.log.write(Event::TokenFailed(&error));
@@ -183,12 +192,19 @@ impl Running {
                 return Err(StartError::Listen(address, error));
             }
         };
+        let event = if network {
+            Event::ListeningOnNetwork(address)
+        } else {
+            Event::Listening(address)
+        };
         self.log
-            .write(Event::Listening(address))
+            .write(event)
             .map_err(|error| StartError::Files(self.logs.clone(), error))?;
         Ok(Server {
             listener,
             address,
+            network,
+            names,
             config: Arc::new(self.config.clone()),
             support: self.support.clone(),
             limits: Limits::default(),
@@ -201,6 +217,16 @@ impl Running {
 impl Server {
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// What the startup message says: where it listens, and whether other
+    /// devices can reach it, which is over plain HTTP.
+    pub fn startup_message(&self) -> String {
+        format!(
+            "postvorta: listening on http://{}; {}; `postvorta token` prints the token",
+            self.address,
+            server::reach(self.network)
+        )
     }
 
     /// Other bounds on what clients may take than the usual ones.
@@ -243,9 +269,14 @@ impl Server {
                     awake,
                 );
                 let previews = core.previews();
-                let ip = self.address.ip();
-                let router =
-                    server::router(checker, ip, commands, snapshots, previews, self.limits);
+                let router = server::router(
+                    checker,
+                    self.names,
+                    commands,
+                    snapshots,
+                    previews,
+                    self.limits,
+                );
                 // The server does not go on without its core, which would
                 // leave the last state it published standing as the truth: a
                 // core that ends or panics ends this. The core is not spawned,
@@ -359,9 +390,9 @@ mod tests {
                 }
                 let previews = core.previews();
                 let limits = Limits::default();
+                let names = server::listening(Some(address), &[]).unwrap().names;
                 let seen = snapshots.clone();
-                let router =
-                    server::router(checker, address.ip(), commands, snapshots, previews, limits);
+                let router = server::router(checker, names, commands, snapshots, previews, limits);
                 tokio::select! {
                     () = core.run() => panic!("the core ended"),
                     () = server::serve(listener, router, limits) => panic!("the server ended"),
