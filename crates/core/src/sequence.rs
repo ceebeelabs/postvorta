@@ -650,13 +650,17 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
 
     /// The operator says the telescope or camera is covered for this block.
     /// One word covers the whole block. It counts once it is in the journal.
-    pub async fn confirm_covered(&mut self, block: usize) -> Result<(), String> {
+    pub async fn confirm_covered(
+        &mut self,
+        block: usize,
+        command_id: Option<&str>,
+    ) -> Result<(), String> {
         match self.plan.blocks.get(block) {
             Some(one) if one.needs_cover() => {
                 // Before the wait: whatever becomes of the record, no light
                 // is taken after this word.
                 self.cover = Cover::On;
-                self.record_cover(block, CoverWord::On).await?;
+                self.record_cover(block, CoverWord::On, command_id).await?;
                 self.covered.insert(block);
                 Ok(())
             }
@@ -671,10 +675,14 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// restart unless the journal says it is off. It voids the confirmations
     /// of the calibration blocks: a dark block taken afterwards asks again. It
     /// counts once it is in the journal.
-    pub async fn confirm_uncovered(&mut self, block: usize) -> Result<(), String> {
+    pub async fn confirm_uncovered(
+        &mut self,
+        block: usize,
+        command_id: Option<&str>,
+    ) -> Result<(), String> {
         match self.plan.blocks.get(block) {
             Some(Block::Light { .. }) if self.cover != Cover::Off => {
-                self.record_cover(block, CoverWord::Off).await?;
+                self.record_cover(block, CoverWord::Off, command_id).await?;
                 self.cover = Cover::Off;
                 self.covered.clear();
                 Ok(())
@@ -685,10 +693,16 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         }
     }
 
-    async fn record_cover(&self, block: usize, cover: CoverWord) -> Result<(), String> {
+    async fn record_cover(
+        &self,
+        block: usize,
+        cover: CoverWord,
+        command_id: Option<&str>,
+    ) -> Result<(), String> {
         let entry = Entry::CoverConfirmed {
             block: block as u64 + 1,
             cover,
+            command_id: command_id.map(str::to_owned),
         };
         let written = self.capture.journal().append(entry);
         written.await.map_err(|error| error.to_string())

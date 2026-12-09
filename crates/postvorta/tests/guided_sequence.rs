@@ -1958,7 +1958,7 @@ fn at_the_second_side_limit_tracking_is_turned_off_and_the_sequence_pauses() {
         bench.at_hour_angle(east_target(), 3545.0);
         wait_for_phase(&bench.gate, Phase::Stopped).await;
         assert_eq!(bench.tracking_offs(), 1);
-        seq.confirm_covered(1).await.unwrap();
+        seq.confirm_covered(1, None).await.unwrap();
         let taken = exposures(&bench.indi);
         let pause = paused(run(&mut seq, &mut events).await);
         let Pause::SecondSideLimit(cut) = &pause else {
@@ -1996,7 +1996,7 @@ fn on_the_second_side_a_light_or_a_dark_that_does_not_fit_is_not_started() {
             approve(&mut seq, &mut events).await;
             let mut pause = paused(run(&mut seq, &mut events).await);
             if matches!(pause, Pause::NeedsCover { .. }) {
-                seq.confirm_covered(1).await.unwrap();
+                seq.confirm_covered(1, None).await.unwrap();
                 pause = paused(run(&mut seq, &mut events).await);
             }
             assert!(
@@ -2051,7 +2051,7 @@ fn past_the_cutoff_darks_and_bias_run_while_the_mount_is_stopped_and_no_light_do
             assert!(matches!(pause, Pause::SecondSideLimit(_)), "{pause}");
             let (taken, moved) = (exposures(&bench.indi), bench.mount_commands());
 
-            seq.confirm_covered(1).await.unwrap();
+            seq.confirm_covered(1, None).await.unwrap();
             bench.indi.set_image(delivered.clone());
             let pause = paused(run(&mut seq, &mut events).await);
             assert!(matches!(pause, Pause::NeedsUncover { .. }), "{pause}");
@@ -2061,7 +2061,7 @@ fn past_the_cutoff_darks_and_bias_run_while_the_mount_is_stopped_and_no_light_do
             assert_eq!(saved.count(), 3);
 
             // The light after them stays held to the limit.
-            seq.confirm_uncovered(2).await.unwrap();
+            seq.confirm_uncovered(2, None).await.unwrap();
             let pause = paused(run(&mut seq, &mut events).await);
             assert!(
                 matches!(&pause, Pause::Refused(why) if why.contains("cutoff")),
@@ -2091,7 +2091,7 @@ fn a_dark_is_held_to_the_limit_again_if_tracking_starts_before_it_is_sent() {
         assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
         let _ = bench.gate.set_tracking(Tracking::Off, None).await.unwrap();
         wait_for_phase(&bench.gate, Phase::Stopped).await;
-        seq.confirm_covered(1).await.unwrap();
+        seq.confirm_covered(1, None).await.unwrap();
         let taken = exposures(&bench.indi);
         // The dark passed its check with the mount stopped, and waits for the
         // camera to answer for its gain and offset.
@@ -2142,7 +2142,7 @@ fn a_dark_checked_while_tracking_goes_by_the_mount_as_it_is_when_sent() {
             approve(&mut seq, &mut events).await;
             let pause = paused(run(&mut seq, &mut events).await);
             assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
-            seq.confirm_covered(1).await.unwrap();
+            seq.confirm_covered(1, None).await.unwrap();
             let mut delivered = dark_image();
             let card = b"GAIN    =                  139";
             let at = delivered.windows(card.len()).position(|w| w == card);
@@ -2208,7 +2208,7 @@ fn a_dark_with_an_unknown_mount_is_taken_and_nothing_is_sent_to_the_mount() {
         assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
         bench.gate.connection_lost();
         assert!(matches!(bench.gate.state(), State::Unknown(_)));
-        seq.confirm_covered(1).await.unwrap();
+        seq.confirm_covered(1, None).await.unwrap();
         bench.indi.set_image(dark_image());
         let moved = bench.mount_commands();
         assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
@@ -2259,7 +2259,7 @@ fn a_cutoff_while_the_last_frame_is_committed_still_pauses_the_sequence() {
         approve(&mut seq, &mut events).await;
         let pause = paused(run(&mut seq, &mut events).await);
         assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
-        seq.confirm_covered(1).await.unwrap();
+        seq.confirm_covered(1, None).await.unwrap();
         bench.indi.set_image(dark_image());
         // The dark is the last frame of the plan.
         let held = bench.spy.stall_record("\"type\":\"frame_saved\"");

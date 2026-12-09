@@ -1102,8 +1102,14 @@ impl Engine {
                 let (live, ask, confirmed) = self
                     .during(async move {
                         let confirmed = match ask {
-                            Ask::Cover { block } => live.sequence.confirm_covered(block).await,
-                            Ask::Uncover { block } => live.sequence.confirm_uncovered(block).await,
+                            Ask::Cover { block } => {
+                                live.sequence.confirm_covered(block, Some(command_id)).await
+                            }
+                            Ask::Uncover { block } => {
+                                live.sequence
+                                    .confirm_uncovered(block, Some(command_id))
+                                    .await
+                            }
                             _ => {
                                 live.sequence.acknowledge_device_change();
                                 Ok(())
