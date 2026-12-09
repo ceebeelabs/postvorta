@@ -26,6 +26,8 @@ let heardAt = 0; // When the stream last said anything, by the page's clock.
 const STALE_MS = 15000;
 let source = null;
 let sending = false;
+// The capture path has stopped in this run: only a restart goes on.
+let pathStopped = false;
 let stops = 0; // Presses of Stop on this page.
 let unanswered = null; // A command that may be sent again, as it was.
 const drawn = new Map(); // What each part of the page was last made from.
@@ -51,6 +53,8 @@ function newId() {
 function enable() {
   const off = !connected || stale || sending;
   for (const id of ["resume", "start", "open", "again"]) byId(id).disabled = off;
+  // Stop is not among them. Start and Resume would be refused by the core.
+  for (const id of ["resume", "start"]) byId(id).disabled = off || pathStopped;
   for (const button of answerButtons) button.disabled = off || button.isNew;
 }
 
@@ -345,8 +349,13 @@ function render() {
       : "Reachable from this Mac only.";
     byId("reach").className = network ? "warn" : "";
   });
-  draw("alerts", [network, awake, state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
+  pathStopped = state.capture_path?.stopped === true;
+  draw("alerts", [state.capture_path, network, awake, state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
     const parts = [];
+    // Stays until the restart; it is not a message that scrolls away.
+    if (state.capture_path?.stopped) {
+      parts.push(el("p", `The capture path has stopped: ${state.capture_path.why}. Nothing more is captured: restart Postvorta to go on.`, "alert"));
+    }
     // The operator switched this on; the token and this page travel unprotected.
     if (network) {
       parts.push(el("p", "Postvorta is reachable from the network, over plain HTTP: anyone on that network can read the token and what this page shows, and the browser sends the token cookie to every service on this name, whatever its port.", "warn"));

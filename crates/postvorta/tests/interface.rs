@@ -225,6 +225,28 @@ fn the_header_says_whether_the_core_is_reachable_from_the_network() {
     }
 }
 
+/// A stopped capture path stays on the page with its reason and the restart,
+/// and Start and Resume are off while it is shown. As text only: this does
+/// not run the script.
+#[test]
+fn the_script_shows_a_stopped_capture_path_and_keeps_start_and_resume_off() {
+    let core = start();
+    let answer = get(&core.served, "/app.js");
+    let script = body(&answer);
+    for line in [
+        "pathStopped = state.capture_path?.stopped === true;",
+        "draw(\"alerts\", [state.capture_path, network,",
+        "if (state.capture_path?.stopped) {",
+        "The capture path has stopped: ${state.capture_path.why}.",
+        "restart Postvorta to go on.",
+        "for (const id of [\"resume\", \"start\"]) byId(id).disabled = off || pathStopped;",
+    ] {
+        assert!(script.contains(line), "not in the script: {line}");
+    }
+    // Stop is never among the buttons that this turns off.
+    assert!(!script.contains("byId(\"stop\").disabled"));
+}
+
 #[test]
 fn the_script_holds_back_a_new_prompts_button() {
     let core = start();
