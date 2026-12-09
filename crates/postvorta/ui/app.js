@@ -431,6 +431,8 @@ function drawPrompt(runId, prompt) {
     label = "Record this decision";
   } else if (prompt.kind === "unknown_step") {
     label = "Treat the step as not done";
+  } else if (prompt.kind === "flip") {
+    label = "Flip the mount";
   }
   const button = el("button", label);
   button.type = "button";

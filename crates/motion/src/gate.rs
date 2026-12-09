@@ -9,12 +9,15 @@
 //! it holds no lock across either, and an operator's [`MotionGate::stop`]
 //! never waits for the journal or for another command.
 //!
-//! It has go-to, tracking on and off, Stop and, with a guider attached
-//! ([`MotionGate::with_guider`]), guide, dither and the guider's connection.
-//! A go-to with a guider attached stops PHD2's capture first and goes only if
-//! the guider reads `Stopped` (ADR 0016). It has no flip, sync, park or
-//! unpark yet (the flip comes with its own issue; the alpha has no sync, park
-//! or unpark).
+//! It has go-to, the meridian flip, tracking on and off, Stop and, with a
+//! guider attached ([`MotionGate::with_guider`]), guide, dither and the
+//! guider's connection. A go-to or flip with a guider attached stops PHD2's
+//! capture first and goes only if the guider reads `Stopped` (ADR 0016). It
+//! has no sync, park or unpark (the alpha has none).
+
+mod flip;
+
+pub use flip::{FlipPrompt, FlipRefusal, Flipped};
 
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -72,6 +75,8 @@ pub enum Refusal {
     CutoffUnderway,
     /// The time before the tracking cutoff does not allow the exposure.
     NoRoom(NoRoom),
+    /// The meridian flip is not allowed now, or not offered.
+    Flip(FlipRefusal),
 }
 
 impl fmt::Display for Refusal {
@@ -93,6 +98,7 @@ impl fmt::Display for Refusal {
                 "the tracking cutoff has begun, so nothing that moves the mount is sent",
             ),
             Self::NoRoom(why) => why.fmt(f),
+            Self::Flip(why) => why.fmt(f),
         }
     }
 }
@@ -476,6 +482,11 @@ struct Inner<C> {
     left_second_side: bool,
     /// The latest go-to began from a mount that tracked.
     left_tracking: bool,
+    /// What the meridian flip's preconditions read as of the last report, and
+    /// how many times it has changed: a question about the flip is withdrawn
+    /// by any change.
+    flip_basis: Option<flip::Basis>,
+    flip_changes: u64,
 }
 
 impl<C: Clock> Inner<C> {
@@ -651,6 +662,8 @@ where
                 side: None,
                 left_second_side: false,
                 left_tracking: false,
+                flip_basis: None,
+                flip_changes: 0,
             }),
         }
     }
@@ -699,6 +712,7 @@ where
         inner.state.observe(&report);
         // Kept with the state, so that the cutoff reads both from one report.
         inner.side = report.pier_side.settled().copied();
+        inner.note_flip_basis(&report);
         inner.note_lapse();
         inner.keep_position(&report);
         // A loss that the reports show withdraws every earlier confirmation,
@@ -718,7 +732,10 @@ where
         let state = inner.state.state();
         for one in std::mem::take(&mut inner.waiting) {
             let end = match (&state, one.motion) {
-                (State::Known(Phase::Tracking), Motion::TrackingOn | Motion::Goto { .. })
+                (
+                    State::Known(Phase::Tracking),
+                    Motion::TrackingOn | Motion::Goto { .. } | Motion::Flip,
+                )
                 | (State::Known(Phase::Stopped), Motion::TrackingOff) => {
                     Some((StepResult::Done, "the reports show it".to_string()))
                 }
@@ -728,7 +745,7 @@ where
                 )),
                 _ => None,
             };
-            if matches!(one.motion, Motion::Goto { .. })
+            if matches!(one.motion, Motion::Goto { .. } | Motion::Flip)
                 && matches!(state, State::Known(Phase::Tracking))
             {
                 inner.go_to_ended();

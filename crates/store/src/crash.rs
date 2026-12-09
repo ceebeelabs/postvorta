@@ -33,6 +33,13 @@ pub enum CrashPoint {
     /// The operator's decision on a finding, before and after its record.
     BeforeAcceptance,
     AfterAcceptance,
+    /// The meridian flip's `step_intent` is synced, and nothing has been sent
+    /// to the mount for it (docs/07-architecture.md, section 8).
+    AfterFlipIntent,
+    /// The flip's go-to has been sent and the mount is slewing. Nothing in the
+    /// store stands here: a test's mount wrapper calls [`reached`] where the
+    /// go-to has been sent.
+    DuringFlip,
 }
 
 #[cfg(feature = "crash-points")]
@@ -46,7 +53,9 @@ pub fn arm(point: CrashPoint) {
         .expect("a crash point is armed once in a process");
 }
 
-pub(crate) fn reached(point: CrashPoint) {
+/// The process aborts here if `point` is armed, and only with the
+/// `crash-points` feature; without it this does nothing.
+pub fn reached(point: CrashPoint) {
     reached_after(point, || {});
 }
 
