@@ -68,10 +68,28 @@ pub struct Report {
     pub last_pause: Option<PauseRecord>,
     /// What the records settle about the cover.
     pub cover: Cover,
+    /// The latest `target_centered` record, if nothing recorded after it moves
+    /// the mount or changes its tracking (ADR 0054). It is a claim about a
+    /// mount the core has not confirmed: the core adopts it only after the
+    /// operator has, and only if the mount still reports the position.
+    pub centered: Option<CenteredRecord>,
     /// The attempts whose light was being exposed when the operator's Stop was
     /// sent to the mount or PHD2 (ADR 0045). A saved one is for the operator
     /// to judge. It stops nothing.
     pub stopped_during: BTreeSet<(FrameId, u32)>,
+}
+
+/// A `target_centered` record: the target the sequence last centered, and
+/// where the mount then reported itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CenteredRecord {
+    pub target: String,
+    /// The target, J2000.
+    pub ra_hours: f64,
+    pub dec_degrees: f64,
+    /// The mount's reported position, epoch of date.
+    pub mount_ra_hours: f64,
+    pub mount_dec_degrees: f64,
 }
 
 /// A pause of the sequence, as the journal holds it. `Display` is what the
@@ -595,6 +613,7 @@ struct History {
     unclaimed: BTreeMap<String, String>,
     last_pause: Option<PauseRecord>,
     cover: Cover,
+    centered: Option<CenteredRecord>,
 }
 
 impl History {
@@ -604,6 +623,18 @@ impl History {
             match &record.entry {
                 Entry::StepIntent { step, command, .. } => {
                     history.steps.insert(*step, command.clone());
+                    // Anything that moves the mount or changes its tracking
+                    // ends the claim: the mount may no longer be there.
+                    if matches!(
+                        command,
+                        RecordedStep::Goto { .. }
+                            | RecordedStep::Flip { .. }
+                            | RecordedStep::TrackingOn {}
+                            | RecordedStep::TrackingOff {}
+                            | RecordedStep::Stop {}
+                    ) {
+                        history.centered = None;
+                    }
                     if let RecordedStep::Exposure {
                         frame,
                         attempt,
@@ -701,6 +732,21 @@ impl History {
                     history.last_pause = Some(PauseRecord {
                         at: record.at.clone(),
                         reason: reason.clone(),
+                    });
+                }
+                Entry::TargetCentered {
+                    target,
+                    ra_hours,
+                    dec_degrees,
+                    mount_ra_hours,
+                    mount_dec_degrees,
+                } => {
+                    history.centered = Some(CenteredRecord {
+                        target: target.clone(),
+                        ra_hours: *ra_hours,
+                        dec_degrees: *dec_degrees,
+                        mount_ra_hours: *mount_ra_hours,
+                        mount_dec_degrees: *mount_dec_degrees,
                     });
                 }
                 Entry::CoverConfirmed { cover, .. } => {
@@ -1322,6 +1368,7 @@ pub fn reconcile(
         torn_journals: found.torn.into_iter().map(|(_, name)| name).collect(),
         last_pause: history.last_pause,
         cover: history.cover,
+        centered: history.centered,
     };
     Ok((journal, report))
 }
