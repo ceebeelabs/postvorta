@@ -970,6 +970,167 @@ fn a_dropped_claim_does_not_connect_phd2_again() {
     assert_eq!(rig.phd2.connections(), 0);
 }
 
+impl Rig {
+    /// PHD2 is gone for longer than one wait between attempts, then back and
+    /// guiding. Waits for the core to connect again, and checks that it only
+    /// read from PHD2.
+    fn lose_phd2_and_have_it_back(&mut self) {
+        let sent = self.phd2.received().len();
+        self.phd2.go_away();
+        thread::sleep(Duration::from_millis(1500));
+        self.phd2.change(|phd2| {
+            phd2.app_state = app_state::GUIDING.to_string();
+        });
+        self.phd2.come_back().unwrap();
+        self.phd2_connected(1);
+        // Its state is read after connecting.
+        self.core.until("what PHD2 reports", |state| {
+            state["mount"]["guider"]["state"]["value"] == "guiding"
+        });
+        for request in &self.phd2.received()[sent..] {
+            assert!(request.method.starts_with("get_"), "{}", request.method);
+        }
+    }
+
+    /// The cutoff is due: PHD2 is stopped and the mount no longer tracks.
+    fn is_cut_off_at_the_limit(&self) {
+        let (tracking, stops) = (self.mount_sent(TRACK), self.phd2_sent("stop_capture"));
+        self.past_the_limit();
+        self.core.until("a mount that does not track", |state| {
+            state["mount"]["readings"]["tracking"]["value"] == "off"
+        });
+        assert_eq!(self.mount_sent(TRACK), tracking + 1);
+        assert_eq!(self.phd2_sent("stop_capture"), stops + 1);
+        assert_eq!(self.phd2.state().app_state, app_state::STOPPED);
+    }
+}
+
+/// An open session whose sequence does not run connects PHD2 again, so that
+/// its cutoff can still stop PHD2 before tracking off (ADR 0057).
+#[test]
+fn a_paused_session_connects_phd2_again_and_its_cutoff_stops_it() {
+    let (mut rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.core.until_status("paused");
+    rig.lose_phd2_and_have_it_back();
+    rig.is_cut_off_at_the_limit();
+}
+
+/// A Stop leaves the mount not tracking, so only the connection is looked at.
+#[test]
+fn a_stopped_session_connects_phd2_again() {
+    let (mut rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done" && state["stop"]["guider"]["state"] == "done"
+    });
+    rig.core.until_status("stopped");
+    rig.lose_phd2_and_have_it_back();
+}
+
+#[test]
+fn a_finished_session_connects_phd2_again_and_its_cutoff_stops_it() {
+    let (mut rig, _) = Rig::tracking_darks();
+    rig.core.server.set_image(dark_of(delivery()));
+    rig.confirm_mount();
+    rig.confirm("cover");
+    rig.core.until_status("finished");
+    rig.lose_phd2_and_have_it_back();
+    rig.is_cut_off_at_the_limit();
+}
+
+#[test]
+fn a_paused_session_with_an_unknown_mount_sends_phd2_no_command_after_connecting_again() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.core.server.drop_connections();
+    rig.alerted(true);
+    let sent = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    rig.phd2.drop_connections();
+    rig.phd2_connected(1);
+    // Past the limit by the last position there was: no reading comes now.
+    rig.core.server.set_sidereal_time(LST + 6.0);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!((rig.mount_sent(TRACK), rig.phd2_sent("stop_capture")), sent);
+}
+
+/// A mount never confirmed gets nothing from the cutoff, so nothing connects
+/// PHD2 for it: the operator's answers do.
+#[test]
+fn a_paused_session_with_an_unconfirmed_mount_does_not_connect_phd2_again() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.core.until_status("paused");
+    rig.phd2_connected(1);
+    rig.phd2.drop_connections();
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(rig.phd2.connections(), 0);
+}
+
+/// Connecting again by itself does not make a question asked on the lost
+/// connection answerable on the new one.
+#[test]
+fn an_answer_about_a_lost_phd2_connection_is_not_taken_on_the_next() {
+    let rig = Rig::start();
+    rig.open(json!([lights(1)]));
+    rig.confirm("mount_connect");
+    rig.confirm("mount_state");
+    // Each question about PHD2 in turn, after those before it are answered.
+    let kinds = ["guider_connect", "guiding", "dither_scale"];
+    for (before, kind) in kinds.iter().enumerate() {
+        for earlier in &kinds[..before] {
+            rig.confirm(earlier);
+        }
+        let id = rig.prompt(kind)["id"].clone();
+        let sent = (rig.phd2_sent("set_connected"), rig.phd2_sent("guide"));
+        rig.phd2.drop_connections();
+        rig.phd2_connected(1);
+        let (status, said) = rig.core.command("confirm", json!({"prompt_id": id}));
+        assert_eq!(status, 409, "{kind}: {said}");
+        assert!(said.to_string().contains("changed since"), "{said}");
+        assert_eq!(
+            (rig.phd2_sent("set_connected"), rig.phd2_sent("guide")),
+            sent
+        );
+        // The new connection is asked about from the start.
+        rig.prompt("guider_connect");
+    }
+}
+
+#[test]
+fn a_recalibration_or_recovery_asked_on_a_lost_phd2_connection_is_asked_anew() {
+    let rig = Rig::start();
+    rig.core.server.ok_before_image(Duration::from_millis(500));
+    rig.open(json!([lights(3)]));
+    rig.to_calibration();
+    // Answers the prompt after PHD2 has been lost and connected again.
+    let refused = |kind: &str| {
+        let id = rig.prompt(kind)["id"].clone();
+        let guides = rig.phd2_sent("guide");
+        rig.phd2.drop_connections();
+        rig.phd2_connected(1);
+        let (status, said) = rig.core.command("confirm", json!({"prompt_id": id}));
+        assert_eq!(status, 409, "{kind}: {said}");
+        assert!(said.to_string().contains("changed since"), "{said}");
+        assert_eq!(rig.phd2_sent("guide"), guides);
+    };
+    refused("recalibration");
+    // Asked of the new connection, and taken: its other questions follow.
+    for kind in ["recalibration", "guider_connect", "guiding", "dither_scale"] {
+        rig.confirm(kind);
+    }
+    rig.core.until("an exposure", |state| {
+        frame_states(state).contains(&"capturing")
+    });
+    rig.phd2.stop_guiding();
+    rig.prompt("guider_recovery");
+    refused("guider_recovery");
+    // The new connection is asked about from the start, then the loss.
+    for kind in ["guider_connect", "guider_recovery"] {
+        rig.confirm(kind);
+    }
+}
+
 #[test]
 fn a_confirmed_mount_is_cut_off_with_no_session_open() {
     let (rig, session) = Rig::tracking_darks();

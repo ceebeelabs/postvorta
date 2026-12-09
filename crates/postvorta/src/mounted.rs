@@ -2,7 +2,9 @@
 //! tracking cutoff, the operator's questions before the sequence may use them,
 //! and the Stop, which is sent with or without a session. A claim whose mount
 //! the operator confirmed outlives its session, cutoff and all (ADR 0047),
-//! and connects PHD2 again when that connection is lost (ADR 0055).
+//! and connects PHD2 again when that connection is lost (ADR 0055). So does
+//! an open session's confirmed claim while its sequence does not run (ADR
+//! 0057).
 //!
 //! Every command to either goes through the motion gate (ADR 0029). A Stop
 //! without a session uses a gate of its own whose records go nowhere: the Stop
@@ -14,7 +16,7 @@
 use std::future::{Future, ready};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use postvorta_core::Aside;
@@ -113,15 +115,13 @@ pub(crate) struct Mount {
     /// The PHD2 connection whose equipment was connected and checked; 0 for
     /// none.
     checked: AtomicU64,
-    /// The task that connects PHD2 again, once the claim has no session.
-    reconnecting: OnceLock<AbortHandle>,
+    /// The task that connects PHD2 again, while one is to.
+    reconnecting: Mutex<Option<AbortHandle>>,
 }
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        if let Some(task) = self.reconnecting.get() {
-            task.abort();
-        }
+        self.leave_guider();
     }
 }
 
@@ -130,10 +130,12 @@ pub(crate) enum Question {
     Connect(ConnectPrompt),
     State(StatePrompt),
     StandDown(StandDownPrompt),
-    GuiderConnect,
-    Guiding,
-    DitherScale,
-    GuiderRecovery,
+    // Those about PHD2 name the connection they were asked on: the answer
+    // is for that one alone.
+    GuiderConnect(u64),
+    Guiding(u64),
+    DitherScale(u64),
+    GuiderRecovery(u64),
 }
 
 /// What of the plan decides which questions are asked.
@@ -221,7 +223,7 @@ pub(crate) async fn attach(
         phd2,
         client,
         checked: AtomicU64::new(0),
-        reconnecting: OnceLock::new(),
+        reconnecting: Mutex::new(None),
     })
 }
 
@@ -276,18 +278,26 @@ impl Mount {
         }
     }
 
-    /// From here until the claim is dropped, PHD2 is connected again whenever
-    /// there is no connection, so that the cutoff can stop it (ADR 0055). It is
-    /// for a claim with no session, where no question will connect it. Only the
-    /// connection is made: nothing is asked of PHD2, and every confirmation
-    /// lapsed with the lost one.
-    pub(crate) fn keep_guider_connected(&self) {
-        self.reconnecting.get_or_init(|| {
+    /// From here until [`Self::leave_guider`] or the claim is dropped, PHD2
+    /// is connected again whenever there is no connection, so that the cutoff
+    /// can stop it (ADR 0055, ADR 0057). It is for a claim that no question is
+    /// about to connect. Nothing that changes PHD2 is asked of it, and every
+    /// confirmation lapsed with the lost connection. With `read`, as for an
+    /// open session's claim, its state is read after connecting (ADR 0015).
+    /// While one task does this, a call starts no other.
+    pub(crate) fn keep_guider_connected(&self, read: bool) {
+        let mut task = self
+            .reconnecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        task.get_or_insert_with(|| {
             let (phd2, within) = (self.phd2.clone(), self.setup.guider.connect);
             tokio::spawn(async move {
                 loop {
                     // It fails while connected, and while PHD2 is away.
-                    let _ = phd2.connect(within).await;
+                    if phd2.connect(within).await.is_ok() && read {
+                        phd2.refresh().await;
+                    }
                     sleep(WATCH_AGAIN).await;
                 }
             })
@@ -295,9 +305,40 @@ impl Mount {
         });
     }
 
+    /// Ends [`Self::keep_guider_connected`]. A connection there is stays.
+    pub(crate) fn leave_guider(&self) {
+        let task = self
+            .reconnecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+
+    /// Whether PHD2's connection is still the one `asked` names: an answer to
+    /// a question asked on another is not taken.
+    pub(crate) fn guider_still(&self, asked: Option<u64>) -> Result<(), String> {
+        if self.guider_connection() == asked {
+            return Ok(());
+        }
+        Err(
+            "the connection to PHD2 changed since this was asked: nothing was confirmed or sent"
+                .to_owned(),
+        )
+    }
+
+    /// Which connection to PHD2 is up, if one is.
+    pub(crate) fn guider_connection(&self) -> Option<u64> {
+        self.phd2.standing().map(|standing| standing.connection)
+    }
+
     /// The session is closed: its journal is let go. It is dropped on a thread
     /// that may block, since that waits for its writes.
     pub(crate) fn leave_session(&self) {
+        // What keeps PHD2 connected for a session reads from it too.
+        self.leave_guider();
         if let Some(journal) = self.journal.detach() {
             tokio::task::spawn_blocking(move || drop(journal));
         }
@@ -336,10 +377,13 @@ impl Mount {
     /// its state. Nothing that changes PHD2 is sent.
     async fn reach_guider(&self) -> Result<(), String> {
         if self.phd2.standing().is_none() {
-            self.phd2
-                .connect(self.setup.guider.connect)
-                .await
-                .map_err(|error| error.to_string())?;
+            let connected = self.phd2.connect(self.setup.guider.connect).await;
+            // It may have been connected meanwhile, beside this.
+            if let Err(error) = connected
+                && self.phd2.standing().is_none()
+            {
+                return Err(error.to_string());
+            }
         }
         self.phd2.refresh().await;
         Ok(())
@@ -409,14 +453,15 @@ impl Mount {
     }
 
     fn guider_question(&self, standing: Phd2Standing, needs: Needs) -> Option<Question> {
-        if self.checked.load(Ordering::SeqCst) != standing.connection {
-            Some(Question::GuiderConnect)
+        let on = standing.connection;
+        if self.checked.load(Ordering::SeqCst) != on {
+            Some(Question::GuiderConnect(on))
         } else if needs.lost {
-            Some(Question::GuiderRecovery)
+            Some(Question::GuiderRecovery(on))
         } else if !standing.guiding_confirmed {
-            Some(Question::Guiding)
+            Some(Question::Guiding(on))
         } else if needs.dithers && !standing.dither_scale_confirmed {
-            Some(Question::DitherScale)
+            Some(Question::DitherScale(on))
         } else {
             None
         }
