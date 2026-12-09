@@ -34,7 +34,9 @@ use postvorta_model::{
     Availability, DeviceEvent, FrameId, GuiderStatus, Link, MountStatus, Outcome, PierSide,
     Reading, SessionId, Solver, UtcSecond, for_operator,
 };
-use postvorta_motion::{Plan as Meridian, Proposal, SecondSide, State, SyncData, TrackingOff};
+use postvorta_motion::{
+    FlipPrompt, Plan as Meridian, Proposal, SecondSide, State, SyncData, TrackingOff,
+};
 use postvorta_phd2::Client as Phd2Client;
 use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
@@ -156,6 +158,8 @@ enum Ask {
     Mount(Question),
     Recalibration,
     CalibrationSide(PierSide),
+    /// The meridian flip, which only the gate can offer (ADR 0011).
+    Flip(FlipPrompt),
     Target {
         expected: Option<PierSide>,
     },
@@ -200,6 +204,7 @@ impl Ask {
             Self::Mount(Question::GuiderRecovery) => "guider_recovery",
             Self::Recalibration => "recalibration",
             Self::CalibrationSide(_) => "calibration_side",
+            Self::Flip(_) => "flip",
             Self::Target { .. } => "target",
             Self::SyncData(_) => "sync_data",
             Self::Retake { .. } => "retake",
@@ -483,7 +488,7 @@ impl Engine {
                     Some(job) => self.carry_out(job).await,
                     None => return,
                 },
-                _ = tick.tick() => {}
+                _ = tick.tick() => self.offer_flip_when_due(),
             }
         }
     }
@@ -553,7 +558,7 @@ impl Engine {
             )),
         }
         match self.view.status {
-            "running" | "starting" | "preparing" => self.view.status = "stopping",
+            "running" | "starting" | "preparing" | "flipping" => self.view.status = "stopping",
             "paused" => self.view.status = "stopped",
             _ => {}
         }
@@ -985,6 +990,9 @@ impl Engine {
             }),
             // The guider's recovery is among the mount's questions.
             Pause::GuiderLost(_) => self.mount_question().await.ok().flatten(),
+            // Without room before the cutoff, or at the meridian with the
+            // mount on the west side: the flip, once it can be offered.
+            Pause::NoRoom(_) | Pause::FlipNeeded(_) => self.flip_question(),
             _ => match self.calibration_question() {
                 Some(question) => Some(question),
                 None => self.mount_question().await.ok().flatten(),
@@ -992,6 +1000,104 @@ impl Engine {
         };
         if let Some((ask, text)) = ask {
             self.view.ask(ask, text);
+        }
+    }
+
+    /// The question whether to flip the mount, if the gate offers it now. Only
+    /// the gate makes the confirmation, and only while every precondition
+    /// holds; one that is not yet allowed because the target is short of
+    /// `H_min` is waited for, and asked from [`Engine::offer_flip_when_due`].
+    fn flip_question(&mut self) -> Option<(Ask, String)> {
+        let live = self.live.as_ref()?;
+        let offered = live.sequence.offer_flip();
+        match offered {
+            Ok(prompt) => Some((
+                Ask::Flip(prompt),
+                "the target is past the meridian with the mount on the west side. Confirming \
+                 flips the mount to the east side: PHD2 stops, the mount slews to the same \
+                 target, and centering starts again from a zero offset. Look at the mount first"
+                    .to_owned(),
+            )),
+            Err(why) => {
+                if !why.too_early() {
+                    self.view.say(format!("the flip is not offered: {why}"));
+                }
+                None
+            }
+        }
+    }
+
+    /// While the sequence waits for the flip, asks for it once it can be
+    /// offered, and withdraws the question when something it depends on has
+    /// changed. A confirmation is never kept for later.
+    fn offer_flip_when_due(&mut self) {
+        if let Some(prompt) = &self.view.prompt
+            && let Ask::Flip(flip) = &prompt.ask
+        {
+            let holds = self
+                .mount
+                .as_ref()
+                .is_some_and(|mount| mount.gate().flip_still_asked(flip));
+            if !holds {
+                self.view.prompt = None;
+                self.view
+                    .say("the offer of the flip lapsed: something it depends on changed");
+            }
+            return;
+        }
+        let waiting = matches!(self.view.pause, Some(("no_room" | "flip_needed", _)));
+        if !waiting || self.view.prompt.is_some() || self.view.status != "paused" {
+            return;
+        }
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        // Quiet while it is waited for: only an offer or a change is news.
+        if let Ok(prompt) = live.sequence.offer_flip() {
+            let text = "the target is now past H_min with the mount on the west side. Confirming \
+                        flips the mount to the east side: PHD2 stops, the mount slews to the same \
+                        target, and centering starts again from a zero offset. Look at the mount \
+                        first";
+            self.view.ask(Ask::Flip(prompt), text);
+        }
+    }
+
+    /// The operator's confirmation of the flip: the flip step, then the
+    /// sequence goes on, which checks the calibration and starts guiding. A
+    /// flip that does not complete pauses it, and the mount is then unknown
+    /// until the operator confirms it.
+    async fn flip(&mut self, prompt: FlipPrompt, stops: u64) -> Result<Next, String> {
+        let Some(mut live) = self.live.take() else {
+            return Err(ANSWERED.to_owned());
+        };
+        live.sequence.set_stop(self.presses.since(stops));
+        self.view.status = "flipping";
+        self.view.pause = None;
+        self.view.say("flipping the mount: PHD2 is stopped first");
+        let (live, flipped) = self
+            .during(async move {
+                let flipped = live.sequence.flip(prompt, &mut live.events).await;
+                (live, flipped)
+            })
+            .await;
+        self.live = Some(live);
+        match flipped {
+            Ok(()) => {
+                self.view
+                    .say("the mount is on the east side and the target is centered");
+                Ok(Next::Run(json!({})))
+            }
+            Err(pause) => {
+                let text = pause.to_string();
+                let stopped = pause == Pause::Stopped || self.presses.count() != stops;
+                self.view.status = if stopped { "stopped" } else { "paused" };
+                self.view.pause = Some((pause_kind(&pause), text.clone()));
+                self.view.say(&text);
+                if !stopped && !self.path_stopped {
+                    self.ask_after(pause, text).await;
+                }
+                Ok(Next::Answer(json!({})))
+            }
         }
     }
 
@@ -1057,6 +1163,7 @@ impl Engine {
                 }
                 Ok(Next::Run(json!({})))
             }
+            Ask::Flip(prompt) => self.flip(prompt, stops).await,
             Ask::CalibrationSide(side) => {
                 let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate().clone();
                 // The record is synced to disk: not on the runtime's thread,
@@ -1825,6 +1932,7 @@ fn pause_kind(pause: &Pause) -> &'static str {
         Pause::SyncData(_) => "sync_data",
         Pause::NotCentered(_) => "not_centered",
         Pause::FlipNeeded(_) => "flip_needed",
+        Pause::FlipFailed(_) => "flip_failed",
         Pause::NotTracking(_) => "not_tracking",
         Pause::GuiderLost(_) => "guider_lost",
         Pause::RecalibrationOffered(_) => "recalibration_offered",
