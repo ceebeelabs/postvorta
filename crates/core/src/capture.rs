@@ -269,7 +269,12 @@ struct Parts<C, W, A> {
     /// Mark the frame about to be taken if Stop is pressed while it is
     /// exposed.
     mark_stop: bool,
+    /// Told of each frame once it is saved.
+    on_saved: Option<Told>,
 }
+
+/// What is called with each frame once it is saved.
+type Told = Arc<dyn Fn(&Saved) + Send + Sync>;
 
 /// Takes the frames of one session, one at a time. The camera and the wheel
 /// must have passed their role checks. Dropping it hands the journal, the
@@ -332,6 +337,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
                 stopped: None,
                 stop: StopSignal::default(),
                 mark_stop: false,
+                on_saved: None,
             })),
         }
     }
@@ -360,6 +366,14 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// (ADR 0045).
     pub(crate) fn mark_stop(&mut self, mark: bool) {
         self.parts.mark_stop = mark;
+    }
+
+    /// Has `told` called with each frame once it is saved: after the commit
+    /// and the journal record, never before. It runs on the capture path, so
+    /// it must not wait for anything, a client least of all (rule 4 of
+    /// docs/charter.md); it may hand the frame to another thread.
+    pub fn on_saved(&mut self, told: impl Fn(&Saved) + Send + Sync + 'static) {
+        self.parts.on_saved = Some(Arc::new(told));
     }
 
     /// Why the path has stopped, if it has.
@@ -634,6 +648,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         match committed {
             Ok(saved) => {
                 self.parts.history.saved.insert(frame);
+                if let Some(told) = &self.parts.on_saved {
+                    told(&saved);
+                }
                 Ok(saved)
             }
             Err(_) => Err(CaptureError::Stopped(why.join("; "))),

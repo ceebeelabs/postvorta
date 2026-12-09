@@ -11,6 +11,7 @@ mod keep_awake;
 mod lock;
 mod log;
 mod mounted;
+mod preview;
 mod server;
 mod shutdown;
 mod snapshot;
@@ -241,8 +242,10 @@ impl Server {
                     self.writers,
                     awake,
                 );
+                let previews = core.previews();
                 let ip = self.address.ip();
-                let router = server::router(checker, ip, commands, snapshots, self.limits);
+                let router =
+                    server::router(checker, ip, commands, snapshots, previews, self.limits);
                 // The server does not go on without its core, which would
                 // leave the last state it published standing as the truth: a
                 // core that ends or panics ends this. The core is not spawned,
@@ -354,9 +357,11 @@ mod tests {
                 if let Some(lister) = lister {
                     core.list_with(lister);
                 }
+                let previews = core.previews();
                 let limits = Limits::default();
                 let seen = snapshots.clone();
-                let router = server::router(checker, address.ip(), commands, snapshots, limits);
+                let router =
+                    server::router(checker, address.ip(), commands, snapshots, previews, limits);
                 tokio::select! {
                     () = core.run() => panic!("the core ended"),
                     () = server::serve(listener, router, limits) => panic!("the server ended"),

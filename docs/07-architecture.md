@@ -212,7 +212,7 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 - The token is checked again before each event, so after a rotation a stream ends at its next change.
 - Without HTTP/2, browsers [limit event streams to six per origin](https://developer.mozilla.org/en-US/docs/Web/API/EventSource). Extra tabs on one device can stall; the interface says so.
 
-**Preview (design):** average 4×4 pixel blocks (4656×3520 becomes 1164×880), apply an automatic stretch from the median and spread, encode 8-bit gray PNG. Color frames are shown gray, labeled as such. It is held in memory, never written under the data root, and never changes the frame.
+**Preview (#143):** average 4×4 pixel blocks (4656×3520 becomes 1164×880; a block cut short at an edge is averaged over the pixels it has), apply an automatic stretch from the median and spread, encode 8-bit gray PNG with the [`png`](https://crates.io/crates/png) crate (MIT OR Apache-2.0). The stretch is a choice, not a measurement: black is 2.8 spreads below the median (the spread is the median absolute deviation × 1.4826), white is full scale, and the midtones put the median at a quarter of the range. Color frames are shown gray, labeled as such. It is made on a thread of its own from the committed file, after the frame is saved and its outcome recorded; only the latest frame waits, and an older one that has not started is dropped. It is held in memory, never written under the data root, and never changes the frame. The snapshot's `preview` says which frame, that it is gray and whether the frame is color, or why it failed; only the picture of that frame is served.
 
 ## 6. Network exposure and the token
 

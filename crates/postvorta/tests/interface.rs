@@ -174,6 +174,19 @@ fn the_script_inserts_only_text_and_makes_ids_from_the_secure_source() {
 
 /// A double tap on one prompt's button must not answer the next prompt unread.
 /// As text only: this does not run the script.
+/// The picture is labeled gray, and a color frame says it is color. As text
+/// only: this does not run the script.
+#[test]
+fn the_page_labels_the_preview_as_gray() {
+    let core = start();
+    let script = get(&core.served, "/app.js");
+    let script = body(&script);
+    assert!(script.contains("shown in gray: the frame is color"));
+    assert!(script.contains("Gray preview of"));
+    let page = get(&core.served, "/");
+    assert!(body(&page).contains("id=\"preview\""));
+}
+
 #[test]
 fn the_script_holds_back_a_new_prompts_button() {
     let core = start();

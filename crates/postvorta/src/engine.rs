@@ -53,6 +53,7 @@ use crate::commands::{Command, Commands, Inbox, Job, Reply};
 use crate::config::{Config, MountSetup, StepDeadlines};
 use crate::keep_awake::{Awake, KeepAwake};
 use crate::mounted::{self, Mount, Needs, News, Points, Question};
+use crate::preview::Previews;
 use crate::snapshot;
 use crate::token;
 use crate::wiring::{
@@ -379,6 +380,8 @@ pub(crate) struct Engine {
     openings: u64,
     /// The capture path stopped: nothing more is captured until a restart.
     path_stopped: bool,
+    /// The preview of the last saved frame, made off the capture path.
+    previews: Previews,
 }
 
 impl Engine {
@@ -436,6 +439,7 @@ impl Engine {
             awake,
             openings: 0,
             path_stopped: false,
+            previews: Previews::new(),
         };
         (engine, snapshots)
     }
@@ -443,6 +447,11 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn list_with(&mut self, lister: Lister) {
         self.lister = lister;
+    }
+
+    /// The previews this core makes, for the server to serve.
+    pub(crate) fn previews(&self) -> Previews {
+        self.previews.clone()
     }
 
     /// Takes commands until the server is gone.
@@ -723,7 +732,15 @@ impl Engine {
         let (session, plan) = match opening {
             Opening::Start(plan) => {
                 let opened = self
-                    .during(open_new(config, deadlines, run, *plan, mount, writers))
+                    .during(open_new(
+                        config,
+                        deadlines,
+                        run,
+                        *plan,
+                        mount,
+                        writers,
+                        self.previews.clone(),
+                    ))
                     .await;
                 let listing = sessions(&self.lister, &self.config);
                 let listed = self.during(listing).await;
@@ -736,7 +753,13 @@ impl Engine {
             Opening::Reopen(session) => {
                 let opened = self
                     .during(open_existing(
-                        config, deadlines, run, session, mount, writers,
+                        config,
+                        deadlines,
+                        run,
+                        session,
+                        mount,
+                        writers,
+                        self.previews.clone(),
                     ))
                     .await;
                 match opened {
@@ -1663,6 +1686,7 @@ impl Engine {
                 json!({ "number": number, "text": text })
             }).collect::<Vec<_>>(),
             "frames": snapshot::frames(&progress.frames, progress.current),
+            "preview": snapshot::preview(self.previews.shown()),
             "readings": {
                 "camera": snapshot::camera(camera.map(IndiCameraStatus::report)),
                 "filter_wheel": wheel,
@@ -1976,6 +2000,7 @@ async fn assemble(
     session: crate::wiring::Session,
     plan: Plan,
     mount: Option<WithMount>,
+    previews: Previews,
 ) -> Result<Opened, String> {
     let id = session.journal.session();
     // A session on disk is resumed with what reconcile found.
@@ -2008,7 +2033,12 @@ async fn assemble(
     }
     // After the role checks, as the sequence asks.
     let events = client.device_events();
-    let capture = capture_either(session, connected);
+    let mut capture = capture_either(session, connected);
+    // Each saved frame is handed to the preview thread, which reads the
+    // committed file; nothing here waits for it.
+    let folder = config.data_root.join(id.to_string());
+    capture
+        .on_saved(move |saved| previews.submit(saved.frame.to_string(), folder.join(&saved.path)));
     let mut pointing = None;
     let mut mount = None;
     if let Some((claimed, centering)) = pointed {
@@ -2052,6 +2082,7 @@ async fn open_new(
     plan: Plan,
     mount: Option<WithMount>,
     writers: Writers,
+    previews: Previews,
 ) -> Result<Opened, String> {
     unlocked(&config.data_root).await?;
     let id = new_id()?;
@@ -2072,7 +2103,7 @@ async fn open_new(
     // The core's task may be the last to hold it, and a Stop must not stand
     // still with it while a stalled disk is written to.
     session.journal.drop_without_waiting();
-    assemble(config, deadlines, session, plan, mount).await
+    assemble(config, deadlines, session, plan, mount, previews).await
 }
 
 async fn open_existing(
@@ -2082,6 +2113,7 @@ async fn open_existing(
     id: SessionId,
     mount: Option<WithMount>,
     writers: Writers,
+    previews: Previews,
 ) -> Result<Reopened, String> {
     unlocked(&config.data_root).await?;
     let opened = open_session(
@@ -2116,7 +2148,7 @@ async fn open_existing(
     servable(&plan, config.mount.is_some())?;
     let report = session.report.as_ref().ok_or("the session has no report")?;
     let mut said = notes(report, session.repaired.is_some());
-    let mut opened = assemble(config, deadlines, session, plan, mount).await?;
+    let mut opened = assemble(config, deadlines, session, plan, mount, previews).await?;
     said.append(&mut opened.notes);
     opened.notes = said;
     Ok(Reopened::Ready(Box::new(opened)))
@@ -2184,13 +2216,15 @@ mod tests {
                 plan,
                 None,
                 writers.clone(),
+                Previews::new(),
             )
             .await;
             let new = new.unwrap();
             assert!(!new.live.sequence.capture().journal().waits_on_drop());
             let id = new.session;
             drop(new);
-            let again = open_existing(config, deadlines, run, id, None, writers).await;
+            let again =
+                open_existing(config, deadlines, run, id, None, writers, Previews::new()).await;
             let Reopened::Ready(again) = again.unwrap() else {
                 panic!("nothing was taken, so nothing stops it");
             };
