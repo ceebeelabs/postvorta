@@ -11,6 +11,7 @@ mod lock;
 mod log;
 mod mounted;
 mod server;
+mod shutdown;
 mod snapshot;
 mod token;
 pub mod wiring;
@@ -26,6 +27,7 @@ use commands::Commands;
 use config::{Config, ConfigError};
 use lock::InstanceLock;
 use log::{Event, Log};
+use postvorta_store::journal::Writers;
 pub use server::Limits;
 pub use token::TokenError;
 
@@ -144,6 +146,8 @@ pub struct Server {
     config: Arc<Config>,
     support: PathBuf,
     limits: Limits,
+    logs: PathBuf,
+    writers: Writers,
 }
 
 impl Running {
@@ -180,6 +184,8 @@ impl Running {
             config: Arc::new(self.config.clone()),
             support: self.support.clone(),
             limits: Limits::default(),
+            logs: self.logs.clone(),
+            writers: Writers::default(),
         })
     }
 }
@@ -195,6 +201,13 @@ impl Server {
         self
     }
 
+    /// From here on SIGINT and SIGTERM end the process only once the journals
+    /// have written what they were given, or after a bounded wait. It takes
+    /// the signals of the whole process, so only the binary calls it.
+    pub fn end_on_signals(&self) -> io::Result<()> {
+        shutdown::on_signals(self.writers.clone(), self.logs.clone())
+    }
+
     /// Starts the core's task and answers requests until the process ends.
     pub fn run(self) -> io::Result<()> {
         // A new one at each start (ADR 0009).
@@ -202,6 +215,9 @@ impl Server {
         // The support folder also holds the calibration record (ADR 0036).
         let calibration_folder = self.support.clone();
         let checker = token::Checker::start(self.support)?;
+        // Made before the runtime, so dropped after it: also when the core
+        // ends or panics, what it recorded is waited for.
+        let _written = shutdown::WaitOnDrop(self.writers.clone(), self.logs);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -214,6 +230,7 @@ impl Server {
                     commands.clone(),
                     inbox,
                     calibration_folder,
+                    self.writers,
                 );
                 let ip = self.address.ip();
                 let router = server::router(checker, ip, commands, snapshots, self.limits);
@@ -253,7 +270,9 @@ mod tests {
     use std::time::Duration;
 
     use postvorta_indi::{Client, Command};
-    use postvorta_model::{Outcome, SessionId, UtcSecond};
+    use postvorta_model::{Intent, IntentJournal, Outcome, SessionId, Step, UtcSecond};
+    use postvorta_store::DataLock;
+    use postvorta_store::journal::{Environment, Journal, SessionStart};
     use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
     use postvorta_testkit::phd2::FakePhd2Server;
     use serde_json::{Value, json};
@@ -296,6 +315,7 @@ mod tests {
         config: Arc<Config>,
         lister: Option<engine::Lister>,
         before: impl FnOnce(),
+        writers: Writers,
         client: impl FnOnce(SocketAddr, String, watch::Receiver<Arc<str>>) -> F,
     ) {
         let token = token::read_or_create(&folder.0)
@@ -319,6 +339,7 @@ mod tests {
                     commands.clone(),
                     inbox,
                     folder.0.clone(),
+                    writers,
                 );
                 if let Some(lister) = lister {
                     core.list_with(lister);
@@ -375,6 +396,7 @@ mod tests {
             folder.config(),
             None,
             hold,
+            Writers::default(),
             async move |address, token, published| {
                 let mut stream = events(address, &token).await;
                 let early = timeout(Duration::from_millis(300), snapshot(&mut stream)).await;
@@ -401,6 +423,7 @@ mod tests {
             config,
             None,
             || {},
+            Writers::default(),
             async |address, token, _| {
                 let mut stream = events(address, &token).await;
                 let first = timeout(Duration::from_secs(20), snapshot(&mut stream)).await;
@@ -541,6 +564,7 @@ mod tests {
             config,
             Some(lister),
             || {},
+            Writers::default(),
             async |address, token, published| {
                 connect_mount(indi.address()).await;
                 until("the listing", || begun.try_recv().is_ok()).await;
@@ -575,6 +599,7 @@ mod tests {
             folder.config(),
             Some(lister),
             || {},
+            Writers::default(),
             async |address, token, published| {
                 until("the listing", || begun.try_recv().is_ok()).await;
                 post(address, &token, "/api/stop", "").await;
@@ -632,6 +657,7 @@ mod tests {
             config,
             Some(lister),
             || {},
+            Writers::default(),
             async |address, token, _| {
                 connect_mount(indi.address()).await;
                 let mut stream = events(address, &token).await;
@@ -675,6 +701,76 @@ mod tests {
                 };
                 let (answer, ()) = tokio::join!(confirming, stopping);
                 assert!(answer.contains("\"status\":\"done\""), "{answer}");
+            },
+        );
+    }
+
+    #[test]
+    fn a_stop_is_sent_while_the_end_of_the_process_waits_for_a_journal() {
+        let folder = Folder::new("stop-ending");
+        let indi = FakeIndiServer::start().unwrap();
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n[mount]\ndevice = '{MOUNT}'\n\
+             [phd2]\naddress = '{}'\n",
+            folder.0.join("data").display(),
+            indi.address(),
+            phd2.address(),
+        );
+        let config = Arc::new(Config::parse(&text).unwrap());
+        // A journal of another data root, whose writer stalls.
+        let stalled = Folder::new("stop-ending-journal");
+        let writers = Writers::default();
+        let (release, released) = mpsc::channel::<()>();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let environment = Environment {
+            clock: Box::new(move || {
+                if !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = released.recv_timeout(Duration::from_secs(60));
+                }
+                std::time::SystemTime::now()
+            }),
+            writers: writers.clone(),
+            ..Environment::default()
+        };
+        let start = SessionStart {
+            plan: json!({}),
+            frames: Vec::new(),
+        };
+        let id = SessionId::new(UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap(), [0; 3]);
+        let lock = DataLock::acquire(&stalled.0.join("data")).unwrap();
+        let journal = Journal::create(lock, environment, id, "a-run".into(), start).unwrap();
+        journal.drop_without_waiting();
+        drop(journal.step_intent(Intent {
+            step: Step::Stop,
+            command_id: None,
+            cutoff: false,
+        }));
+        let logs = folder.0.clone();
+        serving(
+            &folder,
+            config,
+            None,
+            || {},
+            writers.clone(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                let ending = std::thread::spawn(move || {
+                    shutdown::finish(&writers, Duration::from_secs(60), &logs)
+                });
+                let before = mount_had(&indi).len();
+                post(address, &token, "/api/stop", "").await;
+                until("the abort and stop_capture", || {
+                    mount_had(&indi).len() > before && stop_captures(&phd2) > 0
+                })
+                .await;
+                assert!(
+                    !ending.is_finished(),
+                    "the wait ended with the writer stalled"
+                );
+                release.send(()).unwrap();
+                until("the end", || ending.is_finished()).await;
+                assert_eq!(ending.join().unwrap(), 0);
             },
         );
     }

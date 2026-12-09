@@ -37,7 +37,8 @@ use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{
-    Disconnectable, Environment, Finding, FindingDecision, RecordedStep, Role, SessionStart, utc,
+    Disconnectable, Environment, Finding, FindingDecision, RecordedStep, Role, SessionStart,
+    Writers, utc,
 };
 use postvorta_store::reconcile::{Acceptance, Report, Resolution};
 use serde_json::{Value, json};
@@ -352,6 +353,8 @@ pub(crate) struct Engine {
     news: UnboundedSender<News>,
     heard: UnboundedReceiver<News>,
     run_id: String,
+    /// The journals' writers, which a shutdown waits for.
+    writers: Writers,
     commands: Arc<Commands>,
     jobs: tokio::sync::mpsc::Receiver<Job>,
     pressed: watch::Receiver<()>,
@@ -379,6 +382,7 @@ impl Engine {
         commands: Arc<Commands>,
         inbox: Inbox,
         support: PathBuf,
+        writers: Writers,
     ) -> (Self, watch::Receiver<Arc<str>>) {
         let (out, snapshots) = watch::channel(Arc::from(""));
         let (news, heard) = unbounded_channel();
@@ -391,6 +395,7 @@ impl Engine {
             news,
             heard,
             run_id,
+            writers,
             commands,
             jobs: inbox.jobs,
             pressed: inbox.pressed,
@@ -695,6 +700,7 @@ impl Engine {
         self.view.status = "starting";
         let config = self.config.clone();
         let run = self.run_id.clone();
+        let writers = self.writers.clone();
         let mount = mount.map(|(setup, meridian)| WithMount {
             setup,
             meridian,
@@ -704,7 +710,7 @@ impl Engine {
         let (session, plan) = match opening {
             Opening::Start(plan) => {
                 let opened = self
-                    .during(open_new(config, deadlines, run, *plan, mount))
+                    .during(open_new(config, deadlines, run, *plan, mount, writers))
                     .await;
                 let listing = sessions(&self.lister, &self.config);
                 let listed = self.during(listing).await;
@@ -716,7 +722,9 @@ impl Engine {
             }
             Opening::Reopen(session) => {
                 let opened = self
-                    .during(open_existing(config, deadlines, run, session, mount))
+                    .during(open_existing(
+                        config, deadlines, run, session, mount, writers,
+                    ))
                     .await;
                 match opened {
                     Ok(Reopened::Ready(opened)) => return Ok(Next::Run(self.adopt(*opened))),
@@ -1153,6 +1161,7 @@ impl Engine {
         let root = self.config.data_root.clone();
         let run = self.run_id.clone();
         let command_id = command_id.to_owned();
+        let environment = recording(self.writers.clone());
         let report = match prompt.ask {
             Ask::Finding {
                 frame,
@@ -1169,7 +1178,6 @@ impl Engine {
                 };
                 self.during(async move {
                     unlocked(&root).await?;
-                    let environment = Environment::default();
                     let files = Box::new(Disk);
                     accept_finding(root, session, run, environment, files, acceptance).await
                 })
@@ -1194,7 +1202,6 @@ impl Engine {
                 };
                 self.during(async move {
                     unlocked(&root).await?;
-                    let environment = Environment::default();
                     let files = Box::new(Disk);
                     resolve_step(root, session, run, environment, files, resolution)
                         .await
@@ -1830,6 +1837,14 @@ async fn unlocked(root: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// The real disk and clock, for a journal that a shutdown waits for.
+fn recording(writers: Writers) -> Environment {
+    Environment {
+        writers,
+        ..Environment::default()
+    }
+}
+
 fn new_id() -> Result<SessionId, String> {
     let text = utc(SystemTime::now()).ok_or("the time is not known")?;
     let part = |from: usize, to: usize| text.get(from..to).and_then(|t| t.parse::<u16>().ok());
@@ -1984,6 +1999,7 @@ async fn open_new(
     run: String,
     plan: Plan,
     mount: Option<WithMount>,
+    writers: Writers,
 ) -> Result<Opened, String> {
     unlocked(&config.data_root).await?;
     let id = new_id()?;
@@ -1996,7 +2012,7 @@ async fn open_new(
         id,
         run,
         start,
-        Environment::default(),
+        recording(writers),
         Box::new(Disk),
     )
     .await
@@ -2013,13 +2029,14 @@ async fn open_existing(
     run: String,
     id: SessionId,
     mount: Option<WithMount>,
+    writers: Writers,
 ) -> Result<Reopened, String> {
     unlocked(&config.data_root).await?;
     let opened = open_session(
         config.data_root.clone(),
         id,
         run,
-        Environment::default(),
+        recording(writers),
         Box::new(Disk),
     )
     .await;
@@ -2107,12 +2124,21 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let run = "a-run".to_owned();
-            let new = open_new(config.clone(), deadlines, run.clone(), plan, None).await;
+            let writers = Writers::default();
+            let new = open_new(
+                config.clone(),
+                deadlines,
+                run.clone(),
+                plan,
+                None,
+                writers.clone(),
+            )
+            .await;
             let new = new.unwrap();
             assert!(!new.live.sequence.capture().journal().waits_on_drop());
             let id = new.session;
             drop(new);
-            let again = open_existing(config, deadlines, run, id, None).await;
+            let again = open_existing(config, deadlines, run, id, None, writers).await;
             let Reopened::Ready(again) = again.unwrap() else {
                 panic!("nothing was taken, so nothing stops it");
             };

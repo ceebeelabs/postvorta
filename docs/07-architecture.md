@@ -174,7 +174,11 @@ Test: one client subscribes and never reads, another floods commands; the sequen
 
 An operator's Stop and the cutoff deadline of [ADR 0024](adr/0024-cutoff-without-a-journal-record.md) can always interrupt a pending journal write or device wait (design). Stop is then sent as in [section 3](#3-the-motion-gate). The cutoff's commands are sent as in [section 11](#tracking-cutoff-and-the-journal-84), and an unknown mount still gets none.
 
-The core's task shares the executor's thread with the server, so a disk must not hold either. File work is done on other threads, and the task takes a Stop while it waits for it, the first listing of the sessions included, although no state is published before that listing ends. A session's journal is dropped without waiting for its writer. The server still reads the token file before it accepts any request, Stop included ([ADR 0032](adr/0032-network-exposure-and-token.md)), so a disk that hangs under that file holds Stop back.
+The core's task shares the executor's thread with the server, so a disk must not hold either. File work is done on other threads, and the task takes a Stop while it waits for it, the first listing of the sessions included, although no state is published before that listing ends. A session's journal is dropped without waiting for its writer.
+
+SIGINT and SIGTERM are taken by a thread of their own, which waits for every journal record submitted to be written, for at most 10 s, and then ends the process. The core and the server go on meanwhile, so a Stop is sent as at any other time. If the time runs out, the log and the terminal say how many records are unwritten, and the exit code is 1. 10 s is a choice: how long a sync takes is [not measured](06-session-journal.md#cost-per-frame). The same wait is made if the core ends by itself. Only the journals are waited for: a frame commit or a device command under way is cut off, as in a crash.
+
+The server still reads the token file before it accepts any request, Stop included ([ADR 0032](adr/0032-network-exposure-and-token.md)), so a disk that hangs under that file holds Stop back.
 
 ## 5. The API
 
