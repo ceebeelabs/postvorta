@@ -1481,3 +1481,71 @@ fn a_stop_during_the_free_space_preflight_sends_no_filter_move() {
 fn a_stop_during_the_filter_intent_sync_sends_no_filter_move() {
     a_stop_while_held_sends_nothing_more(true, |spy| spy.stall_record("\"kind\":\"filter\""));
 }
+
+#[test]
+fn skipped_lights_are_not_taken_and_the_darks_after_them_are() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(2), dark_block(1), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ids = ids(&plan);
+        assert_eq!(sequence.lights_to_skip(), 3);
+        assert_eq!(sequence.skip_lights(), 3);
+        assert_eq!((sequence.lights_to_skip(), sequence.skip_lights()), (0, 0));
+        assert!(sequence.lights_all_skipped());
+
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { block: 1, .. }
+        ));
+        assert_eq!(exposures(&bench.server), 0);
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1, None).await.unwrap();
+        // The cover stays on: no light is left to ask about it.
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 1);
+        let states = sequence.frame_states();
+        for index in [0, 1, 3] {
+            assert!(
+                matches!(states[index].1, FrameState::Skipped { attempts: 0, .. }),
+                "{states:?}"
+            );
+        }
+        assert_eq!(states[2], (ids[2], FrameState::Saved));
+        assert_eq!(saved_files(&bench.root).len(), 1);
+        drop(sequence);
+
+        // The skip is not carried across a restart: the lights are unsaved.
+        let session = reopen(&bench.root, &bench.spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        for (frame, state) in frame_states(ids.clone(), &report) {
+            assert_eq!(
+                matches!(state, FrameState::NotTaken { .. }),
+                frame != ids[2],
+                "{state:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn skipping_leaves_the_saved_lights_as_they_are() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1), dark_block(1), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { .. }
+        ));
+        let before = saved_files(&bench.root);
+        assert_eq!(sequence.skip_lights(), 1);
+        assert_eq!(sequence.frame_states()[0].1, FrameState::Saved);
+        bench.server.set_image(image("Dark Frame"));
+        sequence.confirm_covered(1, None).await.unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        let after = saved_files(&bench.root);
+        assert_eq!(after.len(), 2);
+        assert!(before.iter().all(|file| after.contains(file)), "{after:?}");
+    });
+}

@@ -18,6 +18,11 @@
 //! waited for as usual, and an exposure under way is finished and committed
 //! (ADR 0045).
 //!
+//! The operator may skip the lights that are not saved
+//! ([`Sequence::skip_lights`], ADR 0056), so that a sequence stopped at one of
+//! them reaches the darks and bias after it. A skipped frame is not taken by
+//! this sequence; one made again from the journal takes it.
+//!
 //! A saved frame is never taken again. A frame that is lost or damaged after
 //! it was saved is listed as needing attention and is taken again only when
 //! the operator asks for that frame ([`Sequence::retake`]).
@@ -267,7 +272,7 @@ impl Pause {
 /// How the run ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ended {
-    /// Every planned frame is saved.
+    /// Every planned frame is saved, but for the lights the operator skipped.
     Finished,
     Paused(Pause),
 }
@@ -287,6 +292,12 @@ pub enum FrameState {
     },
     /// Not retaken unless the operator asks.
     NeedsAttention(String),
+    /// A light with no saved frame that the operator skipped. `attempts` and
+    /// `last` are as for [`FrameState::NotTaken`].
+    Skipped {
+        attempts: u32,
+        last: Option<String>,
+    },
 }
 
 /// What is said of a frame that was being exposed when Stop was sent.
@@ -402,6 +413,8 @@ pub struct Sequence<
     cover: Cover,
     /// Frames the operator must ask for: the reason, until they do.
     attention: BTreeMap<FrameId, String>,
+    /// The lights the operator skipped. Not carried across a restart.
+    skipped: BTreeSet<FrameId>,
     /// The cooler's target was sent in this run.
     cooler_sent: bool,
     /// A device change nobody has acknowledged.
@@ -450,6 +463,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             covered: self.covered,
             cover: self.cover,
             attention: self.attention,
+            skipped: self.skipped,
             cooler_sent: self.cooler_sent,
             changed: self.changed,
             earlier: self.earlier,
@@ -506,6 +520,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             covered: BTreeSet::new(),
             cover: Cover::Off,
             attention: BTreeMap::new(),
+            skipped: BTreeSet::new(),
             cooler_sent: false,
             changed: None,
             earlier: BTreeMap::new(),
@@ -596,6 +611,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
                     sequence.stopped_during.insert(frame);
                 }
                 FrameState::NotTaken { last: None, .. } | FrameState::Saved => {}
+                // Reconcile knows of no skip.
+                FrameState::Skipped { .. } => {}
             }
         }
         Ok(sequence)
@@ -614,6 +631,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// nothing, and it is for a sequence that is not running: no exposure is
     /// under way.
     pub fn offer_flip(&self) -> Result<postvorta_motion::FlipPrompt, crate::pointing::NoOffer> {
+        if self.lights_all_skipped() {
+            return Err(crate::pointing::NoOffer::NoLights);
+        }
         self.pointing.offer_flip()
     }
 
@@ -627,6 +647,10 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         prompt: postvorta_motion::FlipPrompt,
         events: &mut impl DeviceEvents,
     ) -> Result<(), Pause> {
+        if self.lights_all_skipped() {
+            let why = crate::pointing::NoOffer::NoLights.to_string();
+            return Err(Pause::Refused(why));
+        }
         let mut unchanged = unchanged(events, &mut self.changed, &self.stop);
         let flipped = self
             .pointing
@@ -683,6 +707,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     FrameState::Saved
                 } else if let Some(why) = self.attention.get(&frame) {
                     FrameState::NeedsAttention(why.clone())
+                } else if self.skipped.contains(&frame) {
+                    FrameState::Skipped {
+                        attempts: history.attempts(frame),
+                        last: self.last(&journal, frame),
+                    }
                 } else {
                     FrameState::NotTaken {
                         attempts: history.attempts(frame),
@@ -703,6 +732,47 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             .filter(|(number, _)| earlier.is_none_or(|(before, _)| number > before))
             .map(|(_, said)| said)
             .or_else(|| earlier.map(|(_, said)| said.clone()))
+    }
+
+    /// The lights the sequence would still take: those that are not saved,
+    /// not skipped and not waiting for the operator.
+    fn lights_left(&self) -> impl Iterator<Item = FrameId> + '_ {
+        let history = self.capture.history();
+        self.shots
+            .iter()
+            .filter(|(_, shot)| matches!(shot.subject, Subject::Light { .. }))
+            .map(|(_, shot)| shot.frame)
+            .filter(move |frame| {
+                !history.is_saved(*frame)
+                    && !self.skipped.contains(frame)
+                    && !self.attention.contains_key(frame)
+            })
+    }
+
+    /// How many lights [`Sequence::skip_lights`] would skip.
+    pub fn lights_to_skip(&self) -> usize {
+        self.lights_left().count()
+    }
+
+    /// The operator's word that the lights not yet saved are not to be taken,
+    /// and how many that is. Nothing is sent to a device, and no file is
+    /// touched. A frame that waits for the operator is left waiting.
+    pub fn skip_lights(&mut self) -> usize {
+        let left: Vec<FrameId> = self.lights_left().collect();
+        self.skipped.extend(&left);
+        self.report(None);
+        left.len()
+    }
+
+    /// How many frames are skipped.
+    pub fn skipped(&self) -> usize {
+        self.skipped.len()
+    }
+
+    /// Lights were skipped and none is left to take, so nothing in this
+    /// sequence needs the mount on a target any more.
+    pub fn lights_all_skipped(&self) -> bool {
+        !self.skipped.is_empty() && self.lights_left().next().is_none()
     }
 
     /// The operator says the telescope or camera is covered for this block.
@@ -827,7 +897,10 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             self.look(events)?;
             let (block, shot) = self.shots[index].clone();
             let frame = shot.frame;
-            if self.capture.history().is_saved(frame) || self.attention.contains_key(&frame) {
+            if self.capture.history().is_saved(frame)
+                || self.attention.contains_key(&frame)
+                || self.skipped.contains(&frame)
+            {
                 continue;
             }
             let calibration = self.plan.blocks[block].needs_cover();
@@ -1009,8 +1082,9 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         }
         // A Stop during the last frame leaves nothing to stop.
         let history = self.capture.history();
-        let all_saved = (self.shots.iter()).all(|(_, shot)| history.is_saved(shot.frame));
-        if !(all_saved && self.stop.pressed()) {
+        let all_done = (self.shots.iter())
+            .all(|(_, shot)| history.is_saved(shot.frame) || self.skipped.contains(&shot.frame));
+        if !(all_done && self.stop.pressed()) {
             self.look(events)?;
         }
         if self.attention.is_empty() {

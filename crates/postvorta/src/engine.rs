@@ -536,7 +536,10 @@ impl Engine {
         let (id, command, _, answer) = job.split();
         let why = match command {
             Command::Confirm { .. } | Command::Resolve { .. } => ANSWERED.to_owned(),
-            Command::Start { .. } | Command::Resume { .. } | Command::Mount => format!(
+            Command::Start { .. }
+            | Command::Resume { .. }
+            | Command::SkipLights { .. }
+            | Command::Mount => format!(
                 "the core is busy: the state is \"{}\"; press Stop first, or wait",
                 self.view.status
             ),
@@ -624,6 +627,7 @@ impl Engine {
         let done = match command {
             Command::Start { plan, undithered } => self.start(plan, &undithered, stops).await,
             Command::Mount => self.hold_mount(stops),
+            Command::SkipLights { session } => self.skip_lights(session),
             Command::Resume { session: None } => self.go_on(stops),
             Command::Resume {
                 session: Some(session),
@@ -998,6 +1002,50 @@ impl Engine {
         }
     }
 
+    /// The operator skips the lights of `session` that are not saved (ADR
+    /// 0056). Nothing is sent to a device and the sequence is not resumed. A
+    /// question asked for the sake of a light, the flip among them, is
+    /// withdrawn. Those about the mount's connection and state and about a
+    /// lost guider stay: the cutoff and the darks need their answers.
+    fn skip_lights(&mut self, session: SessionId) -> Result<Next, String> {
+        if self.view.session != Some(session) {
+            return Err("that session is not the open one".to_owned());
+        }
+        let live = match (self.live.as_mut(), self.view.status) {
+            (Some(live), "paused" | "stopped") => live,
+            _ => return Err("there is no paused sequence with lights to skip".to_owned()),
+        };
+        let skipped = live.sequence.skip_lights();
+        if skipped == 0 {
+            return Err("no light is left to skip".to_owned());
+        }
+        let for_a_light = |prompt: &Prompt| {
+            matches!(
+                prompt.ask,
+                Ask::Mount(
+                    Question::StandDown(_)
+                        | Question::GuiderConnect
+                        | Question::Guiding
+                        | Question::DitherScale
+                ) | Ask::Recalibration
+                    | Ask::Flip(_)
+                    | Ask::Target { .. }
+                    | Ask::SyncData(_)
+                    | Ask::Uncover { .. }
+            )
+        };
+        if self.view.prompt.as_ref().is_some_and(for_a_light) {
+            self.view.prompt = None;
+        }
+        // What stopped the sequence was about a light, or is found again.
+        self.view.pause = None;
+        self.view.say(format!(
+            "the operator skipped the lights not yet saved: {skipped}. Resume the sequence to \
+             take the rest. Opening the session again brings them back"
+        ));
+        Ok(Next::Answer(json!({ "skipped": skipped })))
+    }
+
     async fn reopen(&mut self, session: SessionId, stops: u64) -> Result<Next, String> {
         self.may_begin(stops)?;
         ready_to_start(&self.config)?;
@@ -1018,9 +1066,12 @@ impl Engine {
             return Ok(None);
         };
         let lost = Pointing::<IndiCamera>::lost(live.sequence.pointing_mut());
+        // With every light skipped there is nothing to point or guide for. A
+        // lost guider pauses darks too, so its recovery is still asked.
+        let lights_wanted = lost.is_some() || !live.sequence.lights_all_skipped();
         let needs = Needs {
-            lights: live.lights,
-            dithers: live.dithers,
+            lights: live.lights && lights_wanted,
+            dithers: live.dithers && lights_wanted,
             lost: lost.is_some(),
         };
         let asking = mount.clone();
@@ -1097,11 +1148,15 @@ impl Engine {
                 "{why}. Nothing more is captured until Postvorta is restarted."
             ));
         }
+        let skipped = live.sequence.skipped();
         self.live = Some(live);
         match ended {
             Ended::Finished => {
                 self.view.status = "finished";
-                self.view.say("every planned frame is saved");
+                self.view.say(match skipped {
+                    0 => "every planned frame is saved".to_owned(),
+                    _ => format!("every other frame is saved; not taken: {skipped} skipped lights"),
+                });
                 if let Some((ask, text)) = self.calibration_question() {
                     self.view.ask(ask, text);
                 }
@@ -2015,6 +2070,8 @@ impl Engine {
                 json!({ "number": number, "text": text })
             }).collect::<Vec<_>>(),
             "frames": snapshot::frames(&progress.frames, progress.current),
+            // `null` while a sequence runs or none is open.
+            "lights_to_skip": self.live.as_ref().map(|live| live.sequence.lights_to_skip()),
             "preview": snapshot::preview(self.previews.shown()),
             "readings": {
                 "camera": snapshot::camera(camera.map(IndiCameraStatus::report)),

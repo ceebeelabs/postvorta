@@ -2561,3 +2561,51 @@ fn a_guide_that_fails_after_the_flip_pauses_sends_nothing_more_and_a_later_limit
         });
     }
 }
+
+/// Issue #291: the limit arrives with lights unsaved.
+#[test]
+fn past_the_cutoff_skipping_the_lights_reaches_the_darks() {
+    runtime(async {
+        let plan = plan_of(vec![long_lights(4000.0), darks(EXPOSURE)]);
+        let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NoRoom(_)), "{pause}");
+        bench.at_hour_angle(east_target(), 3700.0);
+        wait_for_phase(&bench.gate, Phase::Stopped).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::SecondSideLimit(_)), "{pause}");
+        let (taken, moved) = (exposures(&bench.indi), bench.mount_commands());
+
+        assert_eq!(seq.skip_lights(), 1);
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+        seq.confirm_covered(1, None).await.unwrap();
+        bench.indi.set_image(dark_image());
+        assert_eq!(run(&mut seq, &mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.indi), taken + 1);
+        assert_eq!(bench.mount_commands(), moved);
+    });
+}
+
+/// With the lights skipped nothing needs the mount on the target: the flip is
+/// not offered, and a confirmation given before the skip sends nothing.
+#[test]
+fn with_the_lights_skipped_no_flip_is_offered_or_made() {
+    runtime(async {
+        let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+        let prompt = offered(&seq).await;
+        let (go_tos, commands) = (bench.go_tos(), bench.phd2_commands());
+        assert!(seq.skip_lights() > 0);
+        assert!(matches!(
+            seq.offer_flip(),
+            Err(postvorta_core::pointing::NoOffer::NoLights)
+        ));
+        let refused = seq.flip(prompt, &mut events).await.unwrap_err();
+        assert!(matches!(refused, Pause::Refused(_)), "{refused}");
+        assert_eq!(bench.go_tos(), go_tos);
+        assert_eq!(bench.phd2_commands(), commands);
+        assert!(flips(&bench).is_empty());
+    });
+}
