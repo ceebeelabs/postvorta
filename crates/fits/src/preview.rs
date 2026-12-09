@@ -85,7 +85,7 @@ impl<'a> Image<'a> {
         let mut color = false;
         let mut checked = 0;
         let mut end = None;
-        for (at, card) in file.chunks_exact(CARD).enumerate() {
+        for (at, card) in file.as_chunks::<CARD>().0.iter().enumerate() {
             let keyword = std::str::from_utf8(&card[..8])
                 .map_err(|_| PreviewError::Header("not text"))?
                 .trim_end();
