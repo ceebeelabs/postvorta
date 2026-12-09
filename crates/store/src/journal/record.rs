@@ -1,8 +1,8 @@
-//! The records of format versions 1 to 8 (docs/06-session-journal.md,
+//! The records of format versions 1 to 9 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
 //! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
 //! the `guiding_interrupted` record and version 6 the `sequence_paused` and
-//! `cover_confirmed` records.
+//! `cover_confirmed` records, and version 9 the `target_centered` record.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -148,6 +148,20 @@ pub enum Entry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<String>,
     },
+    /// The sequence centered a target: the mount is on it. Nothing
+    /// recorded after it that moves the mount or changes its tracking leaves
+    /// it standing (ADR 0053). Since format version 9.
+    TargetCentered {
+        /// The target's name in the plan.
+        target: String,
+        /// The target, J2000.
+        ra_hours: f64,
+        dec_degrees: f64,
+        /// What the mount reported as its position, in the epoch of date,
+        /// when the centering ended.
+        mount_ra_hours: f64,
+        mount_dec_degrees: f64,
+    },
 }
 
 impl Entry {
@@ -167,7 +181,8 @@ impl Entry {
             | Self::FrameSaved { .. }
             | Self::OperatorResolved { .. }
             | Self::FindingAccepted { .. }
-            | Self::CoverConfirmed { .. } => return,
+            | Self::CoverConfirmed { .. }
+            | Self::TargetCentered { .. } => return,
         };
         *text = for_journal(text);
     }
@@ -181,8 +196,8 @@ pub enum CoverWord {
     Off,
 }
 
-/// Every `type` of versions 1 to 6.
-pub(super) const TYPES: [&str; 14] = [
+/// Every `type` of versions 1 to 9.
+pub(super) const TYPES: [&str; 15] = [
     "session_started",
     "run_started",
     "step_intent",
@@ -197,6 +212,7 @@ pub(super) const TYPES: [&str; 14] = [
     "guiding_interrupted",
     "sequence_paused",
     "cover_confirmed",
+    "target_centered",
 ];
 
 /// The kind and parameters of a `step_intent`.

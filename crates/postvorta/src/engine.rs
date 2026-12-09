@@ -1282,7 +1282,17 @@ impl Engine {
                 // This claim's cutoff watches from here on.
                 self.held = None;
                 self.earlier_cutoff = None;
-                self.points()?.acknowledge_sync(&sync)
+                self.points()?.acknowledge_sync(&sync)?;
+                // The operator has looked at the mount: the journal's record
+                // of a centered target may now be taken (ADR 0053).
+                let adopted = self.points()?.adopt_recorded();
+                match adopted {
+                    Ok(()) => {}
+                    Err(why) => self.view.say(format!(
+                        "the journal's record of a centered target is not taken: {why}"
+                    )),
+                }
+                Ok(())
             }
             Question::StandDown(prompt) => mount
                 .gate()
@@ -2184,7 +2194,12 @@ async fn assemble(
         if let Availability::Unavailable { reason } = solver.availability() {
             notes.push(format!("the plate solver is not available: {reason}"));
         }
-        pointing = Some(claimed.pointing(&config, solver, centering));
+        let recorded = report.as_ref().and_then(|report| report.centered.clone());
+        pointing = Some(
+            claimed
+                .pointing(&config, solver, centering)
+                .with_recorded(recorded),
+        );
         mount = Some(claimed);
     }
     let wait = deadlines.cooling_wait;

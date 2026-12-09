@@ -1342,6 +1342,167 @@ fn a_light_that_does_not_fit_offers_the_flip_which_is_confirmed_once_and_the_ses
     assert_eq!(rig.mount_sent(ABORT), 0);
 }
 
+impl Rig {
+    /// The first light centered on the west side, the target `seconds` past
+    /// the meridian, and the core killed and started again with the session
+    /// resumed. The mount keeps tracking where it was. Returns the session.
+    fn restarted_past_the_meridian(self, seconds: f64) -> (Self, String) {
+        let session = self.open(json!([lights(2)]));
+        self.to_calibration();
+        // Centered: the next question is the calibration's.
+        self.prompt("recalibration");
+        let state = self.core.state();
+        let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+            .as_f64()
+            .unwrap();
+        self.core
+            .server
+            .set_sidereal_time((ra + seconds / 3600.0).rem_euclid(24.0));
+        let rig = self.restart();
+        rig.core.done("resume", json!({"session": session}));
+        rig.confirm("cutoff_limit");
+        (rig, session)
+    }
+
+    /// Answers the questions that come before the sequence runs again.
+    fn after_the_restart(&self) {
+        for kind in ["mount_state", "guider_connect", "guiding", "dither_scale"] {
+            self.confirm(kind);
+        }
+    }
+}
+
+/// Issue #334, ADR 0053: after a restart on the first side past the meridian
+/// the journal's record of the centered target is taken once the operator has
+/// confirmed the mount, and the flip is offered as before.
+#[test]
+fn the_flip_is_offered_after_a_restart_once_the_mount_is_confirmed() {
+    let rig = Rig::start();
+    let (rig, session) = rig.restarted_past_the_meridian(600.0);
+    // Before the confirmation of the mount nothing is offered.
+    assert!(rig.core.state()["prompt"]["kind"] != "flip");
+    let journal = rig.core.journal(&session);
+    assert_eq!(
+        journal.matches("\"type\":\"target_centered\"").count(),
+        1,
+        "{journal}"
+    );
+    let sent = (
+        rig.mount_sent(GOTO),
+        rig.mount_sent(TRACK),
+        rig.mount_sent(ABORT),
+    );
+    rig.after_the_restart();
+    rig.confirm("uncover");
+    let prompt = rig.prompt("flip");
+    assert!(prompt["text"].as_str().unwrap().contains("east side"));
+    let state = rig.core.state();
+    assert_eq!(state["pause"]["kind"], "flip_needed", "{state:#}");
+    // Asking sent nothing to the mount.
+    assert_eq!(
+        (
+            rig.mount_sent(GOTO),
+            rig.mount_sent(TRACK),
+            rig.mount_sent(ABORT)
+        ),
+        sent
+    );
+    // Confirmed, it goes to the mount once.
+    rig.confirm("flip");
+    rig.core
+        .until("the flip's go-to", |_| rig.mount_sent(GOTO) > sent.0);
+    let journal = rig.core.journal(&session);
+    assert_eq!(journal.matches("\"kind\":\"flip\"").count(), 1, "{journal}");
+}
+
+/// A mount that becomes unknown after the record was taken withdraws the
+/// offer, and nothing is sent (rule 5: the unknown state is refused).
+#[test]
+fn an_offer_made_from_the_journals_record_lapses_when_the_mount_becomes_unknown() {
+    let rig = Rig::start();
+    let (rig, _) = rig.restarted_past_the_meridian(600.0);
+    rig.after_the_restart();
+    rig.confirm("uncover");
+    rig.prompt("flip");
+    let sent = (
+        rig.mount_sent(GOTO),
+        rig.mount_sent(TRACK),
+        rig.mount_sent(ABORT),
+    );
+    rig.core.server.drop_connections();
+    rig.core.until("the offer withdrawn", |state| {
+        state["prompt"]["kind"] != "flip"
+    });
+    let said = rig.core.state()["messages"].to_string();
+    assert!(said.contains("the offer of the flip lapsed"), "{said}");
+    assert_eq!(
+        (
+            rig.mount_sent(GOTO),
+            rig.mount_sent(TRACK),
+            rig.mount_sent(ABORT)
+        ),
+        sent
+    );
+}
+
+/// The mount reports a position that is not where the journal recorded the
+/// target centered: the record is not taken, the flip is not offered and the
+/// interface says why (ADR 0053).
+#[test]
+fn the_flip_is_not_offered_after_a_restart_for_a_mount_that_is_not_where_it_was_centered() {
+    let rig = Rig::start();
+    let (rig, session) = rig.restarted_past_the_meridian(600.0);
+    let state = rig.core.state();
+    let position = &state["mount"]["readings"]["position"]["value"];
+    let (ra, dec) = (
+        position["ra_hours"].as_f64().unwrap(),
+        position["dec_degrees"].as_f64().unwrap(),
+    );
+    // 0.2 degrees away: past the centering tolerance of 0.05, short of the
+    // 0.5 degrees that count as a jump.
+    rig.core.server.update(
+        MOUNT,
+        GOTO,
+        PulseState::Ok,
+        &[("RA", &ra.to_string()), ("DEC", &(dec + 0.2).to_string())],
+    );
+    rig.core.until("the moved position", |state| {
+        state["mount"]["readings"]["position"]["value"]["dec_degrees"]
+            .as_f64()
+            .is_some_and(|now| (now - dec - 0.2).abs() < 1e-6)
+    });
+    let sent = (
+        rig.mount_sent(GOTO),
+        rig.mount_sent(TRACK),
+        rig.mount_sent(ABORT),
+    );
+    rig.after_the_restart();
+    rig.confirm("uncover");
+    // The mount is not on the target any more, so a go-to to it is a new
+    // target for the operator to approve, not the flip.
+    let state = rig.core.until("the pause", |state| {
+        state["pause"]["kind"] == "needs_approval"
+    });
+    assert!(state["prompt"]["kind"] != "flip", "{state:#}");
+    let said = state["messages"].to_string();
+    assert!(
+        said.contains("record of a centered target is not taken")
+            && said.contains("from where the journal recorded First centered"),
+        "{said}"
+    );
+    // Nothing was sent to the mount.
+    assert_eq!(
+        (
+            rig.mount_sent(GOTO),
+            rig.mount_sent(TRACK),
+            rig.mount_sent(ABORT)
+        ),
+        sent
+    );
+    let journal = rig.core.journal(&session);
+    assert_eq!(journal.matches("\"kind\":\"flip\"").count(), 0, "{journal}");
+}
+
 /// ADR 0048 across sessions (issue #316): a cutoff that ran for a kept claim
 /// is known to the next session, and the operator's confirmation of the
 /// stopped mount stands it down. The refusal for a mount confirmed tracking is

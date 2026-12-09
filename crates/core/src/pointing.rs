@@ -16,7 +16,9 @@
 //! The approval of a target lapses with anything that makes the mount's
 //! position doubtful: a Stop, an unknown mount, tracking not on, or a go-to or
 //! tracking command that was not the sequence's. Nothing here is remembered
-//! across a restart.
+//! across a restart, except that the flip may go to the target the journal
+//! records as centered once the operator has confirmed the mount and it
+//! still reports being on it (ADR 0053).
 //!
 //! How PHD2 and a mount behave rests on documentation and the fakes: not
 //! checked on hardware.
@@ -28,16 +30,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use postvorta_astro::to_of_date;
+use postvorta_astro::{separation, to_of_date};
 use postvorta_model::{
     Camera, FrameId, GuiderControl, GuiderEvent, GuiderState, GuiderStatus, IntentJournal, J2000,
-    MountControl, MountStatus, Outcome, PierSide, Reading, Settle, Solver, Tracking,
+    MountControl, MountStatus, OfDate, Outcome, PierSide, Reading, Settle, Solver, Tracking,
 };
 use postvorta_motion::{
     Clock, FlipPrompt, FlipRefusal, GotoRefusal, Guided, MotionGate, Phase, Plan as Meridian,
     Prediction, Refusal, State, SyncData, TrackingOff,
 };
 use postvorta_store::journal::{Entry, Journal};
+use postvorta_store::reconcile::CenteredRecord;
 
 use crate::Aside;
 use crate::budget::{self, Fits};
@@ -69,6 +72,16 @@ pub struct LightTarget<'a> {
     pub imaged: bool,
 }
 
+/// A target the sequence has just centered, for the journal's record of it
+/// (ADR 0053).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Centered {
+    pub target: String,
+    pub position: J2000,
+    /// What the mount reported as its position when the centering ended.
+    pub mount: OfDate,
+}
+
 /// The exposure that is watched, for the mark in the journal.
 #[derive(Clone, Copy, Debug)]
 pub struct Watched {
@@ -81,8 +94,9 @@ pub struct Watched {
 pub enum NoOffer {
     /// The sequence commands no mount.
     NoMount,
-    /// The sequence has not centered a target in this run, or the mount is no
-    /// longer on it: there is no target to flip. The gate's flip goes to the
+    /// The sequence has not centered a target in this run and the journal's
+    /// record of one was not adopted (ADR 0053), or the mount is no longer on
+    /// it: there is no target to flip. The gate's flip goes to the
     /// target the mount points at, not to one the sequence names.
     NotOnTarget(String),
     /// The time is not known, so the target cannot be converted.
@@ -160,6 +174,13 @@ pub trait Pointing<C: Camera>: Send + Sync {
     /// said yet: each is said once. It waits, no longer than the cutoff lead,
     /// for the cutoff to say whether tracking is off.
     fn limit_reached(&mut self, timer: &impl Timer) -> impl Future<Output = Option<Pause>> + Send;
+
+    /// The target that was centered since this was last asked, once: the
+    /// sequence records it in the journal. `None` for a sequence that centered
+    /// nothing, or whose mount did not report a settled position.
+    fn take_centered(&mut self) -> Option<Centered> {
+        None
+    }
 
     /// The question whether the mount may be flipped now, for the target it
     /// was centered on. Only the gate makes it, and only if every
@@ -295,6 +316,10 @@ impl<C: Camera, P: Pointing<C>> Pointing<C> for Option<P> {
 
     fn offer_flip(&self) -> Result<FlipPrompt, NoOffer> {
         self.as_ref().map_or(Err(NoOffer::NoMount), P::offer_flip)
+    }
+
+    fn take_centered(&mut self) -> Option<Centered> {
+        self.as_mut().and_then(P::take_centered)
     }
 
     async fn flip(
@@ -532,6 +557,17 @@ pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch = GS> {
     poll: Duration,
     health: Mutex<Health>,
     held: Option<Held>,
+    /// What the journal recorded as centered before the core started, until
+    /// the operator confirms the mount (ADR 0053).
+    recorded: Option<CenteredRecord>,
+    /// That target, once the operator confirmed the mount and it still
+    /// reports being on it. The flip alone uses it: nothing else treats the
+    /// target as held.
+    adopted: Option<Held>,
+    /// Why the recorded target was not adopted.
+    unadopted: Option<String>,
+    /// Centered since it was last taken.
+    centered: Option<Centered>,
     /// Guiding settled and is expected to go on.
     guiding: bool,
     /// The target the operator is asked about, and the side expected.
@@ -581,6 +617,10 @@ where
             poll: crate::sequence::DEFAULT_POLL,
             health: Mutex::default(),
             held: None,
+            recorded: None,
+            adopted: None,
+            unadopted: None,
+            centered: None,
             guiding: false,
             asked: None,
             approval: None,
@@ -591,6 +631,90 @@ where
             recalibrate: false,
             said_cutoff: 0,
         }
+    }
+
+    /// What the journal recorded as centered when the core was started
+    /// (`Report::centered`). It stands for nothing until
+    /// [`Self::adopt_recorded`].
+    pub fn with_recorded(mut self, recorded: Option<CenteredRecord>) -> Self {
+        self.recorded = recorded;
+        self
+    }
+
+    /// The operator has confirmed the mount after the core started. The
+    /// journal's record of a centered target becomes the target the flip may
+    /// go to only if the mount is known and tracking, and reports a settled
+    /// position within the centering tolerance of where it was when the
+    /// record was made (ADR 0053). Otherwise the reason is kept for the
+    /// operator and returned. Only the confirmation of the mount may call it.
+    pub fn adopt_recorded(&mut self) -> Result<(), String> {
+        let Some(record) = self.recorded.take() else {
+            return Ok(());
+        };
+        let refuse = |this: &mut Self, why: String| {
+            this.unadopted = Some(why.clone());
+            Err(why)
+        };
+        if self.held.is_some() {
+            return Ok(());
+        }
+        match self.gate.state() {
+            State::Known(Phase::Tracking) => {}
+            State::Known(phase) => {
+                return refuse(
+                    self,
+                    format!("the mount is {phase:?}, not tracking the recorded target"),
+                );
+            }
+            State::Unknown(cause) => {
+                return refuse(self, format!("the mount's state is unknown: {cause}"));
+            }
+        }
+        let position = self.gate.position_reading();
+        let Some(reported) = position.settled().copied() else {
+            return refuse(
+                self,
+                format!("the mount's position is not settled ({position:?})"),
+            );
+        };
+        let valid = (|| {
+            let at = |ra, dec| {
+                Some((
+                    postvorta_model::Hours::new(ra)?,
+                    postvorta_model::Degrees::new(dec)?,
+                ))
+            };
+            let (ra, dec) = at(record.ra_hours, record.dec_degrees)?;
+            let target = J2000::new(ra, dec)?;
+            let (ra, dec) = at(record.mount_ra_hours, record.mount_dec_degrees)?;
+            Some((target, OfDate::new(ra, dec)?))
+        })();
+        let Some((target, then)) = valid else {
+            return refuse(
+                self,
+                "the journal's record of the target is not valid".to_owned(),
+            );
+        };
+        let apart = separation(then, reported).get();
+        let tolerance = self.settings.centering.tolerance.get();
+        if apart > tolerance {
+            return refuse(
+                self,
+                format!(
+                    "the mount reports a position {apart:.4}° from where the journal recorded \
+                     {} centered, beyond the centering tolerance of {tolerance}°",
+                    record.target
+                ),
+            );
+        }
+        self.adopted = Some(Held {
+            target: record.target,
+            position: target,
+            interruptions: self.gate.interruptions(),
+            moves: self.gate.moves(),
+        });
+        self.unadopted = None;
+        Ok(())
     }
 
     /// How often the app state is read and the star's age looked at.
@@ -669,7 +793,11 @@ where
 
     /// Why the mount is not tracking where the sequence put it.
     fn off_target(&self) -> Option<String> {
-        let held = self.held.as_ref()?;
+        self.off_target_of(self.held.as_ref()?)
+    }
+
+    /// Why the mount is not tracking where `held` says it was put.
+    fn off_target_of(&self, held: &Held) -> Option<String> {
         match self.gate.state() {
             State::Unknown(cause) => {
                 return Some(format!("the mount's state is unknown: {cause}"));
@@ -891,11 +1019,18 @@ where
     }
 
     fn offer_flip(&self) -> Result<FlipPrompt, NoOffer> {
-        let held = self
-            .held
-            .as_ref()
-            .ok_or_else(|| NoOffer::NotOnTarget("the sequence has not centered one".to_owned()))?;
-        if let Some(why) = self.off_target() {
+        let held = self.flip_held().ok_or_else(|| {
+            NoOffer::NotOnTarget(match &self.unadopted {
+                Some(why) => format!(
+                    "the sequence has not centered one in this run, and the journal's record of \
+                     one was not adopted: {why}"
+                ),
+                None => "the sequence has not centered one in this run, and the journal records \
+                         none that the mount is still on"
+                    .to_owned(),
+            })
+        })?;
+        if let Some(why) = self.off_target_of(held) {
             return Err(NoOffer::NotOnTarget(why));
         }
         let at = self.centering.time().utc().map_err(NoOffer::Time)?;
@@ -913,10 +1048,10 @@ where
     ) -> Result<(), Pause> {
         let refused = |why: String| Pause::Refused(format!("the flip was not sent: {why}"));
         let held = self
-            .held
-            .clone()
+            .flip_held()
+            .cloned()
             .ok_or_else(|| refused("the sequence has not centered a target".to_owned()))?;
-        if let Some(why) = self.off_target() {
+        if let Some(why) = self.off_target_of(&held) {
             return Err(refused(why));
         }
         let at = self
@@ -946,6 +1081,7 @@ where
         // Refused before anything was sent to the mount: the target is still
         // where the sequence put it.
         let flipped = flipped.map_err(|refusal| refused(refusal.to_string()))?;
+        self.adopted = None;
         if let Err(cause) = flipped.ended {
             self.held = None;
             return Err(Pause::FlipFailed(format!(
@@ -980,6 +1116,10 @@ where
             moves: centered.moves,
         });
         Ok(())
+    }
+
+    fn take_centered(&mut self) -> Option<Centered> {
+        self.centered.take()
     }
 
     fn rest(&mut self) {
@@ -1060,8 +1200,10 @@ where
         // The go-to stops PHD2's capture first: what PHD2 says about that is
         // not a loss.
         self.held = None;
+        self.adopted = None;
         self.guiding = false;
         self.dither_due = false;
+        self.centered = None;
         let centering = self.centering_settings();
         let centered = self
             .centering
@@ -1086,6 +1228,18 @@ where
             // Not the count now: a command since the last solve is not ours.
             moves: centered.moves,
         });
+        // What the journal records of it. Without a settled position there is
+        // nothing to compare with after a restart, and none is recorded.
+        self.centered = self
+            .gate
+            .position_reading()
+            .settled()
+            .copied()
+            .map(|mount| Centered {
+                target: target.name.to_owned(),
+                position: target.position,
+                mount,
+            });
         Ok(())
     }
 
@@ -1294,6 +1448,12 @@ where
     Tm: Time,
     Watch: GuiderStatus,
 {
+    /// The target a flip goes to: the one this run centered, or else the one
+    /// the journal recorded and the operator's confirmation adopted.
+    fn flip_held(&self) -> Option<&Held> {
+        self.held.as_ref().or(self.adopted.as_ref())
+    }
+
     /// What a go-to to the target would do, or why the sequence does not make
     /// one. A go-to that would be the meridian flip of a target being imaged
     /// is the flip step's (ADR 0011).

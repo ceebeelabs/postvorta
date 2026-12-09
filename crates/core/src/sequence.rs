@@ -854,6 +854,19 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 // whatever it stopped.
                 self.look(events)?;
                 pointed?;
+                // What a restart may take as centered (ADR 0053). A record
+                // that cannot be written is only a claim lost: after a
+                // restart no flip is offered for it.
+                if let Some(centered) = self.pointing.take_centered() {
+                    let record = Entry::TargetCentered {
+                        target: centered.target,
+                        ra_hours: centered.position.ra().get(),
+                        dec_degrees: centered.position.dec().get(),
+                        mount_ra_hours: centered.mount.ra().get(),
+                        mount_dec_degrees: centered.mount.dec().get(),
+                    };
+                    let _ = self.capture.journal().append(record).await;
+                }
             }
             let cooling = self.plan.cooling;
             if let Some(cooling) = cooling {

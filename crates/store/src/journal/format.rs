@@ -25,6 +25,8 @@ const SEQUENCE_VERSION: u64 = 6;
 const STOP_VERSION: u64 = 7;
 /// Adds `command_id` to `cover_confirmed`.
 const COVER_COMMAND_VERSION: u64 = 8;
+/// Adds the `target_centered` record.
+const CENTERED_VERSION: u64 = 9;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -32,6 +34,7 @@ fn version(entry: &Entry) -> u64 {
             command: RecordedStep::Disconnect { .. },
             ..
         } => DISCONNECT_VERSION,
+        Entry::TargetCentered { .. } => CENTERED_VERSION,
         Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         Entry::ImageNotKept { .. } => UNCLAIMED_VERSION,
         Entry::GuidingInterrupted { .. } => GUIDING_VERSION,
@@ -126,7 +129,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=COVER_COMMAND_VERSION) => v,
+        Some(v @ FIRST_VERSION..=CENTERED_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };
