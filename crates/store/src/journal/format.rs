@@ -23,6 +23,8 @@ const GUIDING_VERSION: u64 = 5;
 const SEQUENCE_VERSION: u64 = 6;
 /// Adds `stop_during_exposure` to `commit_intent`.
 const STOP_VERSION: u64 = 7;
+/// Adds `command_id` to `cover_confirmed`.
+const COVER_COMMAND_VERSION: u64 = 8;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -33,6 +35,10 @@ fn version(entry: &Entry) -> u64 {
         Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         Entry::ImageNotKept { .. } => UNCLAIMED_VERSION,
         Entry::GuidingInterrupted { .. } => GUIDING_VERSION,
+        Entry::CoverConfirmed {
+            command_id: Some(_),
+            ..
+        } => COVER_COMMAND_VERSION,
         Entry::SequencePaused { .. } | Entry::CoverConfirmed { .. } => SEQUENCE_VERSION,
         Entry::CommitIntent {
             stop_during_exposure: true,
@@ -120,7 +126,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=STOP_VERSION) => v,
+        Some(v @ FIRST_VERSION..=COVER_COMMAND_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };
