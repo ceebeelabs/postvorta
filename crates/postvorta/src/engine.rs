@@ -788,8 +788,13 @@ impl Engine {
             ))
             .await;
         let mount = attached.map_err(|why| self.not_opened("the mount was not claimed", why))?;
+        // A Stop meanwhile went through the claim there was, not this one:
+        // it is dropped, having sent nothing.
+        if self.presses.count() != stops {
+            return Err("Stop was pressed while the mount was being claimed".to_owned());
+        }
         self.claiming = Some(Arc::new(mount));
-        self.claim_question().await?;
+        self.claim_question(stops).await?;
         Ok(Next::Answer(json!({})))
     }
 
@@ -797,7 +802,7 @@ impl Engine {
     /// mount's state is asked: a driver that is not connected would have to be
     /// connected by a command, which needs a session's record, and PHD2 and the
     /// pointing are a session's.
-    async fn claim_question(&mut self) -> Result<(), String> {
+    async fn claim_question(&mut self, stops: u64) -> Result<(), String> {
         let Some(mount) = self.claiming.clone() else {
             return Ok(());
         };
@@ -810,6 +815,11 @@ impl Engine {
         let question = self
             .during(async move { asking.question(needs).await })
             .await;
+        // A Stop meanwhile let the claim go and withdrew the question.
+        if self.presses.count() != stops {
+            self.claiming = None;
+            return Err("Stop was pressed while the mount was being asked about".to_owned());
+        }
         let why = match question {
             Ok(Some(question @ Question::State(_))) => {
                 let text = question_text(&question, &mount, None);
@@ -1278,7 +1288,7 @@ impl Engine {
                 // With no session nothing runs on: the answer is all.
                 if let Err(why) = self.answer(question, command_id, stops).await {
                     // Asked anew, from what holds now.
-                    let _ = self.claim_question().await;
+                    let _ = self.claim_question(stops).await;
                     return Err(why);
                 }
                 Ok(Next::Answer(json!({})))

@@ -1098,12 +1098,47 @@ fn a_mount_not_confirmed_with_no_session_is_sent_nothing_and_stop_withdraws_the_
     rig.claim_with_no_session();
     rig.prompt("mount_state");
     rig.core.stop();
+    // The driver reports the abort's tracking off only at its next poll, and
+    // takes tracking on sent before that for a repeat: it is waited for.
     rig.core.until("the question withdrawn", |state| {
-        state["prompt"].is_null() && state["stop"]["mount"]["state"] == "done"
+        state["prompt"].is_null()
+            && state["stop"]["mount"]["state"] == "done"
+            && state["mount"]["readings"]["tracking"]["value"] == "off"
     });
     rig.connect_mount_elsewhere(true);
     rig.alerted(false);
     rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_stop_while_the_mount_is_claimed_or_asked_about_leaves_no_claim_and_no_question() {
+    // The Stop falls at different points of the wait for the claim and for
+    // the question.
+    for after in [0, 10, 40, 120] {
+        let rig = Rig::tracking_with_no_session();
+        rig.core.done("mount", json!({}));
+        let id = rig.prompt("cutoff_limit")["id"].clone();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                rig.core.command("confirm", json!({"prompt_id": id}));
+            });
+            thread::sleep(Duration::from_millis(after));
+            rig.core.stop();
+        });
+        rig.core.until("the stop", |state| {
+            state["stop"]["mount"]["state"] == "done"
+                && state["mount"]["readings"]["tracking"]["value"] == "off"
+        });
+        thread::sleep(Duration::from_millis(500));
+        let state = rig.core.state();
+        assert!(state["prompt"].is_null(), "{after}: {state:#}");
+        assert_eq!(
+            state["mount"]["cutoff_running"], false,
+            "{after}: {state:#}"
+        );
+        // Only what the other client sent, and the abort.
+        assert_eq!(rig.mount_sent(TRACK), 1, "{after}");
+    }
 }
 
 #[test]
