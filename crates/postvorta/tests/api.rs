@@ -650,6 +650,40 @@ fn a_finding_is_resolved_and_the_frame_taken_again_only_on_request() {
     assert_eq!(core.files(&session), [name]);
 }
 
+/// A quiet stream still says something the page can see, so that a network that
+/// drops silently shows as a stale view.
+#[test]
+fn a_quiet_stream_sends_a_named_heartbeat_the_page_can_hear() {
+    use std::io::Read;
+
+    let (home, server) = (TempHome::new(), fake());
+    home.configure(&configuration(&home, &server));
+    let mut running = postvorta::start(home.path(), None).unwrap();
+    let limits = postvorta::Limits {
+        heartbeat: Duration::from_millis(100),
+        ..postvorta::Limits::default()
+    };
+    let serving = running.listen().unwrap().with_limits(limits);
+    let address = serving.address();
+    thread::spawn(move || serving.run());
+    let token = fs::read_to_string(home.support().join("token")).unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(LONG)).unwrap();
+    let request = format!(
+        "GET /api/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n",
+        token.trim()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut said = String::new();
+    let mut chunk = [0u8; 4096];
+    while said.matches("event: alive\n").count() < 2 {
+        let n = stream.read(&mut chunk).unwrap();
+        assert_ne!(n, 0, "the stream ended: {said}");
+        said.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+    assert!(said.contains("event: alive\ndata:"), "{said}");
+}
+
 #[test]
 fn idle_and_slow_connections_are_closed_and_streams_are_counted() {
     use std::io::Read;

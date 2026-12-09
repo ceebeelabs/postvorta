@@ -199,12 +199,18 @@ pub struct Events(pub BufReader<TcpStream>);
 impl Events {
     /// The next snapshot, `None` once the stream has ended.
     pub fn next(&mut self) -> Option<Value> {
+        let mut heartbeat = false;
         loop {
             let mut line = String::new();
             if self.0.read_line(&mut line).unwrap() == 0 || line == "0\r\n" {
                 return None;
             }
-            if let Some(data) = line.strip_prefix("data: ") {
+            if line.starts_with("event: alive") {
+                heartbeat = true;
+            } else if line == "\n" {
+                heartbeat = false;
+            }
+            if let Some(data) = line.strip_prefix("data: ").filter(|_| !heartbeat) {
                 return Some(serde_json::from_str(data.trim_end()).unwrap());
             }
         }

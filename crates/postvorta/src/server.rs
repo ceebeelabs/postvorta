@@ -90,6 +90,10 @@ pub struct Limits {
     pub body: Duration,
     /// How long a client may take nothing of what is being written to it.
     pub stall: Duration,
+    /// How often a quiet event stream sends a named `alive` event, which the
+    /// page hears and a comment it would not. The page calls its view stale
+    /// when nothing comes for three times this.
+    pub heartbeat: Duration,
 }
 
 impl Default for Limits {
@@ -100,6 +104,7 @@ impl Default for Limits {
             head: Duration::from_secs(10),
             body: Duration::from_secs(10),
             stall: Duration::from_secs(30),
+            heartbeat: Duration::from_secs(5),
         }
     }
 }
@@ -132,7 +137,7 @@ pub(crate) fn listening(
     }
     let listening = match address.ip() {
         IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
+        IpAddr::V6(ip) => format!("[{}]", crate::config::ipv6_text(ip)),
     };
     let mut names: Vec<String> = Vec::new();
     let own = ["localhost", "127.0.0.1", "[::1]"].map(String::from);
@@ -407,6 +412,9 @@ async fn events(State(access): State<Arc<Access>>, headers: HeaderMap) -> Respon
     // The receiver kept in `access` never reads, so to its clone the latest
     // snapshot is new, and while there is none the stream waits.
     let snapshots = access.snapshots.clone();
+    let beat = KeepAlive::new()
+        .interval(access.limits.heartbeat)
+        .event(Event::default().event("alive").data("alive"));
     let subscriber = Subscriber {
         snapshots,
         headers,
@@ -414,7 +422,7 @@ async fn events(State(access): State<Arc<Access>>, headers: HeaderMap) -> Respon
         _permit: permit,
     };
     Sse::new(Feed(Box::pin(subscriber.next())))
-        .keep_alive(KeepAlive::default())
+        .keep_alive(beat)
         .into_response()
 }
 
@@ -629,6 +637,34 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_name_is_matched_as_a_browser_writes_it() {
+        let mut configured = Vec::new();
+        for written in [
+            "[2001:0DB8::7]",
+            "[2001:db8:0:0:0:0:0:7]",
+            "[::ffff:192.0.2.1]",
+        ] {
+            configured.push(crate::config::canonical_host_name(written));
+        }
+        assert_eq!(
+            configured,
+            ["[2001:db8::7]", "[2001:db8::7]", "[::ffff:c000:201]"]
+        );
+        let names = listening(Some(at("[::]:8080")), &configured).unwrap().names;
+        for host in ["[2001:db8::7]:8080", "[::ffff:c000:201]"] {
+            assert!(is_ours(host, &names), "{host}");
+        }
+        assert!(!is_ours("[2001:0db8::7]:8080", &names));
+        // The listen address too, whatever its spelling.
+        let names = names_of("[2001:0db8:0:0:0:0:0:7]:9000");
+        assert!(is_ours("[2001:db8::7]:9000", &names));
+    }
+
+    fn names_of(listen: &str) -> Vec<String> {
+        listening(Some(at(listen)), &[]).unwrap().names
+    }
+
+    #[test]
     fn an_address_that_names_no_device_stops_without_a_configured_name() {
         assert_eq!(names("0.0.0.0:9000", &[]), Err(at("0.0.0.0:9000")));
         assert_eq!(names("[::]:9000", &[]), Err(at("[::]:9000")));
@@ -773,6 +809,20 @@ mod tests {
             let named = probe("mac.local:9000", Some("right"));
             let listed = probe("192.0.2.1:9000", Some("right"));
             let seen = statuses("0.0.0.0:9000", &["mac.local"], &[&named, &listed]);
+            assert_eq!(seen, [404, 403]);
+        }
+
+        #[test]
+        fn an_ipv6_name_given_expanded_is_answered_as_a_browser_writes_it() {
+            let compressed = probe("[2001:db8::7]:9000", Some("right"));
+            let expanded = probe("[2001:0db8::7]:9000", Some("right"));
+            let seen = statuses(
+                "[::]:9000",
+                &[&crate::config::canonical_host_name(
+                    "[2001:0DB8:0:0:0:0:0:7]",
+                )],
+                &[&compressed, &expanded],
+            );
             assert_eq!(seen, [404, 403]);
         }
 

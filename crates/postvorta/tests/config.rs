@@ -96,7 +96,7 @@ fn every_value_that_is_written_is_read() {
         &home,
         r#"
 listen = "0.0.0.0:9000"
-host_names = ["Mac.local", "192.0.2.7", "[2001:db8::7]"]
+host_names = ["Mac.local", "192.0.2.7", "[2001:0DB8:0:0:0:0:0:7]"]
 [camera]
 device = "Test Camera"
 serial = "TEST-SERIAL-1"
