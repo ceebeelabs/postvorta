@@ -1,0 +1,144 @@
+//! Keeping the Mac awake: `caffeinate -i -s -w <this process>` for as long as
+//! a session is active or paused (ADR 0035; docs/07-architecture.md, section
+//! 9).
+//!
+//! The child is owned by a thread of its own, so that starting or ending it
+//! delays nothing of the core's, a Stop and the tracking cutoff included. That
+//! it runs is all that is said of it: what it prevents is up to macOS.
+
+use std::io;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+/// How often a running child is looked at. A choice, not a measurement.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// What is known of the child.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Awake {
+    /// No session needs it.
+    Off,
+    /// It has not yet been started.
+    Starting,
+    Running,
+    /// It could not be started, or ended early; with why.
+    Not(String),
+}
+
+pub(crate) struct KeepAwake {
+    /// The session it is wanted for, by a number that is new for each opening.
+    wanted: Option<u64>,
+    send: Sender<Option<u64>>,
+    /// What became of it, and for which session.
+    heard: watch::Receiver<(Option<u64>, Awake)>,
+}
+
+impl KeepAwake {
+    /// `program` is run when [`Self::want`] first names a session.
+    pub(crate) fn new(program: PathBuf) -> io::Result<Self> {
+        let (send, wanted) = mpsc::channel();
+        let (report, heard) = watch::channel((None, Awake::Off));
+        thread::Builder::new()
+            .name("keep-awake".to_owned())
+            .spawn(move || tend(&program, &wanted, &report))?;
+        Ok(Self {
+            wanted: None,
+            send,
+            heard,
+        })
+    }
+
+    /// Wants it for `session`, or not at all. It does not wait. A session gets
+    /// one child: one that failed or ended is not replaced.
+    pub(crate) fn want(&mut self, session: Option<u64>) {
+        if session != self.wanted {
+            self.wanted = session;
+            // A thread that is gone is said by [`Self::state`].
+            let _ = self.send.send(session);
+        }
+    }
+
+    pub(crate) fn state(&self) -> Awake {
+        if self.wanted.is_none() {
+            return Awake::Off;
+        }
+        if self.heard.has_changed().is_err() {
+            return Awake::Not("what looks after caffeinate stopped".to_owned());
+        }
+        match &*self.heard.borrow() {
+            (session, state) if *session == self.wanted => state.clone(),
+            _ => Awake::Starting,
+        }
+    }
+}
+
+/// The thread: starts and ends the child as asked, until the core is gone.
+fn tend(
+    program: &std::path::Path,
+    wanted: &Receiver<Option<u64>>,
+    report: &watch::Sender<(Option<u64>, Awake)>,
+) {
+    let mut session = None;
+    let mut child: Option<Child> = None;
+    loop {
+        match wanted.recv_timeout(LOOK_EVERY) {
+            Ok(next) => {
+                end(&mut child);
+                session = next;
+                if session.is_none() {
+                    report.send_replace((None, Awake::Off));
+                    continue;
+                }
+                let started = Command::new(program)
+                    .args(["-i", "-s", "-w", &std::process::id().to_string()])
+                    // Nothing of ours is left open in it.
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                let state = match started {
+                    Ok(started) => {
+                        child = Some(started);
+                        Awake::Running
+                    }
+                    Err(error) => Awake::Not(format!("caffeinate could not be started: {error}")),
+                };
+                report.send_replace((session, state));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let Some(running) = child.as_mut() else {
+                    continue;
+                };
+                let why = match running.try_wait() {
+                    Ok(None) => continue,
+                    Ok(Some(status)) => {
+                        child = None;
+                        format!("caffeinate ended early ({status})")
+                    }
+                    // Kept, to be ended with its session.
+                    Err(error) => format!("whether caffeinate runs is not known: {error}"),
+                };
+                report.send_replace((session, Awake::Not(why)));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                end(&mut child);
+                return;
+            }
+        }
+    }
+}
+
+fn end(child: &mut Option<Child>) {
+    if let Some(mut child) = child.take() {
+        // If it cannot be killed it is not waited for, which could take for
+        // ever; `-w` still releases it when this process ends.
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+    }
+}
