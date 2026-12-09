@@ -62,7 +62,7 @@ pub(crate) enum Command {
     /// opened.
     Resume { session: Option<SessionId> },
     /// The operator's confirmation of the mount and approval of the tracking
-    /// cutoff's limits with no session (ADR 0051).
+    /// cutoff's limits with no session (ADR 0053).
     Mount,
     /// The answer "yes, it is so" to the prompt `prompt`. `pier_side` is for
     /// the approval of a target.
@@ -128,10 +128,15 @@ pub(crate) enum Submitted {
 }
 
 impl Commands {
+    #[cfg(test)]
     pub(crate) fn new(run_id: String) -> (Arc<Self>, Inbox) {
+        Self::quitting_with(run_id, Presses::default())
+    }
+
+    /// As [`Self::new`], with the presses a run of the sequence looks at.
+    pub(crate) fn quitting_with(run_id: String, presses: Presses) -> (Arc<Self>, Inbox) {
         let (jobs, received) = mpsc::channel(WAITING);
         let (pressed, noticed) = watch::channel(());
-        let presses = Presses::default();
         let commands = Arc::new(Self {
             run_id,
             hashes: [RandomState::new(), RandomState::new()],

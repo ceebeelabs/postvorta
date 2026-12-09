@@ -251,8 +251,9 @@ impl Server {
         self
     }
 
-    /// From here on SIGINT and SIGTERM end the process only once the journals
-    /// have written what they were given, or after a bounded wait. It takes
+    /// From here on SIGINT, SIGTERM and SIGHUP end the process only once the
+    /// frame commits and steps under way are done and the journals have
+    /// written what they were given, or after a bounded wait. It takes
     /// the signals of the whole process, so only the binary calls it.
     pub fn end_on_signals(&self) -> io::Result<()> {
         shutdown::on_signals(self.writers.clone(), self.logs.clone())
@@ -274,7 +275,10 @@ impl Server {
             .build()?
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(self.listener)?;
-                let (commands, inbox) = Commands::new(run_id.clone());
+                let (commands, inbox) = Commands::quitting_with(
+                    run_id.clone(),
+                    postvorta_core::stop::Presses::with_quit(self.writers.quit_flag()),
+                );
                 let (core, snapshots) = engine::Engine::new(
                     self.config,
                     run_id,

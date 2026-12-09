@@ -825,3 +825,85 @@ fn the_mount_is_not_confirmed_with_no_mount_configured() {
     let state = core.state();
     assert!(state["prompt"].is_null(), "{state:#}");
 }
+
+/// The journal's records as JSON.
+fn records(journal: &str) -> Vec<Value> {
+    journal
+        .lines()
+        // Each line is a checksum and a space, then the JSON.
+        .map(|line| serde_json::from_str(&line[9..]).unwrap())
+        .collect()
+}
+
+/// The longest a signal may take to end the core with work under way.
+const QUIT_BOUND: Duration = Duration::from_secs(20);
+
+#[test]
+fn a_signal_during_a_frame_commit_ends_the_core_after_the_frame_is_saved() {
+    let server = fake();
+    // The image stops after 1,500 bytes of its message, and goes on 2 s later.
+    server.slow_next_blob(1500, Duration::from_secs(2));
+    let core = Core::start_with(server, configuration);
+    let session = core.start_plan(json!([lights(1)]));
+    let path = core.home.path().join("data").join(&session);
+    // The delivery has begun when its temporary file is there.
+    let from = Instant::now();
+    while !path.join("Test-Target").exists() {
+        assert!(from.elapsed() < QUIT_BOUND, "no delivery");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let Core { served, home, .. } = core;
+    let sent = Instant::now();
+    let (status, said) = served.quit("TERM");
+    let took = sent.elapsed();
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert!(took < QUIT_BOUND, "{took:?}");
+    let journal = fs::read_to_string(path.join("journal.jsonl")).unwrap();
+    let kinds: Vec<String> = records(&journal)
+        .iter()
+        .map(|record| record["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(kinds.contains(&"commit_intent".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"frame_saved".to_owned()), "{kinds:?}");
+    let log = fs::read_to_string(home.logs().join("postvorta.log")).unwrap();
+    assert!(!log.contains("work under way"), "{log}");
+    let saved: Vec<_> = walk_fits(&path);
+    assert_eq!(saved.len(), 1, "{saved:?}");
+}
+
+fn walk_fits(folder: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk_fits(&path));
+        } else if path.extension().is_some_and(|e| e == "fits") {
+            found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn closing_the_terminal_takes_the_path_of_a_signal_to_quit() {
+    let core = start();
+    let session = core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let journal = core.journal(&session);
+    let Core {
+        mut served, home, ..
+    } = core;
+    // The terminal is gone: nothing can be written to the output.
+    served.close_output();
+    let (status, _) = served.quit_unread("HUP");
+    assert_eq!(status.code(), Some(0));
+    let log = fs::read_to_string(home.logs().join("postvorta.log")).unwrap();
+    assert!(log.contains("stopped: asked to by a signal"), "{log}");
+    assert!(!log.contains("not written"), "{log}");
+    let path = home
+        .path()
+        .join("data")
+        .join(&session)
+        .join("journal.jsonl");
+    assert_eq!(fs::read_to_string(path).unwrap(), journal);
+}

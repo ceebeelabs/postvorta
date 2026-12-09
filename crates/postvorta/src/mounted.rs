@@ -136,7 +136,7 @@ pub(crate) struct Needs {
 /// until the [`Mount`] is dropped. There is no other way to a `Mount`, so none
 /// is without it. PHD2's client is made and not connected. Nothing is sent.
 /// With no `journal` (no session is open) the claim is made as a session's
-/// is after it closed: every command that needs a record is refused (ADR 0051).
+/// is after it closed: every command that needs a record is refused (ADR 0053).
 pub(crate) async fn attach(
     config: &Config,
     setup: MountSetup,

@@ -13,7 +13,7 @@
 //! is sent to both, with or without a session. The mount is read from startup,
 //! and the cutoff of a confirmed mount goes on after its session (ADR 0047).
 //! The operator can also approve the limits and confirm the mount with no
-//! session at all (ADR 0051).
+//! session at all (ADR 0053).
 //!
 //! While a session is active or paused, or a tracking cutoff may still act,
 //! the Mac is kept awake ([`crate::keep_awake`]).
@@ -156,7 +156,7 @@ enum Ask {
     /// The hour angle the tracking cutoff stops at, before a session with a
     /// mount is opened.
     CutoffLimit(Opening),
-    /// The same, with no session: only the mount is claimed (ADR 0051).
+    /// The same, with no session: only the mount is claimed (ADR 0053).
     HoldLimit,
     /// A question about the mount or PHD2 before the sequence goes on.
     Mount(Question),
@@ -365,7 +365,7 @@ pub(crate) struct Engine {
     held: Option<Arc<Mount>>,
     /// The mount claimed with no session, whose limits the operator approved
     /// and which they have not yet confirmed. It replaces `held` only once
-    /// confirmed; until then it sends nothing (ADR 0051).
+    /// confirmed; until then it sends nothing (ADR 0053).
     claiming: Option<Arc<Mount>>,
     /// The mount as read from startup. It cannot command it.
     watched: Option<IndiMountStatus>,
@@ -733,7 +733,7 @@ impl Engine {
     }
 
     /// The operator asks to confirm the mount and approve the limits with no
-    /// session (ADR 0051). Like a session's, the limits are asked first, so
+    /// session (ADR 0053). Like a session's, the limits are asked first, so
     /// that nothing holds the mount without its cutoff. Nothing is sent.
     fn hold_mount(&mut self, stops: u64) -> Result<Next, String> {
         if self.presses.count() != stops {

@@ -108,7 +108,7 @@ impl TempHome {
         };
         Served {
             child,
-            stdout,
+            stdout: Some(stdout),
             said,
             address,
         }
@@ -137,7 +137,7 @@ pub fn stderr(output: &Output) -> String {
 /// The binary while it serves. Dropping it kills it.
 pub struct Served {
     child: Child,
-    stdout: BufReader<ChildStdout>,
+    stdout: Option<BufReader<ChildStdout>>,
     said: String,
     pub address: SocketAddr,
 }
@@ -153,15 +153,29 @@ impl Served {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         let mut said = std::mem::take(&mut self.said);
-        self.stdout.read_to_string(&mut said).unwrap();
+        if let Some(stdout) = &mut self.stdout {
+            stdout.read_to_string(&mut said).unwrap();
+        }
         let mut error = self.child.stderr.take().unwrap();
         error.read_to_string(&mut said).unwrap();
         said
     }
 
+    /// Closes the ends of the pipes it writes to, as a terminal that is gone
+    /// does.
+    pub fn close_output(&mut self) {
+        self.stdout = None;
+        self.child.stderr = None;
+    }
+
     /// Asks it to quit with the signal named, as `kill` does, and gives how it
     /// ended and everything it printed.
-    pub fn quit(mut self, signal: &str) -> (ExitStatus, String) {
+    pub fn quit(self, signal: &str) -> (ExitStatus, String) {
+        self.quit_unread(signal)
+    }
+
+    /// As [`Self::quit`], reading what it printed only if the output is open.
+    pub fn quit_unread(mut self, signal: &str) -> (ExitStatus, String) {
         let sent = Command::new("kill")
             .args(["-s", signal, &self.child.id().to_string()])
             .status()
@@ -176,9 +190,12 @@ impl Served {
             std::thread::sleep(Duration::from_millis(10));
         };
         let mut said = std::mem::take(&mut self.said);
-        self.stdout.read_to_string(&mut said).unwrap();
-        let mut error = self.child.stderr.take().unwrap();
-        error.read_to_string(&mut said).unwrap();
+        if let Some(stdout) = &mut self.stdout {
+            stdout.read_to_string(&mut said).unwrap();
+        }
+        if let Some(mut error) = self.child.stderr.take() {
+            error.read_to_string(&mut said).unwrap();
+        }
         (status, said)
     }
 
