@@ -370,7 +370,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
 
     /// Has `told` called with each frame once it is saved: after the commit
     /// and the journal record, never before. It runs on the capture path, so
-    /// it must not wait for anything, a client least of all (rule 7 of
+    /// it must not wait for anything, a client least of all (rule 4 of
     /// docs/charter.md); it may hand the frame to another thread.
     pub fn on_saved(&mut self, told: impl Fn(&Saved) + Send + Sync + 'static) {
         self.parts.on_saved = Some(Arc::new(told));
