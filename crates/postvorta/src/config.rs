@@ -81,6 +81,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "focal_length_mm",
         ],
     ),
+    ("keep_awake", &["path"]),
     (
         "meridian",
         &[
@@ -113,6 +114,8 @@ const PHD2_PORT: u16 = 4400;
 /// ADR 0022.
 const SOLVER_PATH: &str = "/usr/local/bin/astap_cli";
 const SOLVER_DATABASES: &str = "/usr/local/opt/astap/";
+/// Where macOS has it (ADR 0035).
+const CAFFEINATE: &str = "/usr/bin/caffeinate";
 /// Settling and dithering (docs/03-guiding.md, section 2).
 const SETTLE: Settle = Settle {
     pixels: 1.5,
@@ -288,6 +291,8 @@ pub struct Config {
     pub indi_address: SocketAddr,
     pub phd2: Phd2,
     pub solver: Solver,
+    /// The program that keeps the Mac awake during a session.
+    pub keep_awake: PathBuf,
     pub meridian: Meridian,
     deadlines: Deadlines,
     mount_keys: MountKeys,
@@ -455,6 +460,11 @@ impl Config {
             focal_length_mm: solver.positive("focal_length_mm")?,
         };
 
+        let mut keep_awake = Section::take(&mut file, "keep_awake")?;
+        let keep_awake = keep_awake
+            .folder_or_file("path")?
+            .unwrap_or_else(|| CAFFEINATE.into());
+
         let mut meridian = Section::take(&mut file, "meridian")?;
         let meridian = Meridian {
             h_min: meridian.hour_angle("h_min_seconds")?.unwrap_or(H_MIN),
@@ -499,6 +509,7 @@ impl Config {
             indi_address,
             phd2,
             solver,
+            keep_awake,
             meridian,
             deadlines,
             mount_keys,
