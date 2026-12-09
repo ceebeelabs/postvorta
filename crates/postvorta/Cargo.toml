@@ -16,6 +16,7 @@ futures-core.workspace = true
 getrandom.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+png.workspace = true
 postvorta-astap = { path = "../astap" }
 postvorta-astro = { path = "../astro" }
 postvorta-core = { path = "../core" }
