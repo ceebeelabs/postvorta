@@ -1177,3 +1177,75 @@ fn a_cutoff_of_a_kept_claim_needs_no_stand_down_in_the_next_session() {
     rig.confirm("target");
     rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > 0);
 }
+
+/// The steps of a journal that have an intent: with the outcome recorded for
+/// each, or `None`.
+/// A step, its kind, and the outcome recorded and what was reported.
+type Step = (u64, String, Option<(String, String)>);
+
+fn step_outcomes(journal: &str) -> Vec<Step> {
+    let records: Vec<Value> = journal
+        .lines()
+        // Each line is a checksum and a space, then the JSON.
+        .map(|line| serde_json::from_str(&line[9..]).unwrap())
+        .collect();
+    records
+        .iter()
+        .filter(|record| record["type"] == "step_intent")
+        .map(|intent| {
+            let step = intent["step"].as_u64().unwrap();
+            let outcome = records
+                .iter()
+                .find(|record| record["type"] == "step_outcome" && record["step"] == step)
+                .map(|record| {
+                    (
+                        record["outcome"].as_str().unwrap().to_owned(),
+                        record["reported"].as_str().unwrap().to_owned(),
+                    )
+                });
+            (
+                step,
+                intent["command"]["kind"].as_str().unwrap().to_owned(),
+                outcome,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_signal_during_a_go_to_waits_for_the_outcome_and_starts_no_step() {
+    let rig = Rig::start();
+    let session = rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    // The go-to is sent and the mount is slewing.
+    let from = Instant::now();
+    while rig.mount_sent(GOTO) == 0 {
+        assert!(from.elapsed() < LONG, "no go-to");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let Rig { core, .. } = rig;
+    let Core { served, home, .. } = core;
+    let (status, said) = served.quit("TERM");
+    let journal = fs::read_to_string(
+        home.path()
+            .join("data")
+            .join(&session)
+            .join("journal.jsonl"),
+    )
+    .unwrap();
+    let steps = step_outcomes(&journal);
+    let goto = steps
+        .iter()
+        .find(|(_, kind, _)| kind == "goto")
+        .expect(&journal);
+    // Its outcome is in the journal: what the mount reported, or unknown.
+    assert!(goto.2.is_some(), "{steps:?}\n{journal}");
+    // None is left without one, so a restart finds no unknown mount.
+    assert!(
+        steps.iter().all(|(_, _, outcome)| outcome.is_some()),
+        "{steps:?}"
+    );
+    assert_eq!(status.code(), Some(0), "{said}");
+    // No step was begun after the signal: the session did not go on.
+    assert!(!journal.contains("\"frame_saved\""), "{journal}");
+}

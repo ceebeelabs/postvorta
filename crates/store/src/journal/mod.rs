@@ -11,12 +11,13 @@ mod record;
 pub(crate) mod reply;
 mod time;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -56,21 +57,85 @@ impl Default for Environment {
     }
 }
 
-/// The records that journals have been given and have not yet written, so that
-/// a process that is about to end can wait for them. Clones share the count.
+/// The records that journals have been given and have not yet written, and
+/// the work that is under way, so that a process that is about to end can wait
+/// for them. Clones share the counts.
 #[derive(Clone, Debug, Default)]
-pub struct Writers(Arc<Mutex<Vec<Arc<AtomicUsize>>>>);
+pub struct Writers {
+    journals: Arc<Mutex<Vec<Arc<AtomicUsize>>>>,
+    work: Arc<Work>,
+}
+
+/// What a process has under way besides records: frame commits and steps, and
+/// whether it has been asked to end.
+#[derive(Debug, Default)]
+struct Work {
+    quitting: AtomicBool,
+    commits: AtomicUsize,
+    /// The steps of each journal, until the journal is gone.
+    steps: Mutex<Vec<Weak<Steps>>>,
+}
+
+/// The steps of one journal whose outcome has not been submitted.
+#[derive(Debug)]
+struct Steps {
+    open: Mutex<StepSets>,
+    /// To record an outcome for a step that never reported. Taken away when
+    /// the journal is dropped: a copy kept would hold its writer open.
+    requests: Mutex<Option<mpsc::Sender<Request>>>,
+    unwritten: Arc<AtomicUsize>,
+}
+
+#[derive(Debug, Default)]
+struct StepSets {
+    /// Intent submitted, outcome not yet.
+    open: BTreeSet<u64>,
+    /// Given up on at quit: recorded as unknown, and nothing else follows.
+    given_up: BTreeSet<u64>,
+}
+
+/// How much work was left when [`Writers::quit`] stopped waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Left {
+    /// Frame commits still under way.
+    pub commits: usize,
+    /// Steps recorded as unknown, because their outcome did not come.
+    pub steps: usize,
+}
+
+impl Left {
+    pub fn none(&self) -> bool {
+        self.commits == 0 && self.steps == 0
+    }
+}
+
+/// A frame commit under way. The process that ends waits for it, for a time.
+#[derive(Debug)]
+pub struct Busy(Arc<Work>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.commits.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl Writers {
-    fn add(&self, journal: Arc<AtomicUsize>) {
-        let mut journals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    fn add(&self, journal: Arc<AtomicUsize>, steps: &Arc<Steps>) {
+        let mut journals = self.journals.lock().unwrap_or_else(PoisonError::into_inner);
         // A count held only here is of a journal that is gone, writer and all.
         journals.retain(|one| Arc::strong_count(one) > 1);
         journals.push(journal);
+        let mut all = self
+            .work
+            .steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        all.retain(|one| one.strong_count() > 0);
+        all.push(Arc::downgrade(steps));
     }
 
     fn unwritten(&self) -> usize {
-        let journals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let journals = self.journals.lock().unwrap_or_else(PoisonError::into_inner);
         journals.iter().map(|one| one.load(Ordering::SeqCst)).sum()
     }
 
@@ -86,7 +151,93 @@ impl Writers {
             thread::sleep(Duration::from_millis(10));
         }
     }
+
+    /// Counts a frame commit as under way until the result is dropped.
+    pub fn busy(&self) -> Busy {
+        self.work.commits.fetch_add(1, Ordering::SeqCst);
+        Busy(self.work.clone())
+    }
+
+    /// The process is to end. From now on no journal takes the intent of a
+    /// step, so that no device command is sent that the journal does not
+    /// hold (the tracking cutoff's is the one exception, as everywhere). Then
+    /// it blocks until no frame commit is under way and every step has its
+    /// outcome, for `within` at most. A step still without one is recorded as
+    /// unknown, and a late outcome of it is refused, so that the journal
+    /// says one thing. The records are not waited for: that is
+    /// [`Writers::wait`].
+    pub fn quit(&self, within: Duration) -> Left {
+        self.work.quitting.store(true, Ordering::SeqCst);
+        let from = Instant::now();
+        while !self.under_way().none() && from.elapsed() < within {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut left = Left {
+            commits: self.work.commits.load(Ordering::SeqCst),
+            steps: 0,
+        };
+        let all = self
+            .work
+            .steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for steps in all.iter().filter_map(Weak::upgrade) {
+            left.steps += steps.give_up();
+        }
+        left
+    }
+
+    fn under_way(&self) -> Left {
+        let all = self
+            .work
+            .steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Left {
+            commits: self.work.commits.load(Ordering::SeqCst),
+            steps: all
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|steps| {
+                    steps
+                        .open
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .open
+                        .len()
+                })
+                .sum(),
+        }
+    }
 }
+
+impl Steps {
+    /// Records every open step as unknown. Returns how many.
+    fn give_up(&self) -> usize {
+        let mut sets = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = std::mem::take(&mut sets.open);
+        let requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        for &step in &open {
+            let entry = Entry::StepOutcome {
+                step,
+                outcome: RecordedResult::Unknown,
+                reported: QUIT_REPORT.to_owned(),
+            };
+            let (reply, _written) = written();
+            if let Some(requests) = requests.as_ref() {
+                self.unwritten.fetch_add(1, Ordering::SeqCst);
+                if requests.send((entry, reply)).is_err() {
+                    self.unwritten.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        sets.given_up.extend(&open);
+        open.len()
+    }
+}
+
+/// What the record of a step given up on says the device reported.
+const QUIT_REPORT: &str = "the core quit before the step reported its outcome";
 
 /// What `session_started` records.
 pub struct SessionStart {
@@ -196,6 +347,8 @@ pub struct Journal {
     directory: PathBuf,
     /// What the records this run has written say of the attempts.
     attempts: Arc<Mutex<Attempts>>,
+    steps: Arc<Steps>,
+    work: Arc<Work>,
 }
 
 impl Journal {
@@ -250,8 +403,7 @@ impl Journal {
                 path: path.clone(),
                 error,
             })?;
-        let journal = Self::start(writer, 1, session, directory).map_err(at(&path))?;
-        writers.add(journal.unwritten.clone());
+        let journal = Self::start(writer, 1, session, directory, &writers).map_err(at(&path))?;
         Ok(journal)
     }
 
@@ -319,8 +471,8 @@ impl Journal {
             _lock: lock,
         };
         let next_step = last_step.map_or(1, |step| step.saturating_add(1));
-        let journal = Self::start(writer, next_step, session, directory).map_err(at(&path))?;
-        writers.add(journal.unwritten.clone());
+        let journal =
+            Self::start(writer, next_step, session, directory, &writers).map_err(at(&path))?;
         Ok(Opened {
             journal,
             records: parsed.records,
@@ -333,6 +485,7 @@ impl Journal {
         next_step: u64,
         session: SessionId,
         directory: PathBuf,
+        writers: &Writers,
     ) -> io::Result<Self> {
         let (requests, received) = mpsc::channel::<Request>();
         let attempts = writer.attempts.clone();
@@ -347,6 +500,12 @@ impl Journal {
                     reply.send(written);
                 }
             })?;
+        let steps = Arc::new(Steps {
+            open: Mutex::default(),
+            requests: Mutex::new(Some(requests.clone())),
+            unwritten: unwritten.clone(),
+        });
+        writers.add(unwritten.clone(), &steps);
         Ok(Self {
             requests: Some(requests),
             writer: Some(thread),
@@ -356,6 +515,8 @@ impl Journal {
             session,
             directory,
             attempts,
+            steps,
+            work: writers.work.clone(),
         })
     }
 
@@ -389,6 +550,13 @@ impl Journal {
             return written;
         }
         self.submit(entry)
+    }
+
+    /// Counts a frame commit of this journal's process as under way until the
+    /// result is dropped ([`Writers::quit`] waits for it).
+    pub fn busy(&self) -> Busy {
+        self.work.commits.fetch_add(1, Ordering::SeqCst);
+        Busy(self.work.clone())
     }
 
     pub fn session(&self) -> SessionId {
@@ -450,7 +618,23 @@ impl IntentJournal for Journal {
 
 impl Journal {
     fn intend(&self, intent: Intent) -> (StepId, Written) {
+        // The cutoff stays: it only stops tracking, and a refusal here could
+        // leave a mount tracking past its limit.
+        if self.work.quitting.load(Ordering::SeqCst) && !intent.cutoff {
+            let (reply, written) = written();
+            reply.send(Err(JournalError(
+                "the core is quitting and starts no step".into(),
+            )));
+            // No journal has this step, so the ID names nothing.
+            return (StepId(0), written);
+        }
         let step = self.next_step.fetch_add(1, Ordering::Relaxed);
+        self.steps
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+            .insert(step);
         let written = self.submit(Entry::StepIntent {
             step,
             command: intent.step.into(),
@@ -461,6 +645,21 @@ impl Journal {
     }
 
     fn ended(&self, step: StepId, result: StepResult, reported: &str) -> Written {
+        {
+            let mut sets = self
+                .steps
+                .open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            sets.open.remove(&step.0);
+            if sets.given_up.contains(&step.0) {
+                let (reply, written) = written();
+                reply.send(Err(JournalError(
+                    "the step was recorded as unknown when the core quit".into(),
+                )));
+                return written;
+            }
+        }
         self.submit(Entry::StepOutcome {
             step: step.0,
             outcome: result.into(),
@@ -527,6 +726,11 @@ impl Drop for Journal {
     /// [`Journal::drop_without_waiting`] was called.
     fn drop(&mut self) {
         self.requests = None;
+        *self
+            .steps
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         let waits = self.waits_on_drop();
         if let Some(writer) = self.writer.take()
             && waits

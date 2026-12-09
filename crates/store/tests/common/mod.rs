@@ -190,6 +190,8 @@ struct Script {
     free: Option<u64>,
     /// The next file sync says it started, then waits to be let go.
     stall: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    /// As `stall`, for the sync of a frame's temporary file.
+    frame_stall: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 /// The real disk, with faults. Clones share the script.
@@ -206,6 +208,14 @@ impl Faulty {
         let (started, has_started) = mpsc::channel();
         let (release, released) = mpsc::channel();
         self.0.lock().unwrap().stall = Some((started, released));
+        (has_started, release)
+    }
+
+    /// As [`Self::stall_sync`], for the next sync of a frame's temporary file.
+    pub fn stall_frame_sync(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        self.0.lock().unwrap().frame_stall = Some((started, released));
         (has_started, release)
     }
 
@@ -366,6 +376,11 @@ impl Seek for FaultyFrame {
 
 impl FrameFile for FaultyFrame {
     fn sync(&mut self) -> io::Result<()> {
+        let stall = self.faults.0.lock().unwrap().frame_stall.take();
+        if let Some((started, released)) = stall {
+            started.send(()).unwrap();
+            released.recv().unwrap();
+        }
         self.faults.check(Op::Sync)?;
         self.file.sync()
     }

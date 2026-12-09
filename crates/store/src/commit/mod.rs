@@ -35,7 +35,7 @@ use crate::crash::{self, CrashPoint};
 use crate::folders::{self, NameError, Unprepared};
 use crate::fs::{FileSystem, FrameFile};
 use crate::journal::reply::{self, Reply};
-use crate::journal::{Durations, Entry, Journal, Pending};
+use crate::journal::{Busy, Durations, Entry, Journal, Pending};
 use file::Tally;
 pub use unclaimed::{Notice, Unclaimed};
 
@@ -328,6 +328,7 @@ impl Frames {
             },
             state: State::Waiting,
             reply: Some(reply),
+            busy: None,
         };
         Ok((incoming, commit))
     }
@@ -515,6 +516,11 @@ pub struct Incoming {
     state: State,
     /// `None` once the commit's result is given.
     reply: Option<Reply<Result<Saved, NotSaved>>>,
+    /// Held from the start of the delivery to the commit's result, so that a
+    /// process that quits waits for the frame ([`Writers::quit`]).
+    ///
+    /// [`Writers::quit`]: crate::journal::Writers::quit
+    busy: Option<Busy>,
 }
 
 impl Incoming {
@@ -576,6 +582,7 @@ impl Incoming {
         };
         let error = SinkError(not_saved.to_string());
         reply.send(Err(not_saved));
+        self.busy = None;
         error
     }
 
@@ -815,6 +822,7 @@ impl FrameSink for Incoming {
     fn begin(&mut self, length: u64) -> Result<(), SinkError> {
         match self.state {
             State::Waiting => {
+                self.busy = Some(self.attempt.frames.journal.busy());
                 self.state = State::Header(HeaderReader::new(length));
                 Ok(())
             }
@@ -837,6 +845,7 @@ impl FrameSink for Incoming {
                 if let Some(reply) = self.reply.take() {
                     reply.send(Ok(saved));
                 }
+                self.busy = None;
                 Ok(())
             }
             Err(cause) => Err(self.give_up(cause)),
