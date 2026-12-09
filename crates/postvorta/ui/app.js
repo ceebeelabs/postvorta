@@ -450,8 +450,8 @@ function drawPrompt(runId, prompt) {
 
 const FIELDS = [
   ["target", "Target name", "light"],
-  ["ra", "RA, hours (J2000)", "light"],
-  ["dec", "Dec, degrees (J2000)", "light"],
+  ["ra", "RA, hours or h:m:s (J2000)", "light"],
+  ["dec", "Dec, degrees or d:m:s (J2000)", "light"],
   ["filter_slot", "Filter slot", "light"],
   ["dither_every", "Dither every N lights", "light"],
   ["seconds", "Exposure, s", "all"],
@@ -504,6 +504,33 @@ function number(text, what, whole) {
   return Number(typed);
 }
 
+// A coordinate typed as decimal, or as sexagesimal parts split by colons or
+// spaces: "5:34:32", "-5 23 28.5", "12:30". A sign applies to the whole
+// value, so "-0:30:00" is below zero. Minutes and seconds are below 60 and
+// only the last part may have a fraction. Hours are 0 up to 24 and degrees
+// are -90 to 90 for sexagesimal; a decimal is read as it always was.
+function coordinate(text, what, hours) {
+  const typed = text.trim();
+  if (!/[\s:]/.test(typed)) return number(typed, what, false);
+  const wrong = (why) => new Error(`${what}: "${typed}" ${why}`);
+  const sign = /^[+-]/.test(typed) ? typed[0] : "";
+  const parts = typed.slice(sign.length).split(/\s*:\s*|\s+/);
+  if (parts.length < 2 || parts.length > 3) throw wrong("needs hours or degrees, minutes and seconds");
+  if (hours && sign !== "") throw wrong("has a sign: hours are 0 to 24");
+  let value = 0;
+  parts.forEach((part, index) => {
+    const last = index === parts.length - 1;
+    if (!(last ? /^(\d+(\.\d*)?|\.\d+)$/ : /^\d+$/).test(part)) {
+      throw wrong(last ? "is not a number in its last part" : "has a part that is not a whole number");
+    }
+    const amount = Number(part);
+    if (index > 0 && amount >= 60) throw wrong("has minutes or seconds of 60 or more");
+    value += amount / 60 ** index;
+  });
+  if (hours ? value >= 24 : value > 90) throw wrong(hours ? "is not below 24 hours" : "is beyond 90 degrees");
+  return sign === "-" ? -value : value;
+}
+
 function plan() {
   const target = byId("cooling-target").value.trim();
   const tolerance = byId("cooling-tolerance").value.trim();
@@ -530,8 +557,8 @@ function plan() {
       if (text("dither_every") !== "") made.dither_every = number(text("dither_every"), `${at}, dither`, true);
       if (text("ra") !== "" || text("dec") !== "") {
         made.position = {
-          ra_hours: number(text("ra"), `${at}, RA`, false),
-          dec_degrees: number(text("dec"), `${at}, Dec`, false),
+          ra_hours: coordinate(text("ra"), `${at}, RA`, true),
+          dec_degrees: coordinate(text("dec"), `${at}, Dec`, false),
         };
       }
       return made;
