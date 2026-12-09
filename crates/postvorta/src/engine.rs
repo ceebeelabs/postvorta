@@ -718,6 +718,8 @@ impl Engine {
     ) -> Result<Next, String> {
         let deadlines = ready_to_start(&self.config)?;
         self.close();
+        // The last frame of the session before is not this session's.
+        self.previews.clear();
         self.view.status = "starting";
         self.openings += 1;
         let config = self.config.clone();
