@@ -814,7 +814,10 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                 self.cool(cooling, events).await?;
             }
             let fits = if calibration {
-                self.pointing.calibration_fits(shot.seconds)?
+                // No proof is kept for later: a mount that stops before the
+                // send has no deadline (ADR 0046). `ready` checks again.
+                self.pointing.calibration_fits(shot.seconds)?;
+                None
             } else {
                 let mut unchanged = unchanged(events, &mut self.changed, &self.stop);
                 let settled = self.pointing.settle(&mut unchanged, &self.timer).await;
@@ -852,7 +855,13 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                         .map_err(|said| format!("the camera is no longer at its target: {said}"))?;
                 }
                 if calibration {
-                    Ok(())
+                    // The budget by the mount as it is now.
+                    match pointing.calibration_fits(shot.seconds) {
+                        Ok(_) => Ok(()),
+                        Err(Pause::NoRoom(why)) => Err(why.to_string()),
+                        Err(Pause::Refused(why)) => Err(why),
+                        Err(pause) => Err(pause.to_string()),
+                    }
                 } else {
                     pointing.ready()
                 }
@@ -860,11 +869,6 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
             let capture = &mut self.capture;
             capture.mark_stop(!calibration && pointing.commands_mount());
             let taken = match fits {
-                Some(fits) if calibration => {
-                    capture
-                        .take_fitting(&shot, fits, || timer.now(), ready)
-                        .await
-                }
                 Some(fits) => {
                     let work = capture.take_fitting(&shot, fits, || timer.now(), ready);
                     pointing.watch(&journal, watched, timer, work).await
