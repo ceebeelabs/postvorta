@@ -661,13 +661,14 @@ impl Timed {
 /// reports the second side is limited by `H_end` while it tracks, and any
 /// other by `H_max` (ADR 0037). While the mount is unknown it does not begin.
 /// Once it has begun it keeps the targets and the limit it began with. After
-/// it has ended, a new confirmation of the mount makes it watch again.
+/// it has ended, a new confirmation by the operator makes it watch again, from
+/// what then counts.
 ///
 /// [`Cutoff::tick`] takes it a step further;
 /// call it at least as often as the mount reports, and at least once a second.
 /// Dropping it does not stop anything that was sent, and once it has begun
-/// the gate sends no go-to, tracking on, guide or dither until
-/// [`Cutoff::stand_down`].
+/// the gate sends no go-to, tracking on, guide or dither until the operator
+/// stands it down ([`MotionGate::stand_down`], ADR 0048).
 pub struct Cutoff<'g, M, J, S, C, G> {
     gate: &'g MotionGate<M, J, S, C, G>,
     plan: Plan,
@@ -749,13 +750,6 @@ where
         matches!(self.stage, Stage::Done)
     }
 
-    /// Lets the gate send commands that move the mount again, for the flip
-    /// step or a new target the operator approved. The cutoff does nothing
-    /// more. Only an operator's press may call it.
-    pub fn stand_down(self) {
-        self.gate.cutoff_ends();
-    }
-
     /// What follows from how an intent stood when its command was sent.
     fn synced(
         &mut self,
@@ -827,7 +821,8 @@ where
 
     /// A cutoff that has ended watches again once the operator has confirmed
     /// the mount: the limit is checked right after a confirmation (ADR 0037).
-    /// What the gate refuses since the cutoff began, it goes on refusing.
+    /// The gate goes on refusing unless the confirmation stood the cutoff down
+    /// (ADR 0048).
     fn watch_again(&mut self) {
         if matches!(self.stage, Stage::Done | Stage::Ended)
             && self.gate.confirmations() != self.confirmations
