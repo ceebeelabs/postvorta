@@ -63,6 +63,8 @@ enum BlobMode {
 
 enum Outgoing {
     Bytes(Vec<u8>),
+    /// Nothing more is written for this long.
+    Pause(Duration),
     /// Close once everything queued before this is written.
     Close,
 }
@@ -155,6 +157,18 @@ impl Connection {
         let _ = self.queue.send(Outgoing::Bytes(bytes));
     }
 
+    /// As [`Self::send`], with `wait` between the first `cut` bytes and the
+    /// rest.
+    fn send_slowly(&self, mut bytes: Vec<u8>, cut: usize, wait: Duration) {
+        if self.muted {
+            return;
+        }
+        let rest = bytes.split_off(cut.min(bytes.len()));
+        let _ = self.queue.send(Outgoing::Bytes(bytes));
+        let _ = self.queue.send(Outgoing::Pause(wait));
+        let _ = self.queue.send(Outgoing::Bytes(rest));
+    }
+
     fn close_now(&self) {
         let _ = self.stream.shutdown(Shutdown::Both);
         let _ = self.queue.send(Outgoing::Close);
@@ -198,6 +212,8 @@ struct Inner {
     /// What the next command to a property is answered with, as it stands.
     garbled: Vec<(Scope, Vec<u8>)>,
     blob_fault: Option<BlobFault>,
+    /// The next image waits after this many bytes of its message.
+    blob_pause: Option<(usize, Duration)>,
     plain_blobs: bool,
     /// Ok is sent first, and the image this much later.
     ok_first: Option<Duration>,
@@ -593,8 +609,12 @@ impl Inner {
         }
         let fault = self.blob_fault;
         let bytes = blob::message(device, name, &self.image, fault, self.plain_blobs);
+        let slowly = self.blob_pause.take();
         for connection in &takers {
-            connection.send(bytes.clone());
+            match slowly {
+                Some((cut, wait)) => connection.send_slowly(bytes.clone(), cut, wait),
+                None => connection.send(bytes.clone()),
+            }
         }
         if matches!(fault, Some(BlobFault::Stall(_))) {
             let stalled: Vec<u64> = takers.iter().map(|c| c.id).collect();
@@ -661,6 +681,7 @@ impl FakeIndiServer {
                 ignored: Vec::new(),
                 garbled: Vec::new(),
                 blob_fault: None,
+                blob_pause: None,
                 plain_blobs: false,
                 ok_first: None,
                 hang_after: None,
@@ -872,6 +893,12 @@ impl FakeIndiServer {
         self.shared.changed.notify_all();
     }
 
+    /// The next image is delivered whole, with `wait` between its first
+    /// `bytes` bytes (of the whole message) and the rest.
+    pub fn slow_next_blob(&self, bytes: usize, wait: Duration) {
+        self.shared.lock().blob_pause = Some((bytes, wait));
+    }
+
     /// Fault: the next image stops after `bytes` bytes inside the element, and
     /// its connection stays open with nothing more sent on it.
     pub fn stall_next_blob(&self, bytes: usize) {
@@ -924,8 +951,13 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
         });
         thread::spawn(move || {
             for outgoing in queued {
-                let Outgoing::Bytes(bytes) = outgoing else {
-                    break;
+                let bytes = match outgoing {
+                    Outgoing::Bytes(bytes) => bytes,
+                    Outgoing::Pause(wait) => {
+                        thread::sleep(wait);
+                        continue;
+                    }
+                    Outgoing::Close => break,
                 };
                 if writing.write_all(&bytes).is_err() {
                     break;

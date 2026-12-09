@@ -6,20 +6,34 @@
 //! not stop a run the operator asked for afterwards.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The count of presses. Clones share it.
 #[derive(Clone, Debug, Default)]
-pub struct Presses(Arc<AtomicU64>);
+pub struct Presses {
+    count: Arc<AtomicU64>,
+    /// Set when the process is quitting: a run then starts nothing more,
+    /// as after a press, but no press is counted, so the mount is not sent a
+    /// Stop that nobody pressed.
+    quitting: Arc<AtomicBool>,
+}
 
 impl Presses {
+    /// As the default, with `quitting` as the flag of a process that quits.
+    pub fn with_quit(quitting: Arc<AtomicBool>) -> Self {
+        Self {
+            count: Arc::default(),
+            quitting,
+        }
+    }
+
     /// A press. It waits for nothing.
     pub fn press(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn count(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.count.load(Ordering::SeqCst)
     }
 
     /// Whether Stop has been pressed since the count was `seen`.
@@ -39,7 +53,15 @@ pub struct StopSignal {
 }
 
 impl StopSignal {
+    /// Whether nothing more is to be started: Stop was pressed, or the process
+    /// is quitting. What is under way is let finish.
     pub fn pressed(&self) -> bool {
+        self.stop_pressed() || self.presses.quitting.load(Ordering::SeqCst)
+    }
+
+    /// Whether the operator pressed Stop, as `pressed` says it, without a
+    /// quit.
+    pub fn stop_pressed(&self) -> bool {
         self.presses.count() != self.seen
     }
 }
@@ -57,5 +79,16 @@ mod tests {
         assert!(before.pressed());
         assert!(!presses.since(presses.count()).pressed());
         assert!(!StopSignal::default().pressed());
+    }
+
+    #[test]
+    fn a_quit_stops_what_starts_next_without_counting_a_press() {
+        let quitting = Arc::new(AtomicBool::new(false));
+        let presses = Presses::with_quit(quitting.clone());
+        let run = presses.since(presses.count());
+        assert!(!run.pressed());
+        quitting.store(true, Ordering::SeqCst);
+        assert!(run.pressed() && !run.stop_pressed());
+        assert_eq!(presses.count(), 0);
     }
 }

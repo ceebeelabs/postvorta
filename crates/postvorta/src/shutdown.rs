@@ -2,20 +2,31 @@
 //! else waits for, and the core's task does not wait for them (a stalled disk
 //! would hold a Stop). So they are waited for here, as the process ends.
 //!
-//! Only the journals are waited for. A frame commit or a device command under
-//! way is cut off, as in a crash, and a restart deals with it as after one.
+//! A signal to quit first waits, for a bound, for the frame commits and the
+//! device commands under way, so that a frame is saved and a step has its
+//! outcome in the journal; a step that did not report is recorded as unknown.
+//! The core takes no new step meanwhile. Only the end by the core's own task
+//! (and a crash) waits for the journals alone, and a restart deals with
+//! whatever was cut off.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use postvorta_store::journal::Writers;
+use postvorta_store::journal::{Left, Writers};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::log::{Event, Log};
 
+/// How long a signal to quit waits for the frame commits and the steps under
+/// way. A frame's commit is a few syncs and a rename, and a step is one
+/// command and its reply. How long they take on the real disk and devices is
+/// not measured, so this is a choice, as [`WAIT`] is: room for a slow disk, and
+/// an end for a command that never answers. An exposure longer than this is
+/// cut off, and recorded as unknown, as before.
+const WORK_WAIT: Duration = Duration::from_secs(10);
 /// How long the end of the process waits for the journals. A record is one
 /// append and one sync, and few wait at a time. How long a sync takes is not
 /// measured (docs/06-session-journal.md, "Cost per frame"), so this is a
@@ -24,8 +35,9 @@ const WAIT: Duration = Duration::from_secs(10);
 /// How long the log is waited for, whose disk may be the one that hangs.
 const LOG_WAIT: Duration = Duration::from_secs(1);
 
-/// Takes SIGINT and SIGTERM on a thread of its own, which waits for the
-/// journals and then ends the process. The core and the server go on
+/// Takes SIGINT, SIGTERM and SIGHUP (the terminal closing) the same way, on a
+/// thread of its own, which waits for the work under way and the journals and
+/// then ends the process. The core and the server go on
 /// meanwhile, so a Stop is sent as at any other time.
 pub(crate) fn on_signals(writers: Writers, logs: PathBuf) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -35,6 +47,7 @@ pub(crate) fn on_signals(writers: Writers, logs: PathBuf) -> io::Result<()> {
     let entered = runtime.enter();
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hang_up = signal(SignalKind::hangup())?;
     drop(entered);
     thread::Builder::new()
         .name("signals".into())
@@ -43,13 +56,38 @@ pub(crate) fn on_signals(writers: Writers, logs: PathBuf) -> io::Result<()> {
                 tokio::select! {
                     _ = interrupt.recv() => {}
                     _ = terminate.recv() => {}
+                    _ = hang_up.recv() => {}
                 }
             });
-            write_log(&logs, Event::Quit);
-            let left = finish(&writers, WAIT, &logs);
-            std::process::exit(i32::from(left > 0));
+            std::process::exit(quit(&writers, &logs, WORK_WAIT, WAIT));
         })?;
     Ok(())
+}
+
+/// What a signal does: waits for the work under way for `work`, then for the
+/// journals for `journals`. Returns the exit code: 1 if anything was left.
+fn quit(writers: &Writers, logs: &Path, work: Duration, journals: Duration) -> i32 {
+    // First: the log may stall, and nothing may start meanwhile.
+    writers.begin_quit();
+    write_log(logs, Event::Quit);
+    let left = writers.quit(work);
+    if !left.none() {
+        say(&format!(
+            "postvorta: work under way after {} s: {} frame commits, {} steps recorded as unknown",
+            work.as_secs_f64(),
+            left.commits,
+            left.steps
+        ));
+        write_log(logs, Event::Unfinished(left, work));
+    }
+    let unwritten = finish(writers, journals, logs);
+    i32::from(unwritten > 0 || left != Left::default())
+}
+
+/// A line on the error output. It is left out if it cannot be written, as
+/// when the terminal is gone: the process must still end.
+fn say(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 /// Waits for the journals, for `within` at most. If records are still
@@ -57,10 +95,10 @@ pub(crate) fn on_signals(writers: Writers, logs: PathBuf) -> io::Result<()> {
 pub(crate) fn finish(writers: &Writers, within: Duration, logs: &Path) -> usize {
     let left = writers.wait(within);
     if left > 0 {
-        eprintln!(
+        say(&format!(
             "postvorta: journal records not written after {} s: {left}",
             within.as_secs_f64()
-        );
+        ));
         write_log(logs, Event::Unwritten(left, within));
     }
     left

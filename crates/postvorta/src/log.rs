@@ -12,6 +12,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use postvorta_store::journal::Left;
+
 use crate::config::ConfigError;
 use crate::token::TokenError;
 
@@ -41,6 +43,9 @@ pub(crate) enum Event<'a> {
     Quit,
     /// The wait for the journals ran out with this many records unwritten.
     Unwritten(usize, Duration),
+    /// The wait for the work under way ran out: frame commits still going on,
+    /// and steps recorded as unknown.
+    Unfinished(Left, Duration),
     /// caffeinate could not be started.
     AwakeNotStarted(ErrorKind),
     /// caffeinate ended early, with its exit status as the system words it.
@@ -88,6 +93,12 @@ impl Log {
             }
             Event::HostNamesOnLoopback => crate::server::HOST_NAMES_ON_LOOPBACK.to_string(),
             Event::Quit => "stopped: asked to by a signal".to_string(),
+            Event::Unfinished(left, waited) => format!(
+                "work under way after {} s: {} frame commits, {} steps recorded as unknown",
+                waited.as_secs_f64(),
+                left.commits,
+                left.steps
+            ),
             Event::Unwritten(records, waited) => format!(
                 "journal records not written after {} s: {records}",
                 waited.as_secs_f64()
