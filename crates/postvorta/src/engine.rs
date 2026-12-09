@@ -33,7 +33,7 @@ use postvorta_model::{
     Availability, DeviceEvent, FrameId, GuiderStatus, Link, MountStatus, Outcome, PierSide,
     Reading, SessionId, Solver, UtcSecond, for_operator,
 };
-use postvorta_motion::{Plan as Meridian, Proposal, SecondSide, State, SyncData};
+use postvorta_motion::{Plan as Meridian, Proposal, SecondSide, State, SyncData, TrackingOff};
 use postvorta_phd2::Client as Phd2Client;
 use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
@@ -186,6 +186,7 @@ impl Ask {
             Self::CutoffLimit(_) => "cutoff_limit",
             Self::Mount(Question::Connect(_)) => "mount_connect",
             Self::Mount(Question::State(_)) => "mount_state",
+            Self::Mount(Question::StandDown(_)) => "cutoff_stand_down",
             Self::Mount(Question::GuiderConnect) => "guider_connect",
             Self::Mount(Question::Guiding) => "guiding",
             Self::Mount(Question::DitherScale) => "dither_scale",
@@ -1096,6 +1097,10 @@ impl Engine {
                 self.held = None;
                 self.points()?.acknowledge_sync(&sync)
             }
+            Question::StandDown(prompt) => mount
+                .gate()
+                .stand_down(prompt)
+                .map_err(|why| format!("the tracking cutoff was not stood down: {why}")),
             Question::GuiderConnect => {
                 self.may_begin(stops)?;
                 self.during(async { mount.connect_guider(command_id).await })
@@ -1691,8 +1696,20 @@ fn question_text(question: &Question, mount: &Mount, lost: Option<&Pause>) -> St
                     delta.join(" ")
                 ));
             }
+            let ended = mount.gate().cutoff_report();
+            if let Some(cut) = ended.filter(|cut| cut.tracking_off != TrackingOff::Pending) {
+                text.push_str(&format!(
+                    " Earlier, {cut}. Confirming a mount that does not track lets it be moved \
+                     again; confirming one that tracks does not."
+                ));
+            }
             text
         }
+        Question::StandDown(prompt) => format!(
+            "{}. The mount reports that it is stopped. Look at it: confirming lets it be moved \
+             again, and a new tracking cutoff is timed for what it does next.",
+            prompt.cut()
+        ),
         Question::GuiderConnect => {
             let expected = &mount.setup.expected;
             format!(

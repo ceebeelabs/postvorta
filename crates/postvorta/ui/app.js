@@ -42,14 +42,17 @@ function newId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Nothing is sent from a view that may be old.
+// Nothing is sent from a view that may be old, and a prompt's button is not
+// active at once.
 function enable() {
   const off = !connected || sending;
   for (const id of ["resume", "start", "open", "again"]) byId(id).disabled = off;
-  for (const button of answerButtons) button.disabled = off;
+  for (const button of answerButtons) button.disabled = off || button.isNew;
 }
 
 let answerButtons = [];
+// So that a double tap does not answer the next prompt unread.
+const PROMPT_DELAY_MS = 1000;
 
 function command(type, runId, more) {
   const body = JSON.stringify({ command_id: newId(), run_id: runId, type, ...more });
@@ -375,6 +378,11 @@ function drawPrompt(runId, prompt) {
     }
     command(prompt.answer, runId, { prompt_id: prompt.id, ...(key ? { [key]: choice.value } : {}) });
   });
+  button.isNew = true;
+  setTimeout(() => {
+    button.isNew = false;
+    enable();
+  }, PROMPT_DELAY_MS);
   answerButtons.push(button);
   parts.push(button);
   byId("prompt-answer").replaceChildren(...parts);

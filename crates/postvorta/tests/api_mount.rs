@@ -515,6 +515,51 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
 }
 
 #[test]
+fn after_a_cutoff_the_operator_stands_it_down_and_the_session_goes_on() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(true);
+    rig.open(json!([lights(1)]));
+    rig.prompt("mount_state");
+    let state = rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+            && state["mount"]["readings"]["position"]["state"] == "settled"
+    });
+    let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+        .as_f64()
+        .unwrap();
+    let sent = rig.mount_sent(TRACK);
+    rig.core
+        .server
+        .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+    rig.confirm("mount_state");
+    rig.prompt("guider_connect");
+    rig.core
+        .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
+    // Back to before the meridian of the target. The cutoff that has begun
+    // keeps what it began with, and holds the axes stopped for the status
+    // timeout before it ends.
+    rig.core.server.set_sidereal_time(LST);
+    thread::sleep(Duration::from_secs(9));
+
+    rig.confirm("guider_connect");
+    let text = rig.prompt("cutoff_stand_down")["text"].clone();
+    let text = text.as_str().unwrap();
+    assert!(text.contains("tracking was confirmed off"), "{text}");
+    assert_eq!(rig.mount_sent(GOTO), 0);
+    // The page shows the cutoff until it is stood down.
+    let state = rig.core.state();
+    assert!(state["mount"]["cutoff"].is_string(), "{state:#}");
+    rig.confirm("cutoff_stand_down");
+    rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    rig.confirm("guiding");
+    rig.confirm("dither_scale");
+    rig.confirm("target");
+    rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > 0);
+}
+
+#[test]
 fn an_alert_of_the_cutoff_stays_in_the_state_apart_from_the_messages() {
     let rig = Rig::start();
     rig.connect_mount_elsewhere(true);
@@ -1109,4 +1154,26 @@ fn a_failure_to_start_is_said_while_only_the_cutoff_runs_and_the_cutoff_acts() {
     rig.past_the_limit();
     rig.core
         .until("tracking off", |_| rig.mount_sent(TRACK) > tracking);
+}
+
+#[test]
+fn a_cutoff_of_a_kept_claim_needs_no_stand_down_in_the_next_session() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    // Back to before the meridian of the target.
+    rig.core.server.set_sidereal_time(LST);
+
+    rig.open(json!([lights(1)]));
+    rig.confirm("mount_state");
+    // The new claim's gate has no cutoff to stand down: PHD2 comes next.
+    rig.confirm("guider_connect");
+    rig.confirm("guiding");
+    rig.confirm("dither_scale");
+    rig.confirm("target");
+    rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > 0);
 }

@@ -80,4 +80,5 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0045](0045-what-stop-does-to-a-sequence.md) | Stop starts nothing more and lets the exposure under way finish | Accepted |
 | [0046](0046-darks-and-bias-on-a-stopped-mount.md) | Take darks and bias on the second side while the mount is stopped | Accepted |
 | [0047](0047-tracking-cutoff-outlives-the-session.md) | Keep the tracking cutoff of a confirmed mount running after its session | Accepted |
+| [0048](0048-standing-down-a-tracking-cutoff.md) | What stands a tracking cutoff down | Accepted |
 | [0049](0049-keep-awake-while-a-cutoff-can-act.md) | Keep the Mac awake while a tracking cutoff can act | Accepted |

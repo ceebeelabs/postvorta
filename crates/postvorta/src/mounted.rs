@@ -25,8 +25,8 @@ use postvorta_model::{
     Outcome, Reading, StepId, StepResult, Tracking,
 };
 use postvorta_motion::{
-    Alert, ConnectPrompt, Guided, MotionGate, Phase, Plan as Meridian, State, StatePrompt,
-    SyncData, TrackingOff,
+    Alert, ConnectPrompt, Guided, MotionGate, Phase, Plan as Meridian, StandDownPrompt, State,
+    StatePrompt, SyncData, TrackingOff,
 };
 use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
@@ -115,6 +115,7 @@ pub(crate) struct Mount {
 pub(crate) enum Question {
     Connect(ConnectPrompt),
     State(StatePrompt),
+    StandDown(StandDownPrompt),
     GuiderConnect,
     Guiding,
     DitherScale,
@@ -337,6 +338,12 @@ impl Mount {
                     Err(_) => sleep(AGAIN).await,
                 }
             }
+        }
+        // Only a plan with lights moves the mount.
+        if needs.lights
+            && let Ok(prompt) = self.gate().ask_stand_down()
+        {
+            return Ok(Some(Question::StandDown(prompt)));
         }
         // Said only now: an unreachable PHD2 does not hold up the mount's
         // questions, and the cutoff sends nothing before they are answered.
