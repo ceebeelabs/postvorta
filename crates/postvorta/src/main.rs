@@ -88,10 +88,11 @@ fn serve(home: &Path, config: Option<&Path>, listen: Option<SocketAddr>) -> Exit
         eprintln!("postvorta: the signals to quit cannot be caught: {error}");
         return ExitCode::FAILURE;
     }
-    println!("{}", server.startup_message());
+    // Before the startup message, which says that the core is serving.
     if let Some(warning) = server.startup_warning() {
-        println!("{warning}");
+        eprintln!("{warning}");
     }
+    println!("{}", server.startup_message());
     match server.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
