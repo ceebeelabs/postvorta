@@ -1,6 +1,6 @@
 # 0056. The operator may skip the remaining lights
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-09
 
 ## Context
