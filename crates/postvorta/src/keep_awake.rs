@@ -1,6 +1,6 @@
 //! Keeping the Mac awake: `caffeinate -i -s -w <this process>` for as long as
 //! a session is active or paused, or a tracking cutoff may still act (ADR
-//! 0035, ADR 0048; docs/07-architecture.md, section 9).
+//! 0035, ADR 0049; docs/07-architecture.md, section 9).
 //!
 //! The child is owned by a thread of its own, so that starting or ending it
 //! delays nothing of the core's, a Stop and the tracking cutoff included. That

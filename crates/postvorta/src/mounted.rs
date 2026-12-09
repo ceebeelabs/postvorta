@@ -230,7 +230,7 @@ impl Mount {
     }
 
     /// Whether this claim's cutoff may still act, for which the Mac is kept
-    /// awake (ADR 0048). An unknown mount is sent nothing. Nor is a stopped
+    /// awake (ADR 0049). An unknown mount is sent nothing. Nor is a stopped
     /// one, which is unknown if it starts to track without being told; but a
     /// cutoff that has begun is seen to its end.
     pub(crate) fn cutoff_can_act(&self) -> bool {

@@ -1,4 +1,4 @@
-# 0048. Keep the Mac awake while a tracking cutoff can act
+# 0049. Keep the Mac awake while a tracking cutoff can act
 
 - Status: Proposed
 - Date: 2026-12-08

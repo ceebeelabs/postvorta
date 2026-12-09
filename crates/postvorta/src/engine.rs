@@ -1521,7 +1521,7 @@ impl Engine {
     fn awake_state(&mut self) -> Value {
         // Opening, running, paused, stopped, or waiting for decisions.
         let open = !matches!(self.view.status, "idle" | "finished");
-        // With or without a session (ADR 0048).
+        // With or without a session (ADR 0049).
         let cutoff = [&self.mount, &self.held]
             .into_iter()
             .flatten()
