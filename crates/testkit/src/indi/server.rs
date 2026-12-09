@@ -861,6 +861,17 @@ impl FakeIndiServer {
         self.shared.lock().hang_after = Some(taken);
     }
 
+    /// The exposure of `device` that hangs ends now, with its image.
+    pub fn finish_exposure(&self, device: &str) {
+        self.shared.lock().jobs.push(Job {
+            due: Instant::now(),
+            device: device.to_string(),
+            name: "CCD_EXPOSURE".to_string(),
+            action: Action::ExposureDone,
+        });
+        self.shared.changed.notify_all();
+    }
+
     /// Fault: the next image stops after `bytes` bytes inside the element, and
     /// its connection stays open with nothing more sent on it.
     pub fn stall_next_blob(&self, bytes: usize) {

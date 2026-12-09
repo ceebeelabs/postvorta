@@ -34,8 +34,8 @@ use postvorta_indi::{
 };
 use postvorta_model::{
     Availability, Degrees, DeviceEvent, DeviceEvents, ExposureRequest, FrameSize, FrameType,
-    GuiderStatus, Hours, J2000, OfDate, Outcome, PierSide, Settle, SolveHint, SolveOutcome, Solver,
-    Tracking,
+    GuiderEvent, GuiderReport, GuiderState, GuiderStatus, Hours, J2000, OfDate, Outcome, PierSide,
+    Settle, SolveHint, SolveOutcome, Solver, Tracking,
 };
 use postvorta_motion::{Alert, Guided, Limits, NoRoom, Phase, State, TrackingOff};
 use postvorta_phd2::{Client as Phd2Client, Control, Deadlines as Phd2Deadlines, Expected};
@@ -73,6 +73,7 @@ type Points = Pointed<
     Slow,
     BlockingThreads,
     Fixed,
+    Watching,
 >;
 
 type Seq = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, TokioTimer, Points>;
@@ -114,6 +115,62 @@ impl Time for Fixed {
 
     fn sleep(&self, how_long: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(how_long)
+    }
+}
+
+/// PHD2's client as the sequence watches it, which a test can make fall
+/// behind: each lost star is handed over `lag` after it was asked for.
+struct Watching {
+    phd2: Phd2Client,
+    lag: Duration,
+    /// An event taken from the client and not yet handed over, kept here
+    /// because the sequence drops a wait that its poll interval overtakes.
+    next: tokio::sync::Mutex<Option<(GuiderEvent, Instant)>>,
+    /// Lost stars handed over.
+    stars_lost: Arc<AtomicU32>,
+}
+
+impl GuiderStatus for Watching {
+    fn report(&self) -> GuiderReport {
+        self.phd2.report()
+    }
+
+    async fn next_event(&self) -> GuiderEvent {
+        let mut next = self.next.lock().await;
+        if next.is_none() {
+            let event = self.phd2.next_event().await;
+            let lag = match event {
+                GuiderEvent::StarLost { .. } => self.lag,
+                _ => Duration::ZERO,
+            };
+            *next = Some((event, Instant::now() + lag));
+        }
+        let due = next.as_ref().unwrap().1;
+        // A sleep that is already over would still wait once.
+        if due > Instant::now() {
+            tokio::time::sleep_until(due).await;
+        }
+        let event = next.take().unwrap().0;
+        if matches!(event, GuiderEvent::StarLost { .. }) {
+            self.stars_lost.fetch_add(1, Ordering::SeqCst);
+        }
+        event
+    }
+
+    fn read_state(&self) -> impl Future<Output = Option<GuiderState>> + Send {
+        self.phd2.read_state()
+    }
+
+    fn locked_frames(&self) -> u64 {
+        self.phd2.locked_frames()
+    }
+
+    fn restart_star_watch(&self) {
+        self.phd2.restart_star_watch();
+    }
+
+    fn longest_without_star(&self) -> Duration {
+        self.phd2.longest_without_star()
     }
 }
 
@@ -221,6 +278,8 @@ struct Options {
     cutoff: bool,
     /// The solver's answers, if not each target's own position.
     solves: Option<Vec<J2000>>,
+    /// How far the sequence's watch falls behind each lost star.
+    lag: Duration,
 }
 
 /// A star loss limit short enough to wait out.
@@ -238,6 +297,7 @@ impl Default for Options {
             sync_data: false,
             cutoff: false,
             solves: None,
+            lag: Duration::ZERO,
         }
     }
 }
@@ -247,6 +307,8 @@ struct Bench {
     indi: FakeIndiServer,
     phd2: FakePhd2Server,
     phd2_client: Phd2Client,
+    /// Lost stars the sequence's watch has taken in.
+    stars_lost: Arc<AtomicU32>,
     gate: Arc<Gate>,
     client: Client,
     root: TempRoot,
@@ -447,9 +509,15 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
     phd2.forget_received();
 
     let solving: Arc<Mutex<Option<Hold>>> = Arc::default();
+    let stars_lost: Arc<AtomicU32> = Arc::default();
     let points = Pointed::new(
         gate.clone(),
-        phd2_client.clone(),
+        Watching {
+            phd2: phd2_client.clone(),
+            lag: options.lag,
+            next: Default::default(),
+            stars_lost: stars_lost.clone(),
+        },
         Slow {
             astap,
             hold: solving.clone(),
@@ -485,6 +553,7 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
             indi,
             phd2,
             phd2_client,
+            stars_lost,
             gate,
             client: camera_client,
             root,
@@ -936,23 +1005,86 @@ fn a_failed_first_guide_asks_and_no_light_starts() {
     });
 }
 
+/// How far behind each lost star the watch is made to fall: several of the
+/// fake's guide frames.
+const LAG: Duration = Duration::from_millis(150);
+
 #[test]
 fn a_shorter_star_loss_is_recorded_and_does_not_pause() {
+    // The star is back before a watch that lags has read the first of the
+    // events, and one that does not reads them as they come.
+    for lag in [Duration::ZERO, LAG] {
+        runtime(async {
+            let options = Options {
+                // Far longer than the loss, however slow the runner.
+                star_loss: Duration::from_secs(60),
+                lag,
+                ..Options::default()
+            };
+            let (mut seq, bench) = bench(&one_target(2, 0), options).await;
+            let (_send, mut events) = events();
+            approve(&mut seq, &mut events).await;
+            // The first light, after the centering exposure, lasts until the
+            // watch has taken in the whole loss.
+            bench.indi.hang_exposure_after(1);
+            let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
+                bench.exposing(2).await;
+                bench.phd2.lose_star(Some(5));
+                let deadline = Instant::now() + LONG;
+                while bench.stars_lost.load(Ordering::SeqCst) < 5 {
+                    assert!(Instant::now() < deadline, "the loss was not read");
+                    sleep(Duration::from_millis(10)).await;
+                }
+                bench.indi.finish_exposure(CAMERA);
+            });
+            assert_eq!(ended, Ended::Finished, "{lag:?}");
+            assert_eq!(bench.saved(), 2);
+            let marks = bench.marks();
+            assert_eq!(marks.len(), 1, "{lag:?}: {marks:#?}");
+            assert!(marks[0].contains("\"pauses\":false"), "{marks:#?}");
+            assert!(marks[0].contains(&frame(1).to_string()));
+        });
+    }
+}
+
+#[test]
+fn a_star_loss_past_the_limit_pauses_a_watch_that_has_fallen_behind() {
     runtime(async {
-        let (mut seq, bench) = bench(&one_target(2, 0), Options::default()).await;
+        let options = Options {
+            lag: LAG,
+            ..short_star_loss()
+        };
+        let (mut seq, bench) = bench(&one_target(2, 0), options).await;
         let (_send, mut events) = events();
         approve(&mut seq, &mut events).await;
+        bench.indi.hang_exposure_after(1);
         let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
             bench.exposing(2).await;
-            sleep(Duration::from_millis(100)).await;
-            bench.phd2.lose_star(Some(5));
+            // At least 1 s without a star, which ends while most of its
+            // events are still to be read.
+            bench.phd2.lose_star(Some(50));
+            for pauses in ["\"pauses\":false", "\"pauses\":true"] {
+                bench.written_saying("guiding_interrupted", pauses).await;
+            }
+            bench.indi.finish_exposure(CAMERA);
         });
-        assert_eq!(ended, Ended::Finished);
-        assert_eq!(bench.saved(), 2);
+        let why = paused(ended);
+        assert!(
+            matches!(&why, Pause::GuiderLost(why) if why.contains("locked star")),
+            "{why}"
+        );
+        assert_eq!(bench.saved(), 1);
+        assert_eq!(exposures(&bench.indi), 2);
+        // The loss itself, and the pause it became.
         let marks = bench.marks();
-        assert_eq!(marks.len(), 1, "{marks:#?}");
-        assert!(marks[0].contains("\"pauses\":false"), "{marks:#?}");
-        assert!(marks[0].contains(&frame(1).to_string()));
+        assert_eq!(marks.len(), 2, "{marks:#?}");
+        for pauses in ["\"pauses\":false", "\"pauses\":true"] {
+            assert_eq!(
+                marks.iter().filter(|mark| mark.contains(pauses)).count(),
+                1,
+                "{marks:#?}"
+            );
+        }
     });
 }
 

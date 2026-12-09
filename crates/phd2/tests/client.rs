@@ -174,13 +174,45 @@ fn events_arrive_in_order_whatever_is_between_them() {
                 message: "hello".into()
             }
         );
-        assert_eq!(event(&client).await, GuiderEvent::StarLost);
+        assert_eq!(
+            event(&client).await,
+            GuiderEvent::StarLost { locked_frames: 0 }
+        );
         assert_eq!(
             event(&client).await,
             GuiderEvent::SettleDone {
                 error: Some("no".into())
             }
         );
+    });
+}
+
+#[test]
+fn a_lost_star_read_late_carries_the_count_of_when_it_arrived() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, _control) = open(&server, expected()).await;
+        caught_up(&client).await;
+        // One loss of two frames, a locked frame, and another loss.
+        server.send_event("StarLost", &[]);
+        server.send_event("StarLost", &[]);
+        server.send_event("GuideStep", &[]);
+        server.send_event("StarLost", &[]);
+        server.send_event("GuideStep", &[]);
+        // The last line has arrived, so all have, before the first is read.
+        timeout(LONG, async {
+            while client.locked_frames() < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the guide steps did not arrive");
+        for locked_frames in [0, 0, 1] {
+            assert_eq!(
+                event(&client).await,
+                GuiderEvent::StarLost { locked_frames }
+            );
+        }
     });
 }
 
