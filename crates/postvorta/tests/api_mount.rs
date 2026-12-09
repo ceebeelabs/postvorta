@@ -872,9 +872,15 @@ fn a_stop_beside_a_new_session_lets_the_earlier_claim_go() {
     rig.open(json!([darks(1)]));
     rig.prompt("mount_state");
     rig.core.stop();
-    rig.core.until("the stop", |state| {
+    // The driver reports the abort's tracking off only at its next poll, and
+    // takes tracking on sent before that for a repeat: it is waited for.
+    let state = rig.core.until("the stop and tracking off", |state| {
         state["stop"]["mount"]["state"] == "done"
+            && state["mount"]["readings"]["tracking"]["value"] == "off"
     });
+    // The new session's claim is the only one left.
+    let note = state["mount"]["note"].as_str().unwrap();
+    assert!(note.starts_with("A session holds"), "{state:#}");
     rig.connect_mount_elsewhere(true);
     rig.alerted(true);
     rig.is_sent_nothing_at_the_limit();
