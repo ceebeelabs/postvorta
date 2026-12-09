@@ -5,6 +5,7 @@ mod common;
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use common::*;
@@ -415,4 +416,22 @@ fn text_marked_as_from_outside_is_left_out_of_every_record_with_free_text() {
     assert!(!text.contains("EXAMPLE"), "{text}");
     let kept = "our words: (left out of the journal)";
     assert_eq!(text.matches(kept).count(), 6, "{text}");
+}
+
+#[test]
+fn a_detached_journal_writes_nothing_and_lets_go_of_the_data_root() {
+    let root = TempRoot::new();
+    let held = Detachable::new(Arc::new(root.create(disk()).unwrap()));
+    let (step, written) = held.step_intent(intent(Step::TrackingOff));
+    wait(written).unwrap();
+    wait(held.step_outcome(step, StepResult::Done, "off")).unwrap();
+
+    drop(held.detach().expect("the journal"));
+    assert!(held.detach().is_none());
+    let before = root.bytes();
+    assert!(wait(held.step_intent(intent(Step::TrackingOff)).1).is_err());
+    assert!(wait(held.step_outcome(step, StepResult::Done, "off")).is_err());
+    assert_eq!(root.bytes(), before);
+    // The data root is free, with the detachable still there.
+    root.open(disk()).unwrap();
 }

@@ -273,19 +273,23 @@ function render() {
     if (mount.cutoff_running) {
       parts.push(el("p", `Tracking cutoff: ${mount.h_max_seconds} s past the meridian on the first side of the pier, ${mount.h_end_seconds} s on the second.`));
     }
-    if (mount.readings) {
-      parts.push(table([], [...readingRows("Mount", mount.readings), ...readingRows("PHD2", mount.guider)]));
-    }
+    // With no claim on the mount there are its readings and none of PHD2's.
+    const rows = [];
+    if (mount.readings) rows.push(...readingRows("Mount", mount.readings));
+    if (mount.guider) rows.push(...readingRows("PHD2", mount.guider));
+    if (rows.length) parts.push(table([], rows));
     byId("mount").replaceChildren(...parts);
   });
 
   const side = state.mount.second_side;
-  draw("alerts", [side, state.mount.cutoff, state.cutoff_alerts], () => {
+  draw("alerts", [state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
     const parts = [];
+    // That Postvorta will not stop the mount's tracking.
+    if (state.mount.alert) parts.push(el("p", state.mount.alert, "alert"));
     if (state.mount.cutoff) parts.push(el("p", `Tracking cutoff: ${state.mount.cutoff}`, "alert"));
-    if (side && side.state !== "not_there") {
-      parts.push(el("p", side.text, side.state === "watched" ? "warn" : "alert"));
-    }
+    // Its "alert" is the one above.
+    if (side?.state === "watched") parts.push(el("p", side.text, "warn"));
+    if (side?.state === "cut_off") parts.push(el("p", side.text, "alert"));
     for (const one of [...state.cutoff_alerts].reverse()) {
       parts.push(el("p", `Tracking cutoff alert ${one.number}: ${one.text}`, "alert"));
     }
