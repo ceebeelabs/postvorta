@@ -82,3 +82,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0047](0047-tracking-cutoff-outlives-the-session.md) | Keep the tracking cutoff of a confirmed mount running after its session | Accepted |
 | [0048](0048-standing-down-a-tracking-cutoff.md) | What stands a tracking cutoff down | Accepted |
 | [0049](0049-keep-awake-while-a-cutoff-can-act.md) | Keep the Mac awake while a tracking cutoff can act | Accepted |
+| [0050](0050-cookie-and-other-ports-on-the-same-host.md) | The token cookie and other services on the same host name | Proposed |

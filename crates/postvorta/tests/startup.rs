@@ -60,6 +60,10 @@ fn what_stops_startup_is_named() {
 
     for args in [
         &["--listen", "x"][..],
+        &["--listen", "8080"],
+        &["--listen"],
+        &["--listen", "127.0.0.1:1", "--listen", "127.0.0.1:2"],
+        &["--listen", "localhost:8080"],
         &["--config"],
         &["--config", "a", "--config", "b"],
         &["--rotate"],

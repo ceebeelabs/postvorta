@@ -48,6 +48,7 @@ fn the_smallest_configuration_gets_the_documented_defaults_and_no_others() {
     assert_eq!(config.meridian.h_end, None);
     assert_eq!(config.meridian.cutoff_lead, None);
     assert_eq!(config.listen, None);
+    assert!(config.host_names.is_empty());
     assert_eq!(config.camera, None);
     assert_eq!(config.filter_wheel, None);
     assert_eq!(config.mount, None);
@@ -95,6 +96,7 @@ fn every_value_that_is_written_is_read() {
         &home,
         r#"
 listen = "0.0.0.0:9000"
+host_names = ["Mac.local", "192.0.2.7", "[2001:db8::7]"]
 [camera]
 device = "Test Camera"
 serial = "TEST-SERIAL-1"
@@ -130,6 +132,10 @@ exposure_margin_seconds = 15
     )
     .unwrap();
     assert_eq!(config.listen, Some("0.0.0.0:9000".parse().unwrap()));
+    assert_eq!(
+        config.host_names,
+        ["mac.local", "192.0.2.7", "[2001:db8::7]"]
+    );
     let camera = config.camera.as_ref().unwrap();
     assert_eq!(camera.device, "Test Camera");
     assert_eq!(camera.serial.as_ref().unwrap().expose(), "TEST-SERIAL-1");
@@ -250,6 +256,17 @@ fn an_unreadable_value_is_refused_by_name() {
         ("[meridian]\nh_max_seconds = '60'", "meridian.h_max_seconds"),
         // Addresses.
         ("listen = '127.0.0.1'", "listen"),
+        // Host names: a name, not a URL, a port or a path.
+        ("host_names = 'mac.local'", "host_names"),
+        ("host_names = [1]", "host_names"),
+        ("host_names = ['http://mac.local']", "host_names"),
+        ("host_names = ['mac.local:8080']", "host_names"),
+        ("host_names = ['mac.local/x']", "host_names"),
+        ("host_names = ['']", "host_names"),
+        ("host_names = [' mac.local']", "host_names"),
+        ("host_names = ['mac..local']", "host_names"),
+        ("host_names = ['-mac.local']", "host_names"),
+        ("host_names = ['[mac]']", "host_names"),
         ("[indi]\naddress = 'localhost:7624'", "indi.address"),
         ("[indi]\naddress = '127.0.0.1:0'", "indi.address"),
         ("[phd2]\naddress = '192.0.2.1:4400'", "phd2.address"),
