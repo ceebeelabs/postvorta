@@ -9,11 +9,12 @@
 //! starts an hour before the meridian and runs at the real rate; the cutoff
 //! limits are set in seconds, so no virtual clock is needed.
 //!
-//! The same harness runs the three fault tests of docs/07-architecture.md,
-//! section 8 (issue #146), against the real binary: a guider lost during a
-//! settle, a full disk during a frame's write, and a kill during the flip.
-//! The disk is made "full" with a limit on the size of a file (the error is
-//! "file too large", not "no space left"), since a test cannot fill a volume.
+//! The three fault tests of docs/07-architecture.md, section 8 (issue #146),
+//! are here too, against the real binary: a guider lost during a settle and a
+//! kill during the flip on the same harness, and a full disk during a frame's
+//! write with the camera and the wheel alone. The disk is made "full" with a
+//! limit on the size of a file (the error is "file too large", not "no space
+//! left"), since a test cannot fill a volume.
 //!
 //! A fake shows that the code and its assumptions agree, not how a mount, a
 //! camera, PHD2 or ASTAP behaves. Every figure here is made up and short.
@@ -34,7 +35,9 @@ use postvorta_store::DataLock;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Environment, Journal};
 use postvorta_store::reconcile::{Status, reconcile};
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State};
+use postvorta_testkit::indi::{
+    CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, MOUNT, Member, Property,
+};
 use postvorta_testkit::phd2::FakePhd2Server;
 use postvorta_testkit::solver::{FakeSolver, Run};
 use rig::{
@@ -295,7 +298,7 @@ struct Night {
 }
 
 impl Night {
-    fn new(file_limit: Option<u64>) -> Self {
+    fn new() -> Self {
         let indi = fake();
         indi.set_image(image_of_800_ms());
         indi.set_sidereal_time(LST);
@@ -311,10 +314,7 @@ impl Night {
         let configure = |home: &common::TempHome, indi: &FakeIndiServer| {
             configuration(home, indi, &phd2, &solver)
         };
-        let core = match file_limit {
-            Some(blocks) => Core::start_with_file_limit(indi, blocks, configure),
-            None => Core::start_with(indi, configure),
-        };
+        let core = Core::start_with(indi, configure);
         Self { core, phd2, solver }
     }
 
@@ -350,7 +350,7 @@ fn night_plan() -> Value {
 
 #[test]
 fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_commands() {
-    let night = Night::new(None);
+    let night = Night::new();
     let (core, phd2, solver) = (&night.core, &night.phd2, &night.solver);
     let body = core.body("start", night_plan());
     let (status, said) = core.send(&body);
@@ -544,7 +544,7 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
 
 #[test]
 fn a_restart_during_the_flip_leaves_the_mount_unknown_and_sends_nothing_until_confirmed() {
-    let night = Night::new(None);
+    let night = Night::new();
     let core = &night.core;
     let body = core.body("start", night_plan());
     assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
@@ -696,7 +696,7 @@ fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
         Loss::GuidingStopped,
         Loss::SettleDoneNeverSent,
     ] {
-        let night = Night::new(None);
+        let night = Night::new();
         let (core, phd2) = (&night.core, &night.phd2);
         let body = core.body("start", night_plan());
         assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
@@ -757,7 +757,12 @@ fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
     }
 }
 
-/// A delivery of 256 by 256 pixels: 132,480 bytes with the header.
+/// The sensor of the full-disk test, in pixels each way.
+const LARGE: &str = "256";
+/// A frame of that sensor on disk: one header block and 46 data blocks.
+const LARGE_FRAME: usize = 47 * 2880;
+
+/// A delivery of 256 by 256 pixels.
 fn large_image() -> Vec<u8> {
     let mut image = image_of_800_ms();
     for (card, wanted) in [
@@ -781,43 +786,88 @@ fn large_image() -> Vec<u8> {
     image
 }
 
+/// The camera reports the large sensor from the moment it is connected: a
+/// property already defined is left as it is by a connect.
+fn report_large_sensor(indi: &FakeIndiServer) {
+    let numbers = |name: &str, perm, members: &[(&str, &str)]| {
+        let members = members
+            .iter()
+            .map(|&(member, value)| Member {
+                range: (0.0, 16000.0, 0.0),
+                ..Member::new(member, value)
+            })
+            .collect();
+        indi.define(Property::new(CAMERA, name, Kind::Number, perm, members));
+    };
+    numbers(
+        "CCD_INFO",
+        "ro",
+        &[
+            ("CCD_MAX_X", LARGE),
+            ("CCD_MAX_Y", LARGE),
+            ("CCD_PIXEL_SIZE", "3.8"),
+            ("CCD_PIXEL_SIZE_X", "3.8"),
+            ("CCD_PIXEL_SIZE_Y", "3.8"),
+            ("CCD_BITSPERPIXEL", "16"),
+        ],
+    );
+    numbers(
+        "CCD_FRAME",
+        "rw",
+        &[("X", "0"), ("Y", "0"), ("WIDTH", LARGE), ("HEIGHT", LARGE)],
+    );
+}
+
+/// A camera and a wheel, and no mount: nothing points or guides.
+fn capture_only(home: &common::TempHome, indi: &FakeIndiServer) -> String {
+    format!(
+        "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
+         [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
+         [indi]\naddress = '{}'\n\
+         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
+         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+        home.serving_lines(),
+        indi.address()
+    )
+}
+
 #[test]
 fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
-    // No file may pass 64 blocks. A block is 512 bytes to POSIX and 1,024 to
-    // the shell of macOS, so the limit is 32,768 or 65,536 bytes: the journal
-    // and a small frame (5,760 bytes) fit under either, and a large one
-    // (132,480 bytes) fits under neither.
-    let night = Night::new(Some(64));
-    let core = &night.core;
-    let body = core.body("start", night_plan());
-    assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
-    let mut operator = night.operator();
-    operator.stop_at_recalibration_wanted = true;
-    operator.run();
-    let prompt = operator.stop_at_recalibration.take().unwrap();
-    core.done("confirm", json!({"prompt_id": prompt}));
-    let state = core.until("the first light", |state| saved(state) == 1);
-    // The second light is the large one: the camera reports the larger sensor
-    // and delivers a frame of that size.
-    core.server.update(
-        CAMERA,
-        "CCD_INFO",
-        State::Ok,
-        &[("CCD_MAX_X", "256"), ("CCD_MAX_Y", "256")],
-    );
-    core.server.update(
-        CAMERA,
-        "CCD_FRAME",
-        State::Ok,
-        &[("WIDTH", "256"), ("HEIGHT", "256")],
-    );
-    core.server.set_image(large_image());
-    let session = state["session"].as_str().unwrap().to_owned();
+    // The camera reports the same sensor from before the core starts to the
+    // end, so every frame is as large as the next. What differs is the limit:
+    // the first core has none and saves the light, and the second, restarted
+    // while the sequence waits for the dark's cover, may write no file past 64
+    // blocks. A block is 512 bytes to POSIX and 1,024 to the shell of macOS,
+    // so the limit is 32,768 or 65,536 bytes: the journal fits under either,
+    // and a frame under neither.
+    let indi = fake();
+    report_large_sensor(&indi);
+    indi.set_image(large_image());
+    let core = Core::start_with(indi, capture_only);
+    let session = core.start_plan(json!([
+        {"type": "light", "target": "First", "filter_slot": 1, "seconds": LIGHT,
+            "count": 1, "gain": 139, "offset": 21},
+        {"type": "dark", "seconds": LIGHT, "count": 1, "gain": 139, "offset": 21},
+    ]));
+    let state = core.until_status("paused");
+    prompt_of(&state, "cover");
+    assert_eq!(frame_states(&state), ["saved", "not_taken"], "{state:#}");
+    let folder = core.home.path().join("data").join(&session);
+    let first = folder.join(format!("First/Red/lights/{session}-0001.fits"));
+    let first_bytes = fs::read(&first).unwrap();
+    assert_eq!(first_bytes.len(), LARGE_FRAME);
+
+    let core = core.restart_after_kill_with_file_limit(64);
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    core.server.set_image(dark_of(large_image()));
+    core.done("confirm", json!({"prompt_id": prompt_of(&state, "cover")}));
     let state = core.until("the failure", |state| {
-        state["status"] == "paused" || state["status"] == "stopped"
+        state["pause"]["kind"] == "path_stopped"
     });
     // The core stopped the capture and said why; it did not go on.
-    assert_eq!(state["pause"]["kind"], "path_stopped", "{state:#}");
     let reason = state["pause"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("writing the temporary file failed")
@@ -826,19 +876,16 @@ fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
         "{reason}"
     );
     let exposed = exposures(&core.server);
+    assert_eq!(exposed, 2);
     thread::sleep(Duration::from_millis(500));
     assert_eq!(exposures(&core.server), exposed, "no exposure follows");
     let state = core.state();
-    let mut wanted = vec!["not_taken"; 7];
-    wanted[0] = "saved";
+    let wanted = ["saved", "not_taken"];
     assert_eq!(frame_states(&state), wanted, "{state:#}");
 
-    // On disk: the first light, whole, and nothing else of the lights: no
-    // temporary file and no second frame.
-    let folder = core.home.path().join("data").join(&session);
-    let first = folder.join(format!("First/Red/lights/{session}-0001.fits"));
-    let first_bytes = fs::read(&first).unwrap();
-    assert_eq!(first_bytes.len(), 5760);
+    // On disk: the light, unchanged, and nothing of the dark: no temporary
+    // file and no frame.
+    assert_eq!(fs::read(&first).unwrap(), first_bytes);
     let kept = |core: &Core| {
         let mut all = Vec::new();
         files_under(&core.home.path().join("data").join(&session), &mut all);
@@ -847,14 +894,12 @@ fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
             .map(|path| path.strip_prefix(&folder).unwrap().display().to_string())
             .collect::<Vec<_>>()
     };
-    let before_restart = kept(core);
+    let before_restart = kept(&core);
     assert_eq!(
         before_restart,
         [
             format!("First/Red/lights/{session}-0001.fits"),
             "journal.jsonl".to_owned(),
-            "unclaimed/image-0001.fits".to_owned(),
-            "unclaimed/image-0002.fits".to_owned(),
         ]
     );
     // The journal: one frame saved, the second not, and its step failed.
@@ -865,15 +910,12 @@ fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
 
     // The restart, with no limit: the same files, and the session opens with
     // one frame saved and nothing to decide about the other.
-    let Night { core, .. } = night;
+    // It asks for the cover again before it exposes anything.
     let core = core.restart_after_kill();
     core.done("resume", json!({"session": session}));
-    let state = core.state();
-    core.done(
-        "confirm",
-        json!({"prompt_id": prompt_of(&state, "cutoff_limit")}),
-    );
-    let state = core.state();
+    let state = core.until_status("paused");
+    prompt_of(&state, "cover");
+    assert_eq!(exposures(&core.server), exposed);
     assert_eq!(frame_states(&state), wanted, "{state:#}");
     assert_eq!(state["unknown_steps"], json!([]), "{state:#}");
     assert!(
