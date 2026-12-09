@@ -1,7 +1,7 @@
 # 0049. Keep the Mac awake while a tracking cutoff can act
 
-- Status: Proposed
-- Date: 2026-12-08
+- Status: Accepted
+- Date: 2026-12-09
 
 ## Context
 
