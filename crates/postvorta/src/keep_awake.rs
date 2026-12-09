@@ -8,7 +8,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -131,27 +131,16 @@ fn tend(
                 let Some(running) = child.as_mut() else {
                     continue;
                 };
-                let (why, line) = match running.try_wait() {
-                    Ok(None) => {
-                        unknown_logged = false;
-                        continue;
-                    }
-                    Ok(Some(status)) => {
-                        child = None;
-                        let status = status.to_string();
-                        (
-                            format!("caffeinate ended early ({status})"),
-                            Some(Event::AwakeEndedEarly(status)),
-                        )
-                    }
-                    // Kept, to be ended with its session.
-                    Err(error) => (
-                        format!("whether caffeinate runs is not known: {error}"),
-                        // Once for each stretch of it, not at every look.
-                        (!std::mem::replace(&mut unknown_logged, true))
-                            .then(|| Event::AwakeUnknown(error.kind())),
-                    ),
+                let Some((why, line)) = judge(running.try_wait(), &mut unknown_logged) else {
+                    continue;
                 };
+                if line
+                    .as_ref()
+                    .is_some_and(|line| matches!(line, Event::AwakeEndedEarly(_)))
+                {
+                    // Gone; nothing is left to end.
+                    child = None;
+                }
                 report.send_replace((session, Awake::Not(why)));
                 if let Some(line) = line {
                     write_log(logs, line);
@@ -162,6 +151,33 @@ fn tend(
                 return;
             }
         }
+    }
+}
+
+/// What a look at the child shows: nothing to say (`None`), or what to tell
+/// the interface and the line for the log, if there is one. An unreadable
+/// state is written once for each stretch of it, which a look that works ends.
+fn judge(
+    looked: io::Result<Option<ExitStatus>>,
+    unknown_logged: &mut bool,
+) -> Option<(String, Option<Event<'static>>)> {
+    match looked {
+        Ok(None) => {
+            *unknown_logged = false;
+            None
+        }
+        Ok(Some(status)) => {
+            let status = status.to_string();
+            Some((
+                format!("caffeinate ended early ({status})"),
+                Some(Event::AwakeEndedEarly(status)),
+            ))
+        }
+        // The child is kept, to be ended with its session.
+        Err(error) => Some((
+            format!("whether caffeinate runs is not known: {error}"),
+            (!std::mem::replace(unknown_logged, true)).then(|| Event::AwakeUnknown(error.kind())),
+        )),
     }
 }
 
@@ -178,5 +194,42 @@ fn end(child: &mut Option<Child>) {
         if child.kill().is_ok() {
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn broken() -> io::Result<Option<ExitStatus>> {
+        Err(io::Error::from(ErrorKind::PermissionDenied))
+    }
+
+    fn unknown(said: &Option<(String, Option<Event<'static>>)>) -> bool {
+        matches!(said, Some((_, Some(Event::AwakeUnknown(_)))))
+    }
+
+    #[test]
+    fn an_unreadable_state_is_logged_once_until_a_look_works() {
+        let mut logged = false;
+        let first = judge(broken(), &mut logged);
+        assert!(unknown(&first));
+        for _ in 0..3 {
+            // Still told to the interface, not written again.
+            let again = judge(broken(), &mut logged).unwrap();
+            assert!(again.0.contains("not known"));
+            assert!(again.1.is_none());
+        }
+        assert!(judge(Ok(None), &mut logged).is_none());
+        assert!(unknown(&judge(broken(), &mut logged)));
+    }
+
+    #[test]
+    fn an_early_exit_is_always_logged() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut logged = true;
+        let said = judge(Ok(Some(ExitStatus::from_raw(3 << 8))), &mut logged).unwrap();
+        assert!(matches!(said.1, Some(Event::AwakeEndedEarly(_))));
     }
 }
