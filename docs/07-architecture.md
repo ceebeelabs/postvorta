@@ -227,6 +227,7 @@ Static `index.html`, one stylesheet and one plain JavaScript file in `crates/pos
 - Command IDs come from [`crypto.getRandomValues`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues) ([ADR 0009](adr/0009-command-identity.md)).
 - Device and operator text is inserted as text, never as HTML, under a same-origin Content-Security-Policy.
 - Assets contain no secret and are served without the token; everything under `/api` except login needs it.
+- A new prompt's answer button is inactive for one second, so that a double tap on one prompt does not answer the next one unread.
 - A command that got no answer is not sent again by itself: the operator may send the same bytes again, until they press Stop on that page. A command that arrived late would otherwise be taken as a new wish to go on.
 - **Cost:** no automated JavaScript tests in the alpha. Rust tests cover the API; the page is checked by hand (bench A2). To walk through it against the fakes, run one of these, open the address it prints, and press Enter to end:
   - `cargo test -p postvorta --test api -- --ignored --nocapture serve_for_a_walkthrough` (camera and wheel)
