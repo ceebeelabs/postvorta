@@ -90,6 +90,10 @@ pub struct Limits {
     pub body: Duration,
     /// How long a client may take nothing of what is being written to it.
     pub stall: Duration,
+    /// How often a quiet event stream sends a named `alive` event, which the
+    /// page hears and a comment it would not. The page calls its view stale
+    /// when nothing comes for three times this.
+    pub heartbeat: Duration,
 }
 
 impl Default for Limits {
@@ -100,6 +104,7 @@ impl Default for Limits {
             head: Duration::from_secs(10),
             body: Duration::from_secs(10),
             stall: Duration::from_secs(30),
+            heartbeat: Duration::from_secs(5),
         }
     }
 }
@@ -368,6 +373,9 @@ async fn events(State(access): State<Arc<Access>>, headers: HeaderMap) -> Respon
     // The receiver kept in `access` never reads, so to its clone the latest
     // snapshot is new, and while there is none the stream waits.
     let snapshots = access.snapshots.clone();
+    let beat = KeepAlive::new()
+        .interval(access.limits.heartbeat)
+        .event(Event::default().event("alive").data("alive"));
     let subscriber = Subscriber {
         snapshots,
         headers,
@@ -375,7 +383,7 @@ async fn events(State(access): State<Arc<Access>>, headers: HeaderMap) -> Respon
         _permit: permit,
     };
     Sse::new(Feed(Box::pin(subscriber.next())))
-        .keep_alive(KeepAlive::default())
+        .keep_alive(beat)
         .into_response()
 }
 
