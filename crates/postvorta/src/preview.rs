@@ -161,9 +161,12 @@ fn work(shared: &Shared) {
             }
         };
         let made = (shared.make)(&job.path);
-        let current = locked(&shared.state).generation;
+        // The state lock is held through publication, and `clear` takes the
+        // locks in the same order, so a clear cannot fall between the check
+        // and the swap.
+        let state = locked(&shared.state);
         let mut held = locked(&shared.held);
-        if job.generation == current {
+        if job.generation == state.generation {
             *held = Some(Shown {
                 frame: job.frame,
                 made,
