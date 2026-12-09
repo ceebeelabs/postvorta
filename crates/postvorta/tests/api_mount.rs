@@ -922,6 +922,81 @@ fn a_kept_claim_connects_phd2_again_and_its_cutoff_stops_it() {
     assert_eq!(rig.phd2.state().app_state, app_state::STOPPED);
 }
 
+/// Waits for the state to say, or to say no more, that the kept claim has no
+/// PHD2 connection.
+fn says_no_phd2(rig: &Rig, said: bool) -> Value {
+    rig.core
+        .until("what is said of the kept claim's PHD2", |state| {
+            let text = &state["mount"]["kept_cutoff_without_phd2"];
+            if said {
+                text.as_str()
+                    .is_some_and(|text| text.contains("cannot stop PHD2"))
+            } else {
+                *text == Value::Null
+            }
+        })
+}
+
+/// A kept claim with no PHD2 connection is said in the state before its cutoff
+/// is due, and no longer once it has connected again (issue #370).
+#[test]
+fn the_state_says_that_a_kept_claim_has_no_phd2_connection() {
+    let (mut rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    says_no_phd2(&rig, false);
+    rig.phd2.go_away();
+    let state = says_no_phd2(&rig, true);
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+    rig.phd2.come_back().unwrap();
+    says_no_phd2(&rig, false);
+}
+
+/// The claim of an open session is not a kept one. The kept claim is still
+/// said to be without PHD2 beside a new session's claim.
+#[test]
+fn only_a_kept_claim_is_said_to_have_no_phd2_connection() {
+    let (mut rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.phd2.go_away();
+    let state = rig.core.until("a lost PHD2", |state| {
+        state["mount"]["guider"]["state"]["state"] == "unknown"
+    });
+    assert_eq!(
+        state["mount"]["kept_cutoff_without_phd2"],
+        Value::Null,
+        "{state:#}"
+    );
+    rig.phd2.come_back().unwrap();
+    rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    says_no_phd2(&rig, false);
+    rig.phd2.go_away();
+    says_no_phd2(&rig, true);
+}
+
+/// A claim confirmed with no session is a kept one, also when PHD2 was never
+/// there for it.
+#[test]
+fn a_claim_confirmed_with_no_session_without_phd2_is_said_to_have_none() {
+    let mut rig = Rig::tracking_with_no_session();
+    rig.phd2.go_away();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    // Not kept until it is confirmed.
+    let state = rig.core.state();
+    assert_eq!(
+        state["mount"]["kept_cutoff_without_phd2"],
+        Value::Null,
+        "{state:#}"
+    );
+    rig.confirm("mount_state");
+    says_no_phd2(&rig, true);
+    rig.phd2.come_back().unwrap();
+    says_no_phd2(&rig, false);
+}
+
 #[test]
 fn a_kept_claim_with_an_unknown_mount_sends_phd2_nothing_after_connecting_again() {
     let (rig, session) = Rig::tracking_darks();

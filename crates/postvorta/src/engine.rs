@@ -91,6 +91,10 @@ pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send +
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
+/// Said while a kept claim has no PHD2 connection (ADR 0055).
+const KEPT_WITHOUT_PHD2: &str = "The tracking cutoff of the mount as confirmed earlier has no \
+     connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop \
+     PHD2, and a guide pulse may then start the RA motor again after tracking is turned off.";
 /// With a mount configured and no tracking cutoff.
 const UNCLAIMED_NOTE: &str = "No tracking cutoff is running and Postvorta will not stop the \
      mount's tracking. Start or resume a session and confirm the mount to have one. Stop is still \
@@ -1944,6 +1948,11 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|mount| mount.earlier_cutoff_in_force())
                 .then_some(EARLIER_IN_FORCE),
+            "kept_cutoff_without_phd2": self
+                .held
+                .as_ref()
+                .is_some_and(|mount| !mount.guider_connected())
+                .then_some(KEPT_WITHOUT_PHD2),
             "second_side": {
                 "state": side_word,
                 "text": for_operator(&side.to_string()),
