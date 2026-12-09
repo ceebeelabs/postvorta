@@ -18,7 +18,7 @@ use toml::{Table, Value};
 
 /// Every key, by table; the first entry is the file's top level.
 const KEYS: &[(&str, &[&str])] = &[
-    ("", &["data_root", "listen"]),
+    ("", &["data_root", "listen", "host_names"]),
     ("camera", &["device", "serial"]),
     ("filter_wheel", &["device", "serial", "none"]),
     (
@@ -280,8 +280,13 @@ struct Deadlines {
 pub struct Config {
     /// No default. The folder existed when the file was read.
     pub data_root: PathBuf,
-    /// `None` means loopback only.
+    /// `None` means loopback only. Any other address lets other devices
+    /// reach the core, over plain HTTP.
     pub listen: Option<SocketAddr>,
+    /// The names, besides the loopback ones and the listen address, that a
+    /// request's `Host` may have; lowercase, without a port. Empty by
+    /// default.
+    pub host_names: Vec<String>,
     pub camera: Option<Device>,
     pub filter_wheel: Option<Device>,
     /// `[filter_wheel] none = true`: the rig has no wheel, said outright. No
@@ -386,6 +391,7 @@ impl Config {
             return Err(top.refuse("data_root", "must be a folder that exists"));
         }
         let listen = top.address("listen")?;
+        let host_names = top.host_names("host_names")?;
 
         let camera = device(&mut file, "camera")?;
         let no_filter_wheel = no_wheel(&mut file)?;
@@ -502,6 +508,7 @@ impl Config {
         Ok(Self {
             data_root,
             listen,
+            host_names,
             camera,
             filter_wheel,
             no_filter_wheel,
@@ -830,6 +837,77 @@ fn mount(file: &mut Table) -> Result<(Option<Device>, MountKeys), ConfigError> {
     Ok((Some(Device { device, serial }), keys))
 }
 
+/// Whether `name` is a DNS name (letters, digits and hyphens in labels of 1
+/// to 63 characters, 253 in all), an IPv4 address, or an IPv6 address in
+/// brackets.
+fn is_host_name(name: &str) -> bool {
+    if let Some(inside) = name
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return inside.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+/// `name` as a browser writes it in `Host`: lowercase, and an IPv6 address in
+/// the URL standard's form (shortest, the first longest run of zeros left
+/// out, an IPv4-mapped address in hex), so that `[2001:0DB8::7]` matches.
+/// `name` has passed [`is_host_name`].
+pub(crate) fn canonical_host_name(name: &str) -> String {
+    match name
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(inside) => match inside.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => format!("[{}]", ipv6_text(ip)),
+            Err(_) => name.to_ascii_lowercase(),
+        },
+        None => name.to_ascii_lowercase(),
+    }
+}
+
+/// The URL standard's IPv6 serializer.
+pub(crate) fn ipv6_text(ip: std::net::Ipv6Addr) -> String {
+    let pieces = ip.segments();
+    // The first longest run of two or more zero pieces.
+    let (mut best, mut best_len, mut start) = (None, 1, 0);
+    while start < 8 {
+        if pieces[start] == 0 {
+            let len = pieces[start..].iter().take_while(|p| **p == 0).count();
+            if len > best_len {
+                (best, best_len) = (Some(start), len);
+            }
+            start += len;
+        } else {
+            start += 1;
+        }
+    }
+    let mut text = String::new();
+    let mut i = 0;
+    while i < 8 {
+        if Some(i) == best {
+            text += if i == 0 { "::" } else { ":" };
+            i += best_len;
+            continue;
+        }
+        text += &format!("{:x}", pieces[i]);
+        if i != 7 {
+            text.push(':');
+        }
+        i += 1;
+    }
+    text
+}
+
 /// The values of one table, taken one at a time.
 struct Section {
     name: &'static str,
@@ -892,6 +970,27 @@ impl Section {
         text.parse()
             .map(Some)
             .map_err(|_| self.refuse(key, "must be an IP address and a port"))
+    }
+
+    /// A list of names that a `Host` may have: DNS names or IP addresses,
+    /// without a scheme or a port. An IPv6 address is in brackets.
+    fn host_names(&mut self, key: &'static str) -> Result<Vec<String>, ConfigError> {
+        let names = match self.values.remove(key) {
+            None => return Ok(Vec::new()),
+            Some(Value::Array(names)) => names,
+            Some(_) => return Err(self.refuse(key, "must be a list of strings")),
+        };
+        names
+            .into_iter()
+            .map(|name| match name {
+                Value::String(name) if is_host_name(&name) => Ok(canonical_host_name(&name)),
+                Value::String(_) => Err(self.refuse(
+                    key,
+                    "must hold only host names or IP addresses, without a scheme or a port",
+                )),
+                _ => Err(self.refuse(key, "must be a list of strings")),
+            })
+            .collect()
     }
 
     /// The address of a server to connect to; loopback by default.

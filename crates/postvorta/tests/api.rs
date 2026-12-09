@@ -140,6 +140,11 @@ fn an_old_run_id_is_refused() {
     let queued = core.body("start", json!({"plan": plan}));
     let core = core.restart_after_kill();
     assert_ne!(core.state()["run_id"], queued["run_id"]);
+    // Loopback: the state does not say the core is reachable from the network.
+    assert_eq!(
+        core.state()["access"],
+        json!({"reachable_from_network": false, "transport": "http"})
+    );
     let (status, said) = core.send(&queued);
     assert_eq!(status, 409, "{said}");
     assert_eq!(

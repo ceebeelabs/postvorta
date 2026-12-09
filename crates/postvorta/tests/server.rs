@@ -289,20 +289,72 @@ fn the_token_is_in_no_log_and_no_startup_message() {
     assert!(!log.contains(&token), "{log}");
 }
 
+/// Nothing here binds beyond loopback: an address that is refused is refused
+/// before any bind, and what the network case says is checked in the library's
+/// tests of the decision (`server.rs`).
 #[test]
-fn an_address_other_devices_can_reach_is_refused() {
+fn an_address_that_names_no_device_stops_before_it_binds_without_host_names() {
     let home = TempHome::new();
-    for listen in ["0.0.0.0:0", "[::]:0", "192.0.2.1:8080"] {
+    for listen in ["0.0.0.0:0", "[::]:0"] {
         home.configure(&format!("{}listen = '{listen}'", home.data_root_line()));
         let output = home.run(&[]);
         assert_eq!(output.status.code(), Some(1), "{listen}");
         assert!(
-            stderr(&output).contains("not a loopback address"),
+            stderr(&output).contains("set `host_names`"),
+            "{}",
+            stderr(&output)
+        );
+        // The command line is refused the same way.
+        home.configure(&home.data_root_line());
+        let output = home.run(&["--listen", listen]);
+        assert_eq!(output.status.code(), Some(1), "{listen}");
+        assert!(
+            stderr(&output).contains("set `host_names`"),
             "{}",
             stderr(&output)
         );
     }
-    assert!(home.log_text().contains("not a loopback address"));
+    assert!(home.log_text().contains("`host_names` is not set"));
+}
+
+#[test]
+fn loopback_is_said_to_be_this_mac_only_and_the_command_line_wins_over_the_file() {
+    let home = TempHome::new();
+    // The file names a port that is taken: the command line's is used.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    home.configure(&format!(
+        "{}listen = '{}'\n",
+        home.data_root_line(),
+        taken.local_addr().unwrap()
+    ));
+    let served = home.serve(&["--listen", "127.0.0.1:0"]);
+    assert_ne!(served.address, taken.local_addr().unwrap());
+    let address = served.address;
+    let said = served.stop();
+    assert!(said.contains("reachable from this Mac only"), "{said}");
+    assert!(!said.contains("network"), "{said}");
+    let log = home.log_text();
+    assert!(log.contains(&format!(" listening on {address}\n")), "{log}");
+    assert!(!log.contains("network"), "{log}");
+}
+
+#[test]
+fn a_host_name_that_is_configured_is_not_taken_without_the_token() {
+    let home = TempHome::new();
+    home.configure(&format!(
+        "{}host_names = ['mac.local']\n",
+        home.serving_lines()
+    ));
+    let served = home.serve(&[]);
+    let token = token(&home, &[]);
+    let probe = |host: &str, more: &[&str]| {
+        served
+            .send(&[&[PROBE, host][..], more].concat(), "")
+            .status()
+    };
+    assert_eq!(probe("Host: mac.local", &[&bearer(&token)]), 404);
+    assert_eq!(probe("Host: mac.local", &[]), 401);
+    assert_eq!(probe("Host: other.local", &[&bearer(&token)]), 403);
 }
 
 #[test]

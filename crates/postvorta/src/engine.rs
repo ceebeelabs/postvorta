@@ -1695,6 +1695,7 @@ impl Engine {
             },
             "mount": mount,
             "keep_awake": keep_awake,
+            "access": snapshot::access(self.config.listen),
             "stop": stop,
             "pause": view.pause.as_ref().map(|(kind, reason)| {
                 json!({ "kind": kind, "reason": reason })

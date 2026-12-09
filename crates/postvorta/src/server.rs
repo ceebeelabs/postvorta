@@ -109,14 +109,62 @@ impl Default for Limits {
     }
 }
 
-/// Where to listen. A configured address that is not loopback is given back
-/// as the error: access from other devices is not built.
-pub(crate) fn address(configured: Option<SocketAddr>) -> Result<SocketAddr, SocketAddr> {
+/// Where the core listens and the names a request's `Host` may have: the one
+/// decision that every bind and every `Host` check follows from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Listening {
+    pub address: SocketAddr,
+    /// Whether other devices can reach the address. Only a configured or
+    /// command line address that is not loopback makes this so.
+    pub network: bool,
+    /// Lowercase, without a port.
+    pub names: Vec<String>,
+}
+
+/// Where to listen, from the address the operator set, if any, and the `Host`
+/// names they configured. Without an address it is loopback: a wider one is
+/// never inferred. An address that names no device (`0.0.0.0`, `::`) gives no
+/// name a client could put in `Host`, so it needs a configured one: the
+/// address given back as the error.
+pub(crate) fn listening(
+    configured: Option<SocketAddr>,
+    host_names: &[String],
+) -> Result<Listening, SocketAddr> {
     let address = configured.unwrap_or_else(|| (Ipv4Addr::LOCALHOST, PORT).into());
-    if address.ip().is_loopback() {
-        Ok(address)
+    let network = !address.ip().is_loopback();
+    if network && address.ip().is_unspecified() && host_names.is_empty() {
+        return Err(address);
+    }
+    let listening = match address.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{}]", crate::config::ipv6_text(ip)),
+    };
+    let mut names: Vec<String> = Vec::new();
+    let own = ["localhost", "127.0.0.1", "[::1]"].map(String::from);
+    let listened = (!address.ip().is_unspecified()).then_some(listening);
+    for name in own
+        .into_iter()
+        .chain(listened)
+        .chain(host_names.iter().cloned())
+    {
+        let name = name.to_ascii_lowercase();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(Listening {
+        address,
+        network,
+        names,
+    })
+}
+
+/// What the startup message says of where the core can be reached.
+pub(crate) fn reach(network: bool) -> &'static str {
+    if network {
+        "reachable from the network, over plain HTTP"
     } else {
-        Err(address)
+        "reachable from this Mac only"
     }
 }
 
@@ -153,24 +201,15 @@ impl Access {
     }
 }
 
-/// The server's routes, for one that listens on `ip`.
+/// The server's routes, for one whose `Host` may have one of `names`.
 pub(crate) fn router(
     token: Checker,
-    ip: IpAddr,
+    names: Vec<String>,
     commands: Arc<Commands>,
     snapshots: watch::Receiver<Arc<str>>,
     previews: Previews,
     limits: Limits,
 ) -> Router {
-    let listening = match ip {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    };
-    let names = ["localhost", "127.0.0.1", "[::1]"]
-        .map(String::from)
-        .into_iter()
-        .chain([listening])
-        .collect();
     let access = Arc::new(Access {
         token,
         names,
@@ -534,16 +573,278 @@ impl AsyncWrite for Stalling {
 mod tests {
     use super::*;
 
+    fn at(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn names(listen: &str, configured: &[&str]) -> Result<Vec<String>, SocketAddr> {
+        let configured: Vec<String> = configured.iter().map(|name| name.to_string()).collect();
+        listening(Some(at(listen)), &configured).map(|listening| listening.names)
+    }
+
     // Here, because a test must not take the default port.
     #[test]
-    fn loopback_unless_set_and_nothing_wider() {
-        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
-        assert_eq!(address(None), Ok(at("127.0.0.1:8080")));
+    fn without_an_address_it_is_loopback_and_never_the_network() {
+        let default = listening(None, &[]).unwrap();
+        assert_eq!(default.address, at("127.0.0.1:8080"));
+        assert!(!default.network);
+        // Names alone widen nothing.
+        let named = listening(None, &["mac.local".to_string()]).unwrap();
+        assert_eq!(named.address, at("127.0.0.1:8080"));
+        assert!(!named.network);
         for local in ["127.0.0.1:9000", "[::1]:9000"] {
-            assert_eq!(address(Some(at(local))), Ok(at(local)));
+            let listening = listening(Some(at(local)), &[]).unwrap();
+            assert_eq!(listening.address, at(local));
+            assert!(!listening.network, "{local}");
         }
-        for wider in ["0.0.0.0:9000", "[::]:9000", "192.0.2.1:9000"] {
-            assert_eq!(address(Some(at(wider))), Err(at(wider)));
+    }
+
+    #[test]
+    fn an_address_that_is_set_and_not_loopback_is_the_network() {
+        for wider in [
+            "0.0.0.0:9000",
+            "[::]:9000",
+            "192.0.2.1:9000",
+            "[2001:db8::1]:9000",
+        ] {
+            let listening = listening(Some(at(wider)), &["mac.local".to_string()]).unwrap();
+            assert_eq!(listening.address, at(wider));
+            assert!(listening.network, "{wider}");
+        }
+    }
+
+    #[test]
+    fn the_names_are_ours_and_the_configured_ones_and_the_address_if_it_names_a_device() {
+        assert_eq!(
+            names("192.0.2.1:9000", &[]).unwrap(),
+            ["localhost", "127.0.0.1", "[::1]", "192.0.2.1"]
+        );
+        assert_eq!(
+            names("[2001:db8::1]:9000", &[]).unwrap(),
+            ["localhost", "127.0.0.1", "[::1]", "[2001:db8::1]"]
+        );
+        // Not twice, and not in the case it was written.
+        assert_eq!(
+            names("0.0.0.0:9000", &["Mac.local", "mac.LOCAL", "localhost"]).unwrap(),
+            ["localhost", "127.0.0.1", "[::1]", "mac.local"]
+        );
+        // Nothing that says "any address" is a name a client sends.
+        assert!(
+            !names("[::]:9000", &["mac.local"])
+                .unwrap()
+                .contains(&"[::]".to_string())
+        );
+    }
+
+    #[test]
+    fn an_ipv6_name_is_matched_as_a_browser_writes_it() {
+        let mut configured = Vec::new();
+        for written in [
+            "[2001:0DB8::7]",
+            "[2001:db8:0:0:0:0:0:7]",
+            "[::ffff:192.0.2.1]",
+        ] {
+            configured.push(crate::config::canonical_host_name(written));
+        }
+        assert_eq!(
+            configured,
+            ["[2001:db8::7]", "[2001:db8::7]", "[::ffff:c000:201]"]
+        );
+        let names = listening(Some(at("[::]:8080")), &configured).unwrap().names;
+        for host in ["[2001:db8::7]:8080", "[::ffff:c000:201]"] {
+            assert!(is_ours(host, &names), "{host}");
+        }
+        assert!(!is_ours("[2001:0db8::7]:8080", &names));
+        // The listen address too, whatever its spelling.
+        let names = names_of("[2001:0db8:0:0:0:0:0:7]:9000");
+        assert!(is_ours("[2001:db8::7]:9000", &names));
+    }
+
+    fn names_of(listen: &str) -> Vec<String> {
+        listening(Some(at(listen)), &[]).unwrap().names
+    }
+
+    #[test]
+    fn an_address_that_names_no_device_stops_without_a_configured_name() {
+        assert_eq!(names("0.0.0.0:9000", &[]), Err(at("0.0.0.0:9000")));
+        assert_eq!(names("[::]:9000", &[]), Err(at("[::]:9000")));
+        assert!(names("0.0.0.0:9000", &["mac.local"]).is_ok());
+    }
+
+    #[test]
+    fn a_host_is_ours_if_it_has_a_name_of_ours_and_only_that() {
+        let names = names("192.0.2.1:9000", &["mac.local"]).unwrap();
+        for host in [
+            "mac.local",
+            "MAC.local:9000",
+            "192.0.2.1:1",
+            "localhost:8080",
+        ] {
+            assert!(is_ours(host, &names), "{host}");
+        }
+        for host in [
+            "192.0.2.2",
+            "192.0.2.10",
+            "mac.local.attacker.example",
+            "attacker.example",
+            "mac.local:",
+            "mac.local:80a",
+            "xmac.local",
+            "",
+        ] {
+            assert!(!is_ours(host, &names), "{host}");
+        }
+    }
+
+    /// The server's own `guard`, as it is when the core listens on `listen`
+    /// with `configured` names, asked on a loopback port: what is checked
+    /// does not depend on the address the socket has.
+    mod guarded {
+        use std::sync::Arc;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use super::*;
+        use crate::token;
+
+        struct Folder(std::path::PathBuf);
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// The status of each request, in order, one connection each.
+        fn statuses(
+            listen: &str,
+            configured: &[&str],
+            requests: &[&dyn Fn(&str) -> String],
+        ) -> Vec<u16> {
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("postvorta-guard-{}-{count}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            let folder = Folder(path);
+            let token = token::read_or_create(&folder.0)
+                .unwrap()
+                .reveal()
+                .to_owned();
+            let checker = token::Checker::start(folder.0.clone()).unwrap();
+            let configured: Vec<String> = configured.iter().map(|name| name.to_string()).collect();
+            let names = listening(Some(at(listen)), &configured).unwrap().names;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (commands, _inbox) = Commands::new("a-run".to_owned());
+                let (_published, snapshots) = watch::channel(Arc::<str>::from("{}"));
+                let router = router(
+                    checker,
+                    names,
+                    commands,
+                    snapshots,
+                    Previews::new(),
+                    Limits::default(),
+                );
+                let ask = async {
+                    let mut seen = Vec::new();
+                    for request in requests {
+                        let mut stream = TcpStream::connect(address).await.unwrap();
+                        stream.write_all(request(&token).as_bytes()).await.unwrap();
+                        let mut answer = String::new();
+                        stream.read_to_string(&mut answer).await.unwrap();
+                        seen.push(answer[9..12].parse().unwrap());
+                    }
+                    seen
+                };
+                tokio::select! {
+                    () = serve(listener, router, Limits::default()) => panic!("the server ended"),
+                    seen = ask => seen,
+                }
+            })
+        }
+
+        fn probe(host: &str, authorization: Option<&str>) -> impl Fn(&str) -> String {
+            let host = host.to_string();
+            let authorization = authorization.map(str::to_string);
+            move |token: &str| {
+                let authorization = authorization
+                    .as_deref()
+                    .map(|given| {
+                        let given = if given == "right" { token } else { given };
+                        format!("Authorization: Bearer {given}\r\n")
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "GET /api/probe HTTP/1.1\r\nHost: {host}\r\n{authorization}Connection: close\r\n\r\n"
+                )
+            }
+        }
+
+        #[test]
+        fn the_token_and_host_are_checked_on_a_wider_address() {
+            let right = probe("192.0.2.1:9000", Some("right"));
+            let named = probe("Mac.Local", Some("right"));
+            let no_token = probe("192.0.2.1:9000", None);
+            let wrong = probe("192.0.2.1:9000", Some("0123"));
+            let stranger = probe("192.0.2.2:9000", Some("right"));
+            let rebound = probe("attacker.example", Some("right"));
+            let seen = statuses(
+                "192.0.2.1:9000",
+                &["mac.local"],
+                &[&right, &named, &no_token, &wrong, &stranger, &rebound],
+            );
+            // 404: the checks passed and no endpoint has the path.
+            assert_eq!(seen, [404, 404, 401, 401, 403, 403]);
+        }
+
+        #[test]
+        fn a_wildcard_address_answers_only_to_its_configured_names() {
+            let named = probe("mac.local:9000", Some("right"));
+            let listed = probe("192.0.2.1:9000", Some("right"));
+            let seen = statuses("0.0.0.0:9000", &["mac.local"], &[&named, &listed]);
+            assert_eq!(seen, [404, 403]);
+        }
+
+        #[test]
+        fn an_ipv6_name_given_expanded_is_answered_as_a_browser_writes_it() {
+            let compressed = probe("[2001:db8::7]:9000", Some("right"));
+            let expanded = probe("[2001:0db8::7]:9000", Some("right"));
+            let seen = statuses(
+                "[::]:9000",
+                &[&crate::config::canonical_host_name(
+                    "[2001:0DB8:0:0:0:0:0:7]",
+                )],
+                &[&compressed, &expanded],
+            );
+            assert_eq!(seen, [404, 403]);
+        }
+
+        #[test]
+        fn a_page_on_another_port_of_the_name_is_refused() {
+            let from = |origin: &'static str| {
+                move |token: &str| {
+                    format!(
+                        "GET /api/probe HTTP/1.1\r\nHost: mac.local:9000\r\nOrigin: {origin}\r\n\
+                         Authorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                    )
+                }
+            };
+            let own = from("http://mac.local:9000");
+            let other_port = from("http://mac.local:9001");
+            let other_name = from("http://attacker.example:9000");
+            let seen = statuses(
+                "0.0.0.0:9000",
+                &["mac.local"],
+                &[&own, &other_port, &other_name],
+            );
+            assert_eq!(seen, [404, 403, 403]);
         }
     }
 

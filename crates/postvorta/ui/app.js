@@ -337,8 +337,13 @@ function render() {
 
   const side = state.mount.second_side;
   const awake = state.keep_awake.alert;
-  draw("alerts", [awake, state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
+  const network = state.access.reachable_from_network;
+  draw("alerts", [network, awake, state.mount.alert, side, state.mount.cutoff, state.cutoff_alerts], () => {
     const parts = [];
+    // The operator switched this on; the token and this page travel unprotected.
+    if (network) {
+      parts.push(el("p", "Postvorta is reachable from the network, over plain HTTP: anyone on that network can read the token and what this page shows, and the browser sends the token cookie to every service on this name, whatever its port.", "warn"));
+    }
     if (awake) parts.push(el("p", awake, "alert"));
     // That Postvorta will not stop the mount's tracking.
     if (state.mount.alert) parts.push(el("p", state.mount.alert, "alert"));
