@@ -172,6 +172,24 @@ fn the_script_inserts_only_text_and_makes_ids_from_the_secure_source() {
     assert!(script.contains("crypto.getRandomValues("));
 }
 
+/// A double tap on one prompt's button must not answer the next prompt unread.
+/// As text only: this does not run the script.
+#[test]
+fn the_script_holds_back_a_new_prompts_button() {
+    let core = start();
+    let answer = get(&core.served, "/app.js");
+    let script = body(&answer);
+    for line in [
+        "const PROMPT_DELAY_MS = 1000;",
+        // Being connected or idle does not make it active early.
+        "for (const button of answerButtons) button.disabled = off || button.isNew;",
+        "button.isNew = true;",
+        "setTimeout(() => {\n    button.isNew = false;\n    enable();\n  }, PROMPT_DELAY_MS);",
+    ] {
+        assert!(script.contains(line), "not in the script: {line}");
+    }
+}
+
 #[test]
 fn the_state_gives_the_instrume_value_before_a_session() {
     let core = start();
