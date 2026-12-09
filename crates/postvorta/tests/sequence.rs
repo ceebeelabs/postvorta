@@ -222,7 +222,7 @@ fn a_plan_of_all_three_types_saves_each_frame_once_in_its_folder() {
         assert_eq!(exposures(&bench.server), 2);
 
         bench.server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(1).await.unwrap();
+        sequence.confirm_covered(1, None).await.unwrap();
         let pause = paused(sequence.run(&mut events).await);
         // One word covers one block: the bias block asks for its own.
         assert!(
@@ -232,7 +232,7 @@ fn a_plan_of_all_three_types_saves_each_frame_once_in_its_folder() {
         assert_eq!(exposures(&bench.server), 4);
 
         bench.server.set_image(image("Bias Frame"));
-        sequence.confirm_covered(2).await.unwrap();
+        sequence.confirm_covered(2, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         assert_eq!(exposures(&bench.server), 5);
 
@@ -296,8 +296,8 @@ fn a_dark_block_sends_nothing_before_the_cover_is_confirmed() {
         // Not the cooler either: nothing is sent to the camera at all.
         assert_eq!(commanded(&bench.server, CAMERA), before);
         // A light block takes no cover, and an unknown one is refused.
-        assert!(sequence.confirm_covered(1).await.is_err());
-        assert!(sequence.confirm_covered(7).await.is_err());
+        assert!(sequence.confirm_covered(1, None).await.is_err());
+        assert!(sequence.confirm_covered(7, None).await.is_err());
         paused(sequence.run(&mut events).await);
         assert_eq!(exposures(&bench.server), 0);
     });
@@ -335,7 +335,7 @@ fn exposures_wait_for_the_temperature_then_the_sequence_pauses_and_asks() {
         // The camera warms past the operator's tolerance.
         drift_to(&bench, -5.0).await;
         bench.server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(1).await.unwrap();
+        sequence.confirm_covered(1, None).await.unwrap();
         let started = Instant::now();
         let pause = paused(sequence.run(&mut events).await);
         match &pause {
@@ -372,7 +372,7 @@ fn after_a_restart_each_frame_shows_and_resuming_takes_only_unsaved_ones() {
         // The first dark's delivery is cut short.
         bench.server.set_image(image("Dark Frame"));
         bench.server.short_next_blob(100);
-        sequence.confirm_covered(1).await.unwrap();
+        sequence.confirm_covered(1, None).await.unwrap();
         let pause = paused(sequence.run(&mut events).await);
         assert!(matches!(pause, Pause::PathStopped(_)), "{pause}");
         drop(sequence);
@@ -417,8 +417,8 @@ fn after_a_restart_each_frame_shows_and_resuming_takes_only_unsaved_ones() {
         ));
         assert_eq!(exposures(&server), before);
         server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(1).await.unwrap();
-        sequence.confirm_covered(2).await.unwrap();
+        sequence.confirm_covered(1, None).await.unwrap();
+        sequence.confirm_covered(2, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         // Two exposures: the light is not taken again.
         assert_eq!(exposures(&server), before + 2);
@@ -530,7 +530,7 @@ fn a_lost_saved_frame_needs_attention_and_is_not_retaken_unasked() {
             "{pause}"
         );
         assert_eq!(exposures(&server), before);
-        sequence.confirm_uncovered(0).await.unwrap();
+        sequence.confirm_uncovered(0, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         assert_eq!(exposures(&server), before + 1);
         drop(sequence);
@@ -632,7 +632,7 @@ fn a_device_change_pauses_before_the_next_step_and_sends_the_cooler_target_again
             paused(sequence.run(&mut events).await),
             Pause::NeedsCover { .. }
         ));
-        sequence.confirm_covered(1).await.unwrap();
+        sequence.confirm_covered(1, None).await.unwrap();
         bench.server.set_image(image("Dark Frame"));
 
         send.send(DeviceEvent::Appeared {
@@ -726,7 +726,7 @@ fn no_serial_or_site_is_in_the_journal_or_a_pause() {
         let pause = paused(sequence.run(&mut events).await).to_string();
         drift_to(&bench, 3.0).await;
         bench.server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(1).await.unwrap();
+        sequence.confirm_covered(1, None).await.unwrap();
         let timed_out = paused(sequence.run(&mut events).await).to_string();
         // A driver may put a serial in a device's name. The operator is told
         // the name; no record holds it, the exposure's outcome included.
@@ -879,7 +879,7 @@ fn a_light_block_after_calibration_frames_asks_whether_the_cover_is_off() {
         let (mut sequence, bench) = start(&plan).await;
         let (_keep, mut events) = events();
         bench.server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(0).await.unwrap();
+        sequence.confirm_covered(0, Some("cmd-on")).await.unwrap();
         let pause = paused(sequence.run(&mut events).await);
         assert!(
             matches!(pause, Pause::NeedsUncover { block: 1, .. }),
@@ -887,11 +887,26 @@ fn a_light_block_after_calibration_frames_asks_whether_the_cover_is_off() {
         );
         assert_eq!(exposures(&bench.server), 1);
         // Only a light block after calibration frames takes it.
-        assert!(sequence.confirm_uncovered(0).await.is_err());
+        assert!(sequence.confirm_uncovered(0, None).await.is_err());
         bench.server.set_image(delivery());
-        sequence.confirm_uncovered(1).await.unwrap();
+        sequence
+            .confirm_uncovered(1, Some("cmd-off"))
+            .await
+            .unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         assert_eq!(exposures(&bench.server), 2);
+        // The words are in the journal with the commands that gave them.
+        drop(sequence);
+        drop(bench.root.released());
+        let journal = fs::read_to_string(bench.root.directory().join("journal.jsonl")).unwrap();
+        let words: Vec<&str> = journal
+            .lines()
+            .filter(|line| line.contains("\"cover_confirmed\""))
+            .collect();
+        assert_eq!(words.len(), 2, "{journal}");
+        assert!(words[0].contains("\"command_id\":\"cmd-on\""), "{journal}");
+        assert!(words[1].contains("\"command_id\":\"cmd-off\""), "{journal}");
+        assert!(words[1].contains("\"v\":8"), "{journal}");
     });
 }
 
@@ -977,7 +992,7 @@ fn a_retaken_light_after_darks_asks_whether_the_cover_is_off() {
             Pause::NeedsCover { .. }
         ));
         bench.server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(1).await.unwrap();
+        sequence.confirm_covered(1, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         drop(sequence);
         let Bench {
@@ -1021,7 +1036,7 @@ fn a_retaken_light_after_darks_asks_whether_the_cover_is_off() {
             "{pause}"
         );
         assert_eq!(exposures(&server), before);
-        sequence.confirm_uncovered(0).await.unwrap();
+        sequence.confirm_uncovered(0, None).await.unwrap();
         server.set_image(delivery());
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         assert_eq!(exposures(&server), before + 1);
@@ -1036,7 +1051,7 @@ fn a_dark_accepted_as_gone_still_means_the_cover_may_be_on_after_a_restart() {
         let (_keep, mut events) = events();
         let ids = ids(&plan);
         bench.server.set_image(image("Dark Frame"));
-        sequence.confirm_covered(0).await.unwrap();
+        sequence.confirm_covered(0, None).await.unwrap();
         assert!(matches!(
             paused(sequence.run(&mut events).await),
             Pause::NeedsUncover { block: 1, .. }
@@ -1158,10 +1173,10 @@ async fn restarted_after_a_dark(off: bool) -> (Seq, FakeIndiServer, TempRoot, Re
     let (mut sequence, bench) = start(&plan).await;
     let (_keep, mut events) = events();
     bench.server.set_image(image("Dark Frame"));
-    sequence.confirm_covered(0).await.unwrap();
+    sequence.confirm_covered(0, None).await.unwrap();
     paused(sequence.run(&mut events).await);
     if off {
-        sequence.confirm_uncovered(1).await.unwrap();
+        sequence.confirm_uncovered(1, None).await.unwrap();
     }
     bench.server.set_image(delivery());
     restart(sequence, bench, &plan).await
@@ -1210,7 +1225,7 @@ fn a_cover_that_nothing_settles_is_asked_about_after_a_restart() {
         let pause = paused(sequence.run(&mut events).await);
         assert!(pause.to_string().contains("not known"), "{pause}");
         assert_eq!(commanded(&server, CAMERA), before);
-        sequence.confirm_uncovered(0).await.unwrap();
+        sequence.confirm_uncovered(0, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
     });
 }
@@ -1222,14 +1237,14 @@ fn a_cover_word_that_cannot_be_journaled_does_not_count() {
         let (mut sequence, bench) = start(&plan).await;
         let (_keep, mut events) = events();
         bench.spy.0.lock().unwrap().fail_record = Some("cover_confirmed");
-        assert!(sequence.confirm_covered(0).await.is_err());
+        assert!(sequence.confirm_covered(0, None).await.is_err());
         let pause = paused(sequence.run(&mut events).await);
         assert!(
             matches!(pause, Pause::NeedsCover { block: 0, .. }),
             "{pause}"
         );
         // The operator may have covered it all the same.
-        assert!(sequence.confirm_uncovered(1).await.is_err());
+        assert!(sequence.confirm_uncovered(1, None).await.is_err());
         assert_eq!(exposures(&bench.server), 0);
     });
 }

@@ -94,6 +94,10 @@ pub struct Limits {
     /// page hears and a comment it would not. The page calls its view stale
     /// when nothing comes for three times this.
     pub heartbeat: Duration,
+    /// How often an open event stream looks at the token again, so that a
+    /// rotation ends it within this time and not only at the next change of
+    /// the state.
+    pub token_check: Duration,
 }
 
 impl Default for Limits {
@@ -105,6 +109,7 @@ impl Default for Limits {
             body: Duration::from_secs(10),
             stall: Duration::from_secs(30),
             heartbeat: Duration::from_secs(5),
+            token_check: Duration::from_secs(1),
         }
     }
 }
@@ -442,16 +447,27 @@ struct Subscriber {
 
 impl Subscriber {
     /// The latest snapshot, once there is one this client has not had. `None`
-    /// ends the stream: the core is gone, or the token was changed.
+    /// ends the stream: the core is gone, or the token was changed (looked for
+    /// every [`Limits::token_check`], and before each event).
     async fn next(mut self) -> Option<(Event, Self)> {
-        self.snapshots.changed().await.ok()?;
-        let token = self.access.token().await.ok()?;
-        if !presents(&self.headers, &token) {
-            return None;
+        loop {
+            let changed = tokio::select! {
+                changed = self.snapshots.changed() => {
+                    changed.ok()?;
+                    true
+                }
+                () = tokio::time::sleep(self.access.limits.token_check) => false,
+            };
+            let token = self.access.token().await.ok()?;
+            if !presents(&self.headers, &token) {
+                return None;
+            }
+            if changed {
+                // Cloned at once, so that the borrow never holds the core up.
+                let latest = self.snapshots.borrow_and_update().clone();
+                return Some((Event::default().data(&*latest), self));
+            }
         }
-        // Cloned at once, so that the borrow never holds the core up.
-        let latest = self.snapshots.borrow_and_update().clone();
-        Some((Event::default().data(&*latest), self))
     }
 }
 
