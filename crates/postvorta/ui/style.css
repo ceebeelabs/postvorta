@@ -1,0 +1,21 @@
+/* [hidden] must win over the displays set below. */
+[hidden] { display: none !important; }
+
+body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 60rem; padding: 0 1rem 3rem; }
+header { position: sticky; top: 0; display: flex; align-items: center; gap: 1rem; background: Canvas; border-bottom: 1px solid GrayText; }
+header h1 { margin-right: auto; }
+:root { color-scheme: light dark; }
+
+button, input, select { font: inherit; min-height: 2.5rem; }
+#stop { font-weight: bold; font-size: 1.5rem; padding: 0.5rem 2rem; background: #b00020; color: #fff; border: 0; border-radius: 0.4rem; }
+label { display: inline-block; margin: 0.25rem 0.5rem 0.25rem 0; }
+input { width: 9rem; }
+
+.warn { font-weight: bold; }
+.alert { border: 3px solid #b00020; padding: 0.5rem; font-weight: bold; }
+#prompt { border: 3px solid #d98c00; padding: 0 1rem 1rem; }
+fieldset { margin: 0.5rem 0; }
+table { border-collapse: collapse; width: 100%; }
+td, th { border: 1px solid GrayText; padding: 0.25rem 0.5rem; text-align: left; vertical-align: top; }
+td { overflow-wrap: anywhere; }
+.scrolls { max-height: 25rem; overflow: auto; }

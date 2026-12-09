@@ -61,6 +61,9 @@ use postvorta_core::Aside;
 const PUBLISH_EVERY: Duration = Duration::from_millis(100);
 /// How many messages the state holds (docs/07-architecture.md, section 5).
 const MESSAGES: usize = 50;
+/// How many alerts of the tracking cutoff the state holds, apart from the
+/// messages, which would push them out. A choice, not a measurement.
+const ALERTS: usize = 20;
 /// How long the data root's lock is waited for after a session was closed,
 /// whose parts are dropped on a thread of their own.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -248,6 +251,9 @@ struct View {
     stop: Option<Stopping>,
     messages: VecDeque<(u64, String)>,
     said: u64,
+    /// The latest alerts of a tracking cutoff in this run.
+    alerts: VecDeque<(u64, String)>,
+    alerted: u64,
 }
 
 fn no_frames() -> watch::Receiver<Progress> {
@@ -266,6 +272,15 @@ impl View {
         if self.messages.len() > MESSAGES {
             self.messages.pop_front();
         }
+    }
+
+    fn alert(&mut self, text: String) {
+        self.alerted += 1;
+        self.alerts.push_back((self.alerted, for_operator(&text)));
+        if self.alerts.len() > ALERTS {
+            self.alerts.pop_front();
+        }
+        self.say(format!("tracking cutoff: {text}"));
     }
 
     fn ask(&mut self, ask: Ask, text: impl Into<String>) {
@@ -389,6 +404,8 @@ impl Engine {
                 stop: None,
                 messages: VecDeque::new(),
                 said: 0,
+                alerts: VecDeque::new(),
+                alerted: 0,
             },
             live: None,
             resolving: None,
@@ -498,7 +515,7 @@ impl Engine {
 
     fn on_news(&mut self, news: News) {
         match news {
-            News::Alert(alert) => self.view.say(format!("tracking cutoff: {alert}")),
+            News::Alert(alert) => self.view.alert(alert.to_string()),
             News::Stopped {
                 press,
                 mount,
@@ -1244,6 +1261,26 @@ impl Engine {
         }
     }
 
+    /// The wheel's slot as it is read now, in words.
+    fn wheel_now(&self) -> String {
+        let sources = self.view.sources.as_ref();
+        let Some(wheel) = sources.and_then(|s| s.wheel.as_ref()) else {
+            return "not read".to_owned();
+        };
+        let report = wheel.report();
+        let Some(slot) = reported(&report.slot) else {
+            return "slot unknown".to_owned();
+        };
+        let name = report.slot.settled().and_then(|&slot| {
+            let at = usize::try_from(slot).ok()?.checked_sub(1)?;
+            report.slot_names.settled()?.get(at)
+        });
+        match name {
+            Some(name) => format!("slot {slot} ({name})"),
+            None => format!("slot {slot}"),
+        }
+    }
+
     /// Asks about the next thing that stops the session: a finding first,
     /// then a step with an unknown outcome. It reads devices and commands
     /// none.
@@ -1305,6 +1342,11 @@ impl Engine {
         let mut state = shown
             .as_ref()
             .map_or_else(String::new, |s| format!(" Now: {s}."));
+        // Shown, not passed on: the capture path reads and selects the slot
+        // again either way.
+        if filter {
+            state = format!(" Wheel now: {}.", self.wheel_now());
+        }
         if matches!(
             command,
             RecordedStep::Goto { .. } | RecordedStep::Flip { .. }
@@ -1342,10 +1384,13 @@ impl Engine {
             return;
         }
         self.view.sources = Some(Sources::new(&self.config, &client));
+        let until = Instant::now() + within;
         if matches!(command, RecordedStep::Filter { .. }) {
+            while self.wheel_unread() && Instant::now() < until {
+                self.during(sleep(Duration::from_millis(20))).await;
+            }
             return;
         }
-        let until = Instant::now() + within;
         let guider = matches!(
             command,
             RecordedStep::Guide { .. }
@@ -1374,6 +1419,16 @@ impl Engine {
         while self.shown(command).is_none() && Instant::now() < until {
             self.during(sleep(Duration::from_millis(20))).await;
         }
+    }
+
+    /// Whether a configured wheel has yet to report its slot or its names.
+    fn wheel_unread(&self) -> bool {
+        let sources = self.view.sources.as_ref();
+        sources.and_then(|s| s.wheel.as_ref()).is_some_and(|wheel| {
+            let report = wheel.report();
+            matches!(report.slot, Reading::Unknown(_))
+                || matches!(report.slot_names, Reading::Unknown(_))
+        })
     }
 
     fn listed(&mut self, found: Result<Vec<String>, String>) {
@@ -1410,10 +1465,23 @@ impl Engine {
             .into_iter()
             .flatten()
             .find(|mount| known(mount));
-        let alert = match acting.unwrap_or(shown).gate().second_side() {
-            SecondSide::Unlimited(why) => Some(SecondSide::Unlimited(why).to_string()),
+        let side = acting.unwrap_or(shown).gate().second_side();
+        let side_word = match side {
+            SecondSide::NotThere => "not_there",
+            SecondSide::Watched { .. } => "watched",
+            SecondSide::Unlimited(_) => "alert",
+            SecondSide::CutOff(_) => "cut_off",
+        };
+        let alert = match &side {
+            SecondSide::Unlimited(_) => Some(side.to_string()),
             _ => None,
         };
+        // A cutoff that has begun on either claim, whether or not its gate
+        // can still act. The report says whether tracking off is awaited.
+        let cutoff = [&self.mount, &self.held]
+            .into_iter()
+            .flatten()
+            .find_map(|mount| mount.gate().cutoff_report());
         let note = match (&self.mount, &self.held) {
             (None, _) => HELD_NOTE,
             (Some(mount), Some(_)) if !mount.confirmed() => EARLIER_NOTE,
@@ -1424,6 +1492,11 @@ impl Engine {
             State::Unknown(cause) => format!("unknown: {cause}"),
         };
         json!({
+            "cutoff": cutoff.map(|cut| cut.to_string()),
+            "second_side": {
+                "state": side_word,
+                "text": for_operator(&side.to_string()),
+            },
             "connected": linked,
             "cutoff_running": true,
             "h_max_seconds": shown.meridian.h_max().as_secs_f64(),
@@ -1496,13 +1569,28 @@ impl Engine {
                 "frames": frames,
             })
         });
-        let state = json!({
+        let unknown_steps: Vec<Value> = self
+            .resolving
+            .iter()
+            .flat_map(|resolving| &resolving.report.unknown_steps)
+            // An exposure is taken again without a decision.
+            .filter(|(_, command)| !matches!(command, RecordedStep::Exposure { .. }))
+            .map(|(step, command)| json!({ "step": step, "command": format!("{command:?}") }))
+            .collect();
+        let mut state = json!({
             "version": snapshot::VERSION,
             "run_id": self.run_id,
             "status": view.status,
             "session": view.session.map(|id| id.to_string()),
             "sessions": view.sessions,
             "plan": view.plan,
+            // The camera's name, which the driver writes as INSTRUME
+            // (docs/05-fits.md, sections 1 and 5).
+            "instrume": self.config.camera.as_ref().map(|role| &role.device),
+            "unknown_steps": unknown_steps,
+            "cutoff_alerts": view.alerts.iter().map(|(number, text)| {
+                json!({ "number": number, "text": text })
+            }).collect::<Vec<_>>(),
             "frames": snapshot::frames(&progress.frames, progress.current),
             "readings": {
                 "camera": snapshot::camera(camera.map(IndiCameraStatus::report)),
@@ -1518,12 +1606,12 @@ impl Engine {
                 json!({ "number": number, "text": text })
             }).collect::<Vec<_>>(),
         });
+        snapshot::plain(&mut state);
         if state == self.published {
             return;
         }
         self.published = state.clone();
         self.revision += 1;
-        let mut state = state;
         state["revision"] = json!(self.revision);
         self.out.send_replace(Arc::from(state.to_string()));
     }
