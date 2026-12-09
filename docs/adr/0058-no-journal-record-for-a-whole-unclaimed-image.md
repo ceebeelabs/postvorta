@@ -1,4 +1,4 @@
-# 0056. No journal record for an unclaimed image kept whole
+# 0058. No journal record for an unclaimed image kept whole
 
 - Status: Proposed
 - Date: 2026-12-09

@@ -349,7 +349,7 @@ fn a_stop_while_an_unclaimed_image_is_written_leaves_a_part_that_restart_lists()
     assert!(!report.must_stop(), "{report:?}");
     assert_eq!(report.set_aside, ["unclaimed/image-0001.part"]);
     assert_eq!(on_disk(&root), ["unclaimed/image-0001.part"]);
-    // It has no record, and it is not called a whole image (ADR 0056).
+    // It has no record, and it is not called a whole image (ADR 0058).
     let said = report.unclaimed[0].to_string();
     assert_eq!(report.unclaimed[0].journal, InJournal::NoRecord);
     assert!(said.contains("did not finish keeping"), "{said}");

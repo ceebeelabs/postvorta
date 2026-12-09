@@ -8,7 +8,7 @@
 //! but it never gets a `commit_intent` or a `frame_saved`: it is not a frame.
 //! An image that could not be kept, or not whole, is journaled as
 //! `image_not_kept` and reported; it is never dropped without a word. One
-//! kept whole is not journaled (ADR 0056).
+//! kept whole is not journaled (ADR 0058).
 
 use std::fmt;
 use std::io::ErrorKind;

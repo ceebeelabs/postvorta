@@ -297,7 +297,7 @@ pub enum InJournal {
     /// that could not be kept whole. This is what its first such record said.
     NotKept { reason: String },
     /// No record names it. The core writes none for an image it kept whole
-    /// (ADR 0056), which has its `.fits` name, so such a file is a whole image
+    /// (ADR 0058), which has its `.fits` name, so such a file is a whole image
     /// or one that came some other way: the journal cannot tell which. A
     /// `.part` file is never a whole image the core kept: it is one the core
     /// did not finish keeping, or one that came some other way.
