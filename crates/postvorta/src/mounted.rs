@@ -104,8 +104,6 @@ pub(crate) struct Mount {
     journal: Arc<Detachable>,
     /// The operator has confirmed the mount at this claim's gate.
     confirmed: AtomicBool,
-    /// The number of the cutoff taken over from an earlier claim, 0 if none.
-    inherited: AtomicU64,
     pub(crate) phd2: Phd2Client,
     client: Client,
     /// The PHD2 connection whose equipment was connected and checked; 0 for
@@ -206,7 +204,6 @@ pub(crate) async fn attach(
         running,
         journal,
         confirmed: AtomicBool::new(false),
-        inherited: AtomicU64::new(0),
         phd2,
         client,
         checked: AtomicU64::new(0),
@@ -228,11 +225,8 @@ impl Mount {
         acknowledged: &SyncData,
         earlier: Option<CutReport>,
     ) -> Result<(), String> {
-        if let Some(earlier) = earlier
-            && self.gate().inherit_cutoff(earlier)
-        {
-            let number = self.gate().cutoff_report().map_or(0, |cut| cut.number);
-            self.inherited.store(number, Ordering::SeqCst);
+        if let Some(earlier) = earlier {
+            self.gate().inherit_cutoff(earlier);
         }
         self.gate()
             .confirm_state(prompt, Some(acknowledged))
@@ -241,16 +235,11 @@ impl Mount {
         Ok(())
     }
 
-    /// The cutoff of an earlier claim that this one took over and that has not
-    /// been stood down, once the mount is confirmed.
-    pub(crate) fn earlier_cutoff_in_force(&self) -> Option<CutReport> {
-        let number = self.inherited.load(Ordering::SeqCst);
-        if number == 0 || !self.confirmed() {
-            return None;
-        }
-        self.gate()
-            .cutoff_report()
-            .filter(|cut| cut.number == number)
+    /// Whether a cutoff of an earlier claim that this one took over has still
+    /// not been stood down, once the mount is confirmed. This claim's cutoff
+    /// acting on the mount again does not end that.
+    pub(crate) fn earlier_cutoff_in_force(&self) -> bool {
+        self.confirmed() && self.gate().cutoff_report().is_some_and(|cut| cut.inherited)
     }
 
     pub(crate) fn confirmed(&self) -> bool {
