@@ -1314,6 +1314,47 @@ fn a_stop_before_a_run_sends_neither_the_cooler_nor_an_exposure() {
     });
 }
 
+/// A sequence given the flag a quitting process sets, without a press.
+fn quittable(sequence: &mut Seq) -> Arc<std::sync::atomic::AtomicBool> {
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    sequence.set_stop(Presses::with_quit(flag.clone()).since(0));
+    flag
+}
+
+#[test]
+fn a_quit_before_a_run_sends_neither_the_cooler_nor_an_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        quittable(&mut sequence).store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(paused(sequence.run(&mut events).await), Pause::Stopped);
+        assert_eq!(exposures(&bench.server), 0);
+        assert!(cooler_commands(&bench.server).is_empty());
+    });
+}
+
+#[test]
+fn a_quit_during_an_exposure_saves_it_and_starts_no_other() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(3)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let quitting = quittable(&mut sequence);
+        bench.server.ok_before_image(Duration::from_millis(200));
+        let quit = async {
+            while exposures(&bench.server) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), quit);
+        assert_eq!(paused(ended), Pause::Stopped);
+        assert_eq!(exposures(&bench.server), 1);
+        assert_eq!(saved_files(&bench.root).len(), 1);
+    });
+}
+
 #[test]
 fn a_stop_ends_the_wait_for_the_temperature() {
     runtime(async {
