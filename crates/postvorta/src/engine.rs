@@ -17,6 +17,7 @@
 //! the Mac is kept awake ([`crate::keep_awake`]).
 
 use std::collections::VecDeque;
+use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
@@ -39,7 +40,8 @@ use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{
-    Disconnectable, Environment, Finding, FindingDecision, RecordedStep, Role, SessionStart, utc,
+    Disconnectable, Environment, Finding, FindingDecision, RecordedStep, Role, SessionStart,
+    Writers, utc,
 };
 use postvorta_store::reconcile::{Acceptance, Report, Resolution};
 use serde_json::{Value, json};
@@ -76,6 +78,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// memory and sent in every snapshot, so a mistyped count must not be taken.
 /// A choice, not a measurement.
 const MOST_FRAMES: u64 = 10_000;
+
+/// Reads the sessions in a data root, on a blocking thread. A test puts
+/// another in its place, to hold the listing back.
+pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send + Sync>;
 
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
@@ -352,6 +358,8 @@ pub(crate) struct Engine {
     news: UnboundedSender<News>,
     heard: UnboundedReceiver<News>,
     run_id: String,
+    /// The journals' writers, which a shutdown waits for.
+    writers: Writers,
     commands: Arc<Commands>,
     jobs: tokio::sync::mpsc::Receiver<Job>,
     pressed: watch::Receiver<()>,
@@ -359,6 +367,9 @@ pub(crate) struct Engine {
     out: watch::Sender<Arc<str>>,
     published: Value,
     revision: u64,
+    lister: Lister,
+    /// The first listing has ended: until then no state is published.
+    first_listed: bool,
     view: View,
     live: Option<Box<Live>>,
     resolving: Option<Resolving>,
@@ -380,6 +391,7 @@ impl Engine {
         commands: Arc<Commands>,
         inbox: Inbox,
         support: PathBuf,
+        writers: Writers,
         awake: KeepAwake,
     ) -> (Self, watch::Receiver<Arc<str>>) {
         let (out, snapshots) = watch::channel(Arc::from(""));
@@ -393,6 +405,7 @@ impl Engine {
             news,
             heard,
             run_id,
+            writers,
             commands,
             jobs: inbox.jobs,
             pressed: inbox.pressed,
@@ -400,6 +413,8 @@ impl Engine {
             out,
             published: Value::Null,
             revision: 0,
+            lister: Arc::new(read_sessions),
+            first_listed: false,
             view: View {
                 status: "idle",
                 session: None,
@@ -425,13 +440,28 @@ impl Engine {
         (engine, snapshots)
     }
 
+    #[cfg(test)]
+    pub(crate) fn list_with(&mut self, lister: Lister) {
+        self.lister = lister;
+    }
+
     /// Takes commands until the server is gone.
     pub(crate) async fn run(mut self) {
         let device = self.config.mount.as_ref();
         self.watched = device.map(|role| mounted::watch(&self.config, &role.device));
-        // Waited for here: a command that comes meanwhile waits its turn.
-        let listed = sessions(self.config.data_root.clone()).await;
+        // Waited for here: a command that comes meanwhile waits its turn. A
+        // Stop does not wait: it is sent, however long the disk takes.
+        let mut listing = pin!(sessions(&self.lister, &self.config));
+        let listed = loop {
+            tokio::select! {
+                biased;
+                listed = &mut listing => break listed,
+                Ok(()) = self.pressed.changed() => self.on_stop(),
+                Some(news) = self.heard.recv() => self.on_news(news),
+            }
+        };
         self.listed(listed);
+        self.first_listed = true;
         let mut tick = interval(PUBLISH_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -683,6 +713,7 @@ impl Engine {
         self.openings += 1;
         let config = self.config.clone();
         let run = self.run_id.clone();
+        let writers = self.writers.clone();
         let mount = mount.map(|(setup, meridian)| WithMount {
             setup,
             meridian,
@@ -692,10 +723,10 @@ impl Engine {
         let (session, plan) = match opening {
             Opening::Start(plan) => {
                 let opened = self
-                    .during(open_new(config, deadlines, run, *plan, mount))
+                    .during(open_new(config, deadlines, run, *plan, mount, writers))
                     .await;
-                let root = self.config.data_root.clone();
-                let listed = self.during(sessions(root)).await;
+                let listing = sessions(&self.lister, &self.config);
+                let listed = self.during(listing).await;
                 self.listed(listed);
                 return match opened {
                     Ok(opened) => Ok(Next::Run(self.adopt(opened))),
@@ -704,7 +735,9 @@ impl Engine {
             }
             Opening::Reopen(session) => {
                 let opened = self
-                    .during(open_existing(config, deadlines, run, session, mount))
+                    .during(open_existing(
+                        config, deadlines, run, session, mount, writers,
+                    ))
                     .await;
                 match opened {
                     Ok(Reopened::Ready(opened)) => return Ok(Next::Run(self.adopt(*opened))),
@@ -1145,6 +1178,7 @@ impl Engine {
         let root = self.config.data_root.clone();
         let run = self.run_id.clone();
         let command_id = command_id.to_owned();
+        let environment = recording(self.writers.clone());
         let report = match prompt.ask {
             Ask::Finding {
                 frame,
@@ -1161,7 +1195,6 @@ impl Engine {
                 };
                 self.during(async move {
                     unlocked(&root).await?;
-                    let environment = Environment::default();
                     let files = Box::new(Disk);
                     accept_finding(root, session, run, environment, files, acceptance).await
                 })
@@ -1186,7 +1219,6 @@ impl Engine {
                 };
                 self.during(async move {
                     unlocked(&root).await?;
-                    let environment = Environment::default();
                     let files = Box::new(Disk);
                     resolve_step(root, session, run, environment, files, resolution)
                         .await
@@ -1545,6 +1577,11 @@ impl Engine {
     /// Publishes the state if it differs from what was published last. It
     /// waits for no one.
     fn publish(&mut self) {
+        // A state from before the first listing could not say which sessions
+        // there are.
+        if !self.first_listed {
+            return;
+        }
         let keep_awake = self.awake_state();
         let notices = self
             .view
@@ -1811,18 +1848,28 @@ fn ready_to_start(config: &Config) -> Result<StepDeadlines, String> {
 }
 
 /// The sessions in the data root.
-async fn sessions(root: std::path::PathBuf) -> Result<Vec<String>, String> {
-    let listed = tokio::task::spawn_blocking(move || {
-        let mut found: Vec<String> = std::fs::read_dir(root)?
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| name.parse::<SessionId>().is_ok())
-            .collect();
-        found.sort();
-        Ok::<_, std::io::Error>(found)
-    });
-    match listed.await {
-        Ok(found) => found.map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
+fn read_sessions(root: PathBuf) -> io::Result<Vec<String>> {
+    let mut found: Vec<String> = std::fs::read_dir(root)?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.parse::<SessionId>().is_ok())
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
+/// Lists them away from the core's task, which can so wait for it beside a
+/// Stop.
+fn sessions(
+    lister: &Lister,
+    config: &Config,
+) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
+    let (lister, root) = (lister.clone(), config.data_root.clone());
+    let listed = tokio::task::spawn_blocking(move || lister(root));
+    async {
+        match listed.await {
+            Ok(found) => found.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 
@@ -1839,6 +1886,14 @@ async fn unlocked(root: &std::path::Path) -> Result<(), String> {
             Err(error) if Instant::now() >= until => return Err(error.to_string()),
             Err(_) => sleep(Duration::from_millis(20)).await,
         }
+    }
+}
+
+/// The real disk and clock, for a journal that a shutdown waits for.
+fn recording(writers: Writers) -> Environment {
+    Environment {
+        writers,
+        ..Environment::default()
     }
 }
 
@@ -1996,6 +2051,7 @@ async fn open_new(
     run: String,
     plan: Plan,
     mount: Option<WithMount>,
+    writers: Writers,
 ) -> Result<Opened, String> {
     unlocked(&config.data_root).await?;
     let id = new_id()?;
@@ -2008,11 +2064,14 @@ async fn open_new(
         id,
         run,
         start,
-        Environment::default(),
+        recording(writers),
         Box::new(Disk),
     )
     .await
     .map_err(|error| error.to_string())?;
+    // The core's task may be the last to hold it, and a Stop must not stand
+    // still with it while a stalled disk is written to.
+    session.journal.drop_without_waiting();
     assemble(config, deadlines, session, plan, mount).await
 }
 
@@ -2022,13 +2081,14 @@ async fn open_existing(
     run: String,
     id: SessionId,
     mount: Option<WithMount>,
+    writers: Writers,
 ) -> Result<Reopened, String> {
     unlocked(&config.data_root).await?;
     let opened = open_session(
         config.data_root.clone(),
         id,
         run,
-        Environment::default(),
+        recording(writers),
         Box::new(Disk),
     )
     .await;
@@ -2050,6 +2110,8 @@ async fn open_existing(
         }
         Err(error) => return Err(error.to_string()),
     };
+    // As for a new session.
+    session.journal.drop_without_waiting();
     let plan = Plan::from_json(&session.plan).map_err(|error| error.to_string())?;
     servable(&plan, config.mount.is_some())?;
     let report = session.report.as_ref().ok_or("the session has no report")?;
@@ -2074,4 +2136,66 @@ fn notes(report: &Report, repaired: bool) -> Vec<String> {
             .map(|path| format!("set aside: {path}")),
     );
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
+
+    use super::*;
+
+    /// The core's task may be the last to hold a session's journal, whose drop
+    /// would otherwise wait for the disk and hold a Stop with it.
+    #[test]
+    fn no_session_of_the_cores_has_a_journal_that_waits_when_dropped() {
+        let root =
+            std::env::temp_dir().join(format!("postvorta-engine-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n\
+             [camera]\ndevice = '{CAMERA}'\nserial = 'EXAMPLE-CAMERA-0001'\n\
+             [filter_wheel]\nnone = true\n\
+             [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+             cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+             exposure_start_seconds = 5\nexposure_download_seconds = 5\n",
+            root.display(),
+            indi.address(),
+        );
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let deadlines = ready_to_start(&config).unwrap();
+        let plan = Plan::from_json(&json!({"cooling": null, "blocks": [
+            {"type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21},
+        ]}))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let run = "a-run".to_owned();
+            let writers = Writers::default();
+            let new = open_new(
+                config.clone(),
+                deadlines,
+                run.clone(),
+                plan,
+                None,
+                writers.clone(),
+            )
+            .await;
+            let new = new.unwrap();
+            assert!(!new.live.sequence.capture().journal().waits_on_drop());
+            let id = new.session;
+            drop(new);
+            let again = open_existing(config, deadlines, run, id, None, writers).await;
+            let Reopened::Ready(again) = again.unwrap() else {
+                panic!("nothing was taken, so nothing stops it");
+            };
+            assert!(!again.live.sequence.capture().journal().waits_on_drop());
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

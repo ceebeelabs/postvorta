@@ -779,3 +779,36 @@ async fn paths_and_the_solvers_text_are_marked_as_not_for_the_journal() {
         assert!(recorded.contains("left out of the journal"), "{recorded}");
     }
 }
+
+/// The solver is called on the core's one runtime thread, where a look at a
+/// disk that stalls would hold the operator's Stop.
+#[test]
+fn the_frame_is_looked_at_off_the_callers_thread() {
+    let bench = Bench::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let astap = bench.start().await;
+        // Takes the one blocking thread, so that what needs it waits.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv());
+        let missing = bench.frame.with_file_name("missing.fits");
+        let hint = SolveHint {
+            position: None,
+            radius: Degrees::new(5.0).unwrap(),
+            time_limit: Duration::from_secs(5),
+        };
+        let mut solving = std::pin::pin!(astap.solve(&missing, hint));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut solving).await;
+        assert!(early.is_err(), "looked at on this thread: {early:?}");
+        release.send(()).unwrap();
+        let outcome = tokio::time::timeout(DEADLINE, solving).await.unwrap();
+        assert!(
+            matches!(&outcome, SolveOutcome::Failed { reason } if reason.contains("is not a file")),
+            "{outcome:?}"
+        );
+    });
+}

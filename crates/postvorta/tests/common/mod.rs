@@ -5,9 +5,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct TempHome(PathBuf);
 
@@ -157,6 +157,29 @@ impl Served {
         let mut error = self.child.stderr.take().unwrap();
         error.read_to_string(&mut said).unwrap();
         said
+    }
+
+    /// Asks it to quit with the signal named, as `kill` does, and gives how it
+    /// ended and everything it printed.
+    pub fn quit(mut self, signal: &str) -> (ExitStatus, String) {
+        let sent = Command::new("kill")
+            .args(["-s", signal, &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{signal} did not end it");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut said = std::mem::take(&mut self.said);
+        self.stdout.read_to_string(&mut said).unwrap();
+        let mut error = self.child.stderr.take().unwrap();
+        error.read_to_string(&mut said).unwrap();
+        (status, said)
     }
 
     /// One request on its own connection. `head` is the request line and the
