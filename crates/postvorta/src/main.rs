@@ -64,6 +64,10 @@ fn serve(home: &Path, config: Option<&Path>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = server.end_on_signals() {
+        eprintln!("postvorta: the signals to quit cannot be caught: {error}");
+        return ExitCode::FAILURE;
+    }
     println!(
         "postvorta: listening on http://{}; `postvorta token` prints the token",
         server.address()

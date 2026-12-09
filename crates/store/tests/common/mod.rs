@@ -125,6 +125,7 @@ pub fn environment(files: impl FileSystem + 'static) -> Environment {
     Environment {
         files: Box::new(files),
         clock: clock(),
+        ..Environment::default()
     }
 }
 

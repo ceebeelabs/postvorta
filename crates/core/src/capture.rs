@@ -344,7 +344,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
 
     /// The session's journal, for a record the capture path does not write
     /// itself.
-    pub(crate) fn journal(&self) -> Arc<Journal> {
+    pub fn journal(&self) -> Arc<Journal> {
         self.parts.journal.clone()
     }
 
