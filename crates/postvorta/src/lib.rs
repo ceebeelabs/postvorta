@@ -259,7 +259,10 @@ impl Server {
             .build()?
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(self.listener)?;
-                let (commands, inbox) = Commands::new(run_id.clone());
+                let (commands, inbox) = Commands::quitting_with(
+                    run_id.clone(),
+                    postvorta_core::stop::Presses::with_quit(self.writers.quit_flag()),
+                );
                 let (core, snapshots) = engine::Engine::new(
                     self.config,
                     run_id,

@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -211,4 +211,83 @@ fn once_it_quits_no_new_step_is_taken_but_the_cutoff_is() {
         .filter(|entry| matches!(entry, Entry::StepIntent { .. }))
         .count();
     assert_eq!(intents, 2, "the refused step left no record");
+}
+
+#[test]
+fn an_intent_that_syncs_after_the_bound_does_not_authorize_its_command() {
+    let root = TempRoot::new();
+    let writers = Writers::default();
+    let files = Faulty::default();
+    let environment = Environment {
+        writers: writers.clone(),
+        ..environment(files.clone())
+    };
+    let journal = root.create(environment).unwrap();
+    let (started, release) = files.stall_sync();
+    let (step, written) = journal.step_intent(intent(false));
+    started.recv().unwrap();
+
+    // The bound runs out with the intent unsynced: the step is given up.
+    let left = writers.quit(Duration::from_millis(200));
+    assert_eq!(
+        left,
+        Left {
+            commits: 0,
+            steps: 1
+        }
+    );
+    release.send(()).unwrap();
+    // The sync succeeded, and the answer is still a refusal: nothing is sent.
+    let error = wait(written).unwrap_err();
+    assert!(error.0.contains("unknown"), "{error}");
+    assert_eq!(writers.wait(BOUND), 0);
+    drop(journal);
+    let recorded = outcomes(&root);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(
+        (recorded[0].0, recorded[0].1),
+        (step.0, RecordedResult::Unknown)
+    );
+}
+
+/// Whenever quit finds nothing under way and nothing unwritten, the outcome
+/// of a step reporting at that moment is on disk, not still to be submitted.
+#[test]
+fn a_step_reporting_as_quit_looks_is_never_lost_between_the_two_waits() {
+    for round in 0..60 {
+        let root = TempRoot::new();
+        let writers = Writers::default();
+        let journal = Arc::new(journal_with(&root, &writers));
+        let (step, written) = journal.step_intent(intent(false));
+        wait(written).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let reporting = {
+            let (journal, barrier) = (journal.clone(), barrier.clone());
+            thread::spawn(move || {
+                barrier.wait();
+                wait(journal.step_outcome(step, StepResult::Done, "done"))
+            })
+        };
+        barrier.wait();
+        let left = writers.quit(Duration::ZERO);
+        let unwritten = writers.wait(Duration::ZERO);
+        let on_disk = String::from_utf8(root.bytes()).unwrap();
+        let reported = reporting.join().unwrap();
+        if left.none() && unwritten == 0 {
+            // The process could end now: the outcome must be in the file.
+            assert!(
+                on_disk.contains("\"step_outcome\""),
+                "round {round}: nothing under way, nothing unwritten, no outcome"
+            );
+        }
+        // One outcome in the end, whoever made it.
+        assert_eq!(writers.wait(BOUND), 0);
+        drop(journal);
+        let recorded = outcomes(&root);
+        assert_eq!(
+            recorded.len(),
+            1,
+            "round {round}: {recorded:?} {reported:?}"
+        );
+    }
 }

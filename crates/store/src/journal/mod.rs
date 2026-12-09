@@ -70,7 +70,7 @@ pub struct Writers {
 /// whether it has been asked to end.
 #[derive(Debug, Default)]
 struct Work {
-    quitting: AtomicBool,
+    quitting: Arc<AtomicBool>,
     commits: AtomicUsize,
     /// The steps of each journal, until the journal is gone.
     steps: Mutex<Vec<Weak<Steps>>>,
@@ -150,6 +150,12 @@ impl Writers {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The flag that is set once the process is to quit, for what must start
+    /// nothing more from then on.
+    pub fn quit_flag(&self) -> Arc<AtomicBool> {
+        self.work.quitting.clone()
     }
 
     /// Counts a frame commit as under way until the result is dropped.
@@ -617,7 +623,7 @@ impl IntentJournal for Journal {
 }
 
 impl Journal {
-    fn intend(&self, intent: Intent) -> (StepId, Written) {
+    fn intend(&self, intent: Intent) -> (StepId, Intended) {
         // The cutoff stays: it only stops tracking, and a refusal here could
         // leave a mount tracking past its limit.
         if self.work.quitting.load(Ordering::SeqCst) && !intent.cutoff {
@@ -626,45 +632,98 @@ impl Journal {
                 "the core is quitting and starts no step".into(),
             )));
             // No journal has this step, so the ID names nothing.
-            return (StepId(0), written);
+            return (StepId(0), Intended::refused(written));
         }
         let step = self.next_step.fetch_add(1, Ordering::Relaxed);
-        self.steps
+        // Under the lock quit takes, so that quit sees the step open or sees
+        // its record queued, and not the quitting flag set with this step
+        // neither.
+        let mut sets = self
+            .steps
             .open
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .open
-            .insert(step);
+            .unwrap_or_else(PoisonError::into_inner);
+        sets.open.insert(step);
         let written = self.submit(Entry::StepIntent {
             step,
             command: intent.step.into(),
             command_id: intent.command_id,
             reason: intent.cutoff.then_some(Reason::Cutoff),
         });
-        (StepId(step), written)
+        drop(sets);
+        let revoked = (!intent.cutoff).then(|| self.steps.clone());
+        (StepId(step), Intended::new(written, step, revoked))
     }
 
     fn ended(&self, step: StepId, result: StepResult, reported: &str) -> Written {
-        {
-            let mut sets = self
-                .steps
-                .open
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            sets.open.remove(&step.0);
-            if sets.given_up.contains(&step.0) {
-                let (reply, written) = written();
-                reply.send(Err(JournalError(
-                    "the step was recorded as unknown when the core quit".into(),
-                )));
-                return written;
-            }
+        let mut sets = self
+            .steps
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sets.given_up.contains(&step.0) {
+            let (reply, written) = written();
+            reply.send(Err(JournalError(
+                "the step was recorded as unknown when the core quit".into(),
+            )));
+            return written;
         }
-        self.submit(Entry::StepOutcome {
+        // The step stays open until its outcome is queued, and the lock is
+        // held across both, so that quit never sees neither.
+        let written = self.submit(Entry::StepOutcome {
             step: step.0,
             outcome: result.into(),
             reported: reported.to_owned(),
-        })
+        });
+        sets.open.remove(&step.0);
+        written
+    }
+}
+
+/// The answer to a step's intent: `Ok` only once the record is synced and the
+/// step was not given up on meanwhile. A step that quit recorded as unknown
+/// is not to be sent, whatever its intent's sync did.
+pub struct Intended {
+    written: Written,
+    check: Option<(u64, Arc<Steps>)>,
+}
+
+impl Intended {
+    fn new(written: Written, step: u64, revoked: Option<Arc<Steps>>) -> Self {
+        Self {
+            written,
+            check: revoked.map(|steps| (step, steps)),
+        }
+    }
+
+    fn refused(written: Written) -> Self {
+        Self {
+            written,
+            check: None,
+        }
+    }
+}
+
+impl Future for Intended {
+    type Output = Result<(), JournalError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let std::task::Poll::Ready(result) = std::pin::Pin::new(&mut self.written).poll(context)
+        else {
+            return std::task::Poll::Pending;
+        };
+        if let (Ok(()), Some((step, steps))) = (&result, &self.check) {
+            let sets = steps.open.lock().unwrap_or_else(PoisonError::into_inner);
+            if sets.given_up.contains(step) {
+                return std::task::Poll::Ready(Err(JournalError(
+                    "the step was recorded as unknown when the core quit".into(),
+                )));
+            }
+        }
+        std::task::Poll::Ready(result)
     }
 }
 
@@ -704,7 +763,7 @@ impl IntentJournal for Detachable {
         match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
             Some(journal) => journal.intend(intent),
             // No journal has this step, so the ID names nothing.
-            None => (StepId(0), Self::no_session()),
+            None => (StepId(0), Intended::refused(Self::no_session())),
         }
     }
 
