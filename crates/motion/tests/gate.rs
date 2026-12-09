@@ -4938,3 +4938,57 @@ fn one_unsettled_pier_side_reading_makes_the_mount_unknown_and_does_not_open_the
     );
     rig.nothing_happened();
 }
+
+// A cutoff that ended on an earlier claim of the mount (ADR 0048, ADR 0052).
+
+/// The report of a cutoff that ran to its end on a gate of its own.
+fn earlier_cutoff() -> postvorta_motion::CutReport {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    cut_off_after_a_go_to(&rig, &mut cutoff);
+    rig.gate.cutoff_report().unwrap()
+}
+
+#[test]
+fn an_inherited_cutoff_is_stood_down_by_confirming_the_mount_stopped() {
+    let earlier = earlier_cutoff();
+    let rig = Rig::new();
+    rig.mount.with(Sim::halt);
+    assert!(rig.gate.inherit_cutoff(earlier));
+    assert!(rig.gate.cutoff_underway());
+    rig.confirm();
+    assert!(!rig.gate.cutoff_underway());
+    assert!(tracking(&rig, Tracking::On).is_ok());
+}
+
+#[test]
+fn an_inherited_cutoff_holds_when_the_mount_is_confirmed_tracking() {
+    let earlier = earlier_cutoff();
+    let rig = Rig::new();
+    rig.mount.with(|sim| sim.arrive(8.0, 40.0, PierSide::West));
+    assert!(rig.gate.inherit_cutoff(earlier));
+    rig.confirm();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Tracking));
+    assert!(rig.gate.cutoff_underway());
+    assert_eq!(
+        go_to(&rig, 6.0, 20.0, Some(PierSide::West)).unwrap_err(),
+        Refusal::CutoffUnderway
+    );
+    assert_eq!(
+        tracking(&rig, Tracking::On).unwrap_err(),
+        Refusal::CutoffUnderway
+    );
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
+fn a_cutoff_under_way_or_a_gate_with_its_own_cutoff_takes_none() {
+    let mut earlier = earlier_cutoff();
+    let rig = Rig::new();
+    earlier.tracking_off = postvorta_motion::TrackingOff::Pending;
+    assert!(!rig.gate.inherit_cutoff(earlier));
+    assert!(!rig.gate.cutoff_underway());
+    earlier.tracking_off = postvorta_motion::TrackingOff::Confirmed;
+    assert!(rig.gate.inherit_cutoff(earlier));
+    assert!(!rig.gate.inherit_cutoff(earlier));
+}

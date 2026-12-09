@@ -1341,3 +1341,75 @@ fn a_light_that_does_not_fit_offers_the_flip_which_is_confirmed_once_and_the_ses
     assert_eq!(rig.mount_sent(TRACK), 0);
     assert_eq!(rig.mount_sent(ABORT), 0);
 }
+
+/// ADR 0048 across sessions (issue #316): a cutoff that ran for a kept claim
+/// is known to the next session, and the operator's confirmation of the
+/// stopped mount stands it down. The refusal for a mount confirmed tracking is
+/// pinned at the gate, in `an_inherited_cutoff_holds_when_the_mount_is_confirmed_tracking`:
+/// the kept claim's own cutoff turns tracking off again until then.
+#[test]
+fn a_cutoff_of_a_kept_claim_is_known_to_the_next_session_and_stood_down_by_its_confirmation() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    rig.core.server.set_sidereal_time(LST);
+
+    rig.open(json!([lights(1)]));
+    rig.prompt("mount_state");
+    let shown = rig.core.state();
+    assert!(shown["mount"]["cutoff"].is_string(), "{shown:#}");
+    rig.confirm("mount_state");
+    rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    rig.confirm("guider_connect");
+    rig.confirm("guiding");
+    rig.confirm("dither_scale");
+    rig.confirm("target");
+    rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > 0);
+}
+
+/// Stop beside a new session lets the kept claim go, and the cutoff it
+/// finished is still known when that session's mount is confirmed (ADR 0052).
+#[test]
+fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    rig.core.until("the cutoff finished", |state| {
+        state["mount"]["cutoff"]
+            .as_str()
+            .is_some_and(|text| text.contains("tracking was confirmed off"))
+    });
+    rig.core.server.set_sidereal_time(LST);
+
+    let second = rig.open(json!([lights(1)]));
+    rig.prompt("mount_state");
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    // Another client turns tracking on, and the operator confirms it.
+    rig.connect_mount_elsewhere(true);
+    rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+    });
+    rig.core.done("resume", json!({"session": second}));
+    rig.confirm("cutoff_limit");
+    rig.confirm("mount_state");
+    // The report is the one the kept claim finished with, not a new cutoff's.
+    let state = rig.core.until("the cutoff shown", |state| {
+        state["mount"]["cutoff"].is_string()
+    });
+    let text = state["mount"]["cutoff"].as_str().unwrap();
+    assert!(text.contains("tracking was confirmed off"), "{text}");
+    assert_eq!(rig.mount_sent(GOTO), 0);
+}
