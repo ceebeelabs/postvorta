@@ -63,6 +63,18 @@ impl Core {
         }
     }
 
+    /// Prints where the page is and the token of this throwaway home, and
+    /// serves until a line is read from standard input, so that the core is
+    /// ended with the test. `plan` is what the fake camera's image agrees
+    /// with.
+    pub fn walkthrough(&self, plan: &str) {
+        println!("open http://{}/", self.served.address);
+        println!("token {}", self.token);
+        println!("plan {plan}");
+        println!("press Enter to end");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+    }
+
     pub fn bearer(&self) -> String {
         format!("Authorization: Bearer {}", self.token)
     }
