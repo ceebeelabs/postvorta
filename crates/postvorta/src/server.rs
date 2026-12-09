@@ -37,7 +37,7 @@ use tokio::time::{Sleep, sleep, timeout};
 
 use crate::commands::{Commands, Reply, Submitted};
 use crate::preview::Previews;
-use crate::token::{Checker, Token};
+use crate::token::{Checked, Checker, Token};
 
 /// The port when the configuration names no address: the one
 /// docs/config.example.toml shows.
@@ -192,10 +192,24 @@ struct Access {
 
 impl Access {
     async fn token(&self) -> Result<Arc<Token>, Response> {
-        self.token.current().await.ok_or_else(|| {
-            let said = "the token file cannot be used; `postvorta token` says why\n";
-            (StatusCode::INTERNAL_SERVER_ERROR, said).into_response()
-        })
+        match self.token.current().await {
+            Checked::Token(token) => Ok(token),
+            other => Err(Self::refusal(&other)),
+        }
+    }
+
+    /// What a check that gave no token is answered with.
+    fn refusal(checked: &Checked) -> Response {
+        match checked {
+            Checked::TimedOut => {
+                let said = "the token file could not be checked in time; try again\n";
+                (StatusCode::SERVICE_UNAVAILABLE, said).into_response()
+            }
+            _ => {
+                let said = "the token file cannot be used; `postvorta token` says why\n";
+                (StatusCode::INTERNAL_SERVER_ERROR, said).into_response()
+            }
+        }
     }
 
     /// The body, if it comes in time and is not too long.
@@ -268,9 +282,21 @@ async fn guard(State(access): State<Arc<Access>>, request: Request, next: Next) 
     {
         return next.run(request).await;
     }
-    let token = match access.token().await {
-        Ok(token) => token,
-        Err(refusal) => return refusal,
+    let token = match access.token.current().await {
+        Checked::Token(token) => token,
+        // ADR 0051: a Stop alone is accepted while the check is stuck, with the
+        // last token a check verified. With none yet, it is refused.
+        Checked::TimedOut
+            if request.method() == Method::POST
+                && path == "/api/stop"
+                && access
+                    .token
+                    .last_verified()
+                    .is_some_and(|last| presents(request.headers(), &last)) =>
+        {
+            return next.run(request).await;
+        }
+        other => return Access::refusal(&other),
     };
     if !presents(request.headers(), &token) {
         let challenge = [(header::WWW_AUTHENTICATE, "Bearer")];
@@ -807,6 +833,147 @@ mod tests {
                     "GET /api/probe HTTP/1.1\r\nHost: {host}\r\n{authorization}Connection: close\r\n\r\n"
                 )
             }
+        }
+
+        /// A server whose token check runs a stand-in program that hangs
+        /// while the file `marker` exists and ends at once otherwise, with a
+        /// deadline of a third of a second.
+        fn stuck_rig(
+            name: &str,
+            body: impl AsyncFnOnce(&Folder, &dyn Fn(&str, &str, &str) -> String, SocketAddr),
+        ) {
+            let path =
+                std::env::temp_dir().join(format!("postvorta-stuck-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            let folder = Folder(path);
+            token::read_or_create(&folder.0).unwrap();
+            let marker = folder.0.join("hang");
+            let check = token::Check::with(
+                "/bin/sh",
+                &[
+                    "-c",
+                    "if [ -e \"$0\" ]; then exec sleep 30; fi",
+                    marker.to_str().unwrap(),
+                ],
+                Duration::from_millis(300),
+            );
+            let checker = token::Checker::start_with(folder.0.clone(), check).unwrap();
+            let names = listening(Some(at("127.0.0.1:9000")), &[]).unwrap().names;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (commands, _inbox) = Commands::new("a-run".to_owned());
+                let (_published, snapshots) = watch::channel(Arc::<str>::from("{}"));
+                let router = router(
+                    checker,
+                    names,
+                    commands,
+                    snapshots,
+                    Previews::new(),
+                    Limits::default(),
+                );
+                let request = |verb: &str, path: &str, token: &str| {
+                    format!(
+                        "{verb} {path} HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n\
+                         Authorization: Bearer {token}\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    )
+                };
+                tokio::select! {
+                    () = serve(listener, router, Limits::default()) => panic!("the server ended"),
+                    () = body(&folder, &request, address) => {},
+                }
+            });
+        }
+
+        async fn status(address: SocketAddr, request: String) -> u16 {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            answer[9..12].parse().unwrap()
+        }
+
+        fn current(folder: &Folder) -> String {
+            token::read(&folder.0).unwrap().reveal().to_owned()
+        }
+
+        #[test]
+        fn a_stuck_check_refuses_a_command_within_the_deadline_and_the_next_looks_again() {
+            stuck_rig("command", async |folder, request, address| {
+                std::fs::write(folder.0.join("hang"), "").unwrap();
+                token::rotate(&folder.0).unwrap();
+                let right = current(folder);
+                let command_now = request("POST", "/api/commands", &right);
+                let began = std::time::Instant::now();
+                assert_eq!(status(address, command_now.clone()).await, 503);
+                assert!(began.elapsed() < Duration::from_secs(3));
+                // The check answers: the next request is looked at again.
+                std::fs::remove_file(folder.0.join("hang")).unwrap();
+                assert_ne!(status(address, command_now).await, 503);
+            });
+        }
+
+        #[test]
+        fn stop_is_refused_by_a_stuck_check_when_no_token_was_verified() {
+            stuck_rig("unverified", async |folder, request, address| {
+                std::fs::write(folder.0.join("hang"), "").unwrap();
+                let right = current(folder);
+                let stop = request("POST", "/api/stop", &right);
+                assert_eq!(status(address, stop).await, 503);
+            });
+        }
+
+        #[test]
+        fn stop_with_the_last_verified_token_is_sent_while_the_check_is_stuck() {
+            stuck_rig("last", async |folder, request, address| {
+                let verified = current(folder);
+                assert_eq!(
+                    status(address, request("POST", "/api/stop", &verified)).await,
+                    200
+                );
+                std::fs::write(folder.0.join("hang"), "").unwrap();
+                token::rotate(&folder.0).unwrap();
+                // Still stuck: the same token goes on being the last verified.
+                assert_eq!(
+                    status(address, request("POST", "/api/stop", &verified)).await,
+                    200
+                );
+                // Only Stop, and only by that token.
+                let wrong = "0".repeat(32);
+                assert_eq!(
+                    status(address, request("POST", "/api/stop", &wrong)).await,
+                    503
+                );
+                let new = current(folder);
+                assert_eq!(
+                    status(address, request("POST", "/api/stop", &new)).await,
+                    503
+                );
+                assert_eq!(
+                    status(address, request("POST", "/api/commands", &verified)).await,
+                    503
+                );
+                assert_eq!(
+                    status(address, request("GET", "/api/stop", &verified)).await,
+                    503
+                );
+                // Once the check answers, the rotated-away token is refused.
+                std::fs::remove_file(folder.0.join("hang")).unwrap();
+                assert_eq!(
+                    status(address, request("POST", "/api/stop", &verified)).await,
+                    401
+                );
+                assert_eq!(
+                    status(address, request("POST", "/api/stop", &new)).await,
+                    200
+                );
+            });
         }
 
         #[test]
