@@ -267,8 +267,8 @@ impl Server {
         let checker = token::Checker::start(self.support)?;
         // Made before the runtime, so dropped after it: also when the core
         // ends or panics, what it recorded is waited for.
-        let _written = shutdown::WaitOnDrop(self.writers.clone(), self.logs);
-        let awake = KeepAwake::new(self.config.keep_awake.clone())?;
+        let _written = shutdown::WaitOnDrop(self.writers.clone(), self.logs.clone());
+        let awake = KeepAwake::new(self.config.keep_awake.clone(), self.logs)?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -399,7 +399,7 @@ mod tests {
                     inbox,
                     folder.0.clone(),
                     writers,
-                    KeepAwake::new(folder.0.join("no-caffeinate")).unwrap(),
+                    KeepAwake::new(folder.0.join("no-caffeinate"), folder.0.clone()).unwrap(),
                 );
                 if let Some(lister) = lister {
                     core.list_with(lister);

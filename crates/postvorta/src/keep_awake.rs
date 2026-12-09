@@ -7,13 +7,15 @@
 //! it runs is all that is said of it: what it prevents is up to macOS.
 
 use std::io;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
 use tokio::sync::watch;
+
+use crate::log::{Event, Log};
 
 /// How often a running child is looked at. A choice, not a measurement.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
@@ -40,13 +42,14 @@ pub(crate) struct KeepAwake {
 }
 
 impl KeepAwake {
-    /// `program` is run when [`Self::want`] first names an opening.
-    pub(crate) fn new(program: PathBuf) -> io::Result<Self> {
+    /// `program` is run when [`Self::want`] first names an opening. A failure
+    /// of it is written to the log in `logs`.
+    pub(crate) fn new(program: PathBuf, logs: PathBuf) -> io::Result<Self> {
         let (send, wanted) = mpsc::channel();
         let (report, heard) = watch::channel((None, Awake::Off));
         thread::Builder::new()
             .name("keep-awake".to_owned())
-            .spawn(move || tend(&program, &wanted, &report))?;
+            .spawn(move || tend(&program, &logs, &wanted, &report))?;
         Ok(Self {
             wanted: None,
             send,
@@ -81,16 +84,20 @@ impl KeepAwake {
 
 /// The thread: starts and ends the child as asked, until the core is gone.
 fn tend(
-    program: &std::path::Path,
+    program: &Path,
+    logs: &Path,
     wanted: &Receiver<Option<u64>>,
     report: &watch::Sender<(Option<u64>, Awake)>,
 ) {
     let mut session = None;
     let mut child: Option<Child> = None;
+    // Whether the current unreadable state has been written to the log.
+    let mut unknown_logged = false;
     loop {
         match wanted.recv_timeout(LOOK_EVERY) {
             Ok(next) => {
                 end(&mut child);
+                unknown_logged = false;
                 session = next;
                 if session.is_none() {
                     report.send_replace((None, Awake::Off));
@@ -108,7 +115,15 @@ fn tend(
                         child = Some(started);
                         Awake::Running
                     }
-                    Err(error) => Awake::Not(format!("caffeinate could not be started: {error}")),
+                    Err(error) => {
+                        // Said first: a log on a slow disk delays nothing.
+                        report.send_replace((
+                            session,
+                            Awake::Not(format!("caffeinate could not be started: {error}")),
+                        ));
+                        write_log(logs, Event::AwakeNotStarted(error.kind()));
+                        continue;
+                    }
                 };
                 report.send_replace((session, state));
             }
@@ -116,16 +131,20 @@ fn tend(
                 let Some(running) = child.as_mut() else {
                     continue;
                 };
-                let why = match running.try_wait() {
-                    Ok(None) => continue,
-                    Ok(Some(status)) => {
-                        child = None;
-                        format!("caffeinate ended early ({status})")
-                    }
-                    // Kept, to be ended with its session.
-                    Err(error) => format!("whether caffeinate runs is not known: {error}"),
+                let Some((why, line)) = judge(running.try_wait(), &mut unknown_logged) else {
+                    continue;
                 };
+                if line
+                    .as_ref()
+                    .is_some_and(|line| matches!(line, Event::AwakeEndedEarly(_)))
+                {
+                    // Gone; nothing is left to end.
+                    child = None;
+                }
                 report.send_replace((session, Awake::Not(why)));
+                if let Some(line) = line {
+                    write_log(logs, line);
+                }
             }
             Err(RecvTimeoutError::Disconnected) => {
                 end(&mut child);
@@ -135,6 +154,39 @@ fn tend(
     }
 }
 
+/// What a look at the child shows: nothing to say (`None`), or what to tell
+/// the interface and the line for the log, if there is one. An unreadable
+/// state is written once for each stretch of it, which a look that works ends.
+fn judge(
+    looked: io::Result<Option<ExitStatus>>,
+    unknown_logged: &mut bool,
+) -> Option<(String, Option<Event<'static>>)> {
+    match looked {
+        Ok(None) => {
+            *unknown_logged = false;
+            None
+        }
+        Ok(Some(status)) => {
+            let status = status.to_string();
+            Some((
+                format!("caffeinate ended early ({status})"),
+                Some(Event::AwakeEndedEarly(status)),
+            ))
+        }
+        // The child is kept, to be ended with its session.
+        Err(error) => Some((
+            format!("whether caffeinate runs is not known: {error}"),
+            (!std::mem::replace(unknown_logged, true)).then(|| Event::AwakeUnknown(error.kind())),
+        )),
+    }
+}
+
+/// A log that cannot be written is not a reason to stop keeping awake, and the
+/// interface says it anyway.
+fn write_log(logs: &Path, event: Event<'_>) {
+    let _ = Log::open(logs).and_then(|mut log| log.write(event));
+}
+
 fn end(child: &mut Option<Child>) {
     if let Some(mut child) = child.take() {
         // If it cannot be killed it is not waited for, which could take for
@@ -142,5 +194,42 @@ fn end(child: &mut Option<Child>) {
         if child.kill().is_ok() {
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn broken() -> io::Result<Option<ExitStatus>> {
+        Err(io::Error::from(ErrorKind::PermissionDenied))
+    }
+
+    fn unknown(said: &Option<(String, Option<Event<'static>>)>) -> bool {
+        matches!(said, Some((_, Some(Event::AwakeUnknown(_)))))
+    }
+
+    #[test]
+    fn an_unreadable_state_is_logged_once_until_a_look_works() {
+        let mut logged = false;
+        let first = judge(broken(), &mut logged);
+        assert!(unknown(&first));
+        for _ in 0..3 {
+            // Still told to the interface, not written again.
+            let again = judge(broken(), &mut logged).unwrap();
+            assert!(again.0.contains("not known"));
+            assert!(again.1.is_none());
+        }
+        assert!(judge(Ok(None), &mut logged).is_none());
+        assert!(unknown(&judge(broken(), &mut logged)));
+    }
+
+    #[test]
+    fn an_early_exit_is_always_logged() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut logged = true;
+        let said = judge(Ok(Some(ExitStatus::from_raw(3 << 8))), &mut logged).unwrap();
+        assert!(matches!(said.1, Some(Event::AwakeEndedEarly(_))));
     }
 }
