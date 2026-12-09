@@ -15,7 +15,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
@@ -152,6 +152,8 @@ fn written() -> (reply::Reply<Result<(), JournalError>>, Written) {
 pub struct Journal {
     requests: Option<mpsc::Sender<Request>>,
     writer: Option<JoinHandle<()>>,
+    /// Set by [`Journal::drop_without_waiting`].
+    left_to_writer: AtomicBool,
     next_step: AtomicU64,
     session: SessionId,
     directory: PathBuf,
@@ -295,6 +297,7 @@ impl Journal {
         Ok(Self {
             requests: Some(requests),
             writer: Some(thread),
+            left_to_writer: AtomicBool::new(false),
             next_step: AtomicU64::new(next_step),
             session,
             directory,
@@ -341,6 +344,20 @@ impl Journal {
     /// The session directory, in the data root this journal holds the lock of.
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    /// From now on dropping the journal waits for nothing: the writer writes
+    /// what was submitted and then releases the data lock by itself. For an
+    /// owner whose thread must not stand still with a stalled disk. A process
+    /// that ends before the writer does loses the unwritten records, as in a
+    /// crash.
+    pub fn drop_without_waiting(&self) {
+        self.left_to_writer.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether dropping it waits for the writer.
+    pub fn waits_on_drop(&self) -> bool {
+        !self.left_to_writer.load(Ordering::SeqCst)
     }
 
     pub(crate) fn submit(&self, entry: Entry) -> Written {
@@ -449,10 +466,14 @@ impl IntentJournal for Detachable {
 }
 
 impl Drop for Journal {
-    /// Waits for the submitted records, then releases the data lock.
+    /// Waits for the submitted records, then releases the data lock, unless
+    /// [`Journal::drop_without_waiting`] was called.
     fn drop(&mut self) {
         self.requests = None;
-        if let Some(writer) = self.writer.take() {
+        let waits = self.waits_on_drop();
+        if let Some(writer) = self.writer.take()
+            && waits
+        {
             // A panic there has already answered every waiting caller.
             let _ = writer.join();
         }

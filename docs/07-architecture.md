@@ -174,6 +174,8 @@ Test: one client subscribes and never reads, another floods commands; the sequen
 
 An operator's Stop and the cutoff deadline of [ADR 0024](adr/0024-cutoff-without-a-journal-record.md) can always interrupt a pending journal write or device wait (design). Stop is then sent as in [section 3](#3-the-motion-gate). The cutoff's commands are sent as in [section 11](#tracking-cutoff-and-the-journal-84), and an unknown mount still gets none.
 
+The core's task shares the executor's thread with the server, so a disk must not hold either. File work is done on other threads, and the task takes a Stop while it waits for it, the first listing of the sessions included, although no state is published before that listing ends. A session's journal is dropped without waiting for its writer. The server still reads the token file before it accepts any request, Stop included ([ADR 0032](adr/0032-network-exposure-and-token.md)), so a disk that hangs under that file holds Stop back.
+
 ## 5. The API
 
 HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the interface.
