@@ -175,6 +175,24 @@ pub(crate) fn frames(states: &[(FrameId, FrameState)], current: Option<FrameId>)
         .collect()
 }
 
+/// The preview of the last frame, for the interface: which frame, and that
+/// the picture is gray. A color frame says so, so that the picture is not
+/// taken for its colors (ADR 0031). `None` until one has been made.
+pub(crate) fn preview(shown: Option<crate::preview::Shown>) -> Value {
+    let Some(shown) = shown else {
+        return Value::Null;
+    };
+    match shown.made {
+        Ok(made) => json!({
+            "frame": shown.frame,
+            "state": "ready",
+            "gray": true,
+            "color_frame": made.color,
+        }),
+        Err(why) => json!({ "frame": shown.frame, "state": "failed", "why": why }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use postvorta_model::{CoolerState, Shown};

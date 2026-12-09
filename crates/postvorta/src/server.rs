@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -36,6 +36,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Sleep, sleep, timeout};
 
 use crate::commands::{Commands, Reply, Submitted};
+use crate::preview::Previews;
 use crate::token::{Checker, Token};
 
 /// The port when the configuration names no address: the one
@@ -120,6 +121,7 @@ struct Access {
     names: Vec<String>,
     commands: Arc<Commands>,
     snapshots: watch::Receiver<Arc<str>>,
+    previews: Previews,
     streams: Arc<Semaphore>,
     limits: Limits,
 }
@@ -152,6 +154,7 @@ pub(crate) fn router(
     ip: IpAddr,
     commands: Arc<Commands>,
     snapshots: watch::Receiver<Arc<str>>,
+    previews: Previews,
     limits: Limits,
 ) -> Router {
     let listening = match ip {
@@ -168,6 +171,7 @@ pub(crate) fn router(
         names,
         commands,
         snapshots,
+        previews,
         streams: Arc::new(Semaphore::new(limits.streams)),
         limits,
     });
@@ -181,6 +185,7 @@ pub(crate) fn router(
         .route("/api/commands", post(command))
         .route("/api/stop", post(stop))
         .route("/api/events", get(events))
+        .route("/api/preview/{name}", get(preview))
         // Named, so that the layer covers paths that do not exist too.
         .fallback(async || StatusCode::NOT_FOUND)
         .layer(middleware::from_fn_with_state(access.clone(), guard))
@@ -330,6 +335,27 @@ async fn stop(State(access): State<Arc<Access>>) -> Response {
         status: 200,
         body: serde_json::json!({ "status": "accepted" }),
     })
+}
+
+/// The preview of the last frame, as held in memory. Another frame's, or one
+/// not made yet, is not found.
+async fn preview(State(access): State<Arc<Access>>, Path(name): Path<String>) -> Response {
+    let png = name
+        .strip_suffix(".png")
+        .and_then(|frame| access.previews.png(frame));
+    match png {
+        Some(png) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                // The picture of a frame never changes, but what the name
+                // answers for does not stay.
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Bytes::copy_from_slice(&png),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "no preview of that frame\n").into_response(),
+    }
 }
 
 /// The state as server-sent events, each a whole snapshot, the first as soon

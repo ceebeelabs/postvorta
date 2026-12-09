@@ -146,6 +146,45 @@ fn one_light_frame_is_saved_through_a_filter() {
     });
 }
 
+/// The preview is made from the committed file, so the path says that a frame
+/// is saved only once it is on disk, and never for a frame that is not.
+#[test]
+fn a_saved_frame_is_told_once_and_is_on_disk_by_then() {
+    runtime(async {
+        let mut rig = rig().await;
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = told.clone();
+        let folder = rig.root.directory();
+        rig.path.on_saved(move |saved| {
+            // The file is whole when it is told, and the call does not wait.
+            let there = fs::read(folder.join(&saved.path)).unwrap();
+            log.lock().unwrap().push((saved.frame, there));
+        });
+        let saved = rig.path.light(&light(1)).await.unwrap();
+        let file = fs::read(rig.root.directory().join(&saved.path)).unwrap();
+        assert_eq!(*told.lock().unwrap(), [(frame(1), file)]);
+
+        // A frame that is refused is not told.
+        rig.path.light(&light(1)).await.unwrap_err();
+        assert_eq!(told.lock().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn a_frame_that_is_not_saved_is_not_told() {
+    runtime(async {
+        let mut rig = rig().await;
+        let told = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = told.clone();
+        rig.path.on_saved(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        rig.server.short_next_blob(1000);
+        why(rig.path.light(&light(1)).await.unwrap_err());
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 0);
+    });
+}
+
 #[test]
 fn the_exposure_intent_is_synced_before_the_exposure_is_sent() {
     runtime(async {

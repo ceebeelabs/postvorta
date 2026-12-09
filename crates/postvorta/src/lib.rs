@@ -11,7 +11,9 @@ mod keep_awake;
 mod lock;
 mod log;
 mod mounted;
+mod preview;
 mod server;
+mod shutdown;
 mod snapshot;
 mod token;
 pub mod wiring;
@@ -28,6 +30,7 @@ use config::{Config, ConfigError};
 use keep_awake::KeepAwake;
 use lock::InstanceLock;
 use log::{Event, Log};
+use postvorta_store::journal::Writers;
 pub use server::Limits;
 pub use token::TokenError;
 
@@ -151,6 +154,8 @@ pub struct Server {
     config: Arc<Config>,
     support: PathBuf,
     limits: Limits,
+    logs: PathBuf,
+    writers: Writers,
 }
 
 impl Running {
@@ -187,6 +192,8 @@ impl Running {
             config: Arc::new(self.config.clone()),
             support: self.support.clone(),
             limits: Limits::default(),
+            logs: self.logs.clone(),
+            writers: Writers::default(),
         })
     }
 }
@@ -202,6 +209,13 @@ impl Server {
         self
     }
 
+    /// From here on SIGINT and SIGTERM end the process only once the journals
+    /// have written what they were given, or after a bounded wait. It takes
+    /// the signals of the whole process, so only the binary calls it.
+    pub fn end_on_signals(&self) -> io::Result<()> {
+        shutdown::on_signals(self.writers.clone(), self.logs.clone())
+    }
+
     /// Starts the core's task and answers requests until the process ends.
     pub fn run(self) -> io::Result<()> {
         // A new one at each start (ADR 0009).
@@ -209,6 +223,9 @@ impl Server {
         // The support folder also holds the calibration record (ADR 0036).
         let calibration_folder = self.support.clone();
         let checker = token::Checker::start(self.support)?;
+        // Made before the runtime, so dropped after it: also when the core
+        // ends or panics, what it recorded is waited for.
+        let _written = shutdown::WaitOnDrop(self.writers.clone(), self.logs);
         let awake = KeepAwake::new(self.config.keep_awake.clone())?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -222,10 +239,13 @@ impl Server {
                     commands.clone(),
                     inbox,
                     calibration_folder,
+                    self.writers,
                     awake,
                 );
+                let previews = core.previews();
                 let ip = self.address.ip();
-                let router = server::router(checker, ip, commands, snapshots, self.limits);
+                let router =
+                    server::router(checker, ip, commands, snapshots, previews, self.limits);
                 // The server does not go on without its core, which would
                 // leave the last state it published standing as the truth: a
                 // core that ends or panics ends this. The core is not spawned,
@@ -258,15 +278,20 @@ pub fn token(home: &Path, rotate: bool) -> Result<String, StartError> {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    use postvorta_model::{SessionId, UtcSecond};
+    use postvorta_indi::{Client, Command};
+    use postvorta_model::{Intent, IntentJournal, Outcome, SessionId, Step, UtcSecond};
+    use postvorta_store::DataLock;
+    use postvorta_store::journal::{Environment, Journal, SessionStart};
+    use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
+    use postvorta_testkit::phd2::FakePhd2Server;
     use serde_json::{Value, json};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
 
     use super::*;
 
@@ -296,10 +321,13 @@ mod tests {
 
     /// Runs the core and its server on one thread, with one blocking thread,
     /// which `before` may take to hold the listing back, while `client` looks.
+    /// A `lister` lists in the place of the real one.
     fn serving<F: Future<Output = ()>>(
         folder: &Folder,
         config: Arc<Config>,
+        lister: Option<engine::Lister>,
         before: impl FnOnce(),
+        writers: Writers,
         client: impl FnOnce(SocketAddr, String, watch::Receiver<Arc<str>>) -> F,
     ) {
         let token = token::read_or_create(&folder.0)
@@ -317,17 +345,23 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let (commands, inbox) = Commands::new("a-run".to_owned());
-                let (core, snapshots) = engine::Engine::new(
+                let (mut core, snapshots) = engine::Engine::new(
                     config,
                     "a-run".to_owned(),
                     commands.clone(),
                     inbox,
                     folder.0.clone(),
+                    writers,
                     KeepAwake::new(folder.0.join("no-caffeinate")).unwrap(),
                 );
+                if let Some(lister) = lister {
+                    core.list_with(lister);
+                }
+                let previews = core.previews();
                 let limits = Limits::default();
                 let seen = snapshots.clone();
-                let router = server::router(checker, address.ip(), commands, snapshots, limits);
+                let router =
+                    server::router(checker, address.ip(), commands, snapshots, previews, limits);
                 tokio::select! {
                     () = core.run() => panic!("the core ended"),
                     () = server::serve(listener, router, limits) => panic!("the server ended"),
@@ -375,7 +409,9 @@ mod tests {
         serving(
             &folder,
             folder.config(),
+            None,
             hold,
+            Writers::default(),
             async move |address, token, published| {
                 let mut stream = events(address, &token).await;
                 let early = timeout(Duration::from_millis(300), snapshot(&mut stream)).await;
@@ -400,7 +436,9 @@ mod tests {
         serving(
             &folder,
             config,
+            None,
             || {},
+            Writers::default(),
             async |address, token, _| {
                 let mut stream = events(address, &token).await;
                 let first = timeout(Duration::from_secs(20), snapshot(&mut stream)).await;
@@ -411,6 +449,343 @@ mod tests {
                     said.starts_with("the sessions could not be listed"),
                     "{said}"
                 );
+            },
+        );
+    }
+
+    /// A lister that holds back the listing numbered `held`, counted from 0,
+    /// until it is let go, and says when it has begun to.
+    fn held_back(held: usize) -> (engine::Lister, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (begun, has_begun) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new((0, released));
+        let lister: engine::Lister = Arc::new(move |root| {
+            let mut state = released.lock().unwrap();
+            if state.0 == held {
+                begun.send(()).unwrap();
+                // With a limit, so that a failed test ends: the runtime waits
+                // for this thread.
+                let _ = state.1.recv_timeout(Duration::from_secs(60));
+            }
+            state.0 += 1;
+            Ok(fs::read_dir(root)?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .collect())
+        });
+        (lister, has_begun, release)
+    }
+
+    /// The names of the commands the fake mount has had.
+    fn mount_had(indi: &FakeIndiServer) -> Vec<String> {
+        indi.received()
+            .into_iter()
+            .filter(|r| r.element.name.starts_with("new"))
+            .filter(|r| r.element.attribute("device") == Some(MOUNT))
+            .filter_map(|r| r.element.attribute("name").map(str::to_owned))
+            .collect()
+    }
+
+    fn stop_captures(phd2: &FakePhd2Server) -> usize {
+        let received = phd2.received();
+        received
+            .iter()
+            .filter(|request| request.method == "stop_capture")
+            .count()
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let waiting = async {
+            while !done() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waited = timeout(Duration::from_secs(20), waiting).await;
+        waited.unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// Connects the mount's driver as another client would, so that the abort
+    /// can be answered.
+    async fn connect_mount(indi: SocketAddr) {
+        let (client, mut claims) = Client::new(indi);
+        client.connect(Duration::from_secs(20)).await.unwrap();
+        let handle = claims.take(MOUNT).unwrap();
+        let connect = Command::Switch(vec![("CONNECT".to_string(), true)]);
+        let waiting = async {
+            let within = Duration::from_secs(5);
+            while handle.send("CONNECTION", connect.clone(), within).await != Outcome::Done {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(20), waiting).await.unwrap();
+    }
+
+    async fn post(address: SocketAddr, token: &str, path: &str, body: &str) -> String {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        let read = stream.read_to_string(&mut answer);
+        timeout(Duration::from_secs(20), read)
+            .await
+            .unwrap()
+            .unwrap();
+        answer
+    }
+
+    /// The first snapshot from here on for which `done` holds.
+    async fn state_where(
+        stream: &mut BufReader<TcpStream>,
+        done: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let waiting = async {
+            loop {
+                let state = snapshot(stream).await;
+                if done(&state) {
+                    return state;
+                }
+            }
+        };
+        timeout(Duration::from_secs(20), waiting).await.unwrap()
+    }
+
+    fn stop_ended(state: &Value) -> bool {
+        ["mount", "guider"].iter().all(|one| {
+            state["stop"][one]["state"].is_string() && state["stop"][one]["state"] != "sending"
+        })
+    }
+
+    // The mount's state is unknown here, as it is after every start: the abort
+    // is sent all the same, and nothing else is.
+    #[test]
+    fn a_stop_during_the_first_listing_is_sent_before_the_listing_ends() {
+        let folder = Folder::new("stop-first");
+        let indi = FakeIndiServer::start().unwrap();
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n[mount]\ndevice = '{MOUNT}'\n\
+             [phd2]\naddress = '{}'\n",
+            folder.0.join("data").display(),
+            indi.address(),
+            phd2.address(),
+        );
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let (lister, begun, release) = held_back(0);
+        serving(
+            &folder,
+            config,
+            Some(lister),
+            || {},
+            Writers::default(),
+            async |address, token, published| {
+                connect_mount(indi.address()).await;
+                until("the listing", || begun.try_recv().is_ok()).await;
+                let before = mount_had(&indi).len();
+
+                let answer = post(address, &token, "/api/stop", "").await;
+                assert!(answer.contains("\"status\":\"accepted\""), "{answer}");
+                until("the abort and stop_capture", || {
+                    mount_had(&indi).len() > before && stop_captures(&phd2) > 0
+                })
+                .await;
+                assert_eq!(mount_had(&indi)[before..], ["TELESCOPE_ABORT_MOTION"]);
+                // Still no state: the listing is held back.
+                assert_eq!(&**published.borrow(), "");
+
+                release.send(()).unwrap();
+                let mut stream = events(address, &token).await;
+                let state = state_where(&mut stream, stop_ended).await;
+                assert_eq!(state["stop"]["mount"]["state"], "done", "{state:#}");
+                assert_eq!(state["stop"]["guider"]["state"], "done", "{state:#}");
+                assert_eq!(state["sessions"], json!([]), "{state:#}");
+            },
+        );
+    }
+
+    #[test]
+    fn a_stop_during_the_first_listing_with_no_mount_says_nothing_was_sent() {
+        let folder = Folder::new("stop-no-mount");
+        let (lister, begun, release) = held_back(0);
+        serving(
+            &folder,
+            folder.config(),
+            Some(lister),
+            || {},
+            Writers::default(),
+            async |address, token, published| {
+                until("the listing", || begun.try_recv().is_ok()).await;
+                post(address, &token, "/api/stop", "").await;
+                sleep(Duration::from_millis(200)).await;
+                assert_eq!(&**published.borrow(), "");
+
+                release.send(()).unwrap();
+                let mut stream = events(address, &token).await;
+                let state = state_where(&mut stream, |_| true).await;
+                let said = state["messages"][0]["text"].as_str().unwrap();
+                assert!(said.contains("sent it nothing"), "{said}");
+                assert_eq!(state["stop"], Value::Null);
+            },
+        );
+    }
+
+    #[test]
+    fn a_stop_during_the_listing_after_a_start_is_sent_before_the_listing_ends() {
+        let folder = Folder::new("stop-start");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n\
+             [camera]\ndevice = '{CAMERA}'\nserial = 'EXAMPLE-CAMERA-0001'\n\
+             [filter_wheel]\nnone = true\n\
+             [mount]\ndevice = '{MOUNT}'\nconnect_seconds = 10\ngoto_seconds = 10\n\
+             slew_seconds = 20\ntracking_seconds = 1\nabort_seconds = 10\nsettle_seconds = 5\n\
+             status_timeout_seconds = 6\nposition_jump_degrees = 0.5\narrival_degrees = 0.05\n\
+             meridian_margin_hours = 0.1\n\
+             [phd2]\naddress = '{}'\nprofile = 'Guide'\nframe_width = 1280\n\
+             frame_height = 960\ncamera = 'ZWO ASI Camera'\n\
+             mount = 'INDI Mount [EQMod Mount]'\nread_seconds = 2\nconnect_seconds = 5\n\
+             stop_seconds = 5\npoll_seconds = 0.01\nsettle_margin_seconds = 0.5\n\
+             calibration_seconds = 10\nsettle_time_seconds = 0\nsettle_timeout_seconds = 2\n\
+             [centering]\ntolerance_degrees = 0.05\nmax_attempts = 2\nexposure_seconds = 0.8\n\
+             gain = 139\noffset = 21\n\
+             [solver]\npath = '{}'\ndatabase_dir = '{}'\nfield_height_degrees = 1.34\n\
+             [meridian]\nh_max_seconds = 900\nh_end_seconds = 3600\ncutoff_lead_seconds = 60\n\
+             exposure_margin_seconds = 0.5\n\
+             [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+             cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+             exposure_start_seconds = 5\nexposure_download_seconds = 5\n",
+            folder.0.join("data").display(),
+            indi.address(),
+            phd2.address(),
+            // No solver: it is not asked for anything here.
+            folder.0.join("no-solver").display(),
+            folder.0.join("no-databases").display(),
+        );
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let (lister, begun, release) = held_back(1);
+        serving(
+            &folder,
+            config,
+            Some(lister),
+            || {},
+            Writers::default(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |_| true).await;
+                let dark = json!({
+                    "type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21,
+                });
+                let start = json!({
+                    "command_id": "a",
+                    "run_id": "a-run",
+                    "type": "start",
+                    "plan": { "cooling": null, "blocks": [dark] },
+                })
+                .to_string();
+                let answer = post(address, &token, "/api/commands", &start).await;
+                assert!(answer.contains("needs_confirmation"), "{answer}");
+                let asked = state_where(&mut stream, |s| s["prompt"]["id"].is_string()).await;
+                let confirm = json!({
+                    "command_id": "b",
+                    "run_id": "a-run",
+                    "type": "confirm",
+                    "prompt_id": asked["prompt"]["id"],
+                })
+                .to_string();
+                let confirming = post(address, &token, "/api/commands", &confirm);
+                let stopping = async {
+                    until("the listing", || begun.try_recv().is_ok()).await;
+                    let before = mount_had(&indi).len();
+                    post(address, &token, "/api/stop", "").await;
+                    until("the abort and stop_capture", || {
+                        mount_had(&indi).len() > before && stop_captures(&phd2) > 0
+                    })
+                    .await;
+                    assert_eq!(mount_had(&indi)[before..], ["TELESCOPE_ABORT_MOTION"]);
+                    // Said while the listing is still held back.
+                    let state = state_where(&mut stream, stop_ended).await;
+                    assert_eq!(state["stop"]["mount"]["state"], "done", "{state:#}");
+                    assert_eq!(state["stop"]["guider"]["state"], "done", "{state:#}");
+                    assert_eq!(state["status"], "stopping", "{state:#}");
+                    release.send(()).unwrap();
+                };
+                let (answer, ()) = tokio::join!(confirming, stopping);
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+            },
+        );
+    }
+
+    #[test]
+    fn a_stop_is_sent_while_the_end_of_the_process_waits_for_a_journal() {
+        let folder = Folder::new("stop-ending");
+        let indi = FakeIndiServer::start().unwrap();
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n[mount]\ndevice = '{MOUNT}'\n\
+             [phd2]\naddress = '{}'\n",
+            folder.0.join("data").display(),
+            indi.address(),
+            phd2.address(),
+        );
+        let config = Arc::new(Config::parse(&text).unwrap());
+        // A journal of another data root, whose writer stalls.
+        let stalled = Folder::new("stop-ending-journal");
+        let writers = Writers::default();
+        let (release, released) = mpsc::channel::<()>();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let environment = Environment {
+            clock: Box::new(move || {
+                if !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = released.recv_timeout(Duration::from_secs(60));
+                }
+                std::time::SystemTime::now()
+            }),
+            writers: writers.clone(),
+            ..Environment::default()
+        };
+        let start = SessionStart {
+            plan: json!({}),
+            frames: Vec::new(),
+        };
+        let id = SessionId::new(UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap(), [0; 3]);
+        let lock = DataLock::acquire(&stalled.0.join("data")).unwrap();
+        let journal = Journal::create(lock, environment, id, "a-run".into(), start).unwrap();
+        journal.drop_without_waiting();
+        drop(journal.step_intent(Intent {
+            step: Step::Stop,
+            command_id: None,
+            cutoff: false,
+        }));
+        let logs = folder.0.clone();
+        serving(
+            &folder,
+            config,
+            None,
+            || {},
+            writers.clone(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                let ending = std::thread::spawn(move || {
+                    shutdown::finish(&writers, Duration::from_secs(60), &logs)
+                });
+                let before = mount_had(&indi).len();
+                post(address, &token, "/api/stop", "").await;
+                until("the abort and stop_capture", || {
+                    mount_had(&indi).len() > before && stop_captures(&phd2) > 0
+                })
+                .await;
+                assert!(
+                    !ending.is_finished(),
+                    "the wait ended with the writer stalled"
+                );
+                release.send(()).unwrap();
+                until("the end", || ending.is_finished()).await;
+                assert_eq!(ending.join().unwrap(), 0);
             },
         );
     }

@@ -15,10 +15,10 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use postvorta_model::{FrameId, Intent, IntentJournal, JournalError, SessionId};
 use postvorta_model::{StepId, StepResult};
@@ -41,6 +41,8 @@ const FILE_NAME: &str = "journal.jsonl";
 pub struct Environment {
     pub files: Box<dyn FileSystem>,
     pub clock: Box<dyn Fn() -> SystemTime + Send>,
+    /// Where the journal is counted among those a shutdown waits for.
+    pub writers: Writers,
 }
 
 impl Default for Environment {
@@ -49,6 +51,39 @@ impl Default for Environment {
         Self {
             files: Box::new(Disk),
             clock: Box::new(SystemTime::now),
+            writers: Writers::default(),
+        }
+    }
+}
+
+/// The records that journals have been given and have not yet written, so that
+/// a process that is about to end can wait for them. Clones share the count.
+#[derive(Clone, Debug, Default)]
+pub struct Writers(Arc<Mutex<Vec<Arc<AtomicUsize>>>>);
+
+impl Writers {
+    fn add(&self, journal: Arc<AtomicUsize>) {
+        let mut journals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A count held only here is of a journal that is gone, writer and all.
+        journals.retain(|one| Arc::strong_count(one) > 1);
+        journals.push(journal);
+    }
+
+    fn unwritten(&self) -> usize {
+        let journals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        journals.iter().map(|one| one.load(Ordering::SeqCst)).sum()
+    }
+
+    /// Blocks until every record submitted has been written or has failed,
+    /// for `within` at most. Returns how many are still unwritten.
+    pub fn wait(&self, within: Duration) -> usize {
+        let from = Instant::now();
+        loop {
+            let left = self.unwritten();
+            if left == 0 || from.elapsed() >= within {
+                return left;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -152,6 +187,10 @@ fn written() -> (reply::Reply<Result<(), JournalError>>, Written) {
 pub struct Journal {
     requests: Option<mpsc::Sender<Request>>,
     writer: Option<JoinHandle<()>>,
+    /// Set by [`Journal::drop_without_waiting`].
+    left_to_writer: AtomicBool,
+    /// Records submitted and not yet written.
+    unwritten: Arc<AtomicUsize>,
     next_step: AtomicU64,
     session: SessionId,
     directory: PathBuf,
@@ -172,7 +211,11 @@ impl Journal {
         run: String,
         start: SessionStart,
     ) -> Result<Self, OpenError> {
-        let Environment { files, clock } = environment;
+        let Environment {
+            files,
+            clock,
+            writers,
+        } = environment;
         let directory = lock.root().join(session.to_string());
         let path = directory.join(FILE_NAME);
         // First, so that a refused session leaves no folder.
@@ -207,7 +250,9 @@ impl Journal {
                 path: path.clone(),
                 error,
             })?;
-        Self::start(writer, 1, session, directory).map_err(at(&path))
+        let journal = Self::start(writer, 1, session, directory).map_err(at(&path))?;
+        writers.add(journal.unwritten.clone());
+        Ok(journal)
     }
 
     /// Probes the data root as `create` does, then reads a session's journal,
@@ -220,7 +265,11 @@ impl Journal {
         session: SessionId,
         run: String,
     ) -> Result<Opened, OpenError> {
-        let Environment { files, clock } = environment;
+        let Environment {
+            files,
+            clock,
+            writers,
+        } = environment;
         let directory = lock.root().join(session.to_string());
         let path = directory.join(FILE_NAME);
         // First, so that a volume that stopped being usable changes nothing.
@@ -270,8 +319,10 @@ impl Journal {
             _lock: lock,
         };
         let next_step = last_step.map_or(1, |step| step.saturating_add(1));
+        let journal = Self::start(writer, next_step, session, directory).map_err(at(&path))?;
+        writers.add(journal.unwritten.clone());
         Ok(Opened {
-            journal: Self::start(writer, next_step, session, directory).map_err(at(&path))?,
+            journal,
             records: parsed.records,
             repaired,
         })
@@ -285,16 +336,22 @@ impl Journal {
     ) -> io::Result<Self> {
         let (requests, received) = mpsc::channel::<Request>();
         let attempts = writer.attempts.clone();
+        let unwritten = Arc::new(AtomicUsize::new(0));
+        let left = unwritten.clone();
         let thread = thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
                 for (entry, reply) in received {
-                    reply.send(writer.write(entry));
+                    let written = writer.write(entry);
+                    left.fetch_sub(1, Ordering::SeqCst);
+                    reply.send(written);
                 }
             })?;
         Ok(Self {
             requests: Some(requests),
             writer: Some(thread),
+            left_to_writer: AtomicBool::new(false),
+            unwritten,
             next_step: AtomicU64::new(next_step),
             session,
             directory,
@@ -343,11 +400,28 @@ impl Journal {
         &self.directory
     }
 
+    /// From now on dropping the journal waits for nothing: the writer writes
+    /// what was submitted and then releases the data lock by itself. For an
+    /// owner whose thread must not stand still with a stalled disk. A process
+    /// that ends before the writer does loses the unwritten records, as in a
+    /// crash: [`Writers::wait`] is for before that.
+    pub fn drop_without_waiting(&self) {
+        self.left_to_writer.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether dropping it waits for the writer.
+    pub fn waits_on_drop(&self) -> bool {
+        !self.left_to_writer.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn submit(&self, entry: Entry) -> Written {
         let (reply, written) = written();
         if let Some(requests) = &self.requests {
+            self.unwritten.fetch_add(1, Ordering::SeqCst);
             // If the writer is gone, the reply is dropped, which answers.
-            let _ = requests.send((entry, reply));
+            if requests.send((entry, reply)).is_err() {
+                self.unwritten.fetch_sub(1, Ordering::SeqCst);
+            }
         }
         written
     }
@@ -449,10 +523,14 @@ impl IntentJournal for Detachable {
 }
 
 impl Drop for Journal {
-    /// Waits for the submitted records, then releases the data lock.
+    /// Waits for the submitted records, then releases the data lock, unless
+    /// [`Journal::drop_without_waiting`] was called.
     fn drop(&mut self) {
         self.requests = None;
-        if let Some(writer) = self.writer.take() {
+        let waits = self.waits_on_drop();
+        if let Some(writer) = self.writer.take()
+            && waits
+        {
             // A panic there has already answered every waiting caller.
             let _ = writer.join();
         }

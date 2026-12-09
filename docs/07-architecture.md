@@ -174,6 +174,12 @@ Test: one client subscribes and never reads, another floods commands; the sequen
 
 An operator's Stop and the cutoff deadline of [ADR 0024](adr/0024-cutoff-without-a-journal-record.md) can always interrupt a pending journal write or device wait (design). Stop is then sent as in [section 3](#3-the-motion-gate). The cutoff's commands are sent as in [section 11](#tracking-cutoff-and-the-journal-84), and an unknown mount still gets none.
 
+The core's task shares the executor's thread with the server, so a disk must not hold either. File work is done on other threads, and the task takes a Stop while it waits for it, the first listing of the sessions included, although no state is published before that listing ends. A session's journal is dropped without waiting for its writer.
+
+SIGINT and SIGTERM are taken by a thread of their own, which waits for every journal record submitted to be written, for at most 10 s, and then ends the process. The core and the server go on meanwhile, so a Stop is sent as at any other time. If the time runs out, the log and the terminal say how many records are unwritten, and the exit code is 1. 10 s is a choice: how long a sync takes is [not measured](06-session-journal.md#cost-per-frame). The same wait is made if the core ends by itself. Only the journals are waited for: a frame commit or a device command under way is cut off, as in a crash.
+
+The server still reads the token file before it accepts any request, Stop included ([ADR 0032](adr/0032-network-exposure-and-token.md)), so a disk that hangs under that file holds Stop back.
+
 ## 5. The API
 
 HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the interface.
@@ -206,7 +212,7 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 - The token is checked again before each event, so after a rotation a stream ends at its next change.
 - Without HTTP/2, browsers [limit event streams to six per origin](https://developer.mozilla.org/en-US/docs/Web/API/EventSource). Extra tabs on one device can stall; the interface says so.
 
-**Preview (design):** average 4×4 pixel blocks (4656×3520 becomes 1164×880), apply an automatic stretch from the median and spread, encode 8-bit gray PNG. Color frames are shown gray, labeled as such. It is held in memory, never written under the data root, and never changes the frame.
+**Preview (#143):** average 4×4 pixel blocks (4656×3520 becomes 1164×880; a block cut short at an edge is averaged over the pixels it has), apply an automatic stretch from the median and spread, encode 8-bit gray PNG with the [`png`](https://crates.io/crates/png) crate (MIT OR Apache-2.0). The stretch is a choice, not a measurement: black is 2.8 spreads below the median (the spread is the median absolute deviation × 1.4826), white is full scale, and the midtones put the median at a quarter of the range. Color frames are shown gray, labeled as such. It is made on a thread of its own from the committed file, after the frame is saved and its outcome recorded; only the latest frame waits, and an older one that has not started is dropped. It is held in memory, never written under the data root, and never changes the frame. The snapshot's `preview` says which frame, that it is gray and whether the frame is color, or why it failed; only the picture of that frame is served.
 
 ## 6. Network exposure and the token
 
@@ -253,15 +259,17 @@ A real full volume stays a bench check ([06, #2](06-session-journal.md#2-full-ap
 
 ## 9. Keeping the Mac awake
 
-While a session is active (including paused), the core runs `/usr/bin/caffeinate` (`[keep_awake] path` names another program):
+While a session is active (including paused), or a tracking cutoff may still act, the core runs `/usr/bin/caffeinate` (`[keep_awake] path` names another program):
 
 ```
 caffeinate -i -s -w <core process id>
 ```
 
-From the [man page](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8): `-i` prevents idle sleep; `-s` prevents system sleep and "is valid only when system is running on AC power"; `-w` releases the assertion when that process exits. The core ends the child when the session ends. If it cannot start, or exits early, the interface says the Mac is **not** being kept awake. CI uses a stand-in.
+From the [man page](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8): `-i` prevents idle sleep; `-s` prevents system sleep and "is valid only when system is running on AC power"; `-w` releases the assertion when that process exits. The core ends the child when neither holds any more. If it cannot start, or exits early, the interface says the Mac is **not** being kept awake. CI uses a stand-in.
 
-**In the server.** A session is active or paused from when it starts to open until its sequence finishes, it does not open, or another is opened in its place: opening, running, paused, stopped by the operator, and waiting for decisions on what reconcile found. Each opening gets its own child, and one that failed or ended is not replaced for that session. The state's `keep_awake` is `off`, `starting`, `running` or `not_kept`, the last with an alert. `running` says only that the program runs. Nothing keeps the Mac awake after a sequence has finished or with no session open, even while a tracking cutoff is still running ([ADR 0047](adr/0047-tracking-cutoff-outlives-the-session.md)).
+**In the server.** A session is active or paused from when it starts to open until its sequence finishes, it does not open, or another is opened in its place: opening, running, paused, stopped by the operator, and waiting for decisions on what reconcile found. Each opening gets its own child, and one that failed or ended is not replaced while it is still wanted for that opening. The state's `keep_awake` is `off`, `starting`, `running` or `not_kept`, the last with an alert. `running` says only that the program runs.
+
+**For the tracking cutoff** ([ADR 0049](adr/0049-keep-awake-while-a-cutoff-can-act.md)). After a sequence has finished, and with no session open ([ADR 0047](adr/0047-tracking-cutoff-outlives-the-session.md)), the child goes on while a claim's cutoff may still act: its mount is known and not stopped, or a cutoff that has begun has not ended. It ends once the mount is stopped with no cutoff under way, or is unknown, or the claim is dropped. The child of the last opening serves, so a session that ends with a cutoff keeps its child.
 
 **It cannot prevent** forced sleep: closing the lid, choosing Sleep from the Apple menu, a thermal emergency or a low battery ([Apple QA1340](https://developer.apple.com/library/archive/qa/qa1340/_index.html), archived, updated 2014). Nor power loss or a crash. QA1340 predates Apple silicon, so bench A1 checks it. The display may sleep.
 

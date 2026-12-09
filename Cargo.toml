@@ -14,6 +14,7 @@ publish = false
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+png = { version = "0.18", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }
 hyper = { version = "1.13", default-features = false, features = ["http1", "server"] }
 futures-core = { version = "0.3.34", default-features = false }

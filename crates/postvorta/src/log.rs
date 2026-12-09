@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::config::ConfigError;
 use crate::token::TokenError;
@@ -31,6 +31,10 @@ pub(crate) enum Event<'a> {
     ListenFailed(ErrorKind),
     /// A loopback address and a port.
     Listening(SocketAddr),
+    /// A signal asked the core to quit.
+    Quit,
+    /// The wait for the journals ran out with this many records unwritten.
+    Unwritten(usize, Duration),
 }
 
 #[derive(Debug)]
@@ -66,6 +70,11 @@ impl Log {
             Event::TokenFailed(error) => format!("stopped: the token: {}", error.for_log()),
             Event::ListenFailed(kind) => format!("stopped: could not listen: {kind}"),
             Event::Listening(address) => format!("listening on {address}"),
+            Event::Quit => "stopped: asked to by a signal".to_string(),
+            Event::Unwritten(records, waited) => format!(
+                "journal records not written after {} s: {records}",
+                waited.as_secs_f64()
+            ),
         };
         self.0.write_all(format!("{at} {what}\n").as_bytes())
     }

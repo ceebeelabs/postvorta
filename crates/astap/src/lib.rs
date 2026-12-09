@@ -166,11 +166,6 @@ impl Astap {
                 });
             }
         };
-        if !file.is_file() {
-            return SolveReport::without_run(SolveOutcome::Failed {
-                reason: format!("{} is not a file", local(file)),
-            });
-        }
         if hint.radius.get() <= 0.0 || hint.radius.get() > 180.0 {
             return SolveReport::without_run(SolveOutcome::Failed {
                 reason: format!(
@@ -208,6 +203,13 @@ impl Astap {
             let _slot = Slot {
                 inner: inner.clone(),
             };
+            // Looked at here: a stalled disk must not hold the caller's
+            // thread.
+            if !file.is_file() {
+                return SolveReport::without_run(SolveOutcome::Failed {
+                    reason: format!("{} is not a file", local(&file)),
+                });
+            }
             attempt(&inner.config, &database, field, &file, hint, &cancel)
         })
         .await

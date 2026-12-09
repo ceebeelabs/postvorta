@@ -253,6 +253,29 @@ function render() {
   });
   byId("resume").hidden = !(state.status === "paused" || state.status === "stopped");
 
+  // The picture is the core's, made from the committed file: reduced, stretched
+  // and gray (ADR 0031). The frame's name goes into the address as text.
+  draw("preview", state.preview, () => {
+    const shown = state.preview;
+    if (!shown) {
+      byId("preview").replaceChildren(el("p", "No frame has been saved in this run."));
+      return;
+    }
+    if (shown.state !== "ready") {
+      byId("preview").replaceChildren(
+        el("p", `No preview of ${shown.frame}: ${shown.why}`, "warn"));
+      return;
+    }
+    const picture = el("img");
+    picture.src = `/api/preview/${encodeURIComponent(shown.frame)}.png`;
+    picture.alt = `Gray preview of ${shown.frame}`;
+    picture.className = "preview";
+    const label = shown.color_frame
+      ? `Preview of ${shown.frame}, shown in gray: the frame is color.`
+      : `Preview of ${shown.frame}, gray.`;
+    byId("preview").replaceChildren(el("p", label), picture);
+  });
+
   draw("frames", state.frames, () => {
     const saved = state.frames.filter((f) => f.state.startsWith("saved")).length;
     const wrap = el("div", undefined, "scrolls");
