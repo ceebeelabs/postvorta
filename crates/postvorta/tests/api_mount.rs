@@ -872,6 +872,19 @@ impl Rig {
         );
     }
 
+    /// Waits until PHD2 has this many connections.
+    fn phd2_connected(&self, count: usize) {
+        let deadline = Instant::now() + LONG;
+        while self.phd2.connections() != count {
+            assert!(
+                Instant::now() < deadline,
+                "{} connections, not {count}",
+                self.phd2.connections()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The cutoff is due, and neither the mount nor PHD2 is sent anything.
     fn is_sent_nothing_at_the_limit(&self) {
         let sent = (self.mount_sent(TRACK), self.phd2_sent("stop_capture"));
@@ -882,6 +895,79 @@ impl Rig {
             sent
         );
     }
+}
+
+/// A kept claim whose PHD2 connection is lost with no session makes it again,
+/// so that its cutoff can still stop PHD2 before tracking off (ADR 0055).
+#[test]
+fn a_kept_claim_connects_phd2_again_and_its_cutoff_stops_it() {
+    let (mut rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    let sent = rig.phd2.received().len();
+    // PHD2 is gone for longer than one wait between attempts, then back.
+    rig.phd2.go_away();
+    thread::sleep(Duration::from_millis(1500));
+    rig.phd2.come_back().unwrap();
+    rig.phd2_connected(1);
+    // Connecting again asks PHD2 for nothing and commands nothing.
+    assert_eq!(rig.phd2.received().len(), sent);
+    let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    assert_eq!(rig.mount_sent(TRACK), tracking + 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    assert_eq!(rig.phd2.state().app_state, app_state::STOPPED);
+}
+
+#[test]
+fn a_kept_claim_with_an_unknown_mount_sends_phd2_nothing_after_connecting_again() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.core.server.drop_connections();
+    rig.alerted(true);
+    rig.phd2.drop_connections();
+    rig.phd2_connected(1);
+    rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_claim_confirmed_with_no_session_connects_phd2_again() {
+    let rig = Rig::tracking_with_no_session();
+    rig.claim_with_no_session();
+    rig.confirm("mount_state");
+    rig.phd2_connected(1);
+    rig.phd2.drop_connections();
+    rig.phd2_connected(1);
+    let stops = rig.phd2_sent("stop_capture");
+    rig.past_the_limit();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+}
+
+/// A claim that is let go connects PHD2 no more.
+#[test]
+fn a_dropped_claim_does_not_connect_phd2_again() {
+    let (rig, _) = Rig::tracking_darks();
+    rig.confirm_mount();
+    let session = rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    rig.phd2_connected(2);
+    // Lets the earlier claim go; the new one was never confirmed.
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    rig.lose_the_session(&session);
+    rig.phd2_connected(0);
+    rig.phd2.drop_connections();
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(rig.phd2.connections(), 0);
 }
 
 #[test]
