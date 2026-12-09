@@ -10,7 +10,7 @@ use common::*;
 use postvorta_model::{ImagingRole, Intent, IntentJournal, Step};
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{CoverWord, Damage, Entry, Finding, FindingDecision, OpenError};
-use postvorta_store::reconcile::{Cover, PauseRecord, Report, reconcile};
+use postvorta_store::reconcile::{CenteredRecord, Cover, PauseRecord, Report, reconcile};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/journal.jsonl");
 
@@ -195,7 +195,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":9");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":10");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -450,7 +450,7 @@ fn a_cover_word_carries_its_command_id_from_version_8() {
         refused(&changed, 6, Damage::NotARecord);
     }
     let mut changed = FIXTURE.to_vec();
-    changed.extend(line(&eighth(9)));
+    changed.extend(line(&eighth(10)));
     refused(&changed, 6, Damage::UnknownVersion);
 }
 
@@ -497,6 +497,105 @@ fn the_last_pause_and_the_cover_are_what_the_records_settle() {
         })
     );
     assert!(!report.must_stop());
+}
+
+const CENTERED: &str = "\"type\":\"target_centered\",\"target\":\"M 31\",\"ra_hours\":0.712,\
+    \"dec_degrees\":41.27,\"mount_ra_hours\":0.72,\"mount_dec_degrees\":41.3";
+
+/// A record of the version given, after the fixture's five.
+fn of_version(v: u64, seq: u64, rest: &str) -> String {
+    sixth_version(seq, rest).replacen("\"v\":6", &format!("\"v\":{v}"), 1)
+}
+
+#[test]
+fn a_centered_target_is_a_version_9_record() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&of_version(9, 6, CENTERED)));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert_eq!(
+        opened.records[5].entry,
+        Entry::TargetCentered {
+            target: "M 31".into(),
+            ra_hours: 0.712,
+            dec_degrees: 41.27,
+            mount_ra_hours: 0.72,
+            mount_dec_degrees: 41.3,
+        }
+    );
+    drop(opened);
+    // Older numbers, a field the reader does not know and a missing one.
+    for record in [
+        of_version(8, 6, CENTERED),
+        of_version(
+            9,
+            6,
+            &CENTERED.replacen("\"target\"", "\"extra\":1,\"target\"", 1),
+        ),
+        of_version(
+            9,
+            6,
+            &CENTERED.replacen(",\"mount_dec_degrees\":41.3", "", 1),
+        ),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&record));
+        refused(&changed, 6, Damage::NotARecord);
+    }
+}
+
+/// What reconcile derives from the fixture with these records after it, the
+/// first of them of version 9.
+fn derived_ninth(records: &[&str]) -> Report {
+    let mut bytes = FIXTURE.to_vec();
+    for (index, rest) in records.iter().enumerate() {
+        bytes.extend(line(&of_version(9, 6 + index as u64, rest)));
+    }
+    let root = TempRoot::new();
+    root.put(&bytes);
+    reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1
+}
+
+#[test]
+fn a_centered_target_stands_until_something_moves_the_mount() {
+    let step = |kind: &str| {
+        format!("\"type\":\"step_intent\",\"step\":9,\"command\":{{\"kind\":\"{kind}\"}}")
+    };
+    let goto = "\"type\":\"step_intent\",\"step\":9,\"command\":{\"kind\":\"goto\",\
+        \"ra_hours\":1.0,\"dec_degrees\":2.0}";
+    let expected = CenteredRecord {
+        target: "M 31".into(),
+        ra_hours: 0.712,
+        dec_degrees: 41.27,
+        mount_ra_hours: 0.72,
+        mount_dec_degrees: 41.3,
+    };
+    assert_eq!(derived_ninth(&[]).centered, None);
+    assert_eq!(derived_ninth(&[CENTERED]).centered, Some(expected.clone()));
+    // Guiding commands do not move the mount.
+    let guide_stop = step("guide_stop");
+    assert_eq!(
+        derived_ninth(&[CENTERED, &guide_stop]).centered,
+        Some(expected.clone())
+    );
+    for moved in [
+        goto.to_owned(),
+        goto.replace("\"goto\"", "\"flip\""),
+        step("tracking_on"),
+        step("tracking_off"),
+        step("stop"),
+    ] {
+        assert_eq!(derived_ninth(&[CENTERED, &moved]).centered, None, "{moved}");
+    }
+    // A later centering is the one that counts.
+    let later = CENTERED.replace("M 31", "M 33");
+    assert_eq!(
+        derived_ninth(&[CENTERED, goto, &later])
+            .centered
+            .map(|c| c.target),
+        Some("M 33".to_owned())
+    );
 }
 
 #[test]

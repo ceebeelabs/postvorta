@@ -906,6 +906,11 @@ where
         self.observe().tracking
     }
 
+    /// What the mount reports as its position now: Busy while it slews.
+    pub fn position_reading(&self) -> Reading<OfDate> {
+        self.observe().position
+    }
+
     /// The state now.
     pub fn state(&self) -> State {
         self.observe();
