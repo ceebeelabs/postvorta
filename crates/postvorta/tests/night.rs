@@ -227,10 +227,30 @@ impl Operator<'_> {
         };
         // The fake's clock runs at the sidereal rate: 3590 s of the real
         // clock are 3600 s of sidereal time.
-        self.indi
-            .set_sidereal_time((ra + (WINDOW - BEFORE_WINDOW) / 3600.0).rem_euclid(24.0));
+        self.move_sidereal_time((ra + (WINDOW - BEFORE_WINDOW) / 3600.0).rem_euclid(24.0));
         self.indi.finish_exposure(CAMERA);
         self.moved_to_the_window = true;
+    }
+
+    /// Moves the fake mount's sidereal time and returns once the core has had
+    /// it. The fake sends it with its next poll, on the mount's connection; an
+    /// exposure released before that can be followed by the next light's check
+    /// against the old time, and then no flip is offered.
+    fn move_sidereal_time(&self, hours: f64) {
+        self.indi.set_sidereal_time(hours);
+        let sent = || {
+            let property = self.indi.property(MOUNT, "TIME_LST").unwrap();
+            let lst = property.members.iter().find(|m| m.name == "LST").unwrap();
+            // The clock has run on since; the old time is an hour behind.
+            (lst.value.parse::<f64>().unwrap() - hours).abs() < 0.1
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !sent() {
+            assert!(Instant::now() < deadline, "the mount's time was not sent");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The core reads it from the connection; the state does not show it.
+        thread::sleep(Duration::from_millis(500));
     }
 
     fn run(&mut self) -> Value {
