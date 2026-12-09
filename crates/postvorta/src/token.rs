@@ -10,14 +10,16 @@
 //! request makes neither the executor nor the capture path's blocking threads
 //! wait.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::{Arc, mpsc};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
@@ -25,6 +27,10 @@ const NAME: &str = "token";
 const DIGITS: usize = 32;
 /// Read and write for the user, nothing for anyone else.
 const MODE: u32 = 0o600;
+/// How long the system's program may run, and how long a request waits for the
+/// check (ADR 0051). A choice, not a measurement: a look at one small file takes
+/// far less, and a request that waits longer than this is refused.
+pub(crate) const DEADLINE: Duration = Duration::from_secs(5);
 
 /// It has no `Debug` or `Display`, so it is not printed by accident.
 pub(crate) struct Token(String);
@@ -96,10 +102,14 @@ pub(crate) fn path(folder: &Path) -> PathBuf {
 
 /// The token in `folder`. A file that cannot be used is left as it is.
 pub(crate) fn read(folder: &Path) -> Result<Token, TokenError> {
+    read_with(folder, &Check::system())
+}
+
+fn read_with(folder: &Path, check: &Check) -> Result<Token, TokenError> {
     // A link is resolved first: `ls` does not show its target's list.
     let real = fs::canonicalize(path(folder))?;
     let file = File::open(&real)?;
-    if file.metadata()?.permissions().mode() & 0o077 != 0 || granted_by_list(&real)? {
+    if file.metadata()?.permissions().mode() & 0o077 != 0 || granted_by_list(&real, check)? {
         return Err(TokenError::NotPrivate);
     }
     let mut text = Vec::new();
@@ -138,53 +148,142 @@ fn stamp(folder: &Path) -> io::Result<Stamp> {
     ))
 }
 
-/// The token, or `None` if the file cannot be used.
-type Checked = Option<Arc<Token>>;
+/// What the system's program for the access control list is, and how long it
+/// may run.
+#[derive(Clone)]
+pub(crate) struct Check {
+    /// The program and the arguments before the file's path. None where there
+    /// are no lists to look at.
+    lister: Option<(PathBuf, Vec<OsString>)>,
+    deadline: Duration,
+}
+
+impl Check {
+    pub(crate) fn system() -> Self {
+        Self {
+            lister: cfg!(target_os = "macos")
+                .then(|| (PathBuf::from("/bin/ls"), vec![OsString::from("-le")])),
+            deadline: DEADLINE,
+        }
+    }
+
+    /// For tests: another program, run on any system, and another deadline.
+    #[cfg(test)]
+    pub(crate) fn with(program: &str, args: &[&str], deadline: Duration) -> Self {
+        Self {
+            lister: Some((program.into(), args.iter().map(OsString::from).collect())),
+            deadline,
+        }
+    }
+}
+
+/// What a look at the token file found.
+#[derive(Clone)]
+pub(crate) enum Checked {
+    /// The token, as the file has it.
+    Token(Arc<Token>),
+    /// The file cannot be used.
+    Unusable,
+    /// The check did not end in time.
+    TimedOut,
+}
 
 /// Reads the token for the server, on one thread of its own.
 #[derive(Clone)]
-pub(crate) struct Checker(mpsc::Sender<oneshot::Sender<Checked>>);
+pub(crate) struct Checker {
+    asked: mpsc::Sender<oneshot::Sender<Checked>>,
+    /// The last token a look verified, for Stop while a look is stuck.
+    verified: Arc<Mutex<Option<Arc<Token>>>>,
+    deadline: Duration,
+}
 
 impl Checker {
     /// Starts the thread, which ends with the last clone.
     pub(crate) fn start(folder: PathBuf) -> io::Result<Self> {
+        Self::start_with(folder, Check::system())
+    }
+
+    pub(crate) fn start_with(folder: PathBuf, check: Check) -> io::Result<Self> {
         let (asked, asking) = mpsc::channel::<oneshot::Sender<Checked>>();
+        let verified = Arc::new(Mutex::new(None));
+        let record = verified.clone();
+        let deadline = check.deadline;
         thread::Builder::new()
             .name("token".to_owned())
             .spawn(move || {
-                let mut kept: Option<(Stamp, Checked)> = None;
+                let mut kept: Option<(Stamp, Arc<Token>)> = None;
                 while let Ok(first) = asking.recv() {
                     // All who are waiting get the answer of one look, made
                     // after each of them asked.
                     let waiting: Vec<_> = [first].into_iter().chain(asking.try_iter()).collect();
-                    let now = look(&folder, &mut kept);
+                    let now = look(&folder, &mut kept, &check);
+                    if let Checked::Token(token) = &now {
+                        *record
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token.clone());
+                    }
                     for one in waiting {
                         let _ = one.send(now.clone());
                     }
                 }
             })?;
-        Ok(Self(asked))
+        Ok(Self {
+            asked,
+            verified,
+            deadline,
+        })
     }
 
-    /// The token as the file has it now.
+    /// The token as the file has it now, or that the look did not end within
+    /// the deadline. A look that is still running is left to end alone.
     pub(crate) async fn current(&self) -> Checked {
         let (answer, answered) = oneshot::channel();
-        self.0.send(answer).ok()?;
-        answered.await.ok().flatten()
+        if self.asked.send(answer).is_err() {
+            return Checked::Unusable;
+        }
+        match tokio::time::timeout(self.deadline, answered).await {
+            Ok(Ok(checked)) => checked,
+            Ok(Err(_)) => Checked::Unusable,
+            Err(_) => Checked::TimedOut,
+        }
+    }
+
+    /// The last token a look verified in this run, if there was one.
+    pub(crate) fn last_verified(&self) -> Option<Arc<Token>> {
+        self.verified
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
-fn look(folder: &Path, kept: &mut Option<(Stamp, Checked)>) -> Checked {
+fn look(folder: &Path, kept: &mut Option<(Stamp, Arc<Token>)>, check: &Check) -> Checked {
     // Taken before the file is read, so that a change during the read is seen
     // at the next look.
-    let now = stamp(folder).ok()?;
+    let Ok(now) = stamp(folder) else {
+        return Checked::Unusable;
+    };
     match kept {
-        Some((before, token)) if *before == now => token.clone(),
+        Some((before, token)) if *before == now => Checked::Token(token.clone()),
         _ => {
-            let token = read(folder).ok().map(Arc::new);
+            let read = read_with(folder, check);
             // A failure may pass without the file changing, so it is not kept.
-            *kept = token.clone().map(|token| (now, Some(token)));
-            token
+            match read {
+                Ok(token) => {
+                    let token = Arc::new(token);
+                    *kept = Some((now, token.clone()));
+                    Checked::Token(token)
+                }
+                Err(error) => {
+                    *kept = None;
+                    match error {
+                        TokenError::Io(error) if error.kind() == ErrorKind::TimedOut => {
+                            Checked::TimedOut
+                        }
+                        _ => Checked::Unusable,
+                    }
+                }
+            }
         }
     }
 }
@@ -192,12 +291,12 @@ fn look(folder: &Path, kept: &mut Option<(Stamp, Checked)>) -> Checked {
 /// Whether the access control list of the file at `path`, which is no link,
 /// allows anyone anything. An entry that denies does not count. Only macOS has these lists:
 /// elsewhere the mode's group bits bound what a POSIX list grants.
-fn granted_by_list(path: &Path) -> io::Result<bool> {
-    if !cfg!(target_os = "macos") {
+fn granted_by_list(path: &Path, check: &Check) -> io::Result<bool> {
+    let Some((program, args)) = &check.lister else {
         return Ok(false);
-    }
-    let listed = system(Command::new("/bin/ls").arg("-le").arg(path))?;
-    Ok(allows(&String::from_utf8_lossy(&listed.stdout)))
+    };
+    let listed = system(Command::new(program).args(args).arg(path), check.deadline)?;
+    Ok(allows(&String::from_utf8_lossy(&listed)))
 }
 
 /// What `ls -le` prints for one file: its line, then one for each entry, such
@@ -209,18 +308,45 @@ fn allows(listed: &str) -> bool {
         .any(|entry| entry.split_whitespace().any(|word| word == "allow"))
 }
 
-/// Runs a program of the system. One that fails leaves the answer
-/// unknown, so it is an error.
-fn system(command: &mut Command) -> io::Result<Output> {
-    let output = command.env("LC_ALL", "C").output()?;
-    if !output.status.success() {
+/// Runs a program of the system and returns what it printed. One that fails
+/// leaves the answer unknown, so it is an error; so is one that does not end
+/// within `deadline`, which is ended, with the kind `TimedOut`.
+fn system(command: &mut Command, deadline: Duration) -> io::Result<Vec<u8>> {
+    let mut child = command
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut printed = child.stdout.take().expect("stdout is piped");
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = printed.read_to_end(&mut bytes);
+        bytes
+    });
+    let end = Instant::now() + deadline;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            let program = command.get_program().to_string_lossy();
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("{program} did not end in time on the token file"),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if !status.success() {
         let program = command.get_program().to_string_lossy();
         return Err(io::Error::other(format!(
-            "{program} failed on the token file: {}",
-            output.status
+            "{program} failed on the token file: {status}"
         )));
     }
-    Ok(output)
+    Ok(reader.join().unwrap_or_default())
 }
 
 /// The token in `folder`, which must exist, made first if there is none.
@@ -276,7 +402,7 @@ fn fill(staging: &Path, new: &Path) -> io::Result<()> {
     // Whatever the umask took away.
     fs::set_permissions(staging, Permissions::from_mode(0o700))?;
     if cfg!(target_os = "macos") {
-        system(Command::new("/bin/chmod").arg("-N").arg(staging))?;
+        system(Command::new("/bin/chmod").arg("-N").arg(staging), DEADLINE)?;
     }
     let token = random()?;
     let mut file = OpenOptions::new()
@@ -286,7 +412,7 @@ fn fill(staging: &Path, new: &Path) -> io::Result<()> {
         .open(new)?;
     file.set_permissions(Permissions::from_mode(MODE))?;
     // Before any byte of the token is in it.
-    if granted_by_list(new)? {
+    if granted_by_list(new, &Check::system())? {
         return Err(io::Error::other(
             "a new file is given access for others by an access control list",
         ));
