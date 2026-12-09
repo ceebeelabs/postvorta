@@ -5,12 +5,15 @@ mod common;
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use common::*;
 use postvorta_model::{CoolerSetting, DeviceRole, ExposureRequest, FrameType, Intent};
 use postvorta_model::{IntentJournal, Settle, Step, StepId, StepResult, live_only};
+use postvorta_store::DataLock;
 use postvorta_store::journal::*;
 
 fn intent(step: Step) -> Intent {
@@ -282,6 +285,41 @@ fn a_record_is_not_reported_before_its_sync_returns() {
     drop(journal);
 
     assert_eq!(root.open(disk()).unwrap().records.len(), 3);
+}
+
+/// For an owner whose thread must not stand still with the disk, as the
+/// core's: it would hold the operator's Stop.
+#[test]
+fn a_journal_told_not_to_wait_is_dropped_while_a_write_stalls() {
+    let root = TempRoot::new();
+    let files = Faulty::default();
+    let journal = root.create(environment(files.clone())).unwrap();
+    assert!(journal.waits_on_drop());
+    journal.drop_without_waiting();
+    assert!(!journal.waits_on_drop());
+    let (started, release) = files.stall_sync();
+    drop(journal.step_intent(intent(Step::Stop)));
+    started.recv().unwrap();
+
+    let (dropped, was_dropped) = mpsc::channel();
+    let dropping = thread::spawn(move || {
+        drop(journal);
+        dropped.send(()).unwrap();
+    });
+    let in_time = was_dropped.recv_timeout(Duration::from_secs(10));
+    // The writer keeps the data lock until it has written.
+    let locked = DataLock::acquire(root.path()).is_err();
+    release.send(()).unwrap();
+    dropping.join().unwrap();
+    assert_eq!(in_time, Ok(()), "the drop waited for the disk");
+    assert!(locked);
+
+    let until = Instant::now() + Duration::from_secs(10);
+    while DataLock::acquire(root.path()).is_err() {
+        assert!(Instant::now() < until, "the lock was not released");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(root.open(disk()).unwrap().records.len(), 2);
 }
 
 #[test]

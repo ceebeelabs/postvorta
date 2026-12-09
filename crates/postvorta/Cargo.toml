@@ -27,7 +27,7 @@ postvorta-motion = { path = "../motion" }
 postvorta-phd2 = { path = "../phd2" }
 postvorta-store = { path = "../store" }
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 toml.workspace = true
 
 [dev-dependencies]

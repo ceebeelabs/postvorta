@@ -702,3 +702,26 @@ fn idle_and_slow_connections_are_closed_and_streams_are_counted() {
     let state = first.next().unwrap();
     assert_eq!(state["messages"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn a_signal_to_quit_ends_it_after_its_journal_is_written() {
+    for signal in ["INT", "TERM"] {
+        let core = start();
+        let session = core.start_plan(json!([lights(1)]));
+        core.until_status("finished");
+        let journal = core.journal(&session);
+        let Core { served, home, .. } = core;
+        let (status, said) = served.quit(signal);
+        // Not ended by the signal itself, which would give no code.
+        assert_eq!(status.code(), Some(0), "{signal}: {said}");
+        let log = fs::read_to_string(home.logs().join("postvorta.log")).unwrap();
+        assert!(log.contains("stopped: asked to by a signal"), "{log}");
+        assert!(!log.contains("not written"), "{log}");
+        let path = home
+            .path()
+            .join("data")
+            .join(&session)
+            .join("journal.jsonl");
+        assert_eq!(fs::read_to_string(path).unwrap(), journal);
+    }
+}
