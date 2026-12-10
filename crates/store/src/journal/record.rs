@@ -9,10 +9,11 @@
 //! version number. A field the reader does not know is refused.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use postvorta_model::{
-    CoolerSetting, DeviceRole, FrameId, FrameType, ImagingRole, PierSide, Settle, Step, StepResult,
-    for_journal,
+    CoolerSetting, Degrees, DeviceRole, FrameId, FrameType, Hours, ImagingRole, OfDate, PierSide,
+    Settle, Step, StepResult, for_journal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -271,6 +272,77 @@ pub enum RecordedStep {
     Stop {},
 }
 
+/// What was asked, in words for the operator. The journal's own form is the
+/// serialized one, never this.
+impl fmt::Display for RecordedStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect { role } => write!(f, "connect {role}"),
+            Self::Disconnect { role } => {
+                let role = match role {
+                    Disconnectable::Camera => Role::Camera,
+                    Disconnectable::FilterWheel => Role::FilterWheel,
+                };
+                write!(f, "disconnect {role}")
+            }
+            Self::Cooler {
+                setting: Cooler::Off,
+            } => f.write_str("turn the cooler off"),
+            Self::Cooler {
+                setting: Cooler::TargetCelsius(celsius),
+            } => write!(f, "set the cooler to {celsius} °C"),
+            Self::Filter { slot } => write!(f, "select filter slot {slot}"),
+            Self::Exposure {
+                frame,
+                attempt,
+                seconds,
+                ..
+            } => write!(f, "expose {frame} for {seconds} s, attempt {attempt}"),
+            Self::Goto {
+                ra_hours,
+                dec_degrees,
+            } => {
+                f.write_str("go to ")?;
+                of_date(f, *ra_hours, *dec_degrees)
+            }
+            Self::Flip {
+                ra_hours,
+                dec_degrees,
+            } => {
+                f.write_str("flip the mount at the meridian to ")?;
+                of_date(f, *ra_hours, *dec_degrees)
+            }
+            Self::TrackingOn {} => f.write_str("turn tracking on"),
+            Self::TrackingOff {} => f.write_str("turn tracking off"),
+            Self::Guide { recalibrate, .. } => f.write_str(if *recalibrate {
+                "calibrate and start guiding"
+            } else {
+                "start guiding"
+            }),
+            Self::Dither { amount_pixels, .. } => {
+                write!(f, "dither by {amount_pixels} pixels")
+            }
+            Self::GuideStop {} => f.write_str("stop guiding"),
+            Self::Stop {} => f.write_str("stop the mount"),
+        }
+    }
+}
+
+/// A recorded position of date. One that is not on the sphere is not written
+/// as if it were.
+fn of_date(f: &mut fmt::Formatter<'_>, ra_hours: f64, dec_degrees: f64) -> fmt::Result {
+    let position = Hours::new(ra_hours)
+        .zip(Degrees::new(dec_degrees))
+        .and_then(|(ra, dec)| OfDate::new(ra, dec));
+    match position {
+        Some(position) => write!(f, "{position}"),
+        None => write!(
+            f,
+            "an invalid position (RA {ra_hours} h, Dec {dec_degrees}°)"
+        ),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -278,6 +350,17 @@ pub enum Role {
     FilterWheel,
     Mount,
     Guider,
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Camera => "the camera",
+            Self::FilterWheel => "the filter wheel",
+            Self::Mount => "the mount",
+            Self::Guider => "PHD2's equipment",
+        })
+    }
 }
 
 /// The roles a `disconnect` step may name.
@@ -501,5 +584,97 @@ mod frame_ids {
             .iter()
             .map(|text| text.parse().map_err(D::Error::custom))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    #[test]
+    fn every_step_is_asked_in_words() {
+        let settle = SettleLimits {
+            pixels: 1.5,
+            time_seconds: 10.0,
+            timeout_seconds: 60.0,
+        };
+        let at = "RA 05h 30m 00s, Dec -05° 00′ 00″ of date";
+        let (ra_hours, dec_degrees) = (5.5, -5.0);
+        for (step, words) in [
+            (
+                RecordedStep::Connect { role: Role::Guider },
+                "connect PHD2's equipment".to_owned(),
+            ),
+            (
+                RecordedStep::Disconnect {
+                    role: Disconnectable::FilterWheel,
+                },
+                "disconnect the filter wheel".to_owned(),
+            ),
+            (
+                RecordedStep::Cooler {
+                    setting: Cooler::Off,
+                },
+                "turn the cooler off".to_owned(),
+            ),
+            (
+                RecordedStep::Cooler {
+                    setting: Cooler::TargetCelsius(-10.0),
+                },
+                "set the cooler to -10 °C".to_owned(),
+            ),
+            (
+                RecordedStep::Filter { slot: 2 },
+                "select filter slot 2".to_owned(),
+            ),
+            (
+                RecordedStep::Goto {
+                    ra_hours,
+                    dec_degrees,
+                },
+                format!("go to {at}"),
+            ),
+            (
+                RecordedStep::Flip {
+                    ra_hours,
+                    dec_degrees,
+                },
+                format!("flip the mount at the meridian to {at}"),
+            ),
+            (
+                RecordedStep::Goto {
+                    ra_hours: 24.0,
+                    dec_degrees,
+                },
+                "go to an invalid position (RA 24 h, Dec -5°)".to_owned(),
+            ),
+            (RecordedStep::TrackingOn {}, "turn tracking on".to_owned()),
+            (RecordedStep::TrackingOff {}, "turn tracking off".to_owned()),
+            (
+                RecordedStep::Guide {
+                    settle,
+                    recalibrate: false,
+                },
+                "start guiding".to_owned(),
+            ),
+            (
+                RecordedStep::Guide {
+                    settle,
+                    recalibrate: true,
+                },
+                "calibrate and start guiding".to_owned(),
+            ),
+            (
+                RecordedStep::Dither {
+                    amount_pixels: 3.0,
+                    settle,
+                },
+                "dither by 3 pixels".to_owned(),
+            ),
+            (RecordedStep::GuideStop {}, "stop guiding".to_owned()),
+            (RecordedStep::Stop {}, "stop the mount".to_owned()),
+        ] {
+            assert_eq!(step.to_string(), words);
+        }
     }
 }

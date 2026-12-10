@@ -86,7 +86,7 @@ impl fmt::Display for Refusal {
                 write!(f, "the mount's state is unknown: {cause}")
             }
             Self::Mount(Refused::InProgress(phase)) => {
-                write!(f, "a mount command is in progress ({phase:?})")
+                write!(f, "a mount command is in progress ({phase})")
             }
             Self::Goto(why) => why.fmt(f),
             Self::NotUnknown => f.write_str("the mount's state is known"),
@@ -131,7 +131,7 @@ impl fmt::Display for GuiderRefusal {
             Self::NotConnected(link) => {
                 write!(
                     f,
-                    "PHD2's equipment is {link:?}, not connected; nothing was sent"
+                    "PHD2's equipment is {link}, not connected; nothing was sent"
                 )
             }
             Self::NotTracking => f.write_str("the mount is not tracking; nothing was sent"),
@@ -237,7 +237,7 @@ impl fmt::Display for GotoRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parked => f.write_str("the mount reports that it is parked"),
-            Self::TargetPierSide(side) => write!(f, "the target pier side is {side:?}, not AUTO"),
+            Self::TargetPierSide(side) => write!(f, "the target pier side is {side}, not AUTO"),
             Self::NotRead(item) => write!(f, "the mount's {item} is not settled"),
             Self::WouldFlip { hour_angle, margin } => write!(
                 f,
@@ -248,7 +248,7 @@ impl fmt::Display for GotoRefusal {
             ),
             Self::SideChange { now, expected } => write!(
                 f,
-                "the target puts the mount on the {expected:?} side, now {now:?}: the operator \
+                "the target puts the mount on the {expected} side, now {now}: the operator \
                  has to approve this target for that side"
             ),
             Self::SideUncertain { hour_angle, margin } => write!(
@@ -370,7 +370,7 @@ impl fmt::Display for NoStandDown {
                 write!(f, "the mount's state is unknown: {cause}")
             }
             Self::NotStopped(State::Known(phase)) => {
-                write!(f, "the mount is {phase:?}, not stopped")
+                write!(f, "the mount is {phase}, not stopped")
             }
             Self::Withdrawn => f.write_str("the confirmation is no longer valid"),
         }

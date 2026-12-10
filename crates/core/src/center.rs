@@ -617,7 +617,7 @@ impl<A: Aside, T: Time> Centering<A, T> {
                 State::Known(Phase::Goto) => self.time.sleep(POLL).await,
                 State::Known(other) => {
                     return Err(format!(
-                        "after the go-to the mount is {other:?}, not tracking at the target"
+                        "after the go-to the mount is {other}, not tracking at the target"
                     ));
                 }
                 State::Unknown(cause) => {
@@ -743,7 +743,7 @@ where
     }
     match gate.state() {
         State::Known(Phase::Tracking) => Ok(()),
-        State::Known(other) => Err(format!("the mount is {other:?}, not tracking")),
+        State::Known(other) => Err(format!("the mount is {other}, not tracking")),
         State::Unknown(cause) => Err(format!("the mount's state is unknown: {cause}")),
     }
 }

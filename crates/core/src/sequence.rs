@@ -192,10 +192,10 @@ impl fmt::Display for Marked<'_> {
                 write!(
                     f,
                     "approve the target {target}, at hour angle {hour_angle_hours:.3} h: the \
-                     mount is on the {now:?} side"
+                     mount is on the {now} side"
                 )?;
                 match expected {
-                    Some(side) => write!(f, " and is expected on the {side:?} side"),
+                    Some(side) => write!(f, " and is expected on the {side} side"),
                     None => f.write_str(
                         ", and near the meridian no side can be predicted, so name the one you \
                          expect",
@@ -254,9 +254,9 @@ impl Pause {
                 ..
             } => {
                 let expected = expected.map_or_else(String::new, |side| {
-                    format!(" and is expected on the {side:?} side")
+                    format!(" and is expected on the {side} side")
                 });
-                format!("approve the target {target}: the mount is on the {now:?} side{expected}")
+                format!("approve the target {target}: the mount is on the {now} side{expected}")
             }
             Self::NoRoom(NoRoom::Short { .. }) => "no exposure was started: the exposure and \
                  its margin do not fit before the tracking cutoff"
@@ -561,7 +561,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             )
         }) {
             return Err(StartError(format!(
-                "the outcome of step {step} ({command:?}) is unknown: the operator confirms \
+                "the outcome of step {step} ({command}) is unknown: the operator confirms \
                  it first"
             )));
         }
