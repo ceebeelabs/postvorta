@@ -1,6 +1,6 @@
 # 0069. Replace a PHD2 connection that no longer answers
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 
 ## Context
