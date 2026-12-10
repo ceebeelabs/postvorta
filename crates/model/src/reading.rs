@@ -122,6 +122,67 @@ pub enum Why {
     ConnectionLost,
 }
 
+/// A reported value in the words the operator is shown it in.
+pub trait InWords {
+    fn in_words(&self) -> String;
+}
+
+macro_rules! in_words_as_displayed {
+    ($($name:ty),*) => {$(
+        impl InWords for $name {
+            fn in_words(&self) -> String {
+                self.to_string()
+            }
+        }
+    )*};
+}
+
+// As these were already written: a whole number keeps its decimal point.
+impl InWords for f64 {
+    fn in_words(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+in_words_as_displayed!(
+    u32,
+    String,
+    crate::Link,
+    crate::CoolerState,
+    crate::Park,
+    crate::Tracking,
+    crate::PierSide,
+    crate::GuiderState,
+    crate::OfDate
+);
+
+impl InWords for Vec<String> {
+    fn in_words(&self) -> String {
+        self.join(", ")
+    }
+}
+
+impl InWords for crate::FrameSize {
+    fn in_words(&self) -> String {
+        format!("width {}, height {}", self.width, self.height)
+    }
+}
+
+impl InWords for crate::PixelSize {
+    fn in_words(&self) -> String {
+        format!("x um {}, y um {}", self.x_um, self.y_um)
+    }
+}
+
+impl InWords for crate::Bayer {
+    fn in_words(&self) -> String {
+        format!(
+            "pattern {}, x offset {}, y offset {}",
+            self.pattern, self.x_offset, self.y_offset
+        )
+    }
+}
+
 /// The last report of a busy or alerting property, if there is one. It is for
 /// showing to the operator and cannot be taken out as a value.
 ///
@@ -151,9 +212,9 @@ impl<T> Shown<T> {
     /// is for serializing what is shown: the text is not the value.
     pub fn described(&self) -> Option<String>
     where
-        T: fmt::Debug,
+        T: InWords,
     {
-        self.0.as_ref().map(|value| format!("{value:?}"))
+        self.0.as_ref().map(InWords::in_words)
     }
 }
 

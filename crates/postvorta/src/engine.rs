@@ -33,8 +33,8 @@ use postvorta_indi::{
     Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus, IndiMountStatus,
 };
 use postvorta_model::{
-    Availability, DeviceEvent, FrameId, GuiderStatus, Link, MountStatus, Outcome, PierSide,
-    Reading, SessionId, Solver, UtcSecond, for_operator,
+    Availability, DeviceEvent, FrameId, GuiderStatus, InWords, Link, MountStatus, Outcome,
+    PierSide, Reading, SessionId, Solver, UtcSecond, for_operator,
 };
 use postvorta_motion::{
     CutReport, FlipPrompt, NoStandDown, Plan as Meridian, Proposal, SecondSide, StandDownPrompt,
@@ -1140,7 +1140,7 @@ impl Engine {
     fn calibration_question(&self) -> Option<(Ask, String)> {
         let side = self.mount.as_ref()?.phd2.standing()?.calibration_to_check?;
         let text = format!(
-            "check in PHD2 that the calibration just made is saved with the {side:?} pier side, \
+            "check in PHD2 that the calibration just made is saved with the {side} pier side, \
              and confirm only if it is: it is then reused"
         );
         Some((Ask::CalibrationSide(side), text))
@@ -1861,7 +1861,7 @@ impl Engine {
         let shown = self.shown(&command);
         if !filter && shown.is_none() {
             self.view.say(format!(
-                "the outcome of step {step} ({command:?}) is unknown, and the state needed to \
+                "the outcome of step {step} ({command}) is unknown, and the state needed to \
                  decide on it is not reported here: the session stays stopped"
             ));
             return;
@@ -1883,7 +1883,7 @@ impl Engine {
             state.push_str(&format!(" Position: {position}."));
         }
         let text = format!(
-            "the outcome of step {step} ({command:?}) is unknown.{state} Resolving it treats the \
+            "the outcome of step {step} ({command}) is unknown.{state} Resolving it treats the \
              step as not done; nothing is sent."
         );
         let ask = Ask::Step {
@@ -2015,7 +2015,7 @@ impl Engine {
             _ => CLAIMED_NOTE,
         };
         let state = match shown.gate().state() {
-            State::Known(phase) => format!("{phase:?}").to_lowercase(),
+            State::Known(phase) => phase.to_string(),
             State::Unknown(cause) => format!("unknown: {cause}"),
         };
         json!({
@@ -2122,7 +2122,7 @@ impl Engine {
                 _ => Vec::new(),
             };
             let pier_side = match &prompt.ask {
-                Ask::Target { expected } => expected.map(|side| format!("{side:?}").to_lowercase()),
+                Ask::Target { expected } => expected.map(|side| side.to_string()),
                 _ => None,
             };
             json!({
@@ -2140,7 +2140,7 @@ impl Engine {
             .flat_map(|resolving| &resolving.report.unknown_steps)
             // An exposure is taken again without a decision.
             .filter(|(_, command)| !matches!(command, RecordedStep::Exposure { .. }))
-            .map(|(step, command)| json!({ "step": step, "command": format!("{command:?}") }))
+            .map(|(step, command)| json!({ "step": step, "command": command.to_string() }))
             .collect();
         let mut state = json!({
             "version": snapshot::VERSION,
@@ -2280,12 +2280,12 @@ fn not_stood_down(why: NoStandDown) -> String {
 }
 
 /// A reading's report in words: `None` if there is none.
-fn reported<T: std::fmt::Debug>(reading: &Reading<T>) -> Option<String> {
+fn reported<T: InWords>(reading: &Reading<T>) -> Option<String> {
     match reading {
         Reading::Unknown(_) => None,
         Reading::Busy(last) => Some(format!("busy ({})", words(last.described()))),
         Reading::Alert(last) => Some(format!("in alert ({})", words(last.described()))),
-        Reading::Settled(_) => reading.settled().map(|value| format!("{value:?}")),
+        Reading::Settled(_) => reading.settled().map(InWords::in_words),
     }
 }
 

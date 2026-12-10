@@ -1,6 +1,7 @@
 //! The known and unknown states of the mount (ADR 0010; docs/02-mount.md,
 //! section 5).
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
@@ -67,6 +68,20 @@ pub enum Phase {
     Stopping,
 }
 
+/// In the words the operator is shown.
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stopped => "stopped",
+            Self::Tracking => "tracking",
+            // A go-to or a flip: both are the mount moving to a target.
+            Self::Goto => "slewing",
+            Self::StartingTracking => "starting tracking",
+            Self::Stopping => "stopping",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Unknown(Cause),
@@ -109,6 +124,23 @@ pub enum NotConfirmable {
     Changed,
     /// The driver holds sync data and the operator did not acknowledge it.
     SyncDataNotAcknowledged,
+}
+
+impl fmt::Display for NotConfirmable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyKnown => f.write_str("the mount's state is already known"),
+            Self::NoReport => f.write_str("the mount has not reported what is needed"),
+            Self::Reports(cause) => cause.fmt(f),
+            Self::AwaitingPoll => f.write_str("a full status update has not been seen yet"),
+            Self::Changed => {
+                f.write_str("what the mount reports changed after the question was asked")
+            }
+            Self::SyncDataNotAcknowledged => {
+                f.write_str("the driver's sync data was not acknowledged")
+            }
+        }
+    }
 }
 
 #[derive(Debug)]

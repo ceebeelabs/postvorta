@@ -793,7 +793,7 @@ fn an_unknown_mount_step_is_resolved_from_the_interface() {
     rig.core.server.ignore_next(MOUNT, GOTO);
     rig.confirm("target");
     rig.core.until("the go-to", |_| rig.mount_sent(GOTO) == 1);
-    resolve_after_a_kill(rig, &session, "Goto", "tracking");
+    resolve_after_a_kill(rig, &session, "(go to RA ", "tracking");
 }
 
 #[test]
@@ -805,7 +805,7 @@ fn an_unknown_guider_step_is_resolved_from_the_interface() {
     rig.phd2.withhold_settle_done();
     rig.confirm("recalibration");
     rig.core.until("the guide", |_| rig.phd2_sent("guide") == 1);
-    resolve_after_a_kill(rig, &session, "Guide", "PHD2");
+    resolve_after_a_kill(rig, &session, "start guiding)", "PHD2");
 }
 
 impl Rig {
@@ -2082,6 +2082,28 @@ fn an_offer_made_from_the_journals_record_lapses_when_the_mount_becomes_unknown(
 /// target centered: the record is not taken, the flip is not offered and the
 /// interface says why (ADR 0054).
 #[test]
+fn the_mount_state_prompt_says_the_mount_as_an_operator_reads_it() {
+    let rig = Rig::start();
+    // A stopped mount's right ascension follows the sidereal time; a tracking
+    // one holds the position it is given.
+    rig.connect_mount_elsewhere(true);
+    rig.core.server.update(
+        MOUNT,
+        GOTO,
+        PulseState::Ok,
+        &[("RA", "11.032532474279535"), ("DEC", "-5.3951")],
+    );
+    rig.open(json!([darks(1)]));
+    let text = rig.prompt("mount_state")["text"].clone();
+    assert_eq!(
+        text,
+        "the mount's state is unknown. Look at the mount: it reports tracking on, park \
+         unparked, pier side west, position RA 11h 01m 57s, Dec -05° 23′ 42″ of date. \
+         Confirming says it is as reported."
+    );
+}
+
+#[test]
 fn the_flip_is_not_offered_after_a_restart_for_a_mount_that_is_not_where_it_was_centered() {
     let rig = Rig::start();
     let (rig, session) = rig.restarted_past_the_meridian(600.0);
@@ -2240,7 +2262,7 @@ fn a_target_imaged_on_the_east_side_is_not_refused_as_a_flip_after_a_restart() {
         .collect();
     assert_eq!(sides, [true, false], "{journal}");
     let text = rig.prompt("target")["text"].to_string();
-    assert!(text.contains("expected on the East side"), "{text}");
+    assert!(text.contains("expected on the east side"), "{text}");
     let sent = rig.mount_sent(GOTO);
     rig.confirm("target");
     rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > sent);

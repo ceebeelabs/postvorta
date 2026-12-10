@@ -1297,7 +1297,7 @@ impl Control {
         if !fits {
             return Err(refuse(format!(
                 "PHD2's app state is {}",
-                state.map_or_else(|| "not readable".to_string(), |s| format!("{s:?}"))
+                state.map_or_else(|| "not readable".to_string(), |s| s.to_string())
             )));
         }
         match client.call("get_settling", None, read).await {
@@ -1715,7 +1715,7 @@ impl GuiderControl for Control {
             }
             if pending.side != pier_side {
                 return Err(format!(
-                    "the operator named {pier_side:?}, but the mount was on {:?} for the \
+                    "the operator named {pier_side}, but the mount was on {} for the \
                      calibration; it is not recorded",
                     pending.side
                 ));
