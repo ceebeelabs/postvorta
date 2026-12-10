@@ -1,6 +1,6 @@
 # 0066. Offer the cutoff stand-down while a darks-only sequence is paused or stopped
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 
 ## Context
