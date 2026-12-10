@@ -27,6 +27,7 @@ fn every_step_has_the_journal_kind() {
                     gain: 100,
                     offset: 10,
                 },
+                pier_side: None,
             },
             "exposure",
         ),

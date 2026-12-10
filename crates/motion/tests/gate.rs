@@ -4197,8 +4197,10 @@ fn a_stand_down_is_asked_only_of_a_finished_cutoff_and_answered_only_while_it_ho
     cut_off_after_a_go_to(&rig, &mut cutoff);
     // A Stop after the question withdraws it.
     let prompt = rig.gate.ask_stand_down().unwrap();
+    assert!(rig.gate.stand_down_still_asked(&prompt));
     let _ = block_on(rig.gate.stop(None));
     let _ = tick(&rig, &mut cutoff);
+    assert!(!rig.gate.stand_down_still_asked(&prompt));
     assert!(rig.gate.stand_down(prompt).is_err());
     assert!(rig.gate.cutoff_underway());
     // Another gate's question answers nothing.
@@ -4206,6 +4208,7 @@ fn a_stand_down_is_asked_only_of_a_finished_cutoff_and_answered_only_while_it_ho
     let mut theirs = other.gate.cutoff(plan(), cutoff_target());
     let _ = run(&|| other.poll(), &mut theirs, 80);
     let foreign = other.gate.ask_stand_down().unwrap();
+    assert!(!rig.gate.stand_down_still_asked(&foreign));
     assert!(rig.gate.stand_down(foreign).is_err());
     assert!(rig.gate.cutoff_underway());
 }

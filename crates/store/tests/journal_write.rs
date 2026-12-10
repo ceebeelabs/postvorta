@@ -40,6 +40,7 @@ fn every_step_reads_back_with_its_kind() {
             gain: 100,
             offset: -1,
         },
+        pier_side: None,
     };
     let steps = [
         Step::Connect(DeviceRole::Camera),

@@ -1980,6 +1980,133 @@ fn the_flip_is_not_offered_after_a_restart_for_a_mount_that_is_not_where_it_was_
     assert_eq!(journal.matches("\"kind\":\"flip\"").count(), 0, "{journal}");
 }
 
+/// CRC-32 (IEEE), as a journal line starts with it
+/// (docs/06-session-journal.md, "Form").
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
+impl Rig {
+    /// Slews the mount by another client, and waits for the core to read it.
+    fn slewed_elsewhere(&self, ra: f64, dec: f64, side: &str) {
+        let address = self.core.server.address();
+        rig::runtime(async {
+            let (client, mut claims) = Client::new(address);
+            client.connect(LONG).await.unwrap();
+            let handle = claims.take(MOUNT).unwrap();
+            let deadline = Instant::now() + LONG;
+            let track = Command::Switch(vec![("TRACK".to_string(), true)]);
+            while handle
+                .send("ON_COORD_SET", track.clone(), Duration::from_secs(1))
+                .await
+                != Outcome::Done
+            {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let to = Command::Number(vec![("RA".to_string(), ra), ("DEC".to_string(), dec)]);
+            let outcome = handle.send(GOTO, to, LONG).await;
+            assert_eq!(outcome, Outcome::Done);
+        });
+        self.core.until("the mount elsewhere", |state| {
+            let readings = &state["mount"]["readings"];
+            readings["pier_side"]["value"] == side
+                && readings["position"]["value"]["ra_hours"]
+                    .as_f64()
+                    .is_some_and(|now| (now - ra).abs() < 0.01)
+        });
+    }
+
+    /// A light of a target past the meridian, taken on the east side; the core
+    /// is then killed in the pause for the cover. `edit` changes each record
+    /// of the journal before the session is resumed, the mount is slewed to
+    /// the west side, and the sequence goes on to the target's second light.
+    /// Returns the state in the pause before that light.
+    fn east_imaged_then_resumed_from_the_west(edit: impl Fn(&str) -> String) -> (Self, Value) {
+        let rig = Self::start();
+        rig.core.server.set_sidereal_time(6.5);
+        let session = rig.open(json!([lights(1), darks(1), lights(1)]));
+        rig.to_calibration();
+        rig.confirm("recalibration");
+        rig.prompt("cover");
+        assert_eq!(saved(&rig.core.state()), 1);
+        let rig = rig.restart();
+        let path = rig.core.home.path().join("data").join(&session);
+        let path = path.join("journal.jsonl");
+        let journal: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let record = edit(line.split_at(9).1);
+                format!("{:08x} {record}\n", crc32(record.as_bytes()))
+            })
+            .collect();
+        fs::write(&path, journal).unwrap();
+        rig.slewed_elsewhere(8.0, 20.0, "west");
+        rig.core.done("resume", json!({"session": session}));
+        rig.confirm("cutoff_limit");
+        // Nothing goes to the mount before it is confirmed.
+        let sent = rig.mount_sent(GOTO);
+        rig.prompt("mount_state");
+        assert_eq!(rig.mount_sent(GOTO), sent);
+        rig.after_the_restart();
+        // The dark's image, in place of the light's.
+        rig.core.server.set_image(dark_of(delivery()));
+        rig.confirm("cover");
+        rig.confirm("uncover");
+        let state = rig.core.until("the pause before the light", |state| {
+            ["needs_approval", "flip_needed"]
+                .iter()
+                .any(|kind| state["pause"]["kind"] == *kind)
+        });
+        assert_eq!(rig.mount_sent(GOTO), sent, "{state:#}");
+        (rig, state)
+    }
+}
+
+/// Issue #259, ADR 0057: the journal records the side each light was taken on,
+/// and a target imaged on the east side is not refused as a flip after a
+/// restart: the go-to to it is the operator's to approve.
+#[test]
+fn a_target_imaged_on_the_east_side_is_not_refused_as_a_flip_after_a_restart() {
+    let (rig, state) = Rig::east_imaged_then_resumed_from_the_west(str::to_owned);
+    assert_eq!(state["pause"]["kind"], "needs_approval", "{state:#}");
+    // The light has a side, and the dark none.
+    let journal = rig.core.journal(state["session"].as_str().unwrap());
+    let sides: Vec<_> = journal
+        .lines()
+        .filter(|line| line.contains("\"kind\":\"exposure\""))
+        .map(|line| line.contains("\"pier_side\":\"east\""))
+        .collect();
+    assert_eq!(sides, [true, false], "{journal}");
+    let text = rig.prompt("target")["text"].to_string();
+    assert!(text.contains("expected on the East side"), "{text}");
+    let sent = rig.mount_sent(GOTO);
+    rig.confirm("target");
+    rig.core.until("the go-to", |_| rig.mount_sent(GOTO) > sent);
+}
+
+/// A journal written before the side was recorded: the target counts as imaged
+/// on the west side, as before, and nothing is sent to the mount.
+#[test]
+fn a_target_with_no_recorded_side_is_still_taken_as_imaged_on_the_west_side() {
+    let (_rig, state) = Rig::east_imaged_then_resumed_from_the_west(|record| {
+        if record.contains(",\"pier_side\":\"east\"") {
+            record
+                .replace(",\"pier_side\":\"east\"", "")
+                .replace("\"v\":10,", "\"v\":1,")
+        } else {
+            record.to_owned()
+        }
+    });
+    assert_eq!(state["pause"]["kind"], "flip_needed", "{state:#}");
+    assert!(state["prompt"]["kind"] != "target", "{state:#}");
+}
+
 /// ADR 0048 across sessions (issue #316): a cutoff that ran for a kept claim
 /// is known to the next session, and the operator's confirmation of the
 /// stopped mount stands it down. The refusal for a mount confirmed tracking is
@@ -2129,6 +2256,119 @@ fn an_earlier_cutoff_is_still_said_after_it_has_acted_again_and_until_it_is_stoo
     });
     assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
     assert_eq!(rig.mount_sent(GOTO), 0);
+}
+
+impl Rig {
+    /// A session of `blocks` after the cutoff of an earlier claim has run,
+    /// with the mount confirmed while it tracks past the limit: the cutoff is
+    /// taken over and acts again, and the earlier one stays in force.
+    fn with_an_earlier_cutoff(blocks: Value) -> (Self, String) {
+        let (rig, session) = Self::tracking_darks();
+        rig.confirm_mount();
+        rig.lose_the_session(&session);
+        rig.past_the_limit();
+        rig.core.until("the cutoff finished", |state| {
+            state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+        });
+        rig.core.server.set_sidereal_time(LST);
+        rig.core.server.set_image(dark_of(image_of_800_ms()));
+        let second = rig.open(blocks);
+        rig.prompt("mount_state");
+        rig.core.stop();
+        rig.core.until("the stop", |state| {
+            state["stop"]["mount"]["state"] == "done"
+        });
+        rig.connect_mount_elsewhere(true);
+        rig.core.until("a tracking mount", |state| {
+            state["mount"]["readings"]["tracking"]["value"] == "on"
+        });
+        rig.core.done("resume", json!({"session": second}));
+        rig.confirm("cutoff_limit");
+        let turned_off = rig.mount_sent(TRACK);
+        rig.confirm("mount_state");
+        rig.core.until("the cutoff finished again", |state| {
+            rig.mount_sent(TRACK) > turned_off
+                && state["mount"]["readings"]["tracking"]["value"] == "off"
+                && state["mount"]["cutoff"].as_str().is_some_and(|text| {
+                    text.contains("tracking was confirmed off")
+                        && !text.contains("could not be recorded")
+                })
+        });
+        assert!(rig.core.state()["mount"]["cutoff_in_force"].is_string());
+        (rig, second)
+    }
+}
+
+/// A dark as long as the image the fake delivers.
+fn long_dark() -> Value {
+    let mut dark = darks(1);
+    dark["seconds"] = json!(0.8);
+    dark
+}
+
+/// Issue #367: a plan of darks alone offers the stand-down once its frames are
+/// saved. The darks do not wait for it, and answering it sends nothing and
+/// runs nothing.
+#[test]
+fn a_finished_sequence_of_darks_alone_offers_to_stand_the_cutoff_down() {
+    let (rig, _) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
+    // The darks are not held for the stand-down: their cover is asked first.
+    rig.confirm("cover");
+    let state = rig.core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved"]);
+    let text = rig.prompt("cutoff_stand_down")["text"].clone();
+    let text = text.as_str().unwrap();
+    assert!(text.contains("tracking was confirmed off"), "{text}");
+    let sent = (rig.mount_sent(GOTO), rig.mount_sent(TRACK));
+
+    rig.confirm("cutoff_stand_down");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    assert_eq!(state["status"], "finished", "{state:#}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.core.state()["prompt"], Value::Null);
+    assert_eq!((rig.mount_sent(GOTO), rig.mount_sent(TRACK)), sent);
+}
+
+/// The mount starts to track without being told, so its state is unknown: the
+/// offer is withdrawn, its answer is refused, the cutoff stays in force and
+/// nothing is sent.
+#[test]
+fn the_offer_to_stand_down_lapses_when_the_mount_becomes_unknown() {
+    let (rig, _) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
+    rig.confirm("cover");
+    let offered = rig.prompt("cutoff_stand_down")["id"].clone();
+    rig.connect_mount_elsewhere(true);
+    rig.core
+        .until("no offer", |state| state["prompt"].is_null());
+    let sent = (rig.mount_sent(GOTO), rig.mount_sent(TRACK));
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": offered}));
+    assert_eq!(status, 409, "{said}");
+    thread::sleep(Duration::from_millis(500));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(state["mount"]["cutoff_in_force"].is_string(), "{state:#}");
+    assert_eq!((rig.mount_sent(GOTO), rig.mount_sent(TRACK)), sent);
+}
+
+/// ADR 0056 stays: a plan with lights that were all skipped is asked no
+/// stand-down, also once it has finished.
+#[test]
+fn a_session_with_every_light_skipped_is_offered_no_stand_down() {
+    let (rig, session) = Rig::with_an_earlier_cutoff(json!([lights(1), long_dark()]));
+    rig.prompt("guider_connect");
+    rig.core.done("skip_lights", json!({"session": session}));
+    rig.core.done("resume", json!({}));
+    rig.confirm("cover");
+    rig.core.until_status("finished");
+    thread::sleep(Duration::from_millis(500));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(state["mount"]["cutoff_in_force"].is_string(), "{state:#}");
 }
 
 /// Issue #291: the lights are skipped while the flip is offered. The offer is
