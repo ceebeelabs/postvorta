@@ -21,6 +21,82 @@ fn it_reads_the_default_file_and_logs_in_the_log_folder() {
     assert_eq!(fs::read_dir(home.path().join("data")).unwrap().count(), 0);
 }
 
+/// The size at which a start moves the log aside (the README states it).
+const LOG_LIMIT: usize = 1 << 20;
+
+/// A log of `length` bytes from an earlier run.
+fn earlier_log(home: &TempHome, length: usize) -> String {
+    fs::create_dir_all(home.logs()).unwrap();
+    let text = "e".repeat(length - 1) + "\n";
+    fs::write(home.logs().join("postvorta.log"), &text).unwrap();
+    text
+}
+
+fn read(home: &TempHome, name: &str) -> String {
+    fs::read_to_string(home.logs().join(name)).unwrap()
+}
+
+#[test]
+fn a_log_at_the_limit_is_moved_aside_and_replaces_the_one_before() {
+    let home = TempHome::new();
+    home.configure(&home.serving_lines());
+    let earlier = earlier_log(&home, LOG_LIMIT);
+    fs::write(home.logs().join("postvorta.log.1"), "the one before\n").unwrap();
+    home.serve(&[]).stop();
+    assert!(read(&home, "postvorta.log.1") == earlier);
+    let log = read(&home, "postvorta.log");
+    assert!(log.len() < 1000, "{} bytes", log.len());
+    assert!(log.contains(" started, version "), "{log}");
+    assert!(log.contains(" listening on "), "{log}");
+    assert_eq!(fs::read_dir(home.logs()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_log_below_the_limit_is_appended_to() {
+    let home = TempHome::new();
+    home.configure(&home.serving_lines());
+    let earlier = earlier_log(&home, LOG_LIMIT - 1);
+    home.serve(&[]).stop();
+    let log = read(&home, "postvorta.log");
+    assert!(log.starts_with(&earlier));
+    assert!(log.contains(" started, version "));
+    assert_eq!(fs::read_dir(home.logs()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_log_that_is_a_link_is_not_moved_aside() {
+    let home = TempHome::new();
+    home.configure(&home.serving_lines());
+    fs::create_dir_all(home.logs()).unwrap();
+    let target = home.path().join("elsewhere.log");
+    let earlier = "e".repeat(LOG_LIMIT);
+    fs::write(&target, &earlier).unwrap();
+    let link = home.logs().join("postvorta.log");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    home.serve(&[]).stop();
+    assert!(link.is_symlink());
+    assert!(!home.logs().join("postvorta.log.1").exists());
+    assert!(fs::read_to_string(&target).unwrap().len() > earlier.len());
+}
+
+#[test]
+fn a_log_that_cannot_be_moved_aside_is_kept_and_said_so() {
+    let home = TempHome::new();
+    home.configure(&home.serving_lines());
+    let earlier = earlier_log(&home, LOG_LIMIT);
+    // A folder in the way: a file cannot be renamed onto it.
+    fs::create_dir(home.logs().join("postvorta.log.1")).unwrap();
+    home.serve(&[]).stop();
+    let log = read(&home, "postvorta.log");
+    assert!(log.starts_with(&earlier));
+    let added = &log[earlier.len()..];
+    assert!(
+        added.contains(" the log was not moved aside and goes on growing: "),
+        "{added}"
+    );
+    assert!(added.contains(" listening on "), "{added}");
+}
+
 #[test]
 fn config_names_another_file() {
     let home = TempHome::new();

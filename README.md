@@ -50,8 +50,6 @@ Known limitations:
   trusted network only, and never forward it to the internet.
 - **Extra tabs on one device can stall**, their Stop button too. Keep one tab
   open.
-- **The log file is not rotated or limited in size.** It is
-  `~/Library/Logs/Postvorta/postvorta.log`.
 
 The software is provided without warranty of any kind; see the licenses.
 
@@ -178,8 +176,10 @@ log in only if you trust all of them
 
 ### The log
 
-Postvorta appends to `~/Library/Logs/Postvorta/postvorta.log` and never trims
-it. Move or delete it while Postvorta is not running.
+Postvorta appends to `~/Library/Logs/Postvorta/postvorta.log`. When it starts
+and the file has reached 1 MiB, it first renames it to `postvorta.log.1`,
+replacing the one from before. The size is checked only then, so a file can pass
+it during a run.
 
 ## The rules it keeps
 
