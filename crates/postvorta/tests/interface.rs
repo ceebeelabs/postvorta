@@ -293,11 +293,7 @@ fn readme() -> String {
 #[test]
 fn the_readme_states_each_limitation_and_credits_gaia() {
     let said = readme();
-    for statement in LIMITATIONS.into_iter().chain([
-        "The log file is not rotated or limited in size. It is \
-         ~/Library/Logs/Postvorta/postvorta.log",
-        "ESA/Gaia/DPAC",
-    ]) {
+    for statement in LIMITATIONS.into_iter().chain(["ESA/Gaia/DPAC"]) {
         assert!(said.contains(statement), "not in the README: {statement}");
     }
 }

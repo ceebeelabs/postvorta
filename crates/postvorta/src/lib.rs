@@ -95,8 +95,9 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-/// Opens the log, takes the instance lock and reads the configuration, from
-/// `config_file` or the default place under `home`. The data root is looked
+/// Takes the instance lock, opens the log and reads the configuration, from
+/// `config_file` or the default place under `home`. A log that has grown large
+/// is moved aside first, if the lock was taken. The data root is looked
 /// at and left as it is.
 pub fn start(home: &Path, config_file: Option<&Path>) -> Result<Running, StartError> {
     let support = home.join(SUPPORT);
@@ -105,12 +106,22 @@ pub fn start(home: &Path, config_file: Option<&Path>) -> Result<Running, StartEr
         fs::create_dir_all(folder).map_err(|error| StartError::Files(folder.clone(), error))?;
     }
     let cannot_log = |error| StartError::Files(logs.clone(), error);
+    let lock = InstanceLock::acquire(&support);
+    // The log is the running core's: one that is refused only adds to it.
+    let rotated = match lock {
+        Ok(Some(_)) => log::rotate(&logs),
+        _ => Ok(()),
+    };
     let mut log = Log::open(&logs).map_err(cannot_log)?;
     log.write(Event::Started).map_err(cannot_log)?;
+    // A log that could not be moved still takes lines, so the core starts.
+    if let Err(error) = rotated {
+        let _ = log.write(Event::NotRotated(error.kind()));
+    }
 
     // A log line that cannot be written on the way to a refusal does not
     // change the refusal, which the caller shows.
-    let lock = match InstanceLock::acquire(&support) {
+    let lock = match lock {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             let _ = log.write(Event::AlreadyRunning);
