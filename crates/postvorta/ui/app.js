@@ -353,12 +353,11 @@ function render() {
   const link = state.mount.readings?.connection;
   const unlinked = link?.state === "alert" ||
     (link?.state === "settled" && link.value === "disconnected");
-  byId("hold-mount").hidden = !(
-    (state.status === "idle" || state.status === "finished") &&
+  const offered = (state.status === "idle" || state.status === "finished") &&
     !state.session &&
-    state.mount.cutoff_running !== undefined &&
-    !unlinked
-  );
+    state.mount.cutoff_running !== undefined;
+  byId("hold-mount").hidden = !offered || unlinked;
+  byId("hold-mount-why").hidden = !offered || !unlinked;
 
   // The picture is the core's, made from the committed file: reduced, stretched
   // and gray (ADR 0031). The frame's name goes into the address as text.
