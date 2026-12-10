@@ -220,6 +220,10 @@ struct Inner {
     /// How many exposures are still taken before one that does not end.
     hang_after: Option<usize>,
     image: Vec<u8>,
+    /// The image says the type and exposure of the latest request.
+    follows_the_request: bool,
+    /// The `IMAGETYP` and the seconds of the latest exposure.
+    asked: Option<(Option<&'static str>, f64)>,
     stopping: bool,
 }
 
@@ -517,6 +521,7 @@ impl Inner {
         };
         self.cancel(device, "CCD_EXPOSURE");
         self.update(device, "CCD_EXPOSURE", State::Busy, &[(member, value)]);
+        self.asked = Some((self.image_type(device), seconds));
         match self.hang_after {
             Some(0) => {
                 self.hang_after = None;
@@ -531,6 +536,19 @@ impl Inner {
             name: "CCD_EXPOSURE".to_string(),
             action: Action::ExposureDone,
         });
+    }
+
+    /// What `IMAGETYP` says of the frame type that is on; `None` for one
+    /// that Postvorta never asks for.
+    fn image_type(&mut self, device: &str) -> Option<&'static str> {
+        let property = self.find(device, "CCD_FRAME_TYPE")?;
+        let on = property.members.iter().find(|m| m.value == "On")?;
+        match on.name.as_str() {
+            "FRAME_LIGHT" => Some("Light Frame"),
+            "FRAME_DARK" => Some("Dark Frame"),
+            "FRAME_BIAS" => Some("Bias Frame"),
+            _ => None,
+        }
     }
 
     fn move_filter(&mut self, device: &str, values: &[(&str, &str)]) {
@@ -608,7 +626,11 @@ impl Inner {
             return;
         }
         let fault = self.blob_fault;
-        let bytes = blob::message(device, name, &self.image, fault, self.plain_blobs);
+        let mut image = self.image.clone();
+        if let (true, Some((kind, seconds))) = (self.follows_the_request, self.asked) {
+            blob::say_what_was_asked(&mut image, kind, seconds);
+        }
+        let bytes = blob::message(device, name, &image, fault, self.plain_blobs);
         let slowly = self.blob_pause.take();
         for connection in &takers {
             match slowly {
@@ -686,6 +708,8 @@ impl FakeIndiServer {
                 ok_first: None,
                 hang_after: None,
                 image: blob::tiny_fits(),
+                follows_the_request: false,
+                asked: None,
                 stopping: false,
             }),
             changed: Condvar::new(),
@@ -803,6 +827,13 @@ impl FakeIndiServer {
     /// Sets the bytes later exposures deliver.
     pub fn set_image(&self, bytes: Vec<u8>) {
         self.shared.lock().image = bytes;
+    }
+
+    /// From now on each image says, in its `IMAGETYP` and `EXPTIME` cards,
+    /// the frame type and exposure that were asked for. An image without
+    /// those cards goes as it is.
+    pub fn image_follows_the_request(&self) {
+        self.shared.lock().follows_the_request = true;
     }
 
     /// Later images come as from the server's other path: base64 without

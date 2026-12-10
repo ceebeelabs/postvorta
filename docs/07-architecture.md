@@ -238,9 +238,19 @@ Static `index.html`, one stylesheet and one plain JavaScript file in `crates/pos
 - Assets contain no secret and are served without the token; everything under `/api` except login needs it.
 - A new prompt's answer button is inactive for one second, so that a double tap on one prompt does not answer the next one unread.
 - A command that got no answer is not sent again by itself: the operator may send the same bytes again, until they press Stop on that page. A command that arrived late would otherwise be taken as a new wish to go on.
-- **Tests:** Rust tests cover the API. `node --test crates/postvorta/tests/page.test.js` runs the script against a stand-in document, stream, clock and `fetch`, with no packages ([ADR 0060](adr/0060-run-the-page-script-with-node.md)): the command buttons' rule, the stale view and the reading of positions. It does not show how a browser behaves, so the page is also checked by hand (bench A2). To walk through it against the fakes, run one of these, open the address it prints, and press Enter to end:
+- **Tests:** Rust tests cover the API. `node --test crates/postvorta/tests/page.test.js` runs the script against a stand-in document, stream, clock and `fetch`, with no packages ([ADR 0060](adr/0060-run-the-page-script-with-node.md)): the command buttons' rule, the stale view and the reading of positions. It does not show how a browser behaves, so the page is also checked by hand (bench A2). To walk through it against the fakes, run one of these, open the address it prints, and press Enter on an empty line to end:
   - `cargo test -p postvorta --test api -- --ignored --nocapture serve_for_a_walkthrough` (camera and wheel)
   - `cargo test -p postvorta --test api_mount -- --ignored --nocapture serve_for_a_walkthrough` (mount, PHD2 and solver too)
+- The walkthrough's camera answers with the frame type and exposure asked for, so darks and bias run; the printed line says what else a plan must hold. To bring up what needs a fault, type a command in the same terminal:
+
+  | To see | Type | Then, on the page |
+  | --- | --- | --- |
+  | A finding | `remove`, after a frame is saved (it removes the last one of the latest session that has any) | open that session under "Sessions on disk" |
+  | A retake | (follows the finding) | record the finding's decision, open the session again and answer what it asks |
+  | An unknown step | `unknown`, then run a plan with a light: the core is killed and started again at its filter move (it waits up to 10 minutes and reads no other command meanwhile) | at the new address, open the session |
+  | A kept claim without PHD2 (mount walkthrough) | run a plan with a light to its end, `restart`, confirm the mount with no session on the page, then `phd2 away` (`phd2 back` ends it) | read the notice |
+
+  A restart takes a new port: open the address printed then and log in with the same token. With a mount, opening a session first asks for the cutoff limits.
 
 ## 8. The fakes and the tests
 
