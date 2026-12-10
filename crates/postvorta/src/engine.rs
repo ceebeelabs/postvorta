@@ -175,7 +175,7 @@ enum Ask {
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
     /// The stand-down offered after a sequence with no light to take (issue
-    /// #367, ADR 0060). Nothing waits for it, and answering it runs nothing.
+    /// #367, ADR 0062). Nothing waits for it, and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
     Flip(FlipPrompt),
@@ -1305,7 +1305,7 @@ impl Engine {
     /// A sequence with no light to take, whether its plan has none or the
     /// operator skipped them, asks no stand-down before it runs. Once it has
     /// finished, the stand-down is offered whenever the gate has one to ask,
-    /// and withdrawn when that no longer holds (ADR 0060).
+    /// and withdrawn when that no longer holds (ADR 0062).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask

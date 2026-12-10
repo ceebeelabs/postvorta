@@ -2369,7 +2369,7 @@ impl Rig {
     }
 }
 
-/// Issue #381, ADR 0060: with every light skipped, the stand-down is offered
+/// Issue #381, ADR 0062: with every light skipped, the stand-down is offered
 /// once the sequence has finished, and answering it sends nothing and runs
 /// nothing.
 #[test]
