@@ -101,3 +101,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0066](0066-offer-the-stand-down-while-darks-are-paused-or-stopped.md) | Offer the cutoff stand-down while a darks-only sequence is paused or stopped | Accepted |
 | [0067](0067-record-skipped-lights-in-the-journal.md) | Record skipped lights in the journal | Accepted |
 | [0068](0068-record-no-mount-position-with-an-operators-answer.md) | Record no mount position with an operator's answer | Accepted |
+| [0069](0069-replace-a-phd2-connection-that-no-longer-answers.md) | Replace a PHD2 connection that no longer answers | Accepted |
