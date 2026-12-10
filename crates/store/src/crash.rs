@@ -16,6 +16,11 @@ use std::sync::OnceLock;
 pub enum CrashPoint {
     BeforeExposureIntent,
     AfterExposureIntent,
+    /// The `step_intent` of a filter move, a go-to or a dither is synced, and
+    /// whoever asked for it has not been told: nothing has been sent for it.
+    AfterFilterIntent,
+    AfterGotoIntent,
+    AfterDitherIntent,
     /// Some of the delivery has been taken, and more is to come.
     DuringDownload,
     /// The temporary file holds the header and part of the data.

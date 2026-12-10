@@ -1,7 +1,7 @@
 //! The operator's decision on a step whose outcome is unknown
-//! (docs/06-session-journal.md, "Resolving an unknown step"). The exposure
-//! case starts from a core stopped after the exposure's intent; the filter
-//! case from an intent written by hand, since nothing in the store stops there.
+//! (docs/06-session-journal.md, "Resolving an unknown step"). The exposure,
+//! filter, go-to and dither cases start from a core stopped after the step's
+//! intent; the other steps from an intent written by hand.
 
 mod common;
 
@@ -11,7 +11,9 @@ use std::sync::Arc;
 use common::delivery::*;
 use common::stop::*;
 use common::*;
-use postvorta_model::{Intent, IntentJournal, Step, StepResult};
+use postvorta_model::{
+    CoolerSetting, DeviceRole, ImagingRole, Intent, IntentJournal, Step, StepResult,
+};
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{Decision, Entry, Journal, RecordedStep};
@@ -116,7 +118,7 @@ fn an_exposure_stopped_after_its_intent_is_resolved_and_stays_so() {
 
 #[test]
 fn a_filter_move_stopped_after_its_intent_is_resolved_and_stays_so() {
-    let root = intent_only(Step::Filter { slot: 2 });
+    let root = stopped_at(CrashPoint::AfterFilterIntent);
     decided_and_replayed(&root, &RecordedStep::Filter { slot: 2 });
 }
 
@@ -142,7 +144,11 @@ fn others() -> Vec<Step> {
         Step::TrackingOn,
         Step::TrackingOff,
         Step::Stop,
-        Step::Connect(postvorta_model::DeviceRole::Mount),
+        Step::Connect(DeviceRole::Mount),
+        Step::Disconnect(ImagingRole::Camera),
+        Step::Disconnect(ImagingRole::FilterWheel),
+        Step::Cooler(CoolerSetting::Off),
+        Step::Cooler(CoolerSetting::TargetCelsius(-10.0)),
         Step::Guide {
             settle: match dither() {
                 Step::Dither { settle, .. } => settle,
@@ -206,7 +212,7 @@ fn every_other_step_is_resolved_with_the_state_shown_and_stays_so_over_two_resta
 
 #[test]
 fn a_go_to_stopped_after_its_intent_is_resolved_and_replayed_over_two_restarts() {
-    let root = intent_only(Step::Goto { target: target() });
+    let root = stopped_at(CrashPoint::AfterGotoIntent);
     let (journal, mut report) = start(&root);
     assert!(matches!(
         report.unknown_steps[0].1,
@@ -222,7 +228,7 @@ fn a_go_to_stopped_after_its_intent_is_resolved_and_replayed_over_two_restarts()
 
 #[test]
 fn a_dither_stopped_after_its_intent_is_resolved_and_replayed_over_two_restarts() {
-    let root = intent_only(dither());
+    let root = stopped_at(CrashPoint::AfterDitherIntent);
     let (journal, mut report) = start(&root);
     assert!(matches!(
         report.unknown_steps[0].1,
@@ -234,6 +240,28 @@ fn a_dither_stopped_after_its_intent_is_resolved_and_replayed_over_two_restarts(
         assert_eq!(start(&root).1.unknown_steps, []);
     }
     assert_eq!(resolved(&root).len(), 1);
+}
+
+#[test]
+fn a_decision_that_cannot_be_written_leaves_the_report_and_the_step_as_they_were() {
+    for op in [Op::Append, Op::Sync] {
+        let root = stopped_at(CrashPoint::AfterFilterIntent);
+        let files = Faulty::default();
+        let opened = root.open(environment(files.clone())).unwrap();
+        let (journal, mut report) = reconcile(opened, &Disk).unwrap();
+        let unknown = report.unknown_steps.clone();
+        assert_eq!(unknown, [(1, RecordedStep::Filter { slot: 2 })]);
+
+        files.fail(op, 0);
+        let error = resolve(&journal, &mut report, resolution(1)).unwrap_err();
+        assert!(matches!(error, ResolveError::Journal(_)), "{op:?}: {error}");
+        assert_eq!(files.unused_faults(), 0, "{op:?}");
+        assert_eq!(report.unknown_steps, unknown, "{op:?}");
+        drop(journal);
+
+        assert_eq!(resolved(&root), [], "{op:?}");
+        assert_eq!(start(&root).1.unknown_steps, unknown, "{op:?}");
+    }
 }
 
 #[test]
