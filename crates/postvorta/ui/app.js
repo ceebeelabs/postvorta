@@ -480,8 +480,8 @@ function drawPrompt(runId, prompt) {
 
 const FIELDS = [
   ["target", "Target name", "light"],
-  ["ra", "RA, hours or h:m:s (J2000)", "light"],
-  ["dec", "Dec, degrees or d:m:s (J2000)", "light"],
+  ["ra", "RA, hours, h:m:s or 5h34m32s (J2000)", "light"],
+  ["dec", "Dec, degrees, d:m:s or -5°23′28″ (J2000)", "light"],
   ["filter_slot", "Filter slot", "light"],
   ["dither_every", "Dither every N lights", "light"],
   ["seconds", "Exposure, s", "all"],
@@ -534,18 +534,35 @@ function number(text, what, whole) {
   return Number(typed);
 }
 
-// A coordinate typed as decimal, or as sexagesimal parts split by colons or
-// spaces: "5:34:32", "-5 23 28.5", "12:30". A sign applies to the whole
-// value, so "-0:30:00" is below zero. Minutes and seconds are below 60 and
-// only the last part may have a fraction. Hours are 0 up to 24 and degrees
-// are -90 to 90 for sexagesimal; a decimal is read as it always was.
+// The parts of a position written with marks, each part followed by its own:
+// h, m and s for hours; degree, minute and second marks (typed or typographic)
+// for degrees. null if the text is not written that way. Hours never take
+// degree marks, which would be wrong by a factor of 15.
+function marked(text, hours) {
+  const [first, second, third] = hours ? ["h", "m", "s"] : ["°", "['′]", '["″]'];
+  const part = "(\\d+(?:\\.\\d*)?|\\.\\d+)\\s*";
+  const form = new RegExp(`^${part}${first}(?:\\s*${part}${second}(?:\\s*${part}${third})?)?$`);
+  const found = form.exec(text);
+  return found && found.slice(1).filter((one) => one !== undefined);
+}
+
+// A coordinate typed as decimal, or as sexagesimal parts with marks or split
+// by colons or spaces: "5h34m32s", "-5° 23′ 28.5″", "5:34:32", "-5 23 28.5",
+// "12:30". A sign applies to the whole value, so "-0:30:00" is below zero.
+// Minutes and seconds are below 60 and only the last part may have a fraction.
+// Hours are 0 up to 24 and degrees are -90 to 90 for sexagesimal and marked
+// values; a plain decimal is read as it always was.
 function coordinate(text, what, hours) {
   const typed = text.trim();
-  if (!/[\s:]/.test(typed)) return number(typed, what, false);
   const wrong = (why) => new Error(`${what}: "${typed}" ${why}`);
   const sign = /^[+-]/.test(typed) ? typed[0] : "";
-  const parts = typed.slice(sign.length).split(/\s*:\s*|\s+/);
-  if (parts.length < 2 || parts.length > 3) throw wrong("needs hours or degrees, minutes and seconds");
+  const unsigned = typed.slice(sign.length);
+  const withMarks = marked(unsigned, hours);
+  if (!withMarks && !/[\s:]/.test(typed)) return number(typed, what, false);
+  const parts = withMarks ?? unsigned.split(/\s*:\s*|\s+/);
+  if (!withMarks && (parts.length < 2 || parts.length > 3)) {
+    throw wrong("needs hours or degrees, minutes and seconds");
+  }
   if (hours && sign !== "") throw wrong("has a sign: hours are 0 to 24");
   let value = 0;
   parts.forEach((part, index) => {
