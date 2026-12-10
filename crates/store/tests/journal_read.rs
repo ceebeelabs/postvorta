@@ -858,8 +858,13 @@ fn skipped_lights_are_a_version_12_record_that_decides_nothing() {
     };
     assert_eq!(command_id, "c-1");
     assert_eq!(frames.len(), 1);
-    // A reopened session is as if nothing had been skipped.
-    assert_eq!(reconcile(opened, &Disk).unwrap().1, derived(&[]));
+    // Reconcile gives the frames, to be told to the operator, and is
+    // otherwise as if nothing had been skipped (ADR 0069).
+    let expected = Report {
+        skipped_lights: frames.iter().copied().collect(),
+        ..derived(&[])
+    };
+    assert_eq!(reconcile(opened, &Disk).unwrap().1, expected);
 
     // The writer writes it as it is read.
     let root = TempRoot::new();

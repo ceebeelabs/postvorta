@@ -1086,6 +1086,18 @@ fn closing_the_terminal_takes_the_path_of_a_signal_to_quit() {
     assert_eq!(fs::read_to_string(path).unwrap(), journal);
 }
 
+const PLANNED_AGAIN: &str = "lights skipped earlier are planned again";
+
+/// How many of the published messages hold `text`.
+fn said_times(state: &Value, text: &str) -> usize {
+    state["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["text"].as_str().unwrap().contains(text))
+        .count()
+}
+
 #[test]
 fn the_operator_skips_the_lights_and_the_session_finishes_without_them() {
     let core = start();
@@ -1136,9 +1148,12 @@ fn the_operator_skips_the_lights_and_the_session_finishes_without_them() {
 
     // Opened again, the session has its lights back. The question about them
     // is withdrawn by skipping them once more.
+    assert!(!messages.contains(PLANNED_AGAIN), "{messages}");
     core.done("resume", json!({"session": session}));
     let state = core.until_status("paused");
     assert_eq!(frame_states(&state), ["saved", "not_taken", "not_taken"]);
+    let again = format!("{PLANNED_AGAIN}: 2");
+    assert!(said_times(&state, &again) == 1, "{state:#}");
     let uncover = prompt_of(&state, "uncover").to_owned();
     core.done("skip_lights", json!({"session": session}));
     assert_eq!(core.state()["prompt"], Value::Null);
@@ -1150,4 +1165,35 @@ fn the_operator_skips_the_lights_and_the_session_finishes_without_them() {
     // One record for each skip taken, none for one refused.
     let skips = core.skips(&session, 2);
     assert_eq!(skips[0]["frames"], skips[1]["frames"], "{skips:#?}");
+}
+
+#[test]
+fn after_a_restart_the_operator_is_told_of_skipped_lights_until_they_are_saved() {
+    let core = start();
+    core.server.set_image(dark_image());
+    let session = core.start_plan(json!([darks(1), lights(2)]));
+    let state = core.until_status("paused");
+    let cover = prompt_of(&state, "cover").to_owned();
+    core.done("skip_lights", json!({"session": session}));
+    core.done("confirm", json!({"prompt_id": cover}));
+    core.until_status("finished");
+    core.skips(&session, 1);
+
+    let core = core.restart_after_kill();
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    assert_eq!(frame_states(&state), ["saved", "not_taken", "not_taken"]);
+    let again = format!("{PLANNED_AGAIN}: 2");
+    assert_eq!(said_times(&state, &again), 1, "{state:#}");
+    // Taken after all, they are no longer news.
+    let uncover = prompt_of(&state, "uncover").to_owned();
+    core.server.set_image(delivery());
+    core.done("confirm", json!({"prompt_id": uncover}));
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved", "saved", "saved"]);
+
+    let core = core.restart_after_kill();
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("finished");
+    assert_eq!(said_times(&state, PLANNED_AGAIN), 0, "{state:#}");
 }

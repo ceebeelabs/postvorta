@@ -589,6 +589,7 @@ fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
             torn_journals: vec![],
             last_pause: None,
             answers: Vec::new(),
+            skipped_lights: Default::default(),
             cover: Cover::NotKnown,
             light_sides: Vec::new(),
             centered: None,

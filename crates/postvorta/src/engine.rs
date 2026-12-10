@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 
 use postvorta_core::plan::{Block, Plan};
 use postvorta_core::pointing::Pointing;
-use postvorta_core::sequence::{Ended, Pause, Progress, Sequence, frame_states};
+use postvorta_core::sequence::{Ended, FrameState, Pause, Progress, Sequence, frame_states};
 use postvorta_core::stop::Presses;
 use postvorta_indi::{
     Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus, IndiMountStatus,
@@ -2855,6 +2855,20 @@ async fn assemble(
     let mut sequence = sequence
         .and_then(|sequence| sequence.with_pointing(pointing))
         .map_err(|error| error.to_string())?;
+    if let Some(report) = &report {
+        // A skip lasted only as long as the sequence then open (ADR 0056).
+        let again = sequence
+            .frame_states()
+            .iter()
+            .filter(|(frame, state)| {
+                matches!(state, FrameState::NotTaken { .. })
+                    && report.skipped_lights.contains(frame)
+            })
+            .count();
+        if again > 0 {
+            notes.push(format!("lights skipped earlier are planned again: {again}"));
+        }
+    }
     let frames = watched(&mut sequence);
     Ok(Opened {
         live: Live {

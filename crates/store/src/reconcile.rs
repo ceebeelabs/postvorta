@@ -83,6 +83,10 @@ pub struct Report {
     /// Each `operator_answered` record, in the journal's order (ADR 0064).
     /// It is shown and stops nothing: nothing is decided from it.
     pub answers: Vec<AnsweredRecord>,
+    /// The frames that any `lights_skipped` record names (ADR 0067), saved
+    /// since or not. The operator is told of those planned again (ADR 0069):
+    /// nothing is decided from it.
+    pub skipped_lights: BTreeSet<FrameId>,
 }
 
 /// An `operator_answered` record: the readings the core held when it accepted
@@ -654,6 +658,7 @@ struct History {
     centered: Option<CenteredRecord>,
     light_sides: Vec<(FrameId, Option<PierSide>)>,
     answers: Vec<AnsweredRecord>,
+    skipped_lights: BTreeSet<FrameId>,
 }
 
 impl History {
@@ -758,8 +763,6 @@ impl History {
                 | Entry::SessionStarted { .. }
                 | Entry::RunStarted {}
                 | Entry::SessionEnded { .. }
-                // A skip does not outlast its sequence (ADR 0067).
-                | Entry::LightsSkipped { .. }
                 // A mark on an attempt: it changes nothing about whether the
                 // frame is saved.
                 | Entry::GuidingInterrupted { .. } => {}
@@ -795,6 +798,11 @@ impl History {
                         mount_ra_hours: *mount_ra_hours,
                         mount_dec_degrees: *mount_dec_degrees,
                     });
+                }
+                // Kept only to be told: a skip does not outlast its sequence
+                // (ADR 0067).
+                Entry::LightsSkipped { frames, .. } => {
+                    history.skipped_lights.extend(frames);
                 }
                 Entry::OperatorAnswered {
                     prompt,
@@ -1428,6 +1436,7 @@ pub fn reconcile(
         centered: history.centered,
         light_sides: history.light_sides,
         answers: history.answers,
+        skipped_lights: history.skipped_lights,
     };
     Ok((journal, report))
 }
