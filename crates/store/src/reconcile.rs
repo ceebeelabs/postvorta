@@ -758,6 +758,8 @@ impl History {
                 | Entry::SessionStarted { .. }
                 | Entry::RunStarted {}
                 | Entry::SessionEnded { .. }
+                // A skip does not outlast its sequence (ADR 0066).
+                | Entry::LightsSkipped { .. }
                 // A mark on an attempt: it changes nothing about whether the
                 // frame is saved.
                 | Entry::GuidingInterrupted { .. } => {}

@@ -1,10 +1,10 @@
-//! The records of format versions 1 to 11 (docs/06-session-journal.md,
+//! The records of format versions 1 to 12 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
 //! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
 //! the `guiding_interrupted` record and version 6 the `sequence_paused` and
 //! `cover_confirmed` records, version 9 the `target_centered` record and
-//! version 10 `pier_side` to the `exposure` step, and version 11 the
-//! `operator_answered` record.
+//! version 10 `pier_side` to the `exposure` step, version 11 the
+//! `operator_answered` record, and version 12 the `lights_skipped` record.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -176,6 +176,17 @@ pub enum Entry {
         command_id: String,
         readings: Box<Readings>,
     },
+    /// The operator skipped these lights (ADR 0066): the sequence then open
+    /// does not take them. It says why they were not taken and nothing is
+    /// decided from it: opening the session again brings them back. Since
+    /// format version 12.
+    LightsSkipped {
+        /// The frames skipped by this command.
+        #[serde(with = "frame_ids")]
+        frames: Vec<FrameId>,
+        /// The ID of the operator's command.
+        command_id: String,
+    },
 }
 
 impl Entry {
@@ -197,7 +208,8 @@ impl Entry {
             | Self::FindingAccepted { .. }
             | Self::CoverConfirmed { .. }
             | Self::TargetCentered { .. }
-            | Self::OperatorAnswered { .. } => return,
+            | Self::OperatorAnswered { .. }
+            | Self::LightsSkipped { .. } => return,
         };
         *text = for_journal(text);
     }
@@ -532,8 +544,8 @@ impl From<GuiderState> for RecordedGuiderState {
     }
 }
 
-/// Every `type` of versions 1 to 11.
-pub(super) const TYPES: [&str; 16] = [
+/// Every `type` of versions 1 to 12.
+pub(super) const TYPES: [&str; 17] = [
     "session_started",
     "run_started",
     "step_intent",
@@ -550,6 +562,7 @@ pub(super) const TYPES: [&str; 16] = [
     "cover_confirmed",
     "target_centered",
     "operator_answered",
+    "lights_skipped",
 ];
 
 /// The kind and parameters of a `step_intent`.

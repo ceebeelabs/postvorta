@@ -31,6 +31,8 @@ const CENTERED_VERSION: u64 = 9;
 const PIER_SIDE_VERSION: u64 = 10;
 /// Adds the `operator_answered` record.
 const ANSWERED_VERSION: u64 = 11;
+/// Adds the `lights_skipped` record.
+const SKIPPED_VERSION: u64 = 12;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -46,6 +48,7 @@ fn version(entry: &Entry) -> u64 {
         } => PIER_SIDE_VERSION,
         Entry::TargetCentered { .. } => CENTERED_VERSION,
         Entry::OperatorAnswered { .. } => ANSWERED_VERSION,
+        Entry::LightsSkipped { .. } => SKIPPED_VERSION,
         Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         Entry::ImageNotKept { .. } => UNCLAIMED_VERSION,
         Entry::GuidingInterrupted { .. } => GUIDING_VERSION,
@@ -140,7 +143,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=ANSWERED_VERSION) => v,
+        Some(v @ FIRST_VERSION..=SKIPPED_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };
