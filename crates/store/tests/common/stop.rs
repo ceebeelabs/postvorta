@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use postvorta_model::{
-    ExposureRequest, FrameSink, FrameType, Intent, IntentJournal, Step, UnclaimedImages,
+    ExposureRequest, FrameSink, FrameType, Intent, IntentJournal, PierSide, Step, UnclaimedImages,
 };
 use postvorta_store::DataLock;
 use postvorta_store::commit::Frames;
@@ -107,6 +107,7 @@ pub fn commit_until_stopped() {
                 gain: 139,
                 offset: 21,
             },
+            pier_side: Some(PierSide::East),
         },
         command_id: None,
         cutoff: false,

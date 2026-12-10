@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crc32fast::Hasher;
-use postvorta_model::{FrameId, JournalError};
+use postvorta_model::{FrameId, JournalError, PierSide};
 
 use crate::crash::{self, CrashPoint};
 use crate::folders::{self, Unprepared};
@@ -68,6 +68,9 @@ pub struct Report {
     pub last_pause: Option<PauseRecord>,
     /// What the records settle about the cover.
     pub cover: Cover,
+    /// Each light exposure the journal intends, in the journal's order, with
+    /// the side of the pier recorded with it, if any (ADR 0057).
+    pub light_sides: Vec<(FrameId, Option<PierSide>)>,
     /// The latest `target_centered` record, if nothing recorded after it moves
     /// the mount or changes its tracking (ADR 0054). It is a claim about a
     /// mount the core has not confirmed: the core adopts it only after the
@@ -622,6 +625,7 @@ struct History {
     last_pause: Option<PauseRecord>,
     cover: Cover,
     centered: Option<CenteredRecord>,
+    light_sides: Vec<(FrameId, Option<PierSide>)>,
 }
 
 impl History {
@@ -647,10 +651,15 @@ impl History {
                         frame,
                         attempt,
                         frame_type,
+                        pier_side,
                         ..
                     } = command
                     {
                         history.attempt(*frame, *attempt).step = Some(*step);
+                        if *frame_type == FrameKind::Light {
+                            let side = pier_side.map(PierSide::from);
+                            history.light_sides.push((*frame, side));
+                        }
                         // The core asks for "on" before any of these.
                         if *frame_type != FrameKind::Light && history.cover == Cover::Off {
                             history.cover = Cover::NotKnown;
@@ -1377,6 +1386,7 @@ pub fn reconcile(
         last_pause: history.last_pause,
         cover: history.cover,
         centered: history.centered,
+        light_sides: history.light_sides,
     };
     Ok((journal, report))
 }
