@@ -1,4 +1,4 @@
-# 0064. Offer the cutoff stand-down while a darks-only sequence is paused or stopped
+# 0066. Offer the cutoff stand-down while a darks-only sequence is paused or stopped
 
 - Status: Proposed
 - Date: 2026-12-10

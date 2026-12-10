@@ -2762,7 +2762,7 @@ fn the_offer_after_skipped_lights_lapses_when_the_mount_becomes_unknown() {
     assert_eq!((rig.mount_sent(GOTO), rig.mount_sent(TRACK)), sent);
 }
 
-/// Issue #383, ADR 0064: a session of darks alone is offered the stand-down
+/// Issue #383, ADR 0066: a session of darks alone is offered the stand-down
 /// while it is stopped. Answering it sends nothing and does not resume.
 #[test]
 fn a_stopped_sequence_of_darks_alone_offers_to_stand_the_cutoff_down() {
