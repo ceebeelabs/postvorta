@@ -93,4 +93,5 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0058](0058-no-journal-record-for-a-whole-unclaimed-image.md) | No journal record for an unclaimed image kept whole | Accepted |
 | [0059](0059-connect-phd2-again-while-an-open-sessions-sequence-does-not-run.md) | Connect PHD2 again while an open session's sequence does not run | Accepted |
 | [0060](0060-run-the-page-script-with-node.md) | Run the page's script in tests with Node | Accepted |
+| [0061](0061-connect-phd2-again-while-a-sequence-runs.md) | Connect PHD2 again while a sequence runs | Accepted |
 | [0064](0064-record-the-readings-with-each-operator-answer.md) | Record the readings held when an operator's answer is taken | Proposed |

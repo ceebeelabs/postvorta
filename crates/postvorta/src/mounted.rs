@@ -3,8 +3,8 @@
 //! and the Stop, which is sent with or without a session. A claim whose mount
 //! the operator confirmed outlives its session, cutoff and all (ADR 0047),
 //! and connects PHD2 again when that connection is lost (ADR 0055). So does
-//! an open session's confirmed claim while its sequence does not run (ADR
-//! 0059).
+//! an open session's confirmed claim, while its sequence runs too (ADR 0059,
+//! ADR 0061).
 //!
 //! Every command to either goes through the motion gate (ADR 0029). A Stop
 //! without a session uses a gate of its own whose records go nowhere: the Stop
@@ -288,11 +288,11 @@ impl Mount {
 
     /// From here until [`Self::leave_guider`] or the claim is dropped, PHD2
     /// is connected again whenever there is no connection, so that the cutoff
-    /// can stop it (ADR 0055, ADR 0059). It is for a claim that no question is
-    /// about to connect. Nothing that changes PHD2 is asked of it, and every
-    /// confirmation lapsed with the lost connection. With `read`, as for an
-    /// open session's claim, its state is read after connecting (ADR 0015).
-    /// While one task does this, a call starts no other.
+    /// can stop it (ADR 0055, ADR 0059, ADR 0061). Connecting asks PHD2 to
+    /// change nothing, and every confirmation lapsed with the lost
+    /// connection. With `read`, as for an open session's claim, its state is
+    /// read after connecting (ADR 0015). While one task does this, a call
+    /// starts no other.
     pub(crate) fn keep_guider_connected(&self, read: bool) {
         let mut task = self
             .reconnecting
