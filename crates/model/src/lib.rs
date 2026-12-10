@@ -21,4 +21,4 @@ pub use journal::{
     StepResult,
 };
 pub use outside::{for_journal, for_operator, live_only};
-pub use reading::{IdleOrOk, Reading, Settled, Shown, Why};
+pub use reading::{IdleOrOk, InWords, Reading, Settled, Shown, Why};

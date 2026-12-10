@@ -678,7 +678,10 @@ fn a_restart_during_the_flip_leaves_the_mount_unknown_and_sends_nothing_until_co
     let state = core.until_status("needs_resolution");
     let prompt = prompt_of(&state, "unknown_step").to_owned();
     let text = state["prompt"]["text"].as_str().unwrap();
-    assert!(text.contains("Flip"), "{text}");
+    assert!(
+        text.contains("(flip the mount at the meridian to RA "),
+        "{text}"
+    );
     let (status, said) = core.command("confirm", json!({"prompt_id": prompt}));
     assert_eq!(status, 409, "{said}");
     // Resolving, as the operator does once they have looked at the mount,

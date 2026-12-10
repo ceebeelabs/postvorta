@@ -271,7 +271,9 @@ impl Core {
 
     /// The first event of a new stream.
     pub fn state(&self) -> Value {
-        self.events().next().expect("a first event")
+        let state = self.events().next().expect("a first event");
+        in_words(&state);
+        state
     }
 
     pub fn until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -409,4 +411,50 @@ pub fn until_gone(pid: u32) {
 
 pub fn until_awake(core: &Core, word: &str) -> Value {
     core.until(word, |state| state["keep_awake"]["state"] == word)
+}
+
+/// No text the operator reads in `state` is a debug print: it has no brace and
+/// no name of a type or variant.
+fn in_words(state: &Value) {
+    const DEBUG: [&str; 12] = [
+        "{",
+        "OfDate",
+        "Hours(",
+        "Degrees(",
+        "Some(",
+        "Shown(",
+        "Busy(",
+        "Goto",
+        "TrackingOn",
+        "TrackingOff",
+        "StartingTracking",
+        "TargetCelsius",
+    ];
+    let texts = [
+        &state["prompt"]["text"],
+        &state["pause"]["reason"],
+        &state["messages"],
+        &state["cutoff_alerts"],
+        &state["unknown_steps"],
+        &state["mount"]["state"],
+        &state["mount"]["readings"],
+        &state["readings"],
+    ];
+    for value in texts {
+        strings(value, &mut |text| {
+            assert!(
+                !DEBUG.iter().any(|debug| text.contains(debug)),
+                "a debug print: {text}"
+            );
+        });
+    }
+}
+
+fn strings(value: &Value, each: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => each(text),
+        Value::Array(values) => values.iter().for_each(|value| strings(value, each)),
+        Value::Object(members) => members.values().for_each(|value| strings(value, each)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }

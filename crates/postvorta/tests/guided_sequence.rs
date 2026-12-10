@@ -755,7 +755,10 @@ fn each_new_target_shows_its_side_and_needs_approval_then_is_centered_and_guided
             panic!("{pause}");
         };
         assert_eq!(target, "First");
-        assert!(pause.to_string().contains(&format!("{side:?}")), "{pause}");
+        assert!(
+            pause.to_string().contains(&format!("the {side} side")),
+            "{pause}"
+        );
         assert_eq!(bench.mount_commands(), before);
         assert_eq!(bench.phd2_commands(), [0; 4]);
         assert_eq!(exposures(&bench.indi), 0);
@@ -862,7 +865,7 @@ impl Trigger {
             Self::LoopingStopped => "stopped its exposures",
             Self::LockPositionLost => "lock position",
             Self::Paused => "paused",
-            Self::OtherState => "app state is Looping",
+            Self::OtherState => "app state is looping",
             Self::UnknownState => "app state could not be read",
             Self::NoLockedStar => "locked star",
         }

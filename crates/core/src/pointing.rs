@@ -537,7 +537,7 @@ impl Health {
     fn state(&mut self, state: Option<GuiderState>) {
         match state {
             Some(GuiderState::Guiding | GuiderState::LostLock) => {}
-            Some(other) => self.lose(format!("PHD2's app state is {other:?}, not guiding")),
+            Some(other) => self.lose(format!("PHD2's app state is {other}, not guiding")),
             None => self.lose("PHD2's app state could not be read"),
         }
     }
@@ -683,7 +683,7 @@ where
             State::Known(phase) => {
                 return refuse(
                     self,
-                    format!("the mount is {phase:?}, not tracking the recorded target"),
+                    format!("the mount is {phase}, not tracking the recorded target"),
                 );
             }
             State::Unknown(cause) => {
@@ -692,9 +692,14 @@ where
         }
         let position = self.gate.position_reading();
         let Some(reported) = position.settled().copied() else {
+            let said = match &position {
+                Reading::Busy(last) => format!("busy, last reported {last}"),
+                Reading::Alert(last) => format!("in alert, last reported {last}"),
+                Reading::Unknown(_) | Reading::Settled(_) => "unknown".to_owned(),
+            };
             return refuse(
                 self,
-                format!("the mount's position is not settled ({position:?})"),
+                format!("the mount's position is not settled ({said})"),
             );
         };
         let valid = (|| {
@@ -750,9 +755,9 @@ where
         let Some((target, expected)) = &self.asked else {
             return Err("no target waits for approval".to_owned());
         };
-        if expected.is_some_and(|expected| expected != side) {
+        if let Some(expected) = expected.filter(|expected| *expected != side) {
             return Err(format!(
-                "the side shown for {target} is {expected:?}, not {side:?}"
+                "the side shown for {target} is {expected}, not {side}"
             ));
         }
         self.approval = Some(Approval {
@@ -824,7 +829,7 @@ where
             }
             State::Known(Phase::Tracking) => {}
             State::Known(phase) => {
-                return Some(format!("the mount is {phase:?}, not tracking"));
+                return Some(format!("the mount is {phase}, not tracking"));
             }
         }
         if self.gate.interruptions() != held.interruptions {

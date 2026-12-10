@@ -38,6 +38,16 @@ pub enum Link {
     Disconnected,
 }
 
+/// In the words the operator is shown.
+impl fmt::Display for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+        })
+    }
+}
+
 /// A device serial number. It is private: `Debug` does not print it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Serial(String);
@@ -108,6 +118,16 @@ pub struct Bayer {
 pub enum CoolerState {
     On,
     Off,
+}
+
+/// In the words the operator is shown.
+impl fmt::Display for CoolerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::On => "on",
+            Self::Off => "off",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -288,10 +308,30 @@ pub enum Park {
     Unparked,
 }
 
+/// In the words the operator is shown.
+impl fmt::Display for Park {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Parked => "parked",
+            Self::Unparked => "unparked",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tracking {
     On,
     Off,
+}
+
+/// In the words the operator is shown.
+impl fmt::Display for Tracking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::On => "on",
+            Self::Off => "off",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,12 +347,33 @@ pub enum PierSide {
     East,
 }
 
+/// In the words the operator is shown.
+impl fmt::Display for PierSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::West => "west",
+            Self::East => "east",
+        })
+    }
+}
+
 /// The side a go-to is told to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetPierSide {
     Auto,
     West,
     East,
+}
+
+/// In the words the operator is shown.
+impl fmt::Display for TargetPierSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::West => "west",
+            Self::East => "east",
+        })
+    }
 }
 
 /// What the next coordinate sent to the driver will mean.
@@ -411,6 +472,21 @@ pub enum GuiderState {
     Looping,
 }
 
+/// In the words the operator is shown.
+impl fmt::Display for GuiderState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stopped => "stopped",
+            Self::Selected => "selected",
+            Self::Calibrating => "calibrating",
+            Self::Guiding => "guiding",
+            Self::LostLock => "lost lock",
+            Self::Paused => "paused",
+            Self::Looping => "looping",
+        })
+    }
+}
+
 /// The guider's saved calibration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Calibration {
@@ -490,8 +566,8 @@ impl fmt::Display for RecalibrationOffer {
             Self::DataDiffers => f.write_str("the calibration data differs from the record's"),
             Self::OtherPierSide { recorded, current } => write!(
                 f,
-                "the stored record is for the {recorded:?} side of the pier and the mount \
-                 reports {current:?}"
+                "the stored record is for the {recorded} side of the pier and the mount \
+                 reports {current}"
             ),
         }?;
         f.write_str(
