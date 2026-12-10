@@ -575,10 +575,10 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
 
     // Confirmed: the cutoff acts. No sequence step does it.
     rig.confirm("mount_state");
-    // The mount was tracking, so its position is recorded.
+    // The mount was tracking, and its position was read: it is not recorded.
     let mount = answers_of(&rig, &session, "mount_state");
     assert_eq!(mount["tracking"]["value"], "on", "{mount:#}");
-    assert_eq!(mount["position"]["state"], "settled", "{mount:#}");
+    assert_eq!(mount.get("position"), None, "{mount:#}");
     rig.core
         .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
     rig.core.until("a mount that does not track", |state| {
@@ -885,7 +885,7 @@ fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
             "calibration_side",
         ],
     );
-    // The mount was confirmed stopped: its position is not recorded.
+    // The mount was confirmed stopped. No record holds its position.
     let state = answers_of(&rig, &session, "mount_state");
     assert_eq!(state["tracking"]["value"], "off", "{state:#}");
     assert_eq!(state.get("position"), None, "{state:#}");

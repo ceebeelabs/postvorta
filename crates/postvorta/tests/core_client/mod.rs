@@ -421,17 +421,6 @@ pub fn assert_held(recorded: &Value, state: &Value) {
         if shown["value"] == "lost lock" {
             shown["value"] = json!("lost_lock");
         }
-        // A stopped mount's right ascension runs with the sidereal time.
-        if what == "position" && shown["state"] == "settled" && recorded["state"] == "settled" {
-            for (member, within) in [("ra_hours", 0.01), ("dec_degrees", 0.1)] {
-                let number = |value: &Value| value["value"][member].as_f64().unwrap();
-                assert!(
-                    (number(recorded) - number(&shown)).abs() < within,
-                    "{what}: {recorded} is not {shown}"
-                );
-            }
-            return;
-        }
         assert_eq!(*recorded, shown, "{what}");
     };
     for name in [
@@ -456,16 +445,8 @@ pub fn assert_held(recorded: &Value, state: &Value) {
         for name in ["connection", "tracking", "park", "pier_side"] {
             same(&recorded["mount"][name], &mount[name], name);
         }
-        // Kept only while the mount tracks (ADR 0064).
-        if mount["tracking"]["value"] == "on" && mount["park"]["value"] != "parked" {
-            same(
-                &recorded["mount"]["position"],
-                &mount["position"],
-                "position",
-            );
-        } else {
-            assert_eq!(recorded["mount"].get("position"), None, "{recorded:#}");
-        }
+        // Never recorded, shown or not (ADR 0067).
+        assert_eq!(recorded["mount"].get("position"), None, "{recorded:#}");
     } else {
         assert!(recorded["mount"].is_null(), "{recorded:#}");
     }

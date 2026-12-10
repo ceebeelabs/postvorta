@@ -121,14 +121,14 @@ Each reading keeps its state: `settled` with `property` (`idle` or `ok`) and `va
 
 | Member of `readings` | Readings | Absent where |
 | --- | --- | --- |
-| `mount` | `connection`, `tracking`, `park`, `pier_side`, `position` (`ra_hours`, `dec_degrees`, of date; only while the mount tracks), `sync_points`, `sync_delta` (numbers only) | no mount is configured |
+| `mount` | `connection`, `tracking`, `park`, `pier_side`, `sync_points`, `sync_delta` (numbers only) | no mount is configured |
 | `camera` | `connection`, `cooler`, `temperature_celsius`, `exposure_seconds` | never |
 | `filter_wheel` | `connection`, `slot` | the configuration says there is none |
 | `guider` | `state`, `equipment` of PHD2 | PHD2 is neither claimed nor read |
 
-No name, profile or other text of a device is kept, and neither is the sidereal time or an hour angle. So the record holds no serial number and no site coordinate.
+No name, profile or other text of a device is kept, and neither is the mount's position, the sidereal time or an hour angle. So the record holds no serial number and no site coordinate.
 
-`position` is recorded only while the mount tracks: `tracking` is settled `on` and `park` is not settled `parked`. A parked or home position with a timestamp gives the site's longitude, and journals are attached to public bug reports. So where the mount is parked, at home or otherwise not tracking, or does not say that it tracks, the record has no `position`. That is not `unknown`, which says that the reading was not available. ADR 0064 says what the rule does not cover.
+The mount's position is not recorded. With the record's time and a known pose, a right ascension can give the site's longitude and a declination its latitude, and journals are attached to public bug reports ([ADR 0067](adr/0067-record-no-mount-position-with-an-operators-answer.md)). A record written before that decision can hold `position` (`ra_hours`, `dec_degrees`, of date): it is still read and shown, and stays in its journal.
 
 Every prompt's answer has the record where there is a session's journal. A claim made with no session has none. The record is written only for an answer that is taken: one refused as stale writes nothing. It is submitted before a flip, and for the other prompts once the answer has been taken, and nothing waits for the write. So a stop of the core right after an answer can lose it. A failed append is told to the operator, and like any failed append it ends the journal's writing; the frame commit is not changed by it, and no committed frame is.
 
