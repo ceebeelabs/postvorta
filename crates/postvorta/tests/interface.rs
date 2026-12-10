@@ -1,6 +1,6 @@
 //! The browser interface (ADR 0032, ADR 0033; docs/07-architecture.md,
 //! section 7): what is served, and what the state holds for it. Here the
-//! script is looked at only as text; `page.test.js` runs it (ADR 0057).
+//! script is looked at only as text; `page.test.js` runs it (ADR 0060).
 
 mod common;
 mod core_client;

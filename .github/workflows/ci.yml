@@ -105,7 +105,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run the tests
         run: cargo test --locked
-      # The page's script, run (ADR 0057). It uses only Node's own modules;
+      # The page's script, run (ADR 0060). It uses only Node's own modules;
       # the runner must have node, as it must have rustup.
       - name: Run the page's script tests
         run: |

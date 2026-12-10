@@ -1,4 +1,4 @@
-// Runs the page's script (ADR 0057): `node --test` on this file, with nothing
+// Runs the page's script (ADR 0060): `node --test` on this file, with nothing
 // installed. The document, the event stream, fetch, the clock and the timers
 // are stand-ins written here, so this shows what the script does with them,
 // not what a browser does.

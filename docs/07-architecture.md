@@ -14,7 +14,7 @@ Charter section H. Sources checked **2026-12-05**. Nothing here was built or run
 | Runtime | Tokio; core never awaits a client; frames on their own thread | 0030 |
 | API | HTTP commands, SSE snapshots, PNG preview | 0031 |
 | Network | loopback by default; a token on every request | 0032 |
-| Interface | static HTML, CSS and JavaScript in the binary | 0033, 0057 |
+| Interface | static HTML, CSS and JavaScript in the binary | 0033, 0060 |
 | Fakes | INDI, PHD2 and solver fakes in a test crate | 0034 |
 | Keep awake | `caffeinate` child process | 0035 |
 | Disk | config and logs under `~/Library`; data root chosen by the operator | 0036 |
@@ -238,7 +238,7 @@ Static `index.html`, one stylesheet and one plain JavaScript file in `crates/pos
 - Assets contain no secret and are served without the token; everything under `/api` except login needs it.
 - A new prompt's answer button is inactive for one second, so that a double tap on one prompt does not answer the next one unread.
 - A command that got no answer is not sent again by itself: the operator may send the same bytes again, until they press Stop on that page. A command that arrived late would otherwise be taken as a new wish to go on.
-- **Tests:** Rust tests cover the API. `node --test crates/postvorta/tests/page.test.js` runs the script against a stand-in document, stream, clock and `fetch`, with no packages ([ADR 0057](adr/0057-run-the-page-script-with-node.md)): the command buttons' rule, the stale view and the reading of positions. It does not show how a browser behaves, so the page is also checked by hand (bench A2). To walk through it against the fakes, run one of these, open the address it prints, and press Enter to end:
+- **Tests:** Rust tests cover the API. `node --test crates/postvorta/tests/page.test.js` runs the script against a stand-in document, stream, clock and `fetch`, with no packages ([ADR 0060](adr/0060-run-the-page-script-with-node.md)): the command buttons' rule, the stale view and the reading of positions. It does not show how a browser behaves, so the page is also checked by hand (bench A2). To walk through it against the fakes, run one of these, open the address it prints, and press Enter to end:
   - `cargo test -p postvorta --test api -- --ignored --nocapture serve_for_a_walkthrough` (camera and wheel)
   - `cargo test -p postvorta --test api_mount -- --ignored --nocapture serve_for_a_walkthrough` (mount, PHD2 and solver too)
 
