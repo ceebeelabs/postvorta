@@ -16,10 +16,12 @@ use std::process::Command;
 
 use postvorta::wiring::capture;
 use postvorta_core::CaptureError;
+use postvorta_store::DataLock;
 use postvorta_store::crash::{self, CrashPoint};
-use postvorta_store::journal::SessionStart;
-use postvorta_store::reconcile::Status;
-use postvorta_testkit::indi::{CAMERA, State};
+use postvorta_store::fs::Disk;
+use postvorta_store::journal::{Environment, Journal, RecordedStep, SessionStart};
+use postvorta_store::reconcile::{Resolution, Status, reconcile, resolve};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, State};
 use rig::*;
 use tokio::time::{Duration, sleep};
 
@@ -28,7 +30,8 @@ const POINT: &str = "POSTVORTA_TEST_POINT";
 const INDI: &str = "POSTVORTA_TEST_INDI";
 const TOLD: &str = "POSTVORTA_TEST_TOLD";
 
-const POINTS: [CrashPoint; 11] = [
+const POINTS: [CrashPoint; 12] = [
+    CrashPoint::AfterFilterIntent,
     CrashPoint::BeforeExposureIntent,
     CrashPoint::AfterExposureIntent,
     CrashPoint::DuringDownload,
@@ -82,9 +85,9 @@ fn child() {
     });
 }
 
-/// Aborts a capture at `point`, then opens the session, checks what reconcile
-/// found and asks for the frame again.
-fn stopped_at(point: CrashPoint) {
+/// Runs the child until it aborts at `point`. The last value says whether the
+/// preview was handed a saved frame.
+fn aborted(point: CrashPoint) -> (FakeIndiServer, TempRoot, bool) {
     let (server, root) = (fake(), TempRoot::new());
     let marks = TempRoot::new();
     let told = marks.path().join("told");
@@ -98,10 +101,18 @@ fn stopped_at(point: CrashPoint) {
         .unwrap();
     // Aborted, not finished and not failed.
     assert_eq!(output.status.code(), None, "{point:?}: {output:?}");
+    let handed = told.exists();
+    (server, root, handed)
+}
+
+/// Aborts a capture at `point`, then opens the session, checks what reconcile
+/// found and asks for the frame again.
+fn stopped_at(point: CrashPoint) {
+    let (server, root, handed) = aborted(point);
 
     // Stopped on either side of the commit, no frame was reported as saved,
     // so none was handed to the preview.
-    assert!(!told.exists(), "{point:?}");
+    assert!(!handed, "{point:?}");
 
     use CrashPoint::*;
     let sent = usize::from(!matches!(point, BeforeExposureIntent | AfterExposureIntent));
@@ -185,6 +196,56 @@ fn stopped_at(point: CrashPoint) {
         for (name, bytes) in on_disk.iter().zip(left) {
             assert_eq!(fs::read(root.directory().join(name)).unwrap(), bytes);
         }
+    });
+}
+
+/// The filter step comes before the exposure's intent. Its outcome stays
+/// unknown: the session stops until the operator has decided on it.
+#[test]
+fn a_stop_after_the_filters_intent_moves_no_wheel_and_stops_the_session_for_the_operator() {
+    let (server, root, handed) = aborted(CrashPoint::AfterFilterIntent);
+    assert!(!handed);
+    let moves = || {
+        let sent = commanded(&server, FILTER_WHEEL);
+        sent.iter().filter(|name| *name == "FILTER_SLOT").count()
+    };
+    assert_eq!(moves(), 0);
+    assert!(root.files().is_empty());
+
+    runtime(async {
+        let spy = Spy::default();
+        let why = match reopen(&root, &spy).await {
+            Ok(_) => panic!("the session opened with an unknown filter step"),
+            Err(why) => why.to_string(),
+        };
+        assert!(why.contains("whether the wheel moved"), "{why}");
+        assert_eq!(moves(), 0);
+
+        // The operator decides; reconcile alone has sent nothing either.
+        drop(root.released());
+        let lock = DataLock::acquire(root.path()).unwrap();
+        let opened =
+            Journal::open(lock, Environment::default(), session_id(), "run-3".into()).unwrap();
+        let (journal, mut report) = reconcile(opened, &Disk).unwrap();
+        let [(step, command)] = &report.unknown_steps[..] else {
+            panic!("{:?}", report.unknown_steps);
+        };
+        assert_eq!(command, &RecordedStep::Filter { slot: 2 });
+        let resolution = Resolution {
+            step: *step,
+            command_id: "command-1".into(),
+            shown_state: None,
+        };
+        resolve(&journal, &mut report, resolution).unwrap();
+        drop(journal);
+        assert_eq!(moves(), 0);
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let devices = devices(&root, &server, &session).await.unwrap();
+        let mut path = capture(session, devices);
+        assert_eq!(path.light(&light(1)).await.unwrap().attempt, 1);
+        assert_eq!(moves(), 1);
+        assert_eq!(exposures(&server), 1);
     });
 }
 

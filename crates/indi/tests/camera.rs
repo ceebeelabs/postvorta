@@ -21,7 +21,9 @@ use postvorta_model::{
     Camera, CameraReport, CoolerSetting, CoolerState, ExposureRequest, FrameSink, FrameSize,
     FrameType, Link, Outcome, Reading, Serial, SinkError, StepKind, UnclaimedImages, Why,
 };
-use postvorta_testkit::indi::{CAMERA, FakeIndiServer, Kind, Member, Property, State};
+use postvorta_testkit::indi::{
+    CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, Member, Property, State,
+};
 use tokio::time::{Instant, sleep, timeout};
 
 const SERIAL: &str = "EXAMPLE-CAMERA-0001";
@@ -686,6 +688,34 @@ fn fast_exposure_on_or_unsettled_refuses_and_nothing_is_sent() {
     }
 }
 
+/// A toggle that is there and whose `INDI_ENABLED` cannot be read, or is not
+/// among its members, is not taken to be off.
+#[test]
+fn an_unreadable_or_missing_fast_exposure_member_refuses_and_nothing_is_sent() {
+    for missing in [false, true] {
+        runtime(async {
+            let rig = ready().await;
+            if missing {
+                let members = vec![Member::new("INDI_DISABLED", "On")];
+                let toggle = Property::new(CAMERA, "CCD_FAST_TOGGLE", Kind::Switch, "rw", members);
+                rig.server.define(toggle);
+                change(&rig, "CCD_FAST_TOGGLE", State::Ok, &[]).await;
+            } else {
+                let values = [("INDI_ENABLED", "Maybe"), ("INDI_DISABLED", "On")];
+                change(&rig, "CCD_FAST_TOGGLE", State::Ok, &values).await;
+            }
+            let (sink, delivered) = sink();
+            let why = refused(rig.camera.expose(light(), sink).await);
+            assert!(
+                why.contains("CCD_FAST_TOGGLE cannot be read"),
+                "missing: {missing}: {why}"
+            );
+            assert!(commanded(&rig.server).is_empty());
+            assert!(delivered.try_recv().is_err());
+        });
+    }
+}
+
 #[test]
 fn a_driver_without_fast_exposure_is_not_refused() {
     runtime(async {
@@ -706,6 +736,27 @@ fn a_property_the_adapter_does_not_know_is_in_the_report() {
         rig.server.define(added);
         let report = reports(&rig, |r| !r.unattributed.is_empty()).await;
         assert_eq!(report.unattributed, vec!["DRIVER_ADDED".to_string()]);
+    });
+}
+
+#[test]
+fn unknown_properties_are_listed_by_name_and_only_the_cameras() {
+    runtime(async {
+        let rig = ready().await;
+        let text = |device: &str, name: &str| {
+            let members = vec![Member::new("NEW", "")];
+            Property::new(device, name, Kind::Text, "ro", members)
+        };
+        // The other device's first, so that it is in once the camera's are.
+        rig.server.define(text(FILTER_WHEEL, "BB_WHEEL_ADDED"));
+        for name in ["ZZ_ADDED", "AA_ADDED", "MM_ADDED"] {
+            rig.server.define(text(CAMERA, name));
+        }
+        let report = reports(&rig, |r| r.unattributed.len() >= 3).await;
+        let wheel = rig.client.snapshot();
+        let wheel = wheel.members(FILTER_WHEEL, "BB_WHEEL_ADDED");
+        assert!(wheel.settled().is_some(), "{wheel:?}");
+        assert_eq!(report.unattributed, ["AA_ADDED", "MM_ADDED", "ZZ_ADDED"]);
     });
 }
 

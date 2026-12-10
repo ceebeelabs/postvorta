@@ -39,9 +39,12 @@ pub enum Scenario {
 }
 pub const SIGABRT: i32 = 6;
 
-const POINTS: [CrashPoint; 13] = [
+const POINTS: [CrashPoint; 16] = [
     CrashPoint::BeforeExposureIntent,
     CrashPoint::AfterExposureIntent,
+    CrashPoint::AfterFilterIntent,
+    CrashPoint::AfterGotoIntent,
+    CrashPoint::AfterDitherIntent,
     CrashPoint::DuringDownload,
     CrashPoint::MidTempWrite,
     CrashPoint::AfterFolderCreate,
@@ -59,9 +62,21 @@ const POINTS: [CrashPoint; 13] = [
 /// site cards.
 const IN_HEADER: usize = 500;
 
-/// What a child process does: one exposure, committed, stopping at the point
-/// its environment names. Each test file that calls [`stopped_at`] has an
-/// ignored test `child` that calls this.
+/// The step whose intent `point` stands after, for a point of a step that is
+/// not an exposure.
+fn step_at(point: CrashPoint) -> Option<Step> {
+    match point {
+        CrashPoint::AfterFilterIntent => Some(Step::Filter { slot: 2 }),
+        CrashPoint::AfterGotoIntent => Some(Step::Goto { target: target() }),
+        CrashPoint::AfterDitherIntent => Some(dither()),
+        _ => None,
+    }
+}
+
+/// What a child process does: one exposure, committed, or the intent of the
+/// step the point names, stopping at the point its environment names. Each
+/// test file that calls [`stopped_at`] has an ignored test `child` that calls
+/// this.
 pub fn commit_until_stopped() {
     let (Some(root), Ok(point)) = (env::var_os(ROOT), env::var(POINT)) else {
         return;
@@ -85,6 +100,16 @@ pub fn commit_until_stopped() {
         Arc::new(Journal::create(lock, disk(), session(), "run-1".into(), start).unwrap());
     let frames = Frames::new(journal.clone(), Box::new(Disk));
     crash::arm(point);
+
+    if let Some(step) = step_at(point) {
+        let (_, written) = journal.step_intent(Intent {
+            step,
+            command_id: None,
+            cutoff: false,
+        });
+        wait(written).unwrap();
+        return;
+    }
 
     if scenario == Scenario::Unclaimed {
         let keeper = frames.unclaimed("0.0.0").unwrap();
