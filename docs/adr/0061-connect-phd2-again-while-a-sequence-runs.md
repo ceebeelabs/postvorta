@@ -1,4 +1,4 @@
-# 0060. Connect PHD2 again while a sequence runs
+# 0061. Connect PHD2 again while a sequence runs
 
 - Status: Proposed
 - Date: 2026-12-10

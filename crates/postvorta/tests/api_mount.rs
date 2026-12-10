@@ -1180,7 +1180,7 @@ impl Rig {
 }
 
 /// A cutoff due during an exposure still under way can stop PHD2 after its
-/// connection was lost (ADR 0060).
+/// connection was lost (ADR 0061).
 #[test]
 fn a_running_sequence_connects_phd2_again_and_its_cutoff_stops_it() {
     let mut rig = Rig::exposing_a_dark();
@@ -1269,7 +1269,7 @@ impl Rig {
 }
 
 /// A correction go-to made after the connection is back still stops PHD2's
-/// capture first, and guiding waits for the operator (ADR 0060).
+/// capture first, and guiding waits for the operator (ADR 0061).
 #[test]
 fn a_correction_after_phd2_is_connected_again_stops_it_first_and_does_not_guide() {
     let rig = Rig::lose_phd2_while_centering();

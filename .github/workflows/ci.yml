@@ -105,6 +105,13 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run the tests
         run: cargo test --locked
+      # The page's script, run (ADR 0060). It uses only Node's own modules;
+      # the runner must have node, as it must have rustup.
+      - name: Run the page's script tests
+        run: |
+          set -euo pipefail
+          node --version
+          node --test crates/postvorta/tests/page.test.js
       # The store's crash hook is a feature that only its tests turn on. The
       # second command must fail: it is what keeps the hook out of a release.
       - name: Check that a release build has no crash hook

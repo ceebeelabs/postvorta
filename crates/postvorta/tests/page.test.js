@@ -1,0 +1,322 @@
+// Runs the page's script (ADR 0060): `node --test` on this file, with nothing
+// installed. The document, the event stream, fetch, the clock and the timers
+// are stand-ins written here, so this shows what the script does with them,
+// not what a browser does.
+"use strict";
+
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+
+const ui = (name) => readFileSync(join(__dirname, "..", "ui", name), "utf8");
+const BUTTONS = ["resume", "skip-lights", "hold-mount", "start", "open", "again"];
+
+class Element {
+  constructor(tag) {
+    Object.assign(this, { tag, textContent: "", className: "", value: "", type: "" });
+    Object.assign(this, { hidden: false, disabled: false, children: [], listeners: {} });
+  }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
+  addEventListener(name, listener) { this.listeners[name] = listener; }
+  // As in a browser, a disabled button takes no click.
+  click() { if (!this.disabled) this.listeners.click(); }
+}
+
+// A page that has loaded, with the ids and `hidden` marks of index.html.
+function load() {
+  const byId = new Map();
+  for (const [markup, tag, id] of ui("index.html").matchAll(/<(\w+)\b[^>]*?\bid="([^"]+)"[^>]*>/g)) {
+    const element = new Element(tag);
+    element.hidden = /\shidden[\s>]/.test(markup);
+    byId.set(id, element);
+  }
+
+  let now = 0;
+  let timers = [];
+  const after = (run, delay, every) => {
+    const timer = { run, at: now + delay, every };
+    timers.push(timer);
+    return timer;
+  };
+  // Moves the clock on, running each timer as it falls due.
+  const advance = (milliseconds) => {
+    const end = now + milliseconds;
+    for (;;) {
+      const next = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!next) break;
+      now = next.at;
+      if (next.every) next.at += next.every;
+      else timers = timers.filter((t) => t !== next);
+      next.run();
+    }
+    now = end;
+  };
+
+  const streams = [];
+  class EventSource {
+    static CLOSED = 2;
+    constructor() {
+      Object.assign(this, { readyState: 1, listeners: {} });
+      streams.push(this);
+    }
+    addEventListener(name, listener) { this.listeners[name] = listener; }
+    close() { this.readyState = EventSource.CLOSED; }
+  }
+
+  // Each request waits until the test answers it.
+  const requests = [];
+  const fetch = (path, options = {}) => new Promise((resolve, reject) => {
+    requests.push({
+      path,
+      body: options.body,
+      answer: (status, reply = {}) =>
+        resolve({ status, text: async () => JSON.stringify(reply) }),
+      fail: () => reject(new TypeError("no answer")),
+    });
+  });
+
+  const context = vm.createContext({
+    document: {
+      getElementById: (id) => {
+        assert.ok(byId.has(id), `index.html has no id ${id}`);
+        return byId.get(id);
+      },
+      createElement: (tag) => new Element(tag),
+    },
+    Date: class extends Date {
+      static now() { return now; }
+    },
+    setTimeout: (run, delay) => after(run, delay),
+    setInterval: (run, delay) => after(run, delay, delay),
+    clearTimeout: (timer) => { timers = timers.filter((t) => t !== timer); },
+    EventSource,
+    AbortController,
+    crypto: globalThis.crypto,
+    fetch,
+  });
+  vm.runInContext(ui("app.js"), context, { filename: "app.js" });
+
+  const page = {
+    advance,
+    streams,
+    requests,
+    el: (id) => byId.get(id),
+    run: (code) => vm.runInContext(code, context),
+    stream: () => streams.at(-1),
+    // The core sends a snapshot, or a heartbeat.
+    say: (more) => page.stream().onmessage({ data: JSON.stringify(snapshot(more)) }),
+    alive: () => page.stream().listeners.alive(),
+    off: () => BUTTONS.filter((id) => byId.get(id).disabled),
+    // Lets an answered request be taken in.
+    settle: () => new Promise((resolve) => setImmediate(resolve)),
+  };
+  return page;
+}
+
+// Only what the page reads.
+function snapshot(more) {
+  return {
+    run_id: "run", status: "idle", session: null, pause: null, plan: null,
+    unknown_steps: [], lights_to_skip: null, preview: null, frames: [],
+    readings: { camera: {}, filter_wheel: { absent_by_configuration: true } },
+    mount: { note: "" }, keep_awake: { alert: null },
+    access: { reachable_from_network: false }, capture_path: null,
+    cutoff_alerts: [], stop: null, prompt: null, messages: [], instrume: null,
+    sessions: [], ...more,
+  };
+}
+
+const FLIP = { id: 7, kind: "flip", answer: "confirm", text: "Flip?" };
+const answerButton = (page) => page.el("prompt-answer").children.at(-1);
+
+// ---- The command buttons ----
+
+test("nothing can be sent before the core has been heard", () => {
+  const page = load();
+  assert.deepEqual(page.off(), BUTTONS);
+  page.el("start").click();
+  page.el("resume").click();
+  assert.equal(page.requests.length, 0);
+});
+
+test("the buttons are on while the view is current, and off once it is lost", () => {
+  const page = load();
+  page.say();
+  assert.deepEqual(page.off(), []);
+  page.stream().onerror();
+  assert.deepEqual(page.off(), BUTTONS);
+  assert.equal(page.el("stop").disabled, false);
+});
+
+test("the buttons are off while a command is being sent", async () => {
+  const page = load();
+  page.say({ status: "paused", session: "s1" });
+  page.el("resume").click();
+  assert.equal(page.requests.length, 1);
+  assert.equal(JSON.parse(page.requests[0].body).type, "resume");
+  assert.deepEqual(page.off(), BUTTONS);
+  page.say({ status: "paused", session: "s1", messages: [{ number: 1, text: "x" }] });
+  assert.deepEqual(page.off(), BUTTONS);
+  page.requests[0].answer(200);
+  await page.settle();
+  assert.deepEqual(page.off(), []);
+});
+
+test("a stopped capture path keeps Start and Resume off, and Stop on", () => {
+  const page = load();
+  page.say({ capture_path: { stopped: true, why: "a test" } });
+  assert.deepEqual(page.off(), ["resume", "start"]);
+  assert.equal(page.el("stop").disabled, false);
+});
+
+test("a new prompt's button is held back for a second", () => {
+  const page = load();
+  page.say({ prompt: FLIP });
+  const button = answerButton(page);
+  page.advance(999);
+  // A heartbeat or another snapshot does not turn it on early.
+  page.alive();
+  page.say({ prompt: FLIP, instrume: "camera" });
+  assert.equal(button.disabled, true);
+  button.click();
+  assert.equal(page.requests.length, 0);
+  page.advance(1);
+  assert.equal(button.disabled, false);
+  button.click();
+  const sent = JSON.parse(page.requests[0].body);
+  assert.deepEqual([sent.type, sent.run_id, sent.prompt_id], ["confirm", "run", 7]);
+});
+
+test("a prompt's button stays off after its second while the view is lost", () => {
+  const page = load();
+  page.say({ prompt: FLIP });
+  page.stream().onerror();
+  page.advance(1000);
+  assert.equal(answerButton(page).disabled, true);
+  answerButton(page).click();
+  assert.equal(page.requests.length, 0);
+});
+
+// ---- The stale view ----
+
+test("a quiet stream is shown as stale after 15 s, and nothing is sent from it", () => {
+  const page = load();
+  page.say({ prompt: FLIP });
+  const first = page.stream();
+  page.advance(15000);
+  assert.deepEqual(page.off(), []);
+  assert.equal(page.streams.length, 1);
+  page.advance(1000);
+  assert.match(page.el("link").textContent, /^The view is STALE: .* for 16 s,/);
+  assert.equal(page.el("link").className, "alert");
+  assert.deepEqual(page.off(), BUTTONS);
+  assert.equal(answerButton(page).disabled, true);
+  assert.equal(page.el("stop").disabled, false);
+  // A new stream is opened, once.
+  assert.equal(page.streams.length, 2);
+  assert.equal(first.readyState, 2);
+  page.advance(60000);
+  assert.equal(page.streams.length, 2);
+});
+
+test("a heartbeat keeps the view current, and one ends the warning", () => {
+  const page = load();
+  page.say();
+  for (let beat = 0; beat < 5; beat += 1) {
+    page.advance(5000);
+    page.alive();
+  }
+  assert.deepEqual(page.off(), []);
+  assert.equal(page.streams.length, 1);
+  page.advance(16000);
+  assert.deepEqual(page.off(), BUTTONS);
+  page.alive();
+  assert.deepEqual(page.off(), []);
+  assert.equal(page.el("link").className, "");
+});
+
+// ---- The positions ----
+
+const read = (page, text, hours) =>
+  page.run(`coordinate(${JSON.stringify(text)}, "At", ${hours})`);
+
+function reads(hours, cases) {
+  const page = load();
+  for (const [text, value] of cases) {
+    const got = read(page, text, hours);
+    assert.ok(Math.abs(got - value) < 1e-9, `${text}: ${got}, not ${value}`);
+  }
+}
+
+function refuses(hours, cases) {
+  const page = load();
+  for (const text of cases) {
+    assert.throws(() => read(page, text, hours), /At: /, text);
+  }
+}
+
+const RA = 5 + 34 / 60 + 32 / 3600;
+const DEC = -(5 + 23 / 60 + 28.5 / 3600);
+
+test("a position is read as decimal or sexagesimal", () => {
+  reads(true, [["5.5756", 5.5756], [" 5:34:32 ", RA], ["5 34 32", RA], ["12:30", 12.5]]);
+  reads(false, [["-5.391", -5.391], ["+22", 22], ["-5 23 28.5", DEC], ["-0:30:00", -0.5], ["90:00", 90]]);
+});
+
+test("a position is read with h, m and s or with degree marks", () => {
+  reads(true, [
+    ["5h34m32s", RA], ["5h 34m 32s", RA], ["5 h 34 m 32 s", RA],
+    ["12h30m", 12.5], ["5h", 5], ["5.5h", 5.5], ["23h59m59.9s", 24 - 0.1 / 3600],
+  ]);
+  reads(false, [
+    ["-5°23′28.5″", DEC], [`-5° 23' 28.5"`, DEC], ["-0°30′", -0.5],
+    ["+22°", 22], ["-5.4°", -5.4], ["90°00′00″", 90],
+  ]);
+});
+
+test("what is not clearly a position is refused", () => {
+  const both = ["", "x", "5:", "1:2:3:4", "5:60", "5:30.5:00"];
+  refuses(true, [
+    ...both, "-5:00", "24:00",
+    // Degree marks on hours would be off by a factor of 15.
+    "5°", "5°34′32″", "5h34′32″",
+    "-5h", "24h", "5h60m", "5h30m60s", "5.5h30m", "5h34m32", "5h32s", "34m32s",
+    "5h34:32", "5hm", "h",
+  ]);
+  refuses(false, [
+    ...both, "91:00",
+    "5h", "5h23m28s", "5°23m28s", "91°", "90°00′01″", "-5°60′", "5.5°30′",
+    "5°23′28", "5°28″", "23′28″", "5° -23′", "- 5°", "5″", "°",
+  ]);
+});
+
+const FIELDS = { target: "M 42", seconds: "30", count: "2", gain: "139", offset: "21" };
+
+function start(fields) {
+  const page = load();
+  page.say();
+  const inputs = page.run("blocks[0].inputs");
+  for (const [name, value] of Object.entries({ ...FIELDS, ...fields })) {
+    inputs[name].value = value;
+  }
+  page.el("start").click();
+  return page;
+}
+
+test("a typed position is sent to the core as numbers", () => {
+  const page = start({ ra: "5h 34m 32s", dec: "-5° 23′ 28.5″" });
+  const { position } = JSON.parse(page.requests[0].body).plan.blocks[0];
+  assert.ok(Math.abs(position.ra_hours - RA) < 1e-9);
+  assert.ok(Math.abs(position.dec_degrees - DEC) < 1e-9);
+});
+
+test("a position that cannot be read starts nothing", () => {
+  for (const fields of [{ ra: "5°", dec: "1" }, { ra: "5h", dec: "1h" }, { ra: "5h", dec: "" }]) {
+    const page = start(fields);
+    assert.equal(page.requests.length, 0);
+    assert.match(page.el("plan-said").textContent, /^Block 1, (RA|Dec): /);
+  }
+});

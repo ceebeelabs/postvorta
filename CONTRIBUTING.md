@@ -47,6 +47,10 @@ also needs cargo-deny:
 cargo install --locked cargo-deny --version 0.22.3
 ```
 
+The tests of the page's script also need [Node](https://nodejs.org/), with
+nothing installed through it
+([ADR 0060](docs/adr/0060-run-the-page-script-with-node.md)).
+
 Then run what the `rust` job in CI runs (it also checks that a release build
 refuses the store's test-only `crash-points` feature):
 
@@ -54,6 +58,7 @@ refuses the store's test-only `crash-points` feature):
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+node --test crates/postvorta/tests/page.test.js
 .github/scripts/check-licenses.sh --self-test
 .github/scripts/check-licenses.sh
 ```

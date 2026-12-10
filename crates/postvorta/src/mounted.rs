@@ -4,7 +4,7 @@
 //! the operator confirmed outlives its session, cutoff and all (ADR 0047),
 //! and connects PHD2 again when that connection is lost (ADR 0055). So does
 //! an open session's confirmed claim, while its sequence runs too (ADR 0059,
-//! ADR 0060).
+//! ADR 0061).
 //!
 //! Every command to either goes through the motion gate (ADR 0029). A Stop
 //! without a session uses a gate of its own whose records go nowhere: the Stop
@@ -286,7 +286,7 @@ impl Mount {
 
     /// From here until [`Self::leave_guider`] or the claim is dropped, PHD2
     /// is connected again whenever there is no connection, so that the cutoff
-    /// can stop it (ADR 0055, ADR 0059, ADR 0060). Connecting asks PHD2 to
+    /// can stop it (ADR 0055, ADR 0059, ADR 0061). Connecting asks PHD2 to
     /// change nothing, and every confirmation lapsed with the lost
     /// connection. With `read`, as for an open session's claim, its state is
     /// read after connecting (ADR 0015). While one task does this, a call

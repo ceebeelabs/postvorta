@@ -695,7 +695,7 @@ impl Engine {
     }
 
     /// The open session's confirmed claim has a cutoff that has to be able to
-    /// stop PHD2, whether the sequence runs or not (ADR 0059, ADR 0060).
+    /// stop PHD2, whether the sequence runs or not (ADR 0059, ADR 0061).
     fn keep_guider(&self) {
         if let Some(mount) = &self.mount
             && mount.confirmed()
