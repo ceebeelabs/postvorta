@@ -1,6 +1,6 @@
 # 0071. Keep the page's last Stop press over a reload
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 
 ## Context
