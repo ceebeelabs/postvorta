@@ -117,7 +117,7 @@ What a running sequence says of a frame that is not saved comes from the records
 
 When the core accepts the operator's answer to a prompt, it appends `operator_answered` with the readings it held then: what its state was read from, not what a browser rendered, which the core cannot know. Nothing is decided from the record. Reconcile lists these records, and opening a session again shows the latest ([ADR 0061](adr/0061-record-the-readings-with-each-operator-answer.md)).
 
-Each reading keeps its state: `settled` with `property` (`idle` or `ok`) and `value`, `busy` or `alert` with `last` where there is one, or `unknown` with `why`.
+Each reading keeps its state: `settled` with `property` (`idle` or `ok`) and `value`, `busy` or `alert` with `last` where there is one, or `unknown` with `why`. `sync_delta` never has `last`, which would hold the names the driver gives its numbers.
 
 | Member of `readings` | Readings | Absent where |
 | --- | --- | --- |

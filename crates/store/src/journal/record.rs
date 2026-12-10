@@ -239,7 +239,8 @@ pub struct MountReadings {
     /// How many sync points the driver holds.
     pub sync_points: RecordedReading<u32>,
     /// The numbers of the driver's sync delta, in its order, without the
-    /// names it gives them.
+    /// names it gives them. A busy or alerting one has no `last`, which would
+    /// hold the names.
     pub sync_delta: RecordedReading<Vec<f64>>,
 }
 
@@ -353,6 +354,16 @@ impl<T> RecordedReading<T> {
                     why: RecordedWhy::Unreadable,
                 },
             },
+        }
+    }
+
+    /// The reading without the words of a busy or alerting property's last
+    /// report, for one whose report holds text of the driver's.
+    pub fn without_last(self) -> Self {
+        match self {
+            Self::Busy { .. } => Self::Busy { last: None },
+            Self::Alert { .. } => Self::Alert { last: None },
+            other @ (Self::Unknown { .. } | Self::Settled { .. }) => other,
         }
     }
 }

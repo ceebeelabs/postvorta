@@ -2582,9 +2582,11 @@ fn record_of(
                 dec_degrees: p.dec().get(),
             }),
             sync_points: RecordedReading::of(&report.sync_points, |&n| n),
+            // Its last report, in words, holds the driver's names.
             sync_delta: RecordedReading::of(&report.sync_delta, |delta| {
                 delta.iter().map(|one| one.value).collect()
-            }),
+            })
+            .without_last(),
         }),
         camera: camera.map_or_else(
             || CameraReadings {
@@ -2868,9 +2870,75 @@ fn notes(report: &Report, repaired: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use postvorta_model::{Axis, IdleOrOk, NamedNumber, Shown};
     use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
 
     use super::*;
+
+    /// The names in a driver's sync data are its own text, which may name
+    /// anything: the record holds none, whatever the reading's state (ADR
+    /// 0061).
+    #[test]
+    fn the_record_holds_no_name_a_driver_gives_the_sync_data() {
+        let named = || {
+            Shown::last(vec![NamedNumber {
+                name: "EXAMPLE-SERIAL-0001".to_owned(),
+                value: 0.25,
+            }])
+        };
+        let readings = [
+            (Reading::Busy(named()), json!({"state": "busy"})),
+            (Reading::Alert(named()), json!({"state": "alert"})),
+            (
+                Reading::reported(
+                    vec![NamedNumber {
+                        name: "EXAMPLE-SERIAL-0001".to_owned(),
+                        value: 0.25,
+                    }],
+                    IdleOrOk::Ok,
+                ),
+                json!({"state": "settled", "property": "ok", "value": [0.25]}),
+            ),
+        ];
+        for (sync_delta, expected) in readings {
+            let report = MountReport {
+                sync_delta,
+                ..unread_mount()
+            };
+            let record = record_of(Some(report), None, None, None);
+            let mount = record.mount.as_ref().unwrap();
+            assert_eq!(serde_json::to_value(&mount.sync_delta).unwrap(), expected);
+            let whole = serde_json::to_string(&record).unwrap();
+            assert!(!whole.contains("EXAMPLE-SERIAL-0001"), "{whole}");
+        }
+    }
+
+    fn unread_mount() -> MountReport {
+        fn unread<T>() -> Reading<T> {
+            Reading::Unknown(Why::NeverReported)
+        }
+        let axis = || Axis {
+            initialized: unread(),
+            motor: unread(),
+        };
+        MountReport {
+            connection: unread(),
+            connection_losses: 0,
+            park: unread(),
+            tracking: unread(),
+            ra_axis: axis(),
+            dec_axis: axis(),
+            pier_side: unread(),
+            position: unread(),
+            sidereal_time: unread(),
+            target_pier_side: unread(),
+            on_coord_set: unread(),
+            sync_points: unread(),
+            sync_delta: unread(),
+            guide_ns: unread(),
+            guide_we: unread(),
+        }
+    }
 
     /// The core's task may be the last to hold a session's journal, whose drop
     /// would otherwise wait for the disk and hold a Stop with it.
