@@ -59,10 +59,15 @@ struct Connection {
     id: u64,
     stream: TcpStream,
     queue: Sender<Outgoing>,
+    /// Open, and sent nothing more.
+    stalled: bool,
 }
 
 impl Connection {
     fn send(&self, outgoing: Outgoing) {
+        if self.stalled {
+            return;
+        }
         // A closed connection is on its way out of the list.
         let _ = self.queue.send(outgoing);
     }
@@ -219,6 +224,9 @@ impl Inner {
     }
 
     fn handle(&mut self, id: u64, request: &Request) {
+        if self.connections.iter().any(|c| c.id == id && c.stalled) {
+            return;
+        }
         let method = request.method.as_str();
         let dropped = self.drops.iter().position(|d| d.0 == method);
         if let Some(at) = dropped {
@@ -735,6 +743,11 @@ impl FakePhd2Server {
         self.shared.lock().connections.len()
     }
 
+    /// How many connections have been accepted since the start.
+    pub fn accepted(&self) -> u64 {
+        self.shared.lock().accepted
+    }
+
     /// Every request from every connection, in the order it was read, those
     /// the fake did not run included.
     pub fn received(&self) -> Vec<Request> {
@@ -901,6 +914,14 @@ impl FakePhd2Server {
         self.shared.lock().preceded = Some((method.to_string(), events, pause));
     }
 
+    /// Fault: every open connection stays open and is sent nothing more, and
+    /// its requests are not run. New ones are answered.
+    pub fn stall_connections(&self) {
+        for connection in &mut self.shared.lock().connections {
+            connection.stalled = true;
+        }
+    }
+
     /// Fault: closes every connection. New ones are still accepted.
     pub fn drop_connections(&self) {
         self.shared.lock().disconnect_all();
@@ -1004,7 +1025,12 @@ fn accept(stream: TcpStream, shared: &Arc<Shared>) {
     let mut inner = shared.lock();
     inner.accepted += 1;
     let id = inner.accepted;
-    let connection = Connection { id, stream, queue };
+    let connection = Connection {
+        id,
+        stream,
+        queue,
+        stalled: false,
+    };
     for bytes in inner.catch_up() {
         connection.send(Outgoing::Bytes(bytes));
     }

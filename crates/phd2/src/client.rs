@@ -192,6 +192,8 @@ struct Inner {
     /// that a `guide` or `dither` is not sent after one that came while it
     /// was being prepared.
     breaks: u64,
+    /// Counts the reads that brought bytes from PHD2.
+    heard: u64,
     events: mpsc::UnboundedSender<GuiderEvent>,
 }
 
@@ -224,6 +226,29 @@ impl Inner {
     fn without_star(&self) -> Duration {
         let now = self.locked_at.map(|at| at.elapsed()).unwrap_or_default();
         self.longest_unlocked.max(now)
+    }
+
+    /// [`Shared::lose`], under the lock already held.
+    fn lose(&mut self, generation: u64, why: &str) {
+        if self
+            .connection
+            .as_ref()
+            .is_none_or(|c| c.generation != generation)
+        {
+            return;
+        }
+        self.connection = None;
+        self.forget_confirmations();
+        self.end_settle(Ended::Lost(format!("the connection was lost: {why}")));
+        self.epoch += 1;
+        self.state_rev += 1;
+        self.observed = Observed::all(Why::ConnectionLost);
+        for (_, waiter) in self.pending.drain() {
+            let _ = waiter.send(Reply::Lost(format!("the connection was lost: {why}")));
+        }
+        self.tell(GuiderEvent::Lost {
+            reason: why.to_string(),
+        });
     }
 
     /// Every confirmation of the operator's lapses.
@@ -395,26 +420,7 @@ impl Shared {
 
     /// Ends the connection of this generation, if it is still the current one.
     fn lose(&self, generation: u64, why: &str) {
-        let mut inner = self.lock();
-        if inner
-            .connection
-            .as_ref()
-            .is_none_or(|c| c.generation != generation)
-        {
-            return;
-        }
-        inner.connection = None;
-        inner.forget_confirmations();
-        inner.end_settle(Ended::Lost(format!("the connection was lost: {why}")));
-        inner.epoch += 1;
-        inner.state_rev += 1;
-        inner.observed = Observed::all(Why::ConnectionLost);
-        for (_, waiter) in inner.pending.drain() {
-            let _ = waiter.send(Reply::Lost(format!("the connection was lost: {why}")));
-        }
-        inner.tell(GuiderEvent::Lost {
-            reason: why.to_string(),
-        });
+        self.lock().lose(generation, why);
     }
 }
 
@@ -544,6 +550,7 @@ impl Client {
                     locked_at: None,
                     longest_unlocked: Duration::ZERO,
                     breaks: 0,
+                    heard: 0,
                     events,
                 }),
                 events: tokio::sync::Mutex::new(receiver),
@@ -636,6 +643,33 @@ impl Client {
             tasks: vec![reader.abort_handle(), writer.abort_handle()],
         });
         Ok(())
+    }
+
+    /// Closes the connection if PHD2 no longer answers on it (ADR 0067). It
+    /// asks for the app state, which only reads, and closes it if no answer
+    /// comes within the read deadline, nothing else came from PHD2 meanwhile,
+    /// and no other request still waits: PHD2 may take longer over one, such
+    /// as `set_connected`. The loss is reported as any other. Without a
+    /// connection nothing is done.
+    pub async fn drop_if_silent(&self) {
+        let (generation, heard) = {
+            let inner = self.shared.lock();
+            let Some(connection) = &inner.connection else {
+                return;
+            };
+            (connection.generation, inner.heard)
+        };
+        let read = self.shared.deadlines.read;
+        let reply = self.call("get_app_state", None, read).await;
+        if !matches!(reply, Err(CallError::NoAnswer(_))) {
+            return;
+        }
+        let mut inner = self.shared.lock();
+        // One whose caller gave up waits for nothing.
+        let waited_for = inner.pending.values().any(|waiter| !waiter.is_closed());
+        if inner.heard == heard && !waited_for {
+            inner.lose(generation, "PHD2 no longer answers");
+        }
     }
 
     /// Whether there is a connection that [`Self::refresh`] has not read.
@@ -914,6 +948,7 @@ async fn read(mut stream: OwnedReadHalf, shared: Weak<Shared>, generation: u64) 
         {
             return;
         }
+        inner.heard += 1;
         for framed in framer.push(&chunk[..count]) {
             match framed {
                 Framed::Line(line) => inner.take(parse(&line)),

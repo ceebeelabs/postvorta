@@ -1071,8 +1071,11 @@ fn a_kept_claim_connects_phd2_again_and_its_cutoff_stops_it() {
     thread::sleep(Duration::from_millis(1500));
     rig.phd2.come_back().unwrap();
     rig.phd2_connected(1);
-    // Connecting again asks PHD2 for nothing and commands nothing.
-    assert_eq!(rig.phd2.received().len(), sent);
+    // Connecting again commands nothing: at most PHD2 is asked whether it
+    // still answers (ADR 0067).
+    for request in &rig.phd2.received()[sent..] {
+        assert_eq!(request.method, "get_app_state");
+    }
     let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
     rig.past_the_limit();
     rig.core.until("a mount that does not track", |state| {
@@ -1213,6 +1216,57 @@ fn a_claim_confirmed_with_no_session_connects_phd2_again() {
         state["mount"]["readings"]["tracking"]["value"] == "off"
     });
     assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+}
+
+impl Rig {
+    /// PHD2 stops answering on the connections there are, which stay open.
+    /// Waits for the core to replace them, and checks that it only read.
+    fn stall_phd2_and_have_it_replaced(&self) {
+        let (sent, accepted) = (self.phd2.received().len(), self.phd2.accepted());
+        self.phd2.stall_connections();
+        let deadline = Instant::now() + LONG;
+        while self.phd2.accepted() == accepted || self.phd2.connections() != 1 {
+            assert!(Instant::now() < deadline, "not connected anew");
+            thread::sleep(Duration::from_millis(20));
+        }
+        for request in &self.phd2.received()[sent..] {
+            assert!(request.method.starts_with("get_"), "{}", request.method);
+        }
+    }
+}
+
+/// A connection that stays open to a PHD2 that no longer answers is replaced,
+/// so that the cutoff can still stop PHD2 (ADR 0067).
+#[test]
+fn a_kept_claim_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.stall_phd2_and_have_it_replaced();
+    rig.is_cut_off_at_the_limit();
+}
+
+#[test]
+fn a_kept_claim_with_an_unknown_mount_sends_phd2_no_command_after_replacing_it() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.core.server.drop_connections();
+    rig.alerted(true);
+    rig.stall_phd2_and_have_it_replaced();
+    rig.is_sent_nothing_at_the_limit();
+}
+
+#[test]
+fn a_running_sequence_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
+    let rig = Rig::exposing_a_dark();
+    rig.phd2.change(|phd2| {
+        phd2.app_state = app_state::GUIDING.to_string();
+    });
+    rig.stall_phd2_and_have_it_replaced();
+    rig.exposing();
+    rig.is_cut_off_at_the_limit();
+    rig.exposing();
 }
 
 /// A claim that is let go connects PHD2 no more.

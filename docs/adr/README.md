@@ -99,3 +99,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0064](0064-record-the-readings-with-each-operator-answer.md) | Record the readings held when an operator's answer is taken | Accepted |
 | [0065](0065-name-the-press-a-stop-result-belongs-to.md) | Name the press a Stop result belongs to | Accepted |
 | [0066](0066-offer-the-stand-down-while-darks-are-paused-or-stopped.md) | Offer the cutoff stand-down while a darks-only sequence is paused or stopped | Accepted |
+| [0067](0067-replace-a-phd2-connection-that-no-longer-answers.md) | Replace a PHD2 connection that no longer answers | Proposed |
