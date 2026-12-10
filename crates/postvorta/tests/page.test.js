@@ -148,6 +148,21 @@ test("nothing unattributed is said as none, and not claimed of an unknown camera
   assert.equal(readingCells(page)["Camera unattributed"], "unknown (connection lost)");
 });
 
+test("the mount's settled position is shown in the core's words", () => {
+  const page = load();
+  const words = "RA 11h 01m 57s, Dec -05° 23′ 42″ of date";
+  const position = (reading) => {
+    page.say({ mount: { note: "", readings: { position: reading } } });
+    const cells = page.el("mount").children.at(-1).children
+      .map((row) => row.children.map((c) => c.textContent));
+    return Object.fromEntries(cells)["Mount position"];
+  };
+  const value = { ra_hours: 11.032532474279535, dec_degrees: -5.3951, text: words };
+  assert.equal(position({ state: "settled", property: "ok", value }), words);
+  assert.equal(position({ state: "busy", last: words }), `busy (last reported: ${words})`);
+  assert.equal(position({ state: "unknown", why: "connection_lost" }), "unknown (connection lost)");
+});
+
 const FLIP = { id: 7, kind: "flip", answer: "confirm", text: "Flip?" };
 const answerButton = (page) => page.el("prompt-answer").children.at(-1);
 
@@ -506,4 +521,30 @@ test("a paused sequence is resumed without naming a session", () => {
   page.say({ status: "paused", session: "s1" });
   page.el("resume").click();
   assert.equal(sent(page).session, undefined);
+});
+
+// ---- Confirming the mount with no session ----
+
+test("the mount is not offered to confirm while its driver is not connected", () => {
+  const page = load();
+  const hidden = (connection, more) => {
+    page.say({
+      mount: { note: "", cutoff_running: false, readings: connection && { connection } },
+      ...more,
+    });
+    return page.el("hold-mount").hidden;
+  };
+  const connected = { state: "settled", property: "ok", value: "connected" };
+  const disconnected = { state: "settled", property: "idle", value: "disconnected" };
+  assert.equal(hidden(connected), false);
+  assert.equal(hidden(disconnected), true);
+  // The core refuses the command on an alert too, whatever was last reported.
+  assert.equal(hidden({ state: "alert", last: "connected" }), true);
+  assert.equal(hidden(connected), false);
+  // Where the core leaves the connection to the claim, so does the page.
+  assert.equal(hidden({ state: "unknown", why: "connection_lost" }), false);
+  assert.equal(hidden({ state: "busy", last: "disconnected" }), false);
+  assert.equal(hidden(null), false);
+  // A connected driver does not offer it in a session.
+  assert.equal(hidden(connected, { status: "paused", session: "s1" }), true);
 });

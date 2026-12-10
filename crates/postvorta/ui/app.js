@@ -284,10 +284,18 @@ function unattributed(names, connection) {
   return connection?.state === "unknown" ? reading(connection) : "none";
 }
 
+// A settled position is shown in the words the core wrote it in, not as its
+// numbers; a busy or alerting one has them as its last report.
+function readingCell(name, r, readings) {
+  if (name === "unattributed") return unattributed(r, readings.connection);
+  if (name === "position" && r.state === "settled") return r.value.text;
+  return reading(r);
+}
+
 const readingRows = (device, readings) =>
   Object.entries(readings).map(([name, r]) => [
     `${device} ${name.replaceAll("_", " ")}`,
-    name === "unattributed" ? unattributed(r, readings.connection) : reading(r),
+    readingCell(name, r, readings),
   ]);
 
 // What became of the latest Stop the core has shown. After a press here, it is
@@ -340,11 +348,16 @@ function render() {
   byId("resume").hidden = !(goesOn || (unresolved(state) && !state.prompt));
   // How many there are is the core's word (ADR 0056).
   byId("skip-lights").hidden = !goesOn || !state.lights_to_skip;
-  // Only where a mount is configured and no session is open (ADR 0053).
+  // Only where a mount is configured and no session is open, and not while the
+  // core would refuse it for the driver's connection (ADR 0053).
+  const link = state.mount.readings?.connection;
+  const unlinked = link?.state === "alert" ||
+    (link?.state === "settled" && link.value === "disconnected");
   byId("hold-mount").hidden = !(
     (state.status === "idle" || state.status === "finished") &&
     !state.session &&
-    state.mount.cutoff_running !== undefined
+    state.mount.cutoff_running !== undefined &&
+    !unlinked
   );
 
   // The picture is the core's, made from the committed file: reduced, stretched
