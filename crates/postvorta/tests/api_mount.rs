@@ -319,17 +319,28 @@ fn the_walkthrough_finishes_a_dark_and_brings_up_the_kept_claims_notice() {
     }
     let rig = rig.typed("phd2 away");
     says_without_phd2(&rig, Some(EARLIER));
+    // The connection made again says that it has not read PHD2 until it has
+    // (issues #410, #422). The pause holds it there long enough to be seen.
+    rig.phd2
+        .before_reply("get_app_state", &[], Duration::from_millis(1500));
     let rig = rig.typed("phd2 back");
-    says_without_phd2(&rig, None);
-    // The connection made again reads nothing, and says so (issue #410).
-    let state = rig.core.state();
-    for unread in ["profile", "equipment"] {
-        assert_eq!(
-            state["mount"]["guider"][unread],
-            json!({"state": "unknown", "why": "not_read_on_this_connection"}),
-            "{state:#}"
-        );
-    }
+    rig.core
+        .until("a PHD2 that has not been read yet", |state| {
+            ["profile", "equipment"].iter().all(|name| {
+                state["mount"]["guider"][name]
+                    == json!({"state": "unknown", "why": "not_read_on_this_connection"})
+            })
+        });
+    shows_phd2(&rig);
+}
+
+/// Waits for the state to show PHD2's profile and equipment.
+fn shows_phd2(rig: &Rig) {
+    rig.core.until("PHD2's profile and equipment", |state| {
+        ["profile", "equipment"]
+            .iter()
+            .all(|name| state["mount"]["guider"][name]["state"] == "settled")
+    });
 }
 
 fn lights(count: u32) -> Value {
@@ -1071,10 +1082,11 @@ fn a_kept_claim_connects_phd2_again_and_its_cutoff_stops_it() {
     thread::sleep(Duration::from_millis(1500));
     rig.phd2.come_back().unwrap();
     rig.phd2_connected(1);
-    // Connecting again commands nothing: at most PHD2 is asked whether it
-    // still answers (ADR 0069).
+    // It is read, so that its profile and equipment are shown (issue #422),
+    // and commanded nothing.
+    shows_phd2(&rig);
     for request in &rig.phd2.received()[sent..] {
-        assert_eq!(request.method, "get_app_state");
+        assert!(request.method.starts_with("get_"), "{}", request.method);
     }
     let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
     rig.past_the_limit();
@@ -1188,6 +1200,25 @@ fn a_claim_confirmed_with_no_session_without_phd2_is_said_to_have_none() {
     says_without_phd2(&rig, Some(EARLIER));
     rig.phd2.come_back().unwrap();
     says_without_phd2(&rig, None);
+    shows_phd2(&rig);
+}
+
+/// A session that closes while its connection to PHD2 is being read leaves a
+/// connection that nothing has read: the kept claim reads it (issue #422).
+#[test]
+fn a_kept_claim_reads_a_connection_its_session_had_not_finished_reading() {
+    let (mut rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.core.until_status("paused");
+    rig.phd2.go_away();
+    says_without_phd2(&rig, Some(THIS_SESSION));
+    rig.phd2
+        .before_reply("get_app_state", &[], Duration::from_millis(1500));
+    rig.phd2.forget_received();
+    rig.phd2.come_back().unwrap();
+    assert!(rig.phd2.wait_for(LONG, |requests| !requests.is_empty()));
+    rig.lose_the_session(&session);
+    shows_phd2(&rig);
 }
 
 #[test]
