@@ -507,3 +507,29 @@ test("a paused sequence is resumed without naming a session", () => {
   page.el("resume").click();
   assert.equal(sent(page).session, undefined);
 });
+
+// ---- Confirming the mount with no session ----
+
+test("the mount is not offered to confirm while its driver is not connected", () => {
+  const page = load();
+  const hidden = (connection, more) => {
+    page.say({
+      mount: { note: "", cutoff_running: false, readings: connection && { connection } },
+      ...more,
+    });
+    return page.el("hold-mount").hidden;
+  };
+  const connected = { state: "settled", property: "ok", value: "connected" };
+  const disconnected = { state: "settled", property: "idle", value: "disconnected" };
+  assert.equal(hidden(connected), false);
+  assert.equal(hidden(disconnected), true);
+  // The core refuses the command on an alert too, whatever was last reported.
+  assert.equal(hidden({ state: "alert", last: "connected" }), true);
+  assert.equal(hidden(connected), false);
+  // Where the core leaves the connection to the claim, so does the page.
+  assert.equal(hidden({ state: "unknown", why: "connection_lost" }), false);
+  assert.equal(hidden({ state: "busy", last: "disconnected" }), false);
+  assert.equal(hidden(null), false);
+  // A connected driver does not offer it in a session.
+  assert.equal(hidden(connected, { status: "paused", session: "s1" }), true);
+});
