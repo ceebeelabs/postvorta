@@ -39,13 +39,14 @@ pub enum Scenario {
 }
 pub const SIGABRT: i32 = 6;
 
-const POINTS: [CrashPoint; 12] = [
+const POINTS: [CrashPoint; 13] = [
     CrashPoint::BeforeExposureIntent,
     CrashPoint::AfterExposureIntent,
     CrashPoint::DuringDownload,
     CrashPoint::MidTempWrite,
     CrashPoint::AfterFolderCreate,
     CrashPoint::AfterQuarantineRename,
+    CrashPoint::AfterUnclaimedRename,
     CrashPoint::AfterTempSync,
     CrashPoint::AfterCommitIntent,
     CrashPoint::AfterRename,

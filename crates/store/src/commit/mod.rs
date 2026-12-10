@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use postvorta_fits::{Data, Expected, Header, HeaderReader, LengthError, Progress, ReadError};
-use postvorta_fits::{Fault, Rejected, Salvage, Source, Text, WriteError, Writer};
+use postvorta_fits::{Rejected, Salvage, Source, Text, WriteError, Writer};
 use postvorta_model::{FrameId, FrameSink, JournalError, SinkError, live_only};
 
 use crate::crash::{self, CrashPoint};
@@ -492,9 +492,8 @@ enum Contents {
     Frame(Box<Header>),
     /// Pixels kept under `quarantine/`: the checks that failed.
     Quarantine(Rejected),
-    /// An image no exposure waited for: the checks that failed, whose values
-    /// are left out.
-    Unclaimed(Vec<Fault>),
+    /// An image no exposure waited for.
+    Unclaimed,
 }
 
 enum State {
@@ -730,7 +729,7 @@ impl Attempt {
             Contents::Quarantine(rejected) => {
                 return self.quarantine(writer, data, &folder, rejected);
             }
-            Contents::Unclaimed(_) => unreachable!("an attempt has no unclaimed image"),
+            Contents::Unclaimed => unreachable!("an attempt has no unclaimed image"),
         };
         let frames = self.frames.clone();
         frames.running()?;
