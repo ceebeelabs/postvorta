@@ -165,6 +165,21 @@ impl Sources {
     }
 }
 
+/// The devices as one publish of the state read them. The state is written
+/// from it, and so is the record of an answer: the two cannot differ (ADR
+/// 0064).
+#[derive(Default)]
+struct Seen {
+    camera: Option<CameraReport>,
+    /// `None` where the configuration says there is no wheel.
+    wheel: Option<Option<FilterWheelReport>>,
+    mount: Option<MountReport>,
+    /// PHD2 as the claim, of a session or kept, has it.
+    claimed_guider: Option<GuiderReport>,
+    /// PHD2 as read to decide on an unknown step.
+    read_guider: Option<GuiderReport>,
+}
+
 /// A session that waits for the operator's approval of the cutoff.
 enum Opening {
     Start(Box<Plan>),
@@ -399,6 +414,8 @@ pub(crate) struct Engine {
     earlier_cutoff: Option<CutReport>,
     /// The mount as read from startup. It cannot command it.
     watched: Option<IndiMountStatus>,
+    /// What the state was last published from.
+    seen: Seen,
     news: UnboundedSender<News>,
     heard: UnboundedReceiver<News>,
     run_id: String,
@@ -451,6 +468,7 @@ impl Engine {
             claiming: None,
             earlier_cutoff: None,
             watched: None,
+            seen: Seen::default(),
             news,
             heard,
             run_id,
@@ -1408,28 +1426,42 @@ impl Engine {
         }
     }
 
-    /// The devices' readings as the core holds them now, from the sources the
-    /// state is published from (ADR 0064).
-    fn readings(&self) -> Readings {
+    /// Reads every device there is to read, once.
+    fn see(&self) -> Seen {
         let sources = self.view.sources.as_ref();
-        let mount = self.config.mount.as_ref().and_then(|_| {
-            let watched = || self.watched.as_ref().map(MountStatus::report);
-            let report = self.mount.as_ref().map(|mount| mount.report());
-            report.or_else(watched)
-        });
-        let guider = self.config.mount.as_ref().and_then(|_| {
-            // As read to decide on an unknown step, or else the claim's.
-            let read = sources.and_then(|s| s.guider.as_ref());
-            let claimed = || self.mount.as_ref().or(self.held.as_ref()).map(|m| &m.phd2);
-            read.or_else(claimed).map(Phd2Client::report)
-        });
         let camera = sources.and_then(|s| s.camera.as_ref());
         let wheel = sources.and_then(|s| s.wheel.as_ref());
+        let mut seen = Seen {
+            camera: camera.map(IndiCameraStatus::report),
+            wheel: (!self.config.no_filter_wheel).then(|| wheel.map(IndiFilterWheelStatus::report)),
+            ..Seen::default()
+        };
+        if self.config.mount.is_some() {
+            // With no session the readings are the watching connection's,
+            // which is made again after a loss.
+            let watched = || self.watched.as_ref().map(MountStatus::report);
+            let claimed = self.mount.as_ref().map(|mount| mount.report());
+            seen.mount = claimed.or_else(watched);
+            let claim = self.mount.as_ref().or(self.held.as_ref());
+            seen.claimed_guider = claim.map(|mount| mount.phd2.report());
+            let read = sources.and_then(|s| s.guider.as_ref());
+            seen.read_guider = read.map(Phd2Client::report);
+        }
+        seen
+    }
+
+    /// The devices' readings as the state last published them (ADR 0064): not
+    /// read anew, so that a device that changed since does not put into the
+    /// record what the state never showed.
+    fn readings(&self) -> Readings {
+        let seen = &self.seen;
+        // As read to decide on an unknown step, or else the claim's.
+        let guider = seen.read_guider.as_ref().or(seen.claimed_guider.as_ref());
         record_of(
-            mount,
-            camera.map(IndiCameraStatus::report),
-            (!self.config.no_filter_wheel).then(|| wheel.map(IndiFilterWheelStatus::report)),
-            guider,
+            seen.mount.clone(),
+            seen.camera.clone(),
+            seen.wheel.clone(),
+            guider.cloned(),
         )
     }
 
@@ -2097,22 +2129,17 @@ impl Engine {
 
     /// What the state says of a configured mount: its readings, whether a
     /// tracking cutoff is running, and the alert if none will act.
-    fn mount_state(&self) -> Value {
+    fn mount_state(&self, seen: &Seen) -> Value {
         let known = |mount: &Arc<Mount>| matches!(mount.gate().state(), State::Known(_));
-        // With no session the readings are the watching connection's, which
-        // is made again after a loss.
-        let watched = self.watched.as_ref().map(MountStatus::report);
-        let report = self.mount.as_ref().map(|mount| mount.report()).or(watched);
-        let linked = report
-            .as_ref()
-            .is_some_and(|r| r.connection.settled() == Some(&Link::Connected));
+        let report = seen.mount.as_ref();
+        let linked = report.is_some_and(|r| r.connection.settled() == Some(&Link::Connected));
         let Some(shown) = self.mount.as_ref().or(self.held.as_ref()) else {
             return json!({
                 "connected": linked,
                 "cutoff_running": false,
                 "alert": NO_CUTOFF,
                 "note": UNCLAIMED_NOTE,
-                "readings": report.as_ref().map(snapshot::mount),
+                "readings": report.map(snapshot::mount),
             });
         };
         // The cutoff that can act, if either can.
@@ -2172,8 +2199,8 @@ impl Engine {
             "alert": alert.map(|text| for_operator(&text)),
             "note": note,
             "state": for_operator(&state),
-            "readings": report.as_ref().map(snapshot::mount),
-            "guider": snapshot::guider(&shown.phd2.report()),
+            "readings": report.map(snapshot::mount),
+            "guider": seen.claimed_guider.as_ref().map(snapshot::guider),
         })
     }
 
@@ -2216,18 +2243,16 @@ impl Engine {
         for notice in notices {
             self.view.say(notice.to_string());
         }
+        let seen = self.see();
         let view = &self.view;
         let progress = view.frames.borrow().clone();
-        let camera = view.sources.as_ref().and_then(|s| s.camera.as_ref());
-        let wheel = view.sources.as_ref().and_then(|s| s.wheel.as_ref());
-        let wheel = if self.config.no_filter_wheel {
-            json!({ "absent_by_configuration": true })
-        } else {
-            snapshot::wheel(wheel.map(IndiFilterWheelStatus::report))
+        let wheel = match &seen.wheel {
+            None => json!({ "absent_by_configuration": true }),
+            Some(report) => snapshot::wheel(report.clone()),
         };
         let mount = match &self.config.mount {
             None => json!({ "connected": false, "note": MOUNT_NOTE }),
-            Some(_) => self.mount_state(),
+            Some(_) => self.mount_state(&seen),
         };
         let stop = view.stop.as_ref().map(|stopping| {
             let one = |who: &str, outcome: Option<&Outcome>| match outcome {
@@ -2292,7 +2317,7 @@ impl Engine {
             "lights_to_skip": self.live.as_ref().map(|live| live.sequence.lights_to_skip()),
             "preview": snapshot::preview(self.previews.shown()),
             "readings": {
-                "camera": snapshot::camera(camera.map(IndiCameraStatus::report)),
+                "camera": snapshot::camera(seen.camera.clone()),
                 "filter_wheel": wheel,
             },
             "mount": mount,
@@ -2313,6 +2338,9 @@ impl Engine {
             }).collect::<Vec<_>>(),
         });
         snapshot::plain(&mut state);
+        // Kept though nothing is sent: the state then shows the same, and the
+        // readings it does not show are the newer ones.
+        self.seen = seen;
         if state == self.published {
             return;
         }

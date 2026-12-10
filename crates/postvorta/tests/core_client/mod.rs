@@ -325,7 +325,8 @@ impl Core {
     }
 
     /// Answers the open prompt of `kind` with `verb` and checks that the
-    /// journal then holds the readings the state showed with it (ADR 0064).
+    /// journal then holds the readings of the state the answer was given on:
+    /// the last one published with the prompt open (ADR 0064).
     /// With no session there is no journal, and nothing is checked.
     pub fn answer(&self, verb: &str, kind: &str, more: Value) -> Value {
         let id = self.until(kind, |state| state["prompt"]["kind"] == kind)["prompt"]["id"].clone();
@@ -335,9 +336,14 @@ impl Core {
             .unwrap()
             .extend(more.as_object().unwrap().clone());
         let body = self.body(verb, members);
-        let state = self.state();
+        let mut events = self.events();
+        let shown = events.next().expect("a first event");
+        assert_eq!(shown["prompt"]["id"], id, "{kind}: {shown:#}");
+        // Read as they come: a stream that is not read skips snapshots.
+        let watching = thread::spawn(move || last_with_the_prompt(events, shown));
         let (status, said) = self.send(&body);
         assert_eq!(status, 200, "{kind}: {said}");
+        let state = watching.join().unwrap();
         let session = said["session"].as_str().or(state["session"].as_str());
         if let Some(session) = session {
             let record = self.recorded(session, &body["command_id"]);
@@ -385,6 +391,17 @@ impl Core {
 
     pub fn sessions(&self) -> usize {
         self.state()["sessions"].as_array().unwrap().len()
+    }
+}
+
+/// The last snapshot of `events` that has the prompt of `shown` open.
+fn last_with_the_prompt(mut events: Events, mut shown: Value) -> Value {
+    loop {
+        let next = events.next().expect("a snapshot without the prompt");
+        if next["prompt"]["id"] != shown["prompt"]["id"] {
+            return shown;
+        }
+        shown = next;
     }
 }
 
