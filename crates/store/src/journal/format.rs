@@ -29,6 +29,8 @@ const COVER_COMMAND_VERSION: u64 = 8;
 const CENTERED_VERSION: u64 = 9;
 /// Adds `pier_side` to the `exposure` step.
 const PIER_SIDE_VERSION: u64 = 10;
+/// Adds the `operator_answered` record.
+const ANSWERED_VERSION: u64 = 11;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -43,6 +45,7 @@ fn version(entry: &Entry) -> u64 {
             ..
         } => PIER_SIDE_VERSION,
         Entry::TargetCentered { .. } => CENTERED_VERSION,
+        Entry::OperatorAnswered { .. } => ANSWERED_VERSION,
         Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         Entry::ImageNotKept { .. } => UNCLAIMED_VERSION,
         Entry::GuidingInterrupted { .. } => GUIDING_VERSION,
@@ -137,7 +140,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=PIER_SIDE_VERSION) => v,
+        Some(v @ FIRST_VERSION..=ANSWERED_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };

@@ -173,10 +173,35 @@ impl Rig {
     /// answered again.
     fn confirm(&self, kind: &str) -> Value {
         let id = self.prompt(kind)["id"].clone();
-        let said = self.core.done("confirm", json!({"prompt_id": id}));
-        let (status, again) = self.core.command("confirm", json!({"prompt_id": id}));
+        let said = self.core.answer("confirm", kind, json!({}));
+        let body = self.core.body("confirm", json!({"prompt_id": id}));
+        let (status, again) = self.core.send(&body);
         assert_eq!(status, 409, "{kind}: {again}");
+        let state = self.core.state();
+        if let Some(session) = said["session"].as_str().or(state["session"].as_str()) {
+            self.core.not_recorded(session, &body["command_id"]);
+        }
         said
+    }
+
+    /// Checks that the session's journal holds an answer to each of `kinds`
+    /// and that each, with a reading lost, has it recorded as unknown.
+    fn assert_answered(&self, session: &str, kinds: &[&str]) {
+        let answers = self.core.answers(session);
+        for kind in kinds {
+            let record = answers.iter().find(|record| record["prompt"] == *kind);
+            let record = record.unwrap_or_else(|| panic!("no {kind}: {answers:#?}"));
+            assert!(
+                record["readings"]
+                    .to_string()
+                    .contains("\"state\":\"unknown\""),
+                "{record:#}"
+            );
+        }
+        let journal = self.core.journal(session);
+        for private in [CAMERA_SERIAL, WHEEL_SERIAL, "sidereal"] {
+            assert!(!journal.contains(private), "{private}: {journal}");
+        }
     }
 
     /// Starts `blocks` and approves the cutoff: the session's ID.
@@ -533,6 +558,10 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
 
     // Confirmed: the cutoff acts. No sequence step does it.
     rig.confirm("mount_state");
+    // The mount was tracking, so its position is recorded.
+    let mount = answers_of(&rig, &session, "mount_state");
+    assert_eq!(mount["tracking"]["value"], "on", "{mount:#}");
+    assert_eq!(mount["position"]["state"], "settled", "{mount:#}");
     rig.core
         .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
     rig.core.until("a mount that does not track", |state| {
@@ -764,8 +793,16 @@ fn a_light_with_no_position_is_refused_with_a_mount() {
 fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
     let rig = Rig::start();
     rig.core.server.ok_before_image(Duration::from_millis(500));
-    rig.open(json!([lights(3)]));
-    rig.to_the_target();
+    let session = rig.open(json!([lights(3)]));
+    // Asked before the mount's driver was connected.
+    rig.prompt("mount_connect");
+    rig.confirm("mount_connect");
+    rig.prompt("mount_state");
+    rig.core.lose_the_temperature();
+    for kind in ["mount_state", "guider_connect", "guiding", "dither_scale"] {
+        rig.confirm(kind);
+    }
+    rig.prompt("target");
     // Another client syncs after the mount was confirmed.
     rig.core.server.sync_mount_elsewhere(2, 0.01, -0.2);
     thread::sleep(Duration::from_millis(500));
@@ -774,6 +811,17 @@ fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
     assert!(prompt["text"].as_str().unwrap().contains("2 sync points"));
     assert_eq!(rig.mount_sent(GOTO), 0);
     rig.confirm("sync_data");
+    // The sync data that was acknowledged is in the record, without the
+    // names the driver gives it.
+    let answers = rig.core.answers(&session);
+    let sync = answers.iter().find(|r| r["prompt"] == "sync_data").unwrap();
+    let mount = &sync["readings"]["mount"];
+    assert_eq!(mount["sync_points"]["value"], 2, "{sync:#}");
+    assert_eq!(
+        mount["sync_delta"]["value"],
+        json!([0.01, -0.2]),
+        "{sync:#}"
+    );
     // The approval was given before; whether it still holds is the
     // sequence's to say.
     let state = rig.core.until("a question", |state| {
@@ -804,6 +852,39 @@ fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
         rig.core.done("resume", json!({}));
         rig.core.until_status("finished");
     }
+    rig.assert_answered(
+        &session,
+        &[
+            "cutoff_limit",
+            "mount_connect",
+            "mount_state",
+            "guider_connect",
+            "guiding",
+            "dither_scale",
+            "target",
+            "sync_data",
+            "recalibration",
+            "guider_recovery",
+            "calibration_side",
+        ],
+    );
+    // The mount was confirmed stopped: its position is not recorded.
+    let state = answers_of(&rig, &session, "mount_state");
+    assert_eq!(state["tracking"]["value"], "off", "{state:#}");
+    assert_eq!(state.get("position"), None, "{state:#}");
+    // Asked before the driver was connected, what it would report was unknown.
+    let answers = rig.core.answers(&session);
+    let connect = answers.iter().find(|r| r["prompt"] == "mount_connect");
+    let mount = &connect.unwrap()["readings"]["mount"];
+    assert_eq!(mount["connection"]["value"], "disconnected", "{mount:#}");
+    assert_eq!(mount["tracking"]["state"], "unknown", "{mount:#}");
+}
+
+/// The mount's readings in the first record of an answer to `kind`.
+fn answers_of(rig: &Rig, session: &str, kind: &str) -> Value {
+    let mut answers = rig.core.answers(session).into_iter();
+    let record = answers.find(|record| record["prompt"] == kind);
+    record.unwrap()["readings"]["mount"].take()
 }
 
 /// Kills the core while the step is under way, then resolves it from the
@@ -818,9 +899,19 @@ fn resolve_after_a_kill(rig: Rig, session: &str, recorded: &str, shown: &str) {
     let text = prompt["text"].as_str().unwrap();
     assert!(text.contains(recorded) && text.contains(shown), "{text}");
     let id = prompt["id"].clone();
-    rig.core.done("resolve", json!({"prompt_id": id}));
-    let (status, said) = rig.core.command("resolve", json!({"prompt_id": id}));
+    rig.core.answer("resolve", "unknown_step", json!({}));
+    let again = rig.core.body("resolve", json!({"prompt_id": id}));
+    let (status, said) = rig.core.send(&again);
     assert_eq!(status, 409, "{said}");
+    rig.core.not_recorded(session, &again["command_id"]);
+    // What PHD2 was read to report for a guider's step, or what the mount
+    // reported for its own.
+    let record = rig.core.answers(session).pop().unwrap();
+    let read = match recorded {
+        "Guide" => &record["readings"]["guider"]["equipment"],
+        _ => &record["readings"]["mount"]["tracking"],
+    };
+    assert_eq!(read["state"], "settled", "{record:#}");
     // Resolving sends nothing.
     assert_eq!((rig.mount_sent(GOTO), rig.phd2_sent("guide")), sent);
     // And the session opens again.
@@ -2138,7 +2229,9 @@ fn a_light_that_does_not_fit_offers_the_flip_which_is_confirmed_once_and_the_ses
     // Nothing is sent for the question.
     assert_eq!(rig.mount_sent(GOTO), go_tos);
     assert_eq!(saved(&state), 0);
+    rig.core.lose_the_temperature();
     rig.confirm("flip");
+    rig.assert_answered(&session, &["flip"]);
 
     // The calibration made before the flip is still to be checked in PHD2:
     // the sequence stops for that before it guides again.
@@ -2671,7 +2764,7 @@ fn long_dark() -> Value {
 /// runs nothing.
 #[test]
 fn a_finished_sequence_of_darks_alone_offers_to_stand_the_cutoff_down() {
-    let (rig, _) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
+    let (rig, session) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
     // The darks are not held for the stand-down: their cover is asked first.
     rig.confirm("cover");
     let state = rig.core.until_status("finished");
@@ -2681,7 +2774,9 @@ fn a_finished_sequence_of_darks_alone_offers_to_stand_the_cutoff_down() {
     assert!(text.contains("tracking was confirmed off"), "{text}");
     let sent = (rig.mount_sent(GOTO), rig.mount_sent(TRACK));
 
+    rig.core.lose_the_temperature();
     rig.confirm("cutoff_stand_down");
+    rig.assert_answered(&session, &["cutoff_stand_down"]);
     let state = rig.core.until("no report of a cutoff", |state| {
         state["mount"]["cutoff"].is_null()
     });
@@ -2910,4 +3005,24 @@ fn a_lost_guider_is_still_asked_about_after_the_lights_are_skipped() {
         ["saved", "skipped", "skipped", "saved"]
     );
     assert_eq!(rig.phd2_sent("guide"), guides);
+}
+
+/// An answer refused because the mount's sync data changed since the question
+/// writes no record of readings (ADR 0064); the answer to the new one does.
+#[test]
+fn an_answer_refused_as_stale_records_nothing() {
+    let rig = Rig::start();
+    let session = rig.open(json!([lights(1)]));
+    rig.confirm("mount_connect");
+    let asked = rig.prompt("mount_state")["id"].clone();
+    rig.core.server.sync_mount_elsewhere(2, 0.01, -0.2);
+    thread::sleep(Duration::from_millis(500));
+    let stale = rig.core.body("confirm", json!({"prompt_id": asked}));
+    let (status, said) = rig.core.send(&stale);
+    assert_eq!(status, 409, "{said}");
+    rig.core.not_recorded(&session, &stale["command_id"]);
+    rig.confirm("mount_state");
+    let answers = rig.core.answers(&session);
+    let of_the_state = answers.iter().filter(|r| r["prompt"] == "mount_state");
+    assert_eq!(of_the_state.count(), 1, "{answers:#?}");
 }
