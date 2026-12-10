@@ -116,6 +116,19 @@ impl Rig {
         }
     }
 
+    /// The rig of the walkthrough: its camera delivers the frame asked for.
+    fn walkthrough() -> Self {
+        let rig = Self::start();
+        rig.core.server.image_follows_the_request();
+        rig
+    }
+
+    /// A command typed in the walkthrough.
+    fn typed(mut self, line: &str) -> Self {
+        self.core = self.core.typed(line, Some(&mut self.phd2));
+        self
+    }
+
     /// Kills the core, as a crash would, and starts it again.
     fn restart(self) -> Self {
         Self {
@@ -241,10 +254,40 @@ impl Rig {
 #[test]
 #[ignore = "serves the page against the fakes until Enter is pressed"]
 fn serve_for_a_walkthrough() {
-    let rig = Rig::start();
-    rig.core.walkthrough(
-        "a light: target First, RA 6, Dec 20, filter slot 2, 0.8 s, gain 139, offset 21",
+    let Rig {
+        core,
+        mut phd2,
+        _solver,
+    } = Rig::walkthrough();
+    core.walkthrough(
+        "a light: target First, RA 6, Dec 20, filter slot 2, any exposure, gain 139, offset 21; \
+         a dark or bias: gain 139, offset 21",
+        Some(&mut phd2),
     );
+}
+
+/// Issue #391: one light and one dark finish, and after `restart` the claim of
+/// the mount, with PHD2 left connected, can be brought to its notice.
+#[test]
+fn the_walkthrough_finishes_a_dark_and_brings_up_the_kept_claims_notice() {
+    let rig = Rig::walkthrough();
+    let session = rig.open(json!([lights(1), darks(1)]));
+    rig.to_calibration();
+    rig.confirm("recalibration");
+    rig.confirm("cover");
+    let state = rig.core.until_status("finished");
+    assert_eq!(saved(&state), 2, "{state:#}");
+    assert_eq!(rig.frame_files(&session), 2);
+
+    let rig = rig.typed("restart");
+    assert!(rig.phd2.state().connected);
+    rig.claim_with_no_session();
+    rig.confirm("mount_state");
+    says_no_phd2(&rig, false);
+    let rig = rig.typed("phd2 away");
+    says_no_phd2(&rig, true);
+    let rig = rig.typed("phd2 back");
+    says_no_phd2(&rig, false);
 }
 
 fn lights(count: u32) -> Value {

@@ -66,7 +66,65 @@ fn dark_image() -> Vec<u8> {
 #[test]
 #[ignore = "serves the page against the fakes until Enter is pressed"]
 fn serve_for_a_walkthrough() {
-    start().walkthrough("a light: any target, filter slot 2, 0.05 s, gain 139, offset 21");
+    walkthrough().walkthrough(
+        "a light: any target, filter slot 2, any exposure, gain 139, offset 21; \
+         a dark or bias: gain 139, offset 21",
+        None,
+    );
+}
+
+/// The core of the walkthrough: its camera delivers the frame asked for.
+fn walkthrough() -> Core {
+    let core = start();
+    core.server.image_follows_the_request();
+    core
+}
+
+/// Runs one light and one dark to the end, answering the cover's question.
+fn a_light_and_a_dark(core: &Core) -> String {
+    let session = core.start_plan(json!([lights(1), darks(1)]));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "cover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved", "saved"]);
+    session
+}
+
+/// Issue #391: `remove` brings up a finding, and then a retake.
+#[test]
+fn the_walkthrough_brings_up_a_finding_and_a_retake() {
+    let core = walkthrough();
+    let session = a_light_and_a_dark(&core);
+    assert_eq!(core.files(&session).len(), 2);
+    // With nothing typed that restarts: opening the session finds it.
+    let core = core.typed("remove", None);
+    assert_eq!(core.files(&session).len(), 1);
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    let prompt = prompt_of(&state, "finding");
+    core.done("resolve", json!({"prompt_id": prompt}));
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    prompt_of(&state, "retake");
+}
+
+/// Issue #391: the restart that `unknown` makes leaves a step to decide on.
+#[test]
+fn the_walkthrough_brings_up_an_unknown_step() {
+    let core = walkthrough();
+    // A move made before is not the one waited for.
+    a_light_and_a_dark(&core);
+    let sent = core.hold_the_next_filter_move();
+    // With no move there is no restart.
+    let run = core.state()["run_id"].clone();
+    let core = core.restart_at_the_filter_move(sent, Duration::from_millis(200));
+    assert_eq!(core.state()["run_id"], run);
+    let session = core.start_plan(json!([lights(1)]));
+    let core = core.restart_at_the_filter_move(sent, LONG);
+    assert_ne!(core.state()["run_id"], run);
+    core.done("resume", json!({"session": session}));
+    prompt_of(&core.state(), "unknown_step");
 }
 
 // The rows of the table in docs/06-session-journal.md, "Commands that are safe
