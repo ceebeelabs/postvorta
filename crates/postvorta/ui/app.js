@@ -284,10 +284,18 @@ function unattributed(names, connection) {
   return connection?.state === "unknown" ? reading(connection) : "none";
 }
 
+// A settled position is shown in the words the core wrote it in, not as its
+// numbers; a busy or alerting one has them as its last report.
+function readingCell(name, r, readings) {
+  if (name === "unattributed") return unattributed(r, readings.connection);
+  if (name === "position" && r.state === "settled") return r.value.text;
+  return reading(r);
+}
+
 const readingRows = (device, readings) =>
   Object.entries(readings).map(([name, r]) => [
     `${device} ${name.replaceAll("_", " ")}`,
-    name === "unattributed" ? unattributed(r, readings.connection) : reading(r),
+    readingCell(name, r, readings),
   ]);
 
 // What became of the latest Stop the core has shown. After a press here, it is

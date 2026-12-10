@@ -2475,6 +2475,11 @@ fn the_mount_state_prompt_says_the_mount_as_an_operator_reads_it() {
          unparked, pier side west, position RA 11h 01m 57s, Dec -05° 23′ 42″ of date. \
          Confirming says it is as reported."
     );
+    // The Mount table is given the same words, beside the numbers.
+    let position = &rig.core.state()["mount"]["readings"]["position"]["value"];
+    assert_eq!(position["text"], "RA 11h 01m 57s, Dec -05° 23′ 42″ of date");
+    assert_eq!(position["ra_hours"], 11.032532474279535);
+    assert_eq!(position["dec_degrees"], -5.3951);
 }
 
 #[test]
