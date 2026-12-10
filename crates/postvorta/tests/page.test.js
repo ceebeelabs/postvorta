@@ -548,3 +548,31 @@ test("the mount is not offered to confirm while its driver is not connected", ()
   // A connected driver does not offer it in a session.
   assert.equal(hidden(connected, { status: "paused", session: "s1" }), true);
 });
+
+test("while the button is hidden for the driver's connection, the page says what is needed", () => {
+  assert.match(ui("index.html"),
+    /id="hold-mount-why"[^>]*>The mount cannot be confirmed while its driver is not connected: connect it where it is controlled, or open a session\.</);
+  const page = load();
+  const said = (connection, more) => {
+    page.say({
+      mount: { note: "", cutoff_running: false, readings: connection && { connection } },
+      ...more,
+    });
+    return !page.el("hold-mount-why").hidden;
+  };
+  const connected = { state: "settled", property: "ok", value: "connected" };
+  const disconnected = { state: "settled", property: "idle", value: "disconnected" };
+  assert.equal(said(connected), false);
+  assert.equal(said(disconnected), true);
+  assert.equal(said(connected), false);
+  assert.equal(said({ state: "alert", last: "connected" }), true);
+  // Where the button stays, nothing is said.
+  assert.equal(said({ state: "unknown", why: "connection_lost" }), false);
+  assert.equal(said({ state: "busy", last: "disconnected" }), false);
+  assert.equal(said(null), false);
+  // Nor where it would not be offered with a connected driver either.
+  assert.equal(said(disconnected, { status: "finished" }), true);
+  assert.equal(said(disconnected, { status: "paused", session: "s1" }), false);
+  assert.equal(said(disconnected, { status: "needs_resolution", session: "s1" }), false);
+  assert.equal(said(disconnected, { mount: { note: "", readings: { connection: disconnected } } }), false);
+});
