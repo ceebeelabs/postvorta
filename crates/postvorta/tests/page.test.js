@@ -1,7 +1,7 @@
 // Runs the page's script (ADR 0060): `node --test` on this file, with nothing
-// installed. The document, the event stream, fetch, the clock and the timers
-// are stand-ins written here, so this shows what the script does with them,
-// not what a browser does.
+// installed. The document, the event stream, fetch, the clock, the timers and
+// the tab's storage are stand-ins written here, so this shows what the script
+// does with them, not what a browser does.
 "use strict";
 
 const assert = require("node:assert/strict");
@@ -25,8 +25,18 @@ class Element {
   click() { if (!this.disabled) this.listeners.click(); }
 }
 
-// A page that has loaded, with the ids and `hidden` marks of index.html.
-function load() {
+// What a browser keeps for one tab, over its reloads.
+function tabStorage() {
+  const items = new Map();
+  return {
+    getItem: (key) => (items.has(key) ? items.get(key) : null),
+    setItem: (key, value) => { items.set(key, String(value)); },
+  };
+}
+
+// A page that has loaded, with the ids and `hidden` marks of index.html, in a
+// new tab unless it is given the storage of one.
+function load(sessionStorage = tabStorage()) {
   const byId = new Map();
   for (const [markup, tag, id] of ui("index.html").matchAll(/<(\w+)\b[^>]*?\bid="([^"]+)"[^>]*>/g)) {
     const element = new Element(tag);
@@ -95,6 +105,7 @@ function load() {
     clearTimeout: (timer) => { timers = timers.filter((t) => t !== timer); },
     EventSource,
     AbortController,
+    sessionStorage,
     crypto: globalThis.crypto,
     fetch,
   });
@@ -489,6 +500,80 @@ test("an earlier press's answer, or lack of one, does not speak for the new pres
   assert.deepEqual(result(page), [UNSURE, ...RESULT]);
   page.advance(4000);
   assert.match(page.el("stop-said").textContent, /^Stop has NOT been answered/);
+});
+
+// ---- Stop and a reload (issue #418) ----
+
+// The result as a page loaded again in the same tab first shows it.
+function reloaded(tab, stop, run) {
+  const page = load(tab);
+  page.say({ stop, ...(run && { run_id: run }) });
+  return result(page);
+}
+
+test("a reload keeps the mark on the result of a Stop with no answer", async () => {
+  const tab = tabStorage();
+  const page = load(tab);
+  page.say({ stop: stopped(1) });
+  page.el("stop").click();
+  // While the answer is still waited for, and after it has failed.
+  assert.deepEqual(reloaded(tab, stopped(1)), [UNSURE, ...RESULT]);
+  page.requests[0].fail();
+  await page.settle();
+  assert.deepEqual(reloaded(tab, stopped(1)), [UNSURE, ...RESULT]);
+  // The core may have got it, but the page cannot know which press it was.
+  assert.deepEqual(reloaded(tab, stopped(2)), [UNSURE, ...RESULT]);
+});
+
+test("a reload keeps the mark on the result under a refused Stop", async () => {
+  const tab = tabStorage();
+  const page = load(tab);
+  page.say({ stop: stopped(1) });
+  page.el("stop").click();
+  page.requests[0].answer(503);
+  await page.settle();
+  assert.deepEqual(reloaded(tab, stopped(1)), [UNSURE, ...RESULT]);
+});
+
+test("a reload keeps the number of an answered press", async () => {
+  const tab = tabStorage();
+  const page = load(tab);
+  page.say();
+  await press(page, 2);
+  // A state that is behind the answer.
+  assert.deepEqual(reloaded(tab, stopped(1)), [UNSURE, ...RESULT]);
+  assert.deepEqual(reloaded(tab, stopped(2)), RESULT);
+  assert.deepEqual(reloaded(tab, stopped(3)), RESULT);
+  assert.deepEqual(reloaded(tab, stopped(2), "next-run"), [UNSURE, ...RESULT]);
+});
+
+test("an answered press after a reload shows its result plainly", async () => {
+  const tab = tabStorage();
+  load(tab).el("stop").click();
+  const page = load(tab);
+  page.say({ stop: stopped(1) });
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+  await press(page, 2);
+  page.say({ stop: stopped(2) });
+  assert.deepEqual(result(page), RESULT);
+  assert.deepEqual(reloaded(tab, stopped(2)), RESULT);
+});
+
+test("another tab, which has not pressed Stop, shows the result unmarked", () => {
+  const page = load();
+  page.say({ stop: stopped(1) });
+  page.el("stop").click();
+  assert.deepEqual(reloaded(tabStorage(), stopped(1)), RESULT);
+});
+
+test("Stop is sent, and the result marked, where the browser stores nothing", () => {
+  const refuse = () => { throw new Error("storage is off"); };
+  const page = load({ getItem: refuse, setItem: refuse });
+  page.say({ stop: stopped(1) });
+  assert.deepEqual(result(page), RESULT);
+  page.el("stop").click();
+  assert.equal(page.requests[0].path, "/api/stop");
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
 });
 
 // ---- Going on after what reconcile found (issue #410) ----
