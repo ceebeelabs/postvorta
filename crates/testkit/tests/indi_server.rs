@@ -234,6 +234,38 @@ fn a_test_can_choose_the_image() {
     }
 }
 
+/// For the walkthrough of the page (issue #391): the image says the type and
+/// the exposure of the request, and keeps every other byte.
+#[test]
+fn the_image_follows_the_request_only_when_asked() {
+    let card = |text: &str| format!("{text:<80}");
+    let header = |kind: &str, seconds: &str| {
+        let cards = [
+            card("SIMPLE  =                    T"),
+            card(&format!("EXPTIME = {seconds:>20}")),
+            card(&format!("IMAGETYP= '{kind}'")),
+            card("END"),
+        ];
+        format!("{:<2880}", cards.concat()).into_bytes()
+    };
+    let server = FakeIndiServer::start().unwrap();
+    let (mut control, mut image) = session(&server);
+    let set = header("Light Frame", "0.05");
+    server.set_image(set.clone());
+    let mut taken = |member: &str, seconds: &str| {
+        control.send(&format!(
+            r#"<newSwitchVector device="{CAMERA}" name="CCD_FRAME_TYPE"><oneSwitch name="{member}">On</oneSwitch></newSwitchVector>"#
+        ));
+        control.expose(seconds);
+        blob_content(&image.expect("setBLOBVector"))
+    };
+    assert_eq!(taken("FRAME_DARK", "0.02"), set);
+    server.image_follows_the_request();
+    assert_eq!(taken("FRAME_DARK", "0.02"), header("Dark Frame", "0.02"));
+    assert_eq!(taken("FRAME_BIAS", "0.01"), header("Bias Frame", "0.01"));
+    assert_eq!(taken("FRAME_LIGHT", "0.8"), header("Light Frame", "0.8"));
+}
+
 #[test]
 fn blobs_follow_enable_blob() {
     let server = FakeIndiServer::start().unwrap();

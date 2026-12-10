@@ -75,6 +75,19 @@ pub(super) fn message(
     out.into_bytes()
 }
 
+/// Rewrites the `IMAGETYP` and `EXPTIME` cards of the first header block, if
+/// it has them. `kind` of `None` leaves the type as it is.
+pub(super) fn say_what_was_asked(image: &mut [u8], kind: Option<&str>, seconds: f64) {
+    for card in image.as_chunks_mut::<80>().0.iter_mut().take(36) {
+        let text = match (&card[..9], kind) {
+            (b"IMAGETYP=", Some(kind)) => format!("IMAGETYP= '{kind}'"),
+            (b"EXPTIME =", _) => format!("EXPTIME = {seconds:>20}"),
+            _ => continue,
+        };
+        card.copy_from_slice(format!("{text:<80}").as_bytes());
+    }
+}
+
 /// A 4 by 4 image of 16-bit unsigned pixels with the values 0 to 15: one
 /// header block and one data block. Generated here, from no camera.
 pub(super) fn tiny_fits() -> Vec<u8> {

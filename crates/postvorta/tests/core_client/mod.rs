@@ -5,16 +5,28 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, Received};
+use postvorta_testkit::phd2::FakePhd2Server;
 use serde_json::{Value, json};
 
 use crate::common::{Answer, Served, TempHome};
 
 pub const LONG: Duration = Duration::from_secs(20);
+
+fn help(with_phd2: bool) -> String {
+    let mut help = "commands: remove (a saved frame), unknown (restart at the next filter move), \
+                    restart (kill and start the core)"
+        .to_owned();
+    if with_phd2 {
+        help += ", phd2 away, phd2 back";
+    }
+    help
+}
 
 /// The binary, its home and the fake it talks to.
 pub struct Core {
@@ -74,15 +86,123 @@ impl Core {
     }
 
     /// Prints where the page is and the token of this throwaway home, and
-    /// serves until a line is read from standard input, so that the core is
-    /// ended with the test. `plan` is what the fake camera's image agrees
-    /// with.
-    pub fn walkthrough(&self, plan: &str) {
+    /// serves until an empty line is read from standard input, so that the core
+    /// is ended with the test. Any other line is a command ([`Core::typed`]).
+    /// `plan` is what the fakes agree with.
+    pub fn walkthrough(mut self, plan: &str, mut phd2: Option<&mut FakePhd2Server>) {
+        self.say_where();
+        println!("plan {plan}");
+        println!("{}", help(phd2.is_some()));
+        println!("press Enter on an empty line to end");
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            self = self.typed(line.trim(), phd2.as_deref_mut());
+        }
+    }
+
+    fn say_where(&self) {
         println!("open http://{}/", self.served.address);
         println!("token {}", self.token);
-        println!("plan {plan}");
-        println!("press Enter to end");
-        std::io::stdin().read_line(&mut String::new()).unwrap();
+    }
+
+    /// Carries out one command typed in the walkthrough, and gives the core
+    /// back: the one started anew, if the command restarted it.
+    pub fn typed(self, line: &str, phd2: Option<&mut FakePhd2Server>) -> Self {
+        match (line, phd2) {
+            ("remove", _) => match self.remove_a_frame() {
+                Some(file) => println!("removed {}", file.display()),
+                None => println!("there is no saved frame to remove"),
+            },
+            ("restart", _) => {
+                let core = self.restart_after_kill();
+                println!("the core was killed and started again on the same data");
+                core.say_where();
+                return core;
+            }
+            ("unknown", _) => {
+                let sent = self.hold_the_next_filter_move();
+                println!("now run a plan with a light; the core restarts at its filter move");
+                return self.restart_at_the_filter_move(sent, Duration::from_secs(600));
+            }
+            ("phd2 away", Some(phd2)) => {
+                phd2.go_away();
+                println!("PHD2 is gone");
+            }
+            ("phd2 back", Some(phd2)) => match phd2.come_back() {
+                Ok(()) => println!("PHD2 is back"),
+                Err(error) => println!("PHD2 could not come back: {error}"),
+            },
+            (_, phd2) => println!("{}", help(phd2.is_some())),
+        }
+        self
+    }
+
+    /// Removes the last saved frame of the latest session that has one, as a
+    /// lost file would be: the file's path under the data root.
+    fn remove_a_frame(&self) -> Option<PathBuf> {
+        fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(folder).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "fits")
+                    && path.parent().and_then(Path::file_name).is_some_and(|name| {
+                        ["lights", "darks", "biases"]
+                            .iter()
+                            .any(|kind| name == *kind)
+                    })
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let data = self.home.path().join("data");
+        let mut found = Vec::new();
+        walk(&data, &mut found);
+        // The session's folder first, then the frame's number in the name.
+        let file = found.into_iter().max_by_key(|path| {
+            let under = path.strip_prefix(&data).unwrap();
+            let session = under.iter().next().map(ToOwned::to_owned);
+            (session, path.file_name().map(ToOwned::to_owned))
+        })?;
+        fs::remove_file(&file).unwrap();
+        Some(file.strip_prefix(&data).unwrap().to_owned())
+    }
+
+    fn filter_moves(received: &[Received]) -> usize {
+        received
+            .iter()
+            .filter(|r| {
+                r.element.name.starts_with("new")
+                    && r.element.attribute("name") == Some("FILTER_SLOT")
+            })
+            .count()
+    }
+
+    /// The next filter move gets no answer: how many were sent before it.
+    pub fn hold_the_next_filter_move(&self) -> usize {
+        self.server.ignore_next(FILTER_WHEEL, "FILTER_SLOT");
+        Self::filter_moves(&self.server.received())
+    }
+
+    /// Kills and starts the core again once it has sent a filter move after
+    /// the `sent` before, so that the step has no recorded outcome.
+    pub fn restart_at_the_filter_move(self, sent: usize, wait: Duration) -> Self {
+        let moved = |received: &[Received]| Self::filter_moves(received) > sent;
+        if !self.server.wait_for(wait, moved) {
+            println!(
+                "no filter move was sent, so the core was not restarted; the next one still \
+                 gets no answer"
+            );
+            return self;
+        }
+        let core = self.restart_after_kill();
+        println!("the core was killed in the filter move and started again");
+        core.say_where();
+        core
     }
 
     pub fn bearer(&self) -> String {
