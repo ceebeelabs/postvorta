@@ -954,8 +954,14 @@ fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
     let state = core.until("the failure", |state| {
         state["pause"]["kind"] == "path_stopped"
     });
-    // The core stopped the capture and said why; it did not go on.
-    let reason = state["pause"]["reason"].as_str().unwrap();
+    // The core stopped the capture and said why; it did not go on. The pause
+    // points to the alert, which has the reason.
+    assert_eq!(
+        state["pause"]["reason"],
+        "capture stopped: the alert \"The capture path has stopped\" says why",
+        "{state:#}"
+    );
+    let reason = state["capture_path"]["why"].as_str().unwrap();
     assert!(
         reason.contains("writing the temporary file failed")
             && reason.contains("was removed")

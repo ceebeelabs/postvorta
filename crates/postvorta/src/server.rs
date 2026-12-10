@@ -52,7 +52,7 @@ const LONGEST_BODY: usize = 64 * 1024;
 const COOKIE_SECONDS: u32 = 365 * 24 * 60 * 60;
 
 /// The interface: its paths, their types and their text.
-const ASSETS: [(&str, &str, &str); 3] = [
+const ASSETS: [(&str, &str, &str); 4] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -68,6 +68,8 @@ const ASSETS: [(&str, &str, &str); 3] = [
         "text/css; charset=utf-8",
         include_str!("../ui/style.css"),
     ),
+    // A browser asks for it on every load; empty, it logs no error.
+    ("/favicon.ico", "image/x-icon", ""),
 ];
 /// The page loads and asks only from where it came, is in no frame, and no
 /// form of it is sent anywhere, so the token cannot end up in a URL.
