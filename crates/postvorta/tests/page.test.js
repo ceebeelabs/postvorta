@@ -71,6 +71,7 @@ function load() {
   const fetch = (path, options = {}) => new Promise((resolve, reject) => {
     requests.push({
       path,
+      method: options.method,
       body: options.body,
       answer: (status, reply = {}) =>
         resolve({ status, text: async () => JSON.stringify(reply) }),
@@ -337,4 +338,130 @@ test("a position that cannot be read starts nothing", () => {
     assert.equal(page.requests.length, 0);
     assert.match(page.el("plan-said").textContent, /^Block 1, (RA|Dec): /);
   }
+});
+
+// ---- Stop and its result ----
+
+// The core's result of the latest Stop, as the state holds it.
+const stopped = (press, text = "Stop: the mount answered that it stopped") => ({
+  press,
+  mount: { state: "done", text },
+  guider: { state: "done", text: "Stop: PHD2 answered that it stopped" },
+});
+const UNSURE = "NOT known to be the result of your last press of Stop; it may be an earlier press's:";
+const result = (page) => page.el("stop-result").children.map((child) => child.textContent);
+const RESULT = ["Stop: the mount answered that it stopped", "Stop: PHD2 answered that it stopped"];
+const ACCEPTED = (press, run = "run") => ({ status: "accepted", run_id: run, press });
+
+// Presses Stop and has the core answer it.
+async function press(page, number) {
+  page.el("stop").click();
+  page.requests.at(-1).answer(200, ACCEPTED(number));
+  await page.settle();
+}
+
+test("a result is shown plainly before this page has pressed Stop", () => {
+  const page = load();
+  page.say({ stop: stopped(3) });
+  assert.equal(page.el("stop-result").hidden, false);
+  assert.deepEqual(result(page), RESULT);
+});
+
+test("Stop sends what it did: a POST with no body", () => {
+  const page = load();
+  page.say();
+  page.el("stop").click();
+  const { path, body, method } = page.requests[0];
+  assert.deepEqual([path, method, body], ["/api/stop", "POST", undefined]);
+});
+
+test("an earlier press's result is marked under a Stop with no answer", async () => {
+  const page = load();
+  page.say();
+  await press(page, 1);
+  page.say({ stop: stopped(1) });
+  assert.deepEqual(result(page), RESULT);
+  // From the press on, before anything more is heard.
+  page.el("stop").click();
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+  page.advance(5000);
+  assert.match(page.el("stop-said").textContent, /^Stop has NOT been answered/);
+  page.say({ stop: stopped(1), instrume: "camera" });
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+  page.requests.at(-1).fail();
+  await page.settle();
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+});
+
+test("a result stays marked under a Stop that was refused", async () => {
+  const page = load();
+  page.say({ stop: stopped(1) });
+  page.el("stop").click();
+  page.requests[0].answer(503);
+  await page.settle();
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+});
+
+test("the result of the new press is shown plainly once the state brings it", async () => {
+  const page = load();
+  page.say({ stop: stopped(1) });
+  await press(page, 2);
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+  page.say({ stop: stopped(2) });
+  assert.deepEqual(result(page), RESULT);
+});
+
+test("the state may bring the new result before Stop is answered", async () => {
+  const page = load();
+  page.say({ stop: stopped(1) });
+  page.el("stop").click();
+  page.say({ stop: stopped(2) });
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+  page.requests[0].answer(200, ACCEPTED(2));
+  await page.settle();
+  assert.deepEqual(result(page), RESULT);
+});
+
+test("a later press's result, from another page, is not marked", async () => {
+  const page = load();
+  page.say();
+  await press(page, 2);
+  page.say({ stop: stopped(3) });
+  assert.deepEqual(result(page), RESULT);
+});
+
+test("press numbers of another run of the core are not compared", async () => {
+  const page = load();
+  page.say({ stop: stopped(5) });
+  page.el("stop").click();
+  page.requests[0].answer(200, ACCEPTED(1, "next-run"));
+  await page.settle();
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+  page.say({ run_id: "next-run", stop: stopped(1) });
+  assert.deepEqual(result(page), RESULT);
+});
+
+test("an earlier result is marked under a new Stop while the view is stale", () => {
+  const page = load();
+  page.say({ stop: stopped(1) });
+  page.advance(16000);
+  page.el("stop").click();
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+});
+
+test("an earlier press's answer, or lack of one, does not speak for the new press", async () => {
+  const page = load();
+  page.say({ stop: stopped(1) });
+  page.el("stop").click();
+  page.advance(4000);
+  page.el("stop").click();
+  // The first press's 5 s pass.
+  page.advance(1000);
+  assert.equal(page.el("stop-said").textContent, "Sending Stop…");
+  page.requests[0].answer(200, ACCEPTED(1));
+  await page.settle();
+  assert.equal(page.el("stop-said").textContent, "Sending Stop…");
+  assert.deepEqual(result(page), [UNSURE, ...RESULT]);
+  page.advance(4000);
+  assert.match(page.el("stop-said").textContent, /^Stop has NOT been answered/);
 });

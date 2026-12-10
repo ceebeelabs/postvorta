@@ -413,11 +413,7 @@ async fn command(State(access): State<Arc<Access>>, body: Body) -> Response {
 /// The operator's Stop. It needs the token and nothing else: no run ID, no
 /// prompt and no body, so none is read.
 async fn stop(State(access): State<Arc<Access>>) -> Response {
-    access.commands.stop();
-    answer(Reply {
-        status: 200,
-        body: serde_json::json!({ "status": "accepted" }),
-    })
+    answer(access.commands.stop())
 }
 
 /// The preview of the last frame, as held in memory. Another frame's, or one
