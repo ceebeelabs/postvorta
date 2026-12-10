@@ -62,8 +62,9 @@ State on 2026-12-05. Licenses and releases from crates.io, commit dates from the
 | [png](https://crates.io/crates/png) | 0.18.1 (2026-02-14) | [2026-09-23](https://api.github.com/repos/image-rs/image-png/commits?per_page=1) | MIT OR Apache-2.0 |
 | [getrandom](https://crates.io/crates/getrandom) | 0.4.3 (2026-06-17) | [2026-12-04](https://api.github.com/repos/rust-random/getrandom/commits?per_page=1) | MIT OR Apache-2.0 |
 | [base64](https://crates.io/crates/base64) | 0.23.1 (2026-08-04) | [2026-11-19](https://api.github.com/repos/marshallpierce/rust-base64/commits?per_page=1) | MIT OR Apache-2.0 |
-| [tracing](https://crates.io/crates/tracing) | 0.1.44 (2025-12-18) | [2026-11-12](https://api.github.com/repos/tokio-rs/tracing/commits?per_page=1) | MIT |
 | [`caffeinate`](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8) | ships with macOS (not checked on the Mac) | not checked | separate program, not linked |
+
+The log needs no logging crate. It is a typed writer in the binary: a line is made from an event, and no event takes free text, which is what keeps private values out ([section 10](#10-configuration-and-where-things-live)).
 
 `serde_json`, `crc32fast` and `rustix` are covered in [06](06-session-journal.md). INDI, PHD2, ASTAP and the coordinate library are covered in parts A to E.
 
@@ -202,7 +203,7 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 | --- | --- | --- |
 | `start` | `plan`, the whole of it | a new session, and runs it |
 | `resume` | `session`, or none | opens that session on disk, or goes on with the paused sequence |
-| `skip_lights` | `session`, the open one | with the sequence paused or stopped, the lights not yet saved are not taken; nothing is sent to a device and the sequence is not resumed ([ADR 0056](adr/0056-skip-the-remaining-lights.md)) |
+| `skip_lights` | `session`, the open one | with the sequence paused or stopped, the lights not yet saved are not taken; nothing is sent to a device and the sequence is not resumed ([ADR 0056](adr/0056-skip-the-remaining-lights.md)); the journal records which lights ([ADR 0067](adr/0067-record-skipped-lights-in-the-journal.md)) |
 | `mount` | none | with a mount configured and no session open, asks for the approval of the tracking cutoff's limits (`cutoff_limit`) and then the mount's state (`mount_state`); no session is opened, and it is refused at once while the mount's driver reports that it is not connected ([ADR 0053](adr/0053-confirm-the-mount-with-no-session.md)). While the confirmed claim's cutoff has finished and the mount is stopped, `cutoff_stand_down` is offered ([ADR 0063](adr/0063-stand-a-cutoff-down-with-no-session.md)) |
 | `confirm` | `prompt_id`; `pier_side` (`east` or `west`) for a `target` with no predicted side | answers `cover`, `uncover`, `devices_changed`, `cutoff_limit`, `mount_connect`, `mount_state`, `cutoff_stand_down`, `sync_data`, `guider_connect`, `guiding`, `dither_scale`, `target`, `recalibration`, `guider_recovery` or `calibration_side` |
 | `resolve` | `prompt_id`, and `frame` for `retake` | `retake`: takes that frame again. `finding`, `unknown_step`: records the decision; `resume` the session afterwards, which reconciles again. For a filter move the prompt gives the wheel's slot as read now |
@@ -295,7 +296,7 @@ After any sleep, the existing rules apply: lost connections or stale reports mak
 | --- | --- |
 | Configuration (TOML) | `~/Library/Application Support/Postvorta/config.toml`; `--config` overrides |
 | Token, guiding calibration record, instance lock | same folder |
-| Logs | `~/Library/Logs/Postvorta/` |
+| Log | `~/Library/Logs/Postvorta/postvorta.log`, appended to; not rotated or limited in size |
 | Sessions, journals, frames | `<data root>/<session-id>/…` as in [05](05-fits.md#6-file-names-and-folders) and [06](06-session-journal.md) |
 | Solver scratch | a new directory per attempt in the system temporary directory, outside the data root |
 

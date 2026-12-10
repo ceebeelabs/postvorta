@@ -320,11 +320,32 @@ impl Core {
 
     /// The `operator_answered` records of a session.
     pub fn answers(&self, session: &str) -> Vec<Value> {
+        self.records(session, "operator_answered")
+    }
+
+    /// The records of `kind` in a session's journal.
+    pub fn records(&self, session: &str, kind: &str) -> Vec<Value> {
         self.journal(session)
-            .lines()
+            .split_inclusive('\n')
+            // The last line may still be being written.
+            .filter(|line| line.ends_with('\n'))
             .map(|line| serde_json::from_str::<Value>(&line[9..]).unwrap())
-            .filter(|record| record["type"] == "operator_answered")
+            .filter(|record| record["type"] == kind)
             .collect()
+    }
+
+    /// The `lights_skipped` records of a session, once there are `count`.
+    pub fn skips(&self, session: &str, count: usize) -> Vec<Value> {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let found = self.records(session, "lights_skipped");
+            assert!(found.len() <= count, "{found:#?}");
+            if found.len() == count {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "{found:#?}");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Answers the open prompt of `kind` with `verb` and checks that the
@@ -445,7 +466,7 @@ pub fn assert_held(recorded: &Value, state: &Value) {
         for name in ["connection", "tracking", "park", "pier_side"] {
             same(&recorded["mount"][name], &mount[name], name);
         }
-        // Never recorded, shown or not (ADR 0067).
+        // Never recorded, shown or not (ADR 0068).
         assert_eq!(recorded["mount"].get("position"), None, "{recorded:#}");
     } else {
         assert!(recorded["mount"].is_null(), "{recorded:#}");
