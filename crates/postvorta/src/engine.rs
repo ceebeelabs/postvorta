@@ -181,9 +181,9 @@ enum Ask {
     /// With the connection to PHD2 it was asked on, if one was up.
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
-    /// The stand-down offered after a plan with no lights (issue #367), or
-    /// with no session (ADR 0063).
-    /// Nothing waits for it, and answering it runs nothing.
+    /// The stand-down offered after a sequence with no light to take (issue
+    /// #367, ADR 0062), or with no session (ADR 0063). Nothing waits for it,
+    /// and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
     Flip(FlipPrompt),
@@ -702,18 +702,13 @@ impl Engine {
         self.held = claim;
     }
 
-    /// While the open session's sequence does not run, no question may come
-    /// to connect PHD2 again, and its confirmed claim's cutoff has to be able
-    /// to stop it (ADR 0059).
+    /// The open session's confirmed claim has a cutoff that has to be able to
+    /// stop PHD2, whether the sequence runs or not (ADR 0059, ADR 0061).
     fn keep_guider(&self) {
-        let Some(mount) = &self.mount else {
-            return;
-        };
-        let idle = matches!(self.view.status, "paused" | "stopped" | "finished");
-        if idle && mount.confirmed() {
+        if let Some(mount) = &self.mount
+            && mount.confirmed()
+        {
             mount.keep_guider_connected(true);
-        } else {
-            mount.leave_guider();
         }
     }
 
@@ -1317,21 +1312,24 @@ impl Engine {
 
     /// The claim whose stand-down is offered with no sequence waiting for it:
     /// with no session, that of the `mount` command (ADR 0063); in a session,
-    /// that of a plan with no lights which has finished.
+    /// that of a finished sequence with no light to take (ADR 0062).
     fn offered_to(&self) -> Option<&Arc<Mount>> {
         if self.no_session_open().is_ok() {
             return self.commanded_claim();
         }
-        let darks_done =
-            self.view.status == "finished" && self.live.as_ref().is_some_and(|live| !live.lights);
-        self.mount.as_ref().filter(|_| darks_done)
+        let done_without_lights = self.view.status == "finished"
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| !live.lights || live.sequence.lights_all_skipped());
+        self.mount.as_ref().filter(|_| done_without_lights)
     }
 
-    /// A plan with no lights moves nothing, so it asks no stand-down before
-    /// it runs. Once it has finished, and with no session on the claim of the
-    /// `mount` command, the stand-down is offered whenever the gate has one to
-    /// ask, and withdrawn when that no longer holds. A plan whose lights were
-    /// all skipped is not offered it (ADR 0056).
+    /// A sequence with no light to take, whether its plan has none or the
+    /// operator skipped them, asks no stand-down before it runs. Once it has
+    /// finished, and with no session on the claim of the `mount` command, the
+    /// stand-down is offered whenever the gate has one to ask, and withdrawn
+    /// when that no longer holds (ADR 0062, ADR 0063).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
