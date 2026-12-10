@@ -131,7 +131,7 @@ const EARLIER_IN_FORCE: &str = "The tracking cutoff of an earlier confirmation h
      asked, or let a confirmed flip do so.";
 /// The same, of a claim that has no session, the `mount` command's or one
 /// kept after its session, where there is no session's question and no flip
-/// (ADR 0063, ADR 0071).
+/// (ADR 0063, ADR 0072).
 const EARLIER_IN_FORCE_NO_SESSION: &str = "The tracking cutoff of an earlier confirmation has not \
      been stood down: the mount was confirmed while it tracked, so go-to and tracking on are \
      refused. To stand it down, confirm the stopped mount when asked, after Stop or the cutoff has \
@@ -1374,7 +1374,7 @@ impl Engine {
 
     /// The claim whose stand-down is offered with no sequence waiting for it:
     /// with no session, the kept one, whether the `mount` command made it or a
-    /// session did (ADR 0063, ADR 0071); in a session, that of a finished
+    /// session did (ADR 0063, ADR 0072); in a session, that of a finished
     /// sequence with no light to take (ADR 0062), or of a paused or stopped
     /// one whose plan has no lights (ADR 0066).
     fn offered_to(&self) -> Option<&Arc<Mount>> {
@@ -1397,7 +1397,7 @@ impl Engine {
     /// operator skipped them, asks no stand-down before it runs. Where
     /// [`Engine::offered_to`] names a claim and no other question is open, the
     /// stand-down is offered whenever the gate has one to ask, and withdrawn
-    /// when that no longer holds (ADR 0062, ADR 0063, ADR 0066, ADR 0071).
+    /// when that no longer holds (ADR 0062, ADR 0063, ADR 0066, ADR 0072).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
