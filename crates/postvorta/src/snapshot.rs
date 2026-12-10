@@ -124,7 +124,8 @@ pub(crate) fn wheel(report: Option<FilterWheelReport>) -> Value {
     })
 }
 
-/// The mount's readings.
+/// The mount's readings. A settled position carries, as `text`, the words the
+/// mount-state prompt has it in.
 pub(crate) fn mount(report: &MountReport) -> Value {
     json!({
         "connection": reading(&report.connection, word),
@@ -132,7 +133,7 @@ pub(crate) fn mount(report: &MountReport) -> Value {
         "park": reading(&report.park, word),
         "pier_side": reading(&report.pier_side, word),
         "position": reading(&report.position, |p| json!({
-            "ra_hours": p.ra().get(), "dec_degrees": p.dec().get(),
+            "ra_hours": p.ra().get(), "dec_degrees": p.dec().get(), "text": p.in_words(),
         })),
     })
 }
