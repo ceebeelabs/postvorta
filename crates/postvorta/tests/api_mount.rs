@@ -461,10 +461,16 @@ fn a_stalled_phd2_does_not_hold_the_mounts_second_abort() {
 fn stop_with_no_session_is_sent_and_claims_nothing_it_cannot_reach() {
     let rig = Rig::start();
     rig.connect_mount_elsewhere(false);
-    rig.core.stop();
+    let said = rig.core.stop();
     let state = rig.core.until("the stop", |state| {
         state["stop"]["mount"]["state"] != "sending"
     });
+    // The answer and the result name the same press.
+    assert_eq!(
+        said,
+        json!({"status": "accepted", "run_id": state["run_id"], "press": 1})
+    );
+    assert_eq!(state["stop"]["press"], 1, "{state:#}");
     assert_eq!(state["stop"]["mount"]["state"], "done", "{state:#}");
     assert_eq!(state["stop"]["guider"]["state"], "done", "{state:#}");
     assert_eq!(rig.mount_sent(ABORT), 1);
@@ -476,9 +482,9 @@ fn stop_with_no_session_is_sent_and_claims_nothing_it_cannot_reach() {
     rig.phd2.go_away();
     rig.core.server.drop_connections();
     rig.core.server.ignore_next(MOUNT, ABORT);
-    rig.core.stop();
+    assert_eq!(rig.core.stop()["press"], 2);
     let state = rig.core.until("the second stop", |state| {
-        state["stop"]["mount"]["state"] != "sending"
+        state["stop"]["press"] == 2 && state["stop"]["mount"]["state"] != "sending"
     });
     for one in ["mount", "guider"] {
         assert_eq!(state["stop"][one]["state"], "not_confirmed", "{state:#}");

@@ -160,10 +160,15 @@ impl Commands {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The operator's Stop. It asks for no ID and waits for nothing.
-    pub(crate) fn stop(&self) {
-        self.presses.press();
+    /// The operator's Stop. It asks for no ID and waits for nothing. The
+    /// answer names the press, as the state's `stop.press` does (ADR 0064).
+    pub(crate) fn stop(&self) -> Reply {
+        let press = self.presses.press();
         self.pressed.send_replace(());
+        Reply {
+            status: 200,
+            body: json!({ "status": "accepted", "run_id": self.run_id, "press": press }),
+        }
     }
 
     /// Takes one request body.
