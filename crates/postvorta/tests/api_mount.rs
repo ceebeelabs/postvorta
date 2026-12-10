@@ -1805,11 +1805,66 @@ fn a_stop_while_the_mount_is_claimed_or_asked_about_leaves_no_claim_and_no_quest
     }
 }
 
+/// A driver already reported disconnected refuses the command before the
+/// operator is asked to approve anything.
+#[test]
+fn a_mount_reported_disconnected_is_refused_before_the_cutoff_is_asked() {
+    let rig = Rig::start();
+    rig.core.until("the mount's driver", |state| {
+        state["mount"]["readings"]["connection"]["value"] == "disconnected"
+    });
+    let (status, said) = rig.core.command("mount", json!({}));
+    assert_eq!(status, 409, "{said}");
+    let reason = said["reason"].as_str().unwrap();
+    assert!(reason.contains("driver is not connected"), "{reason}");
+    let state = rig.core.state();
+    assert!(state["prompt"].is_null(), "{state:#}");
+    assert_eq!(state["mount"]["cutoff_running"], false, "{state:#}");
+    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+}
+
+/// So does a driver whose connection is in alert, which the claim would take
+/// for a disconnected one.
+#[test]
+fn a_mount_whose_connection_is_in_alert_is_refused_before_the_cutoff_is_asked() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(false);
+    rig.core.server.update(
+        MOUNT,
+        "CONNECTION",
+        PulseState::Alert,
+        &[("CONNECT", "On"), ("DISCONNECT", "Off")],
+    );
+    rig.core.until("a connection in alert", |state| {
+        state["mount"]["readings"]["connection"]["state"] == "alert"
+    });
+    let (status, said) = rig.core.command("mount", json!({}));
+    assert_eq!(status, 409, "{said}");
+    assert!(said["reason"].as_str().unwrap().contains("not connected"));
+    assert!(rig.core.state()["prompt"].is_null());
+}
+
 #[test]
 fn a_mount_whose_driver_is_not_connected_is_not_connected_with_no_session() {
+    // It is connected when the command is sent, and no longer when the
+    // cutoff is approved.
     let rig = Rig::start();
+    rig.connect_mount_elsewhere(false);
+    rig.core.until("a connected mount", |state| {
+        state["mount"]["readings"]["connection"]["value"] == "connected"
+    });
     rig.core.done("mount", json!({}));
     let id = rig.prompt("cutoff_limit")["id"].clone();
+    rig.core.server.update(
+        MOUNT,
+        "CONNECTION",
+        PulseState::Ok,
+        &[("CONNECT", "Off"), ("DISCONNECT", "On")],
+    );
+    rig.core.until("a disconnected mount", |state| {
+        state["mount"]["readings"]["connection"]["value"] == "disconnected"
+    });
+    let before = commanded(&rig.core.server, MOUNT);
     let (status, said) = rig.core.command("confirm", json!({"prompt_id": id}));
     assert_eq!(status, 409, "{said}");
     assert!(said["reason"].as_str().unwrap().contains("not connected"));
@@ -1819,7 +1874,7 @@ fn a_mount_whose_driver_is_not_connected_is_not_connected_with_no_session() {
     assert!(state["prompt"].is_null(), "{state:#}");
     assert_eq!(state["mount"]["cutoff_running"], false, "{state:#}");
     // The connection is a command, and a command needs a session's record.
-    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+    assert_eq!(commanded(&rig.core.server, MOUNT), before);
 }
 
 #[test]
