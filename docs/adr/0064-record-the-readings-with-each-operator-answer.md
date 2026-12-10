@@ -1,4 +1,4 @@
-# 0061. Record the readings held when an operator's answer is taken
+# 0064. Record the readings held when an operator's answer is taken
 
 - Status: Proposed
 - Date: 2026-12-10

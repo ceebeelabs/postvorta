@@ -2568,7 +2568,7 @@ fn a_lost_guider_is_still_asked_about_after_the_lights_are_skipped() {
 }
 
 /// An answer refused because the mount's sync data changed since the question
-/// writes no record of readings (ADR 0061); the answer to the new one does.
+/// writes no record of readings (ADR 0064); the answer to the new one does.
 #[test]
 fn an_answer_refused_as_stale_records_nothing() {
     let rig = Rig::start();

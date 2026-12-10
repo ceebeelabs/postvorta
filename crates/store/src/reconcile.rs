@@ -80,7 +80,7 @@ pub struct Report {
     /// sent to the mount or PHD2 (ADR 0045). A saved one is for the operator
     /// to judge. It stops nothing.
     pub stopped_during: BTreeSet<(FrameId, u32)>,
-    /// Each `operator_answered` record, in the journal's order (ADR 0061).
+    /// Each `operator_answered` record, in the journal's order (ADR 0064).
     /// It is shown and stops nothing: nothing is decided from it.
     pub answers: Vec<AnsweredRecord>,
 }

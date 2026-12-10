@@ -203,7 +203,7 @@ impl Core {
     }
 
     /// Answers the open prompt of `kind` with `verb` and checks that the
-    /// journal then holds the readings the state showed with it (ADR 0061).
+    /// journal then holds the readings the state showed with it (ADR 0064).
     /// With no session there is no journal, and nothing is checked.
     pub fn answer(&self, verb: &str, kind: &str, more: Value) -> Value {
         let id = self.until(kind, |state| state["prompt"]["kind"] == kind)["prompt"]["id"].clone();

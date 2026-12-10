@@ -115,7 +115,7 @@ What a running sequence says of a frame that is not saved comes from the records
 
 ### Readings with an answer
 
-When the core accepts the operator's answer to a prompt, it appends `operator_answered` with the readings it held then: what its state was read from, not what a browser rendered, which the core cannot know. Nothing is decided from the record. Reconcile lists these records, and opening a session again shows the latest ([ADR 0061](adr/0061-record-the-readings-with-each-operator-answer.md)).
+When the core accepts the operator's answer to a prompt, it appends `operator_answered` with the readings it held then: what its state was read from, not what a browser rendered, which the core cannot know. Nothing is decided from the record. Reconcile lists these records, and opening a session again shows the latest ([ADR 0064](adr/0064-record-the-readings-with-each-operator-answer.md)).
 
 Each reading keeps its state: `settled` with `property` (`idle` or `ok`) and `value`, `busy` or `alert` with `last` where there is one, or `unknown` with `why`. `sync_delta` never has `last`, which would hold the names the driver gives its numbers.
 
@@ -126,7 +126,7 @@ Each reading keeps its state: `settled` with `property` (`idle` or `ok`) and `va
 | `filter_wheel` | `connection`, `slot` | the configuration says there is none |
 | `guider` | `state`, `equipment` of PHD2 | PHD2 is neither claimed nor read |
 
-No name, profile or other text of a device is kept, and neither is the sidereal time or an hour angle. So the record holds no serial number and no site coordinate. A position is a point on the sky; ADR 0061 says what can still be worked out from the position of a parked mount.
+No name, profile or other text of a device is kept, and neither is the sidereal time or an hour angle. So the record holds no serial number and no site coordinate. A position is a point on the sky; ADR 0064 says what can still be worked out from the position of a parked mount.
 
 Every prompt's answer has the record where there is a session's journal. A claim made with no session has none. The record is written only for an answer that is taken: one refused as stale writes nothing. It is submitted before a flip, and for the other prompts once the answer has been taken, and nothing waits for the write. So a stop of the core right after an answer can lose it. A failed append is told to the operator, and like any failed append it ends the journal's writing; the frame commit is not changed by it, and no committed frame is.
 

@@ -1388,7 +1388,7 @@ impl Engine {
     }
 
     /// The devices' readings as the core holds them now, from the sources the
-    /// state is published from (ADR 0061).
+    /// state is published from (ADR 0064).
     fn readings(&self) -> Readings {
         let sources = self.view.sources.as_ref();
         let mount = self.config.mount.as_ref().and_then(|_| {
@@ -2563,7 +2563,7 @@ fn never<T>() -> RecordedReading<T> {
 }
 
 /// The record of what the devices reported. Only what is named here is kept:
-/// no serial number, name, profile or sidereal time (ADR 0061).
+/// no serial number, name, profile or sidereal time (ADR 0064).
 fn record_of(
     mount: Option<MountReport>,
     camera: Option<CameraReport>,
@@ -2877,7 +2877,7 @@ mod tests {
 
     /// The names in a driver's sync data are its own text, which may name
     /// anything: the record holds none, whatever the reading's state (ADR
-    /// 0061).
+    /// 0064).
     #[test]
     fn the_record_holds_no_name_a_driver_gives_the_sync_data() {
         let named = || {

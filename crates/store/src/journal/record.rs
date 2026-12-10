@@ -166,7 +166,7 @@ pub enum Entry {
         mount_dec_degrees: f64,
     },
     /// The core accepted the operator's answer to a prompt, and these are the
-    /// readings it held then (ADR 0061). Nothing is decided from it. Since
+    /// readings it held then (ADR 0064). Nothing is decided from it. Since
     /// format version 11.
     OperatorAnswered {
         /// The prompt's kind, a name of our own.
@@ -212,7 +212,7 @@ pub enum CoverWord {
 
 /// The devices' readings as the core held them. Only the members named here
 /// are kept: no name, serial number, profile, sidereal time or other text a
-/// device gave (ADR 0061). A device is absent where the core had none to
+/// device gave (ADR 0064). A device is absent where the core had none to
 /// publish.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

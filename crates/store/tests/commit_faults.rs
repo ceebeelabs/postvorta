@@ -128,7 +128,7 @@ fn a_delivery_under_way_is_not_saved_after_a_failed_sync() {
     assert!(!root.directory().join(part(2, 1)).exists());
 }
 
-/// A failed append of the record of an operator's answer (ADR 0061) loses and
+/// A failed append of the record of an operator's answer (ADR 0064) loses and
 /// changes no frame: the committed one stays saved, and nothing more is saved
 /// through a journal that cannot be written.
 #[test]
