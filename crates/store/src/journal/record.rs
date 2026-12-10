@@ -178,8 +178,8 @@ pub enum Entry {
     },
     /// The operator skipped these lights (ADR 0067): the sequence then open
     /// does not take them. It says why they were not taken and nothing is
-    /// decided from it: opening the session again brings them back. Since
-    /// format version 12.
+    /// decided from it: opening the session again brings them back, and the
+    /// operator is told so (ADR 0070). Since format version 12.
     LightsSkipped {
         /// The frames skipped by this command.
         #[serde(with = "frame_ids")]
