@@ -519,7 +519,7 @@ impl fmt::Display for ResolveError {
             Self::NoSuchStep => f.write_str("there is no such unknown step to resolve"),
             Self::StateNotShown(command) => write!(
                 f,
-                "a step like {command:?} is resolved after the device's state, read now, has \
+                "a step like \"{command}\" is resolved after the device's state, read now, has \
                  been shown to the operator; none was given"
             ),
             Self::Journal(error) => error.fmt(f),

@@ -697,7 +697,7 @@ fn an_unknown_filter_move_is_resolved_before_the_session_goes_on() {
     let steps = state["unknown_steps"].as_array().unwrap();
     assert_eq!(steps.len(), 1, "{state:#}");
     let command = steps[0]["command"].as_str().unwrap();
-    assert!(command.contains("Filter"), "{command}");
+    assert!(command.starts_with("select filter slot "), "{command}");
     assert_eq!(exposures(&core.server), 0);
     core.lose_the_temperature();
     core.answer("resolve", "unknown_step", json!({}));

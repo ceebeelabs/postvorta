@@ -703,7 +703,7 @@ fn a_session_is_not_resumed_over_a_finding_or_an_unresolved_step() {
         for _ in 0..2 {
             let error = reopen(&root, &spy).await.err().unwrap();
             let shown = error.to_string();
-            assert!(shown.contains("Filter { slot: 2 }"), "{shown}");
+            assert!(shown.contains("(select filter slot 2)"), "{shown}");
         }
     });
 }
@@ -728,7 +728,7 @@ fn a_resolved_filter_move_lets_the_session_open_and_capture() {
         let error = reopen(&root, &spy).await.err().unwrap();
         let shown = error.to_string();
         assert!(shown.contains("step 1"), "{shown}");
-        assert!(shown.contains("Filter { slot: 2 }"), "{shown}");
+        assert!(shown.contains("(select filter slot 2)"), "{shown}");
         assert!(
             shown.contains("which slot it is at, is not known"),
             "{shown}"

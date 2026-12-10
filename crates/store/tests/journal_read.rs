@@ -806,7 +806,7 @@ fn a_recorded_position_is_shown() {
     let shown = report.answers[0].to_string();
     assert!(
         shown.contains("tracking on, ")
-            && shown.contains("position {\"dec_degrees\":20.0,\"ra_hours\":1.5}"),
+            && shown.contains("position RA 01h 30m 00s, Dec +20° 00′ 00″ of date"),
         "{shown}"
     );
 }

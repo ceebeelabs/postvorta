@@ -34,8 +34,8 @@ use postvorta_indi::{
 };
 use postvorta_model::{
     Availability, CameraReport, DeviceEvent, FilterWheelReport, FrameId, GuiderReport,
-    GuiderStatus, Link, MountReport, MountStatus, Outcome, Park, PierSide, Reading, SessionId,
-    Solver, Tracking, UtcSecond, Why, for_operator,
+    GuiderStatus, InWords, Link, MountReport, MountStatus, Outcome, Park, PierSide, Reading,
+    SessionId, Solver, Tracking, UtcSecond, Why, for_operator,
 };
 use postvorta_motion::{
     CutReport, FlipPrompt, NoStandDown, Plan as Meridian, Proposal, SecondSide, StandDownPrompt,
@@ -115,6 +115,13 @@ const EARLIER_IN_FORCE: &str = "The tracking cutoff of an earlier confirmation h
      stood down: the mount was confirmed while it tracked, so go-to and tracking on are refused. \
      To stand it down, stop the mount if it still tracks and confirm the stopped mount when \
      asked, or let a confirmed flip do so.";
+/// The same, of the claim the `mount` command made, where there is no
+/// session's question and no flip (ADR 0063).
+const EARLIER_IN_FORCE_NO_SESSION: &str = "The tracking cutoff of an earlier confirmation has not \
+     been stood down: the mount was confirmed while it tracked, so go-to and tracking on are \
+     refused. To stand it down, confirm the stopped mount when asked, after Stop or the cutoff has \
+     stopped it. If the mount's state is unknown, use the mount command again with no session \
+     open.";
 const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
      cutoff sends nothing while the mount's state is unknown.";
 
@@ -177,7 +184,8 @@ enum Ask {
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
     /// The stand-down offered after a sequence with no light to take (issue
-    /// #367, ADR 0062). Nothing waits for it, and answering it runs nothing.
+    /// #367, ADR 0062), or with no session (ADR 0063). Nothing waits for it,
+    /// and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
     Flip(FlipPrompt),
@@ -1151,7 +1159,7 @@ impl Engine {
     fn calibration_question(&self) -> Option<(Ask, String)> {
         let side = self.mount.as_ref()?.phd2.standing()?.calibration_to_check?;
         let text = format!(
-            "check in PHD2 that the calibration just made is saved with the {side:?} pier side, \
+            "check in PHD2 that the calibration just made is saved with the {side} pier side, \
              and confirm only if it is: it is then reused"
         );
         Some((Ask::CalibrationSide(side), text))
@@ -1308,17 +1316,37 @@ impl Engine {
         }
     }
 
+    /// The claim the `mount` command made, once the operator confirmed it.
+    fn commanded_claim(&self) -> Option<&Arc<Mount>> {
+        self.held.as_ref().filter(|mount| mount.sessionless)
+    }
+
+    /// The claim whose stand-down is offered with no sequence waiting for it:
+    /// with no session, that of the `mount` command (ADR 0063); in a session,
+    /// that of a finished sequence with no light to take (ADR 0062).
+    fn offered_to(&self) -> Option<&Arc<Mount>> {
+        if self.no_session_open().is_ok() {
+            return self.commanded_claim();
+        }
+        let done_without_lights = self.view.status == "finished"
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| !live.lights || live.sequence.lights_all_skipped());
+        self.mount.as_ref().filter(|_| done_without_lights)
+    }
+
     /// A sequence with no light to take, whether its plan has none or the
     /// operator skipped them, asks no stand-down before it runs. Once it has
-    /// finished, the stand-down is offered whenever the gate has one to ask,
-    /// and withdrawn when that no longer holds (ADR 0062).
+    /// finished, and with no session on the claim of the `mount` command, the
+    /// stand-down is offered whenever the gate has one to ask, and withdrawn
+    /// when that no longer holds (ADR 0062, ADR 0063).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
         {
             let holds = self
-                .mount
-                .as_ref()
+                .offered_to()
                 .is_some_and(|mount| mount.gate().stand_down_still_asked(asked));
             if !holds {
                 self.view.prompt = None;
@@ -1329,15 +1357,10 @@ impl Engine {
             }
             return;
         }
-        let done_without_lights = self.view.status == "finished"
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|live| !live.lights || live.sequence.lights_all_skipped());
-        if !done_without_lights || self.view.prompt.is_some() {
+        if self.view.prompt.is_some() {
             return;
         }
-        let Some(mount) = self.mount.as_ref() else {
+        let Some(mount) = self.offered_to() else {
             return;
         };
         if let Ok(prompt) = mount.gate().ask_stand_down() {
@@ -1508,7 +1531,7 @@ impl Engine {
                 Ok(Next::Run(json!({})))
             }
             Ask::StandDown(prompt) => {
-                let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate();
+                let gate = self.offered_to().ok_or(ANSWERED)?.gate();
                 gate.stand_down(prompt).map_err(not_stood_down)?;
                 self.record(answered);
                 Ok(Next::Answer(json!({})))
@@ -1966,7 +1989,7 @@ impl Engine {
         let shown = self.shown(&command);
         if !filter && shown.is_none() {
             self.view.say(format!(
-                "the outcome of step {step} ({command:?}) is unknown, and the state needed to \
+                "the outcome of step {step} ({command}) is unknown, and the state needed to \
                  decide on it is not reported here: the session stays stopped"
             ));
             return;
@@ -1988,7 +2011,7 @@ impl Engine {
             state.push_str(&format!(" Position: {position}."));
         }
         let text = format!(
-            "the outcome of step {step} ({command:?}) is unknown.{state} Resolving it treats the \
+            "the outcome of step {step} ({command}) is unknown.{state} Resolving it treats the \
              step as not done; nothing is sent."
         );
         let ask = Ask::Step {
@@ -2119,17 +2142,20 @@ impl Engine {
             (Some(mount), Some(_)) if !mount.confirmed() => EARLIER_NOTE,
             _ => CLAIMED_NOTE,
         };
+        let in_force = match &self.mount {
+            Some(mount) => mount.earlier_cutoff_in_force().then_some(EARLIER_IN_FORCE),
+            None => self
+                .commanded_claim()
+                .is_some_and(|mount| mount.earlier_cutoff_in_force())
+                .then_some(EARLIER_IN_FORCE_NO_SESSION),
+        };
         let state = match shown.gate().state() {
-            State::Known(phase) => format!("{phase:?}").to_lowercase(),
+            State::Known(phase) => phase.to_string(),
             State::Unknown(cause) => format!("unknown: {cause}"),
         };
         json!({
             "cutoff": cutoff.map(|cut| cut.to_string()),
-            "cutoff_in_force": self
-                .mount
-                .as_ref()
-                .is_some_and(|mount| mount.earlier_cutoff_in_force())
-                .then_some(EARLIER_IN_FORCE),
+            "cutoff_in_force": in_force,
             "kept_cutoff_without_phd2": self
                 .held
                 .as_ref()
@@ -2227,7 +2253,7 @@ impl Engine {
                 _ => Vec::new(),
             };
             let pier_side = match &prompt.ask {
-                Ask::Target { expected } => expected.map(|side| format!("{side:?}").to_lowercase()),
+                Ask::Target { expected } => expected.map(|side| side.to_string()),
                 _ => None,
             };
             json!({
@@ -2245,7 +2271,7 @@ impl Engine {
             .flat_map(|resolving| &resolving.report.unknown_steps)
             // An exposure is taken again without a decision.
             .filter(|(_, command)| !matches!(command, RecordedStep::Exposure { .. }))
-            .map(|(step, command)| json!({ "step": step, "command": format!("{command:?}") }))
+            .map(|(step, command)| json!({ "step": step, "command": command.to_string() }))
             .collect();
         let mut state = json!({
             "version": snapshot::VERSION,
@@ -2385,12 +2411,12 @@ fn not_stood_down(why: NoStandDown) -> String {
 }
 
 /// A reading's report in words: `None` if there is none.
-fn reported<T: std::fmt::Debug>(reading: &Reading<T>) -> Option<String> {
+fn reported<T: InWords>(reading: &Reading<T>) -> Option<String> {
     match reading {
         Reading::Unknown(_) => None,
         Reading::Busy(last) => Some(format!("busy ({})", words(last.described()))),
         Reading::Alert(last) => Some(format!("in alert ({})", words(last.described()))),
-        Reading::Settled(_) => reading.settled().map(|value| format!("{value:?}")),
+        Reading::Settled(_) => reading.settled().map(InWords::in_words),
     }
 }
 
@@ -2586,11 +2612,10 @@ fn record_of(
                 })
             }),
             sync_points: RecordedReading::of(&report.sync_points, |&n| n),
-            // Its last report, in words, holds the driver's names.
-            sync_delta: RecordedReading::of(&report.sync_delta, |delta| {
+            // Its last report, in words, would hold the driver's names.
+            sync_delta: RecordedReading::of_without_last(&report.sync_delta, |delta| {
                 delta.iter().map(|one| one.value).collect()
-            })
-            .without_last(),
+            }),
         }),
         camera: camera.map_or_else(
             || CameraReadings {

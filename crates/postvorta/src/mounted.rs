@@ -110,6 +110,8 @@ pub(crate) struct Mount {
     pub(crate) meridian: Meridian,
     running: RunningMount<Guided<Phd2Control, Phd2Client>, Arc<Detachable>>,
     journal: Arc<Detachable>,
+    /// Claimed with the `mount` command, with no session (ADR 0053).
+    pub(crate) sessionless: bool,
     /// The operator has confirmed the mount at this claim's gate.
     confirmed: AtomicBool,
     pub(crate) phd2: Phd2Client,
@@ -197,6 +199,7 @@ pub(crate) async fn attach(
     // stalled disk would hold Stop.
     let (deadlines, settle, limits) = (setup.deadlines, setup.settle, setup.limits);
     let claimed = client.clone();
+    let sessionless = journal.is_none();
     let journal = Arc::new(journal.map_or_else(Detachable::none, Detachable::new));
     let recording = journal.clone();
     let started = BlockingThreads.run(move || {
@@ -221,6 +224,7 @@ pub(crate) async fn attach(
         meridian,
         running,
         journal,
+        sessionless,
         confirmed: AtomicBool::new(false),
         phd2,
         client,
@@ -249,7 +253,7 @@ impl Mount {
         }
         self.gate()
             .confirm_state(prompt, Some(acknowledged))
-            .map_err(|why| format!("the mount's state was not confirmed: {why:?}"))?;
+            .map_err(|why| format!("the mount's state was not confirmed: {why}"))?;
         self.confirmed.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -434,7 +438,7 @@ impl Mount {
                     Err(why) if Instant::now() >= until => {
                         return Err(format!(
                             "the mount's state is unknown ({cause}) and cannot be confirmed from \
-                             its reports: {why:?}"
+                             its reports: {why}"
                         ));
                     }
                     Err(_) => sleep(AGAIN).await,

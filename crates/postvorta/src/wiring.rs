@@ -106,7 +106,7 @@ impl fmt::Display for SessionError {
                 for (step, command) in unresolved(report) {
                     write!(
                         f,
-                        "; the outcome of step {step} ({command:?}) is unknown: it was asked \
+                        "; the outcome of step {step} ({command}) is unknown: it was asked \
                          and no outcome was recorded, so {}",
                         what_is_not_known(command)
                     )?;
