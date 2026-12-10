@@ -173,6 +173,16 @@ test("a stopped capture path keeps Start and Resume off, and Stop on", () => {
   assert.equal(page.el("stop").disabled, false);
 });
 
+test("a cutoff with no PHD2 connection is said among the alerts", () => {
+  const page = load();
+  const text = "The tracking cutoff has no connection to PHD2";
+  const alerts = () => page.el("alerts").children.map((child) => child.textContent);
+  page.say({ mount: { note: "", cutoff_without_phd2: text } });
+  assert.deepEqual(alerts(), [text]);
+  page.say({ mount: { note: "", cutoff_without_phd2: null } });
+  assert.deepEqual(alerts(), []);
+});
+
 test("a new prompt's button is held back for a second", () => {
   const page = load();
   page.say({ prompt: FLIP });
