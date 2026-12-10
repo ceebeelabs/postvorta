@@ -1,7 +1,6 @@
 //! The browser interface (ADR 0032, ADR 0033; docs/07-architecture.md,
-//! section 7): what is served, and what the state holds for it. There are no
-//! JavaScript tests: the script is looked at only as text, and the page is
-//! walked through by hand.
+//! section 7): what is served, and what the state holds for it. Here the
+//! script is looked at only as text; `page.test.js` runs it (ADR 0060).
 
 mod common;
 mod core_client;
@@ -172,8 +171,6 @@ fn the_script_inserts_only_text_and_makes_ids_from_the_secure_source() {
     assert!(script.contains("crypto.getRandomValues("));
 }
 
-/// A double tap on one prompt's button must not answer the next prompt unread.
-/// As text only: this does not run the script.
 /// The picture is labeled gray, and a color frame says it is color. As text
 /// only: this does not run the script.
 #[test]
@@ -185,24 +182,6 @@ fn the_page_labels_the_preview_as_gray() {
     assert!(script.contains("Gray preview of"));
     let page = get(&core.served, "/");
     assert!(body(&page).contains("id=\"preview\""));
-}
-
-/// A stream that goes quiet is shown as stale, and nothing is sent from it.
-/// As text only: this does not run the script.
-#[test]
-fn the_script_marks_a_quiet_stream_stale_and_sends_nothing_from_it() {
-    let core = start();
-    let answer = get(&core.served, "/app.js");
-    let script = body(&answer);
-    for line in [
-        "const STALE_MS = 15000;",
-        "source.addEventListener(\"alive\", heard);",
-        "const off = !connected || stale || sending;",
-        "setInterval(checkStale, 1000);",
-        "The view is STALE",
-    ] {
-        assert!(script.contains(line), "not in the script: {line}");
-    }
 }
 
 /// The header says whether the core is reachable from the network, whichever
@@ -245,40 +224,6 @@ fn the_script_shows_a_stopped_capture_path_and_keeps_start_and_resume_off() {
     }
     // Stop is never among the buttons that this turns off.
     assert!(!script.contains("byId(\"stop\").disabled"));
-}
-
-#[test]
-fn the_script_holds_back_a_new_prompts_button() {
-    let core = start();
-    let answer = get(&core.served, "/app.js");
-    let script = body(&answer);
-    for line in [
-        "const PROMPT_DELAY_MS = 1000;",
-        // Being connected or idle does not make it active early.
-        "for (const button of answerButtons) button.disabled = off || button.isNew;",
-        "button.isNew = true;",
-        "setTimeout(() => {\n    button.isNew = false;\n    enable();\n  }, PROMPT_DELAY_MS);",
-    ] {
-        assert!(script.contains(line), "not in the script: {line}");
-    }
-}
-
-/// RA and Dec may be typed as decimals or as sexagesimal, and are sent as
-/// numbers. As text only: this does not run the script.
-#[test]
-fn the_script_reads_sexagesimal_and_decimal_positions() {
-    let core = start();
-    let answer = get(&core.served, "/app.js");
-    let script = body(&answer);
-    for line in [
-        "function coordinate(text, what, hours) {",
-        "if (!/[\\s:]/.test(typed)) return number(typed, what, false);",
-        "ra_hours: coordinate(text(\"ra\"), `${at}, RA`, true),",
-        "dec_degrees: coordinate(text(\"dec\"), `${at}, Dec`, false),",
-        "has minutes or seconds of 60 or more",
-    ] {
-        assert!(script.contains(line), "not in the script: {line}");
-    }
 }
 
 #[test]
