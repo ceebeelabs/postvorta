@@ -1,4 +1,4 @@
-# 0068. Replace a PHD2 connection that no longer answers
+# 0069. Replace a PHD2 connection that no longer answers
 
 - Status: Proposed
 - Date: 2026-12-10

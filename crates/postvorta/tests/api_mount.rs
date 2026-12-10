@@ -1072,7 +1072,7 @@ fn a_kept_claim_connects_phd2_again_and_its_cutoff_stops_it() {
     rig.phd2.come_back().unwrap();
     rig.phd2_connected(1);
     // Connecting again commands nothing: at most PHD2 is asked whether it
-    // still answers (ADR 0068).
+    // still answers (ADR 0069).
     for request in &rig.phd2.received()[sent..] {
         assert_eq!(request.method, "get_app_state");
     }
@@ -1236,7 +1236,7 @@ impl Rig {
 }
 
 /// A connection that stays open to a PHD2 that no longer answers is replaced,
-/// so that the cutoff can still stop PHD2 (ADR 0068).
+/// so that the cutoff can still stop PHD2 (ADR 0069).
 #[test]
 fn a_kept_claim_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
     let (rig, session) = Rig::tracking_darks();
@@ -1271,7 +1271,7 @@ fn a_running_sequence_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it(
 
 /// During a light exposure the sequence reads PHD2's state again and again,
 /// at the same pace as the connection is asked whether it still answers. Those
-/// unanswered reads do not keep it (ADR 0068).
+/// unanswered reads do not keep it (ADR 0069).
 #[test]
 fn a_long_light_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
     let rig = Rig::configured(&[], |text| {
