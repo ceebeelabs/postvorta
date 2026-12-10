@@ -233,24 +233,43 @@ impl Operator<'_> {
     }
 
     /// Moves the fake mount's sidereal time and returns once the core has had
-    /// it. The fake sends it with its next poll, on the mount's connection; an
-    /// exposure released before that can be followed by the next light's check
-    /// against the old time, and then no flip is offered.
+    /// it; an exposure released before that can be followed by the next
+    /// light's check against the old time, and then no flip is offered.
+    ///
+    /// The state does not show the sidereal time. So once the fake has sent
+    /// it, the mount reports a declination a few arcseconds off, which the
+    /// state does show. The core takes in the messages of the mount's
+    /// connection in order, so a state with that declination comes from a
+    /// core that has the new time.
     fn move_sidereal_time(&self, hours: f64) {
-        self.indi.set_sidereal_time(hours);
-        let sent = || {
-            let property = self.indi.property(MOUNT, "TIME_LST").unwrap();
-            let lst = property.members.iter().find(|m| m.name == "LST").unwrap();
-            // The clock has run on since; the old time is an hour behind.
-            (lst.value.parse::<f64>().unwrap() - hours).abs() < 0.1
+        const POSITION: &str = "EQUATORIAL_EOD_COORD";
+        let number = |name: &str, member: &str| {
+            let property = self.indi.property(MOUNT, name).unwrap();
+            let found = property.members.iter().find(|m| m.name == member);
+            (found.unwrap().value.parse::<f64>().unwrap(), property.state)
         };
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !sent() {
-            assert!(Instant::now() < deadline, "the mount's time was not sent");
-            thread::sleep(Duration::from_millis(5));
-        }
-        // The core reads it from the connection; the state does not show it.
-        thread::sleep(Duration::from_millis(500));
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        self.indi.set_sidereal_time(hours);
+        // The fake sends it with its next poll. The clock has run on since;
+        // the old time is an hour behind.
+        wait_for("the mount's time was not sent", &|| {
+            (number("TIME_LST", "LST").0 - hours).abs() < 0.1
+        });
+        let (dec, state) = number(POSITION, "DEC");
+        let marked = dec + 0.001;
+        self.indi
+            .update(MOUNT, POSITION, state, &[("DEC", &marked.to_string())]);
+        wait_for("the core did not read the mount's new time", &|| {
+            let state = self.core.state();
+            let shown = &state["mount"]["readings"]["position"]["value"]["dec_degrees"];
+            shown.as_f64().is_some_and(|d| (d - marked).abs() < 1e-9)
+        });
     }
 
     fn run(&mut self) -> Value {
