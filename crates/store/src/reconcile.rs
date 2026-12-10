@@ -25,7 +25,7 @@ use crate::folders::{self, Unprepared};
 use crate::fs::{FileSystem, Listed};
 use crate::journal::{
     CoverWord, Decision, Durations, Entry, Finding, FindingDecision, FrameKind, Journal, Opened,
-    RecordedResult, RecordedStep,
+    Readings, RecordedResult, RecordedStep,
 };
 
 const QUARANTINE: &str = "quarantine";
@@ -80,6 +80,33 @@ pub struct Report {
     /// sent to the mount or PHD2 (ADR 0045). A saved one is for the operator
     /// to judge. It stops nothing.
     pub stopped_during: BTreeSet<(FrameId, u32)>,
+    /// Each `operator_answered` record, in the journal's order (ADR 0064).
+    /// It is shown and stops nothing: nothing is decided from it.
+    pub answers: Vec<AnsweredRecord>,
+}
+
+/// An `operator_answered` record: the readings the core held when it accepted
+/// the operator's answer to a prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnsweredRecord {
+    /// When it was written, UTC.
+    pub at: String,
+    /// The prompt's kind.
+    pub prompt: String,
+    pub command_id: String,
+    pub readings: Readings,
+}
+
+impl fmt::Display for AnsweredRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the operator's answer to the {} prompt was accepted at {} with these readings: {}",
+            self.prompt.replace('_', " "),
+            self.at,
+            self.readings
+        )
+    }
 }
 
 /// A `target_centered` record: the target the sequence last centered, and
@@ -472,7 +499,7 @@ pub struct Resolution {
     pub command_id: String,
     /// The device's state as read now and shown to the operator before they
     /// decided (ADR 0008, ADR 0010). Needed for every step but a filter move
-    /// and an exposure; not recorded, since the record is a version 1 line.
+    /// and an exposure; not part of the record, which is a version 1 line.
     pub shown_state: Option<String>,
 }
 
@@ -626,6 +653,7 @@ struct History {
     cover: Cover,
     centered: Option<CenteredRecord>,
     light_sides: Vec<(FrameId, Option<PierSide>)>,
+    answers: Vec<AnsweredRecord>,
 }
 
 impl History {
@@ -766,6 +794,16 @@ impl History {
                         mount_dec_degrees: *mount_dec_degrees,
                     });
                 }
+                Entry::OperatorAnswered {
+                    prompt,
+                    command_id,
+                    readings,
+                } => history.answers.push(AnsweredRecord {
+                    at: record.at.clone(),
+                    prompt: prompt.clone(),
+                    command_id: command_id.clone(),
+                    readings: (**readings).clone(),
+                }),
                 Entry::CoverConfirmed { cover, .. } => {
                     history.cover = match cover {
                         CoverWord::On => Cover::On,
@@ -1387,6 +1425,7 @@ pub fn reconcile(
         cover: history.cover,
         centered: history.centered,
         light_sides: history.light_sides,
+        answers: history.answers,
     };
     Ok((journal, report))
 }

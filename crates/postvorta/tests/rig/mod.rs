@@ -539,6 +539,7 @@ pub async fn reopen(root: &TempRoot, spy: &Spy) -> Result<Session, SessionError>
         "run-2".into(),
         spy.environment(),
         Box::new(spy.clone()),
+        |_| {},
     )
     .await
 }
