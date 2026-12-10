@@ -309,10 +309,27 @@ fn the_walkthrough_finishes_a_dark_and_brings_up_the_kept_claims_notice() {
     rig.claim_with_no_session();
     rig.confirm("mount_state");
     says_without_phd2(&rig, None);
+    // The claim's first connection read PHD2.
+    let state = rig.core.state();
+    for read in ["profile", "equipment"] {
+        assert_eq!(
+            state["mount"]["guider"][read]["state"], "settled",
+            "{state:#}"
+        );
+    }
     let rig = rig.typed("phd2 away");
     says_without_phd2(&rig, Some(EARLIER));
     let rig = rig.typed("phd2 back");
     says_without_phd2(&rig, None);
+    // The connection made again reads nothing, and says so (issue #410).
+    let state = rig.core.state();
+    for unread in ["profile", "equipment"] {
+        assert_eq!(
+            state["mount"]["guider"][unread],
+            json!({"state": "unknown", "why": "not_read_on_this_connection"}),
+            "{state:#}"
+        );
+    }
 }
 
 fn lights(count: u32) -> Value {

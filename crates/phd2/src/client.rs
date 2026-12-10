@@ -154,6 +154,8 @@ struct Inner {
     pending: HashMap<u64, oneshot::Sender<Reply>>,
     next_id: u64,
     observed: Observed,
+    /// The connection [`Client::refresh`] last read.
+    read_on: Option<u64>,
     /// The connection the operator confirmed `set_connected` for. Unset by
     /// use, so that one confirmation is one attempt.
     confirmed: Option<u64>,
@@ -526,6 +528,7 @@ impl Client {
                     pending: HashMap::new(),
                     next_id: 0,
                     observed: Observed::all(Why::NeverReported),
+                    read_on: None,
                     confirmed: None,
                     guiding_confirmed: None,
                     scale_confirmed: None,
@@ -635,6 +638,13 @@ impl Client {
         Ok(())
     }
 
+    /// Whether there is a connection that [`Self::refresh`] has not read.
+    pub fn unread(&self) -> bool {
+        let inner = self.shared.lock();
+        let up = inner.connection.as_ref().map(|c| c.generation);
+        up.is_some() && up != inner.read_on
+    }
+
     /// Asks PHD2 for what the report holds: the app state, the current
     /// profile, whether equipment is connected and, if it is, the frame size
     /// and the calibration. These requests read only. What cannot be read
@@ -664,6 +674,7 @@ impl Client {
         if inner.token() != Some(token) {
             return;
         }
+        inner.read_on = inner.connection.as_ref().map(|c| c.generation);
         let state_unchanged = inner.state_rev == state_rev;
         // Why a request gave no value: PHD2 refused it, or no answer came.
         fn why<T>(reply: &Result<T, CallError>) -> Why {

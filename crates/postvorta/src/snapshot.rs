@@ -137,13 +137,26 @@ pub(crate) fn mount(report: &MountReport) -> Value {
     })
 }
 
-/// PHD2's readings.
-pub(crate) fn guider(report: &GuiderReport) -> Value {
-    json!({
+/// PHD2's readings. With `unread`, the connection has not read PHD2: what no
+/// event of its own has said is not read there, rather than never reported.
+pub(crate) fn guider(report: &GuiderReport, unread: bool) -> Value {
+    let mut said = json!({
         "state": reading(&report.state, word),
         "equipment": reading(&report.equipment, word),
         "profile": reading(&report.profile, |name| json!(for_operator(name))),
-    })
+    });
+    if unread {
+        for one in said
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|all| all.values_mut())
+        {
+            if one["why"] == why_word(Why::NeverReported) {
+                one["why"] = json!("not_read_on_this_connection");
+            }
+        }
+    }
+    said
 }
 
 /// Every planned frame. `current` is the one being captured.

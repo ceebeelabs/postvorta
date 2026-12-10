@@ -224,8 +224,9 @@ impl fmt::Display for Marked<'_> {
             Pause::RecalibrationOffered(why) => write!(f, "guiding was not started: {why}"),
             Pause::NeedsAttention(frames) => {
                 f.write_str("frames need the operator:")?;
-                for (frame, why) in frames {
-                    write!(f, " {frame}: {why};")?;
+                for (at, (frame, why)) in frames.iter().enumerate() {
+                    let and = if at == 0 { "" } else { ";" };
+                    write!(f, "{and} {frame}: {why}")?;
                 }
                 Ok(())
             }
@@ -345,7 +346,8 @@ pub fn frame_states(
         if let Some((frame, ..)) = done.problem.answer() {
             accepted.insert(
                 frame,
-                format!("{done}. It is not taken again unless the operator asks for it"),
+                // `done` ends its own sentence.
+                format!("{done} It is not taken again unless the operator asks for it"),
             );
         }
     }

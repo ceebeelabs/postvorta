@@ -181,6 +181,8 @@ struct Seen {
     mount: Option<MountReport>,
     /// PHD2 as the claim, of a session or kept, has it.
     claimed_guider: Option<GuiderReport>,
+    /// The claim's connection to PHD2 has not read it.
+    claimed_guider_unread: bool,
     /// PHD2 as read to decide on an unknown step.
     read_guider: Option<GuiderReport>,
 }
@@ -1455,6 +1457,7 @@ impl Engine {
             seen.mount = claimed.or_else(watched);
             let claim = self.mount.as_ref().or(self.held.as_ref());
             seen.claimed_guider = claim.map(|mount| mount.phd2.report());
+            seen.claimed_guider_unread = claim.is_some_and(|mount| mount.phd2.unread());
             let read = sources.and_then(|s| s.guider.as_ref());
             seen.read_guider = read.map(Phd2Client::report);
         }
@@ -2021,7 +2024,10 @@ impl Engine {
             self.view.say(text);
         }
         let Some((step, command)) = step else {
+            // A file to move away still needs the operator: only with none
+            // of those does the status stop saying so.
             if unexplained.is_empty() {
+                self.view.status = "ready_to_resume";
                 self.view
                     .say("nothing more waits for a decision: resume the session");
             }
@@ -2218,7 +2224,8 @@ impl Engine {
             "note": note,
             "state": for_operator(&state),
             "readings": report.map(snapshot::mount),
-            "guider": seen.claimed_guider.as_ref().map(snapshot::guider),
+            "guider": seen.claimed_guider.as_ref()
+                .map(|report| snapshot::guider(report, seen.claimed_guider_unread)),
         })
     }
 
