@@ -171,7 +171,8 @@ enum Ask {
     HoldLimit,
     /// A question about the mount or PHD2 before the sequence goes on.
     Mount(Question),
-    Recalibration,
+    /// With the connection to PHD2 it was asked on, if one was up.
+    Recalibration(Option<u64>),
     CalibrationSide(PierSide),
     /// The stand-down offered after a plan with no lights (issue #367).
     /// Nothing waits for it, and answering it runs nothing.
@@ -216,11 +217,11 @@ impl Ask {
             Self::Mount(Question::Connect(_)) => "mount_connect",
             Self::Mount(Question::State(_)) => "mount_state",
             Self::Mount(Question::StandDown(_)) | Self::StandDown(_) => "cutoff_stand_down",
-            Self::Mount(Question::GuiderConnect) => "guider_connect",
-            Self::Mount(Question::Guiding) => "guiding",
-            Self::Mount(Question::DitherScale) => "dither_scale",
-            Self::Mount(Question::GuiderRecovery) => "guider_recovery",
-            Self::Recalibration => "recalibration",
+            Self::Mount(Question::GuiderConnect(_)) => "guider_connect",
+            Self::Mount(Question::Guiding(_)) => "guiding",
+            Self::Mount(Question::DitherScale(_)) => "dither_scale",
+            Self::Mount(Question::GuiderRecovery(_)) => "guider_recovery",
+            Self::Recalibration(_) => "recalibration",
             Self::CalibrationSide(_) => "calibration_side",
             Self::Flip(_) => "flip",
             Self::Target { .. } => "target",
@@ -688,9 +689,24 @@ impl Engine {
     /// Keeps a confirmed claim that has no session, in place of any earlier.
     fn keep(&mut self, claim: Option<Arc<Mount>>) {
         if let Some(mount) = &claim {
-            mount.keep_guider_connected();
+            mount.keep_guider_connected(false);
         }
         self.held = claim;
+    }
+
+    /// While the open session's sequence does not run, no question may come
+    /// to connect PHD2 again, and its confirmed claim's cutoff has to be able
+    /// to stop it (ADR 0059).
+    fn keep_guider(&self) {
+        let Some(mount) = &self.mount else {
+            return;
+        };
+        let idle = matches!(self.view.status, "paused" | "stopped" | "finished");
+        if idle && mount.confirmed() {
+            mount.keep_guider_connected(true);
+        } else {
+            mount.leave_guider();
+        }
     }
 
     /// Closes what is open. Nothing is sent.
@@ -1035,10 +1051,10 @@ impl Engine {
                 prompt.ask,
                 Ask::Mount(
                     Question::StandDown(_)
-                        | Question::GuiderConnect
-                        | Question::Guiding
-                        | Question::DitherScale
-                ) | Ask::Recalibration
+                        | Question::GuiderConnect(_)
+                        | Question::Guiding(_)
+                        | Question::DitherScale(_)
+                ) | Ask::Recalibration(_)
                     | Ask::Flip(_)
                     | Ask::Target { .. }
                     | Ask::SyncData(_)
@@ -1206,7 +1222,11 @@ impl Engine {
             Pause::SyncData(sync) => Some((Ask::SyncData(sync), text)),
             Pause::RecalibrationOffered(_) => self.calibration_question().or_else(|| {
                 let text = format!("{text}. Confirming lets PHD2 calibrate, which moves the mount");
-                Some((Ask::Recalibration, text))
+                let on = self
+                    .mount
+                    .as_ref()
+                    .and_then(|mount| mount.guider_connection());
+                Some((Ask::Recalibration(on), text))
             }),
             // The guider's recovery is among the mount's questions.
             Pause::GuiderLost(_) => self.mount_question().await.ok().flatten(),
@@ -1464,10 +1484,15 @@ impl Engine {
                 }
                 Ok(Next::Run(json!({})))
             }
-            Ask::Recalibration => {
-                let approved = self.points()?.approve_recalibration();
+            Ask::Recalibration(asked) => {
+                let mount = self.mount.clone().ok_or(ANSWERED)?;
+                let approved = mount
+                    .guider_still(asked)
+                    .and_then(|()| self.points()?.approve_recalibration());
                 if let Err(why) = approved {
-                    self.view.ask(Ask::Recalibration, text);
+                    // Asked anew, of the connection there is now.
+                    let on = mount.guider_connection();
+                    self.view.ask(Ask::Recalibration(on), text);
                     return Err(why);
                 }
                 Ok(Next::Run(json!({})))
@@ -1559,14 +1584,24 @@ impl Engine {
                 Ok(())
             }
             Question::StandDown(prompt) => mount.gate().stand_down(prompt).map_err(not_stood_down),
-            Question::GuiderConnect => {
+            Question::GuiderConnect(asked) => {
                 self.may_begin(stops)?;
+                mount.guider_still(Some(asked))?;
                 self.during(async { mount.connect_guider(command_id).await })
                     .await
             }
-            Question::Guiding => mount.gate().confirm_guiding(),
-            Question::DitherScale => mount.gate().confirm_dither_scale(),
-            Question::GuiderRecovery => self.points()?.confirm_guiding_recovery(),
+            Question::Guiding(asked) => {
+                mount.guider_still(Some(asked))?;
+                mount.gate().confirm_guiding()
+            }
+            Question::DitherScale(asked) => {
+                mount.guider_still(Some(asked))?;
+                mount.gate().confirm_dither_scale()
+            }
+            Question::GuiderRecovery(asked) => {
+                mount.guider_still(Some(asked))?;
+                self.points()?.confirm_guiding_recovery()
+            }
         }
     }
 
@@ -2042,6 +2077,7 @@ impl Engine {
         if !self.first_listed {
             return;
         }
+        self.keep_guider();
         let keep_awake = self.awake_state();
         let notices = self
             .view
@@ -2212,7 +2248,7 @@ fn question_text(question: &Question, mount: &Mount, lost: Option<&Pause>) -> St
             text
         }
         Question::StandDown(prompt) => stand_down_text(prompt),
-        Question::GuiderConnect => {
+        Question::GuiderConnect(_) => {
             let expected = &mount.setup.expected;
             format!(
                 "confirm that PHD2's equipment may be connected with the profile {}: camera {}, \
@@ -2220,13 +2256,13 @@ fn question_text(question: &Question, mount: &Mount, lost: Option<&Pause>) -> St
                 expected.profile, expected.camera, expected.mount
             )
         }
-        Question::Guiding => "confirm that guide commands may be sent on this connection to \
+        Question::Guiding(_) => "confirm that guide commands may be sent on this connection to \
              PHD2. Look at PHD2 first: what it has been doing is not known."
             .to_owned(),
-        Question::DitherScale => "confirm that the Dither Scale of PHD2's profile is 1: \
+        Question::DitherScale(_) => "confirm that the Dither Scale of PHD2's profile is 1: \
              without that nothing is dithered."
             .to_owned(),
-        Question::GuiderRecovery => format!(
+        Question::GuiderRecovery(_) => format!(
             "{}. Confirming says guiding may be started again.",
             lost.map_or_else(|| "guiding is lost".to_owned(), ToString::to_string)
         ),
