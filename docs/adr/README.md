@@ -95,4 +95,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0060](0060-run-the-page-script-with-node.md) | Run the page's script in tests with Node | Accepted |
 | [0061](0061-connect-phd2-again-while-a-sequence-runs.md) | Connect PHD2 again while a sequence runs | Accepted |
 | [0062](0062-offer-the-stand-down-after-skipped-lights.md) | Offer the cutoff stand-down after a sequence whose lights were skipped | Accepted |
-| [0063](0063-stand-a-cutoff-down-with-no-session.md) | Stand a tracking cutoff down with no session | Proposed |
+| [0063](0063-stand-a-cutoff-down-with-no-session.md) | Stand a tracking cutoff down with no session | Accepted |
