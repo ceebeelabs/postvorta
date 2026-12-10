@@ -225,8 +225,8 @@ pub enum CoverWord {
 
 /// The devices' readings as the core held them. Only the members named here
 /// are kept: no name, serial number, profile, sidereal time or other text a
-/// device gave (ADR 0064). A device is absent where the core had none to
-/// publish.
+/// device gave (ADRs 0064 and 0068). A device is absent where the core had
+/// none to publish.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Readings {
@@ -247,9 +247,9 @@ pub struct MountReadings {
     pub tracking: RecordedReading<Switch>,
     pub park: RecordedReading<RecordedPark>,
     pub pier_side: RecordedReading<RecordedPierSide>,
-    /// Epoch of date. Absent unless the mount reported that it was tracking
-    /// and not parked: a parked or home position with a time gives the site's
-    /// longitude (ADR 0064). Absent is not unknown.
+    /// Epoch of date. Only a record written before ADR 0068 holds it, and
+    /// the core writes none: with the record's time and a known pose it gives
+    /// the site's latitude or longitude. Absent is not unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<RecordedReading<RecordedPosition>>,
     /// How many sync points the driver holds.
