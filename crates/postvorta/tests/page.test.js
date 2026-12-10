@@ -130,6 +130,24 @@ function snapshot(more) {
   };
 }
 
+// The cells of the readings table, by row name.
+const readingCells = (page) => Object.fromEntries(
+  page.el("readings").children[0].children.map((row) => row.children.map((c) => c.textContent)));
+
+test("nothing unattributed is said as none, and not claimed of an unknown camera", () => {
+  const page = load();
+  const readings = (connection, unattributed) => ({
+    readings: { camera: { connection, unattributed }, filter_wheel: { absent_by_configuration: true } },
+  });
+  const connected = { state: "settled", value: "connected" };
+  page.say(readings(connected, []));
+  assert.equal(readingCells(page)["Camera unattributed"], "none");
+  page.say(readings(connected, ["DRIVER_ADDED", "OTHER"]));
+  assert.equal(readingCells(page)["Camera unattributed"], "DRIVER_ADDED, OTHER");
+  page.say(readings({ state: "unknown", why: "connection_lost" }, []));
+  assert.equal(readingCells(page)["Camera unattributed"], "unknown (connection lost)");
+});
+
 const FLIP = { id: 7, kind: "flip", answer: "confirm", text: "Flip?" };
 const answerButton = (page) => page.el("prompt-answer").children.at(-1);
 

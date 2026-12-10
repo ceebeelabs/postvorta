@@ -82,6 +82,15 @@ const ALERTS: usize = 20;
 /// whose parts are dropped on a thread of their own.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// Why a mount is not claimed with no session while its driver is not
+/// connected (ADR 0053).
+const MOUNT_NOT_CONNECTED: &str = "the mount's driver is not connected, and connecting it is a \
+     command that needs a session's record: connect it where it is controlled, or open a session";
+
+/// The pause of a stopped capture path: the page's alert has the reason.
+const PATH_STOPPED_PAUSE: &str =
+    "capture stopped: the alert \"The capture path has stopped\" says why";
+
 /// The most frames a plan from the interface may have. Every frame is held in
 /// memory and sent in every snapshot, so a mistyped count must not be taken.
 /// A choice, not a measurement.
@@ -831,6 +840,15 @@ impl Engine {
         let Some((_, proposal)) = self.mount_settings()? else {
             return Err("no mount is configured here".to_owned());
         };
+        // What the claim would find after the approval. A connection that is
+        // not known yet is left to the claim, which waits for it.
+        let watched = self.watched.as_ref().map(MountStatus::report);
+        if watched.is_some_and(|report| {
+            matches!(report.connection, Reading::Alert(_))
+                || report.connection.settled() == Some(&Link::Disconnected)
+        }) {
+            return Err(MOUNT_NOT_CONNECTED.to_owned());
+        }
         let text = format!(
             "approve the tracking cutoff with no session: tracking is stopped by {} s past the \
              meridian on the first side of the pier (meridian.h_max_seconds), and by {} s past \
@@ -919,10 +937,7 @@ impl Engine {
                 self.keep(claim);
                 return Ok(());
             }
-            Ok(Some(Question::Connect(_))) => "the mount's driver is not connected, and \
-                 connecting it is a command that needs a session's record: connect it \
-                 where it is controlled, or open a session"
-                .to_owned(),
+            Ok(Some(Question::Connect(_))) => MOUNT_NOT_CONNECTED.to_owned(),
             Ok(_) => "the mount asks something that only a session can answer".to_owned(),
             Err(why) => why,
         };
@@ -1228,7 +1243,7 @@ impl Engine {
                 }
             }
             Ended::Paused(pause) => {
-                let text = pause.to_string();
+                let text = self.pause_text(&pause);
                 let stopped = pause == Pause::Stopped || self.presses.count() != stops;
                 self.view.status = if stopped { "stopped" } else { "paused" };
                 self.view.pause = Some((pause_kind(&pause), text.clone()));
@@ -1237,6 +1252,15 @@ impl Engine {
                     self.ask_after(pause, text).await;
                 }
             }
+        }
+    }
+
+    /// What the pause says. A stopped capture path's reason is in its alert,
+    /// which stays until the restart, so the pause points there.
+    fn pause_text(&self, pause: &Pause) -> String {
+        match pause {
+            Pause::PathStopped(_) if self.path_stopped.is_some() => PATH_STOPPED_PAUSE.to_owned(),
+            other => other.to_string(),
         }
     }
 
@@ -1420,7 +1444,7 @@ impl Engine {
                 Ok(Next::Run(json!({})))
             }
             Err(pause) => {
-                let text = pause.to_string();
+                let text = self.pause_text(&pause);
                 let stopped = pause == Pause::Stopped || self.presses.count() != stops;
                 self.view.status = if stopped { "stopped" } else { "paused" };
                 self.view.pause = Some((pause_kind(&pause), text.clone()));
