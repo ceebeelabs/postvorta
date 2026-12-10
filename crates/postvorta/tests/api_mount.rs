@@ -1805,11 +1805,66 @@ fn a_stop_while_the_mount_is_claimed_or_asked_about_leaves_no_claim_and_no_quest
     }
 }
 
+/// A driver already reported disconnected refuses the command before the
+/// operator is asked to approve anything.
+#[test]
+fn a_mount_reported_disconnected_is_refused_before_the_cutoff_is_asked() {
+    let rig = Rig::start();
+    rig.core.until("the mount's driver", |state| {
+        state["mount"]["readings"]["connection"]["value"] == "disconnected"
+    });
+    let (status, said) = rig.core.command("mount", json!({}));
+    assert_eq!(status, 409, "{said}");
+    let reason = said["reason"].as_str().unwrap();
+    assert!(reason.contains("driver is not connected"), "{reason}");
+    let state = rig.core.state();
+    assert!(state["prompt"].is_null(), "{state:#}");
+    assert_eq!(state["mount"]["cutoff_running"], false, "{state:#}");
+    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+}
+
+/// So does a driver whose connection is in alert, which the claim would take
+/// for a disconnected one.
+#[test]
+fn a_mount_whose_connection_is_in_alert_is_refused_before_the_cutoff_is_asked() {
+    let rig = Rig::start();
+    rig.connect_mount_elsewhere(false);
+    rig.core.server.update(
+        MOUNT,
+        "CONNECTION",
+        PulseState::Alert,
+        &[("CONNECT", "On"), ("DISCONNECT", "Off")],
+    );
+    rig.core.until("a connection in alert", |state| {
+        state["mount"]["readings"]["connection"]["state"] == "alert"
+    });
+    let (status, said) = rig.core.command("mount", json!({}));
+    assert_eq!(status, 409, "{said}");
+    assert!(said["reason"].as_str().unwrap().contains("not connected"));
+    assert!(rig.core.state()["prompt"].is_null());
+}
+
 #[test]
 fn a_mount_whose_driver_is_not_connected_is_not_connected_with_no_session() {
+    // It is connected when the command is sent, and no longer when the
+    // cutoff is approved.
     let rig = Rig::start();
+    rig.connect_mount_elsewhere(false);
+    rig.core.until("a connected mount", |state| {
+        state["mount"]["readings"]["connection"]["value"] == "connected"
+    });
     rig.core.done("mount", json!({}));
     let id = rig.prompt("cutoff_limit")["id"].clone();
+    rig.core.server.update(
+        MOUNT,
+        "CONNECTION",
+        PulseState::Ok,
+        &[("CONNECT", "Off"), ("DISCONNECT", "On")],
+    );
+    rig.core.until("a disconnected mount", |state| {
+        state["mount"]["readings"]["connection"]["value"] == "disconnected"
+    });
+    let before = commanded(&rig.core.server, MOUNT);
     let (status, said) = rig.core.command("confirm", json!({"prompt_id": id}));
     assert_eq!(status, 409, "{said}");
     assert!(said["reason"].as_str().unwrap().contains("not connected"));
@@ -1819,7 +1874,7 @@ fn a_mount_whose_driver_is_not_connected_is_not_connected_with_no_session() {
     assert!(state["prompt"].is_null(), "{state:#}");
     assert_eq!(state["mount"]["cutoff_running"], false, "{state:#}");
     // The connection is a command, and a command needs a session's record.
-    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+    assert_eq!(commanded(&rig.core.server, MOUNT), before);
 }
 
 #[test]
@@ -2907,6 +2962,95 @@ fn the_offer_after_skipped_lights_lapses_when_the_mount_becomes_unknown() {
     assert_eq!(state["prompt"], Value::Null, "{state:#}");
     assert!(state["mount"]["cutoff_in_force"].is_string(), "{state:#}");
     assert_eq!((rig.mount_sent(GOTO), rig.mount_sent(TRACK)), sent);
+}
+
+/// Issue #383, ADR 0066: a session of darks alone is offered the stand-down
+/// while it is stopped. Answering it sends nothing and does not resume.
+#[test]
+fn a_stopped_sequence_of_darks_alone_offers_to_stand_the_cutoff_down() {
+    let (rig, _) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
+    // The cover's question comes first.
+    rig.prompt("cover");
+    rig.core.stop();
+    rig.core.until_status("stopped");
+    rig.prompt("cutoff_stand_down");
+    let sent = commanded(&rig.core.server, MOUNT);
+
+    rig.confirm("cutoff_stand_down");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    assert_eq!(state["status"], "stopped", "{state:#}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.core.state()["prompt"], Value::Null);
+    assert_eq!(exposures(&rig.core.server), 0);
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+
+    rig.core.done("resume", json!({}));
+    rig.confirm("cover");
+    rig.core.until_status("finished");
+}
+
+/// The same while it is paused with no other question: here PHD2 cannot be
+/// reached.
+#[test]
+fn a_paused_sequence_of_darks_alone_offers_to_stand_the_cutoff_down() {
+    let (mut rig, _) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
+    rig.prompt("cover");
+    rig.phd2.go_away();
+    rig.confirm("cover");
+    rig.core.until("the pause", |state| {
+        state["pause"]["kind"] == "mount_not_ready"
+    });
+    rig.prompt("cutoff_stand_down");
+    let sent = commanded(&rig.core.server, MOUNT);
+
+    rig.confirm("cutoff_stand_down");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["pause"]["kind"], "mount_not_ready", "{state:#}");
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+}
+
+/// The unknown state while it is stopped: the offer is withdrawn, its answer
+/// is refused, the cutoff stays in force and nothing is sent.
+#[test]
+fn the_offer_to_a_stopped_sequence_lapses_when_the_mount_becomes_unknown() {
+    let (rig, _) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
+    rig.prompt("cover");
+    rig.core.stop();
+    rig.core.until_status("stopped");
+    let offered = rig.prompt("cutoff_stand_down")["id"].clone();
+    rig.connect_mount_elsewhere(true);
+    rig.core
+        .until("no offer", |state| state["prompt"].is_null());
+    let sent = commanded(&rig.core.server, MOUNT);
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": offered}));
+    assert_eq!(status, 409, "{said}");
+    thread::sleep(Duration::from_millis(500));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(state["mount"]["cutoff_in_force"].is_string(), "{state:#}");
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+}
+
+/// A sequence with skipped lights is still offered it only once it has
+/// finished (ADR 0062).
+#[test]
+fn a_stopped_sequence_with_every_light_skipped_is_offered_no_stand_down() {
+    let (rig, session) = Rig::with_an_earlier_cutoff(json!([lights(1), long_dark()]));
+    rig.prompt("guider_connect");
+    rig.core.done("skip_lights", json!({"session": session}));
+    rig.core.stop();
+    rig.core.until_status("stopped");
+    thread::sleep(Duration::from_millis(500));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(state["mount"]["cutoff_in_force"].is_string(), "{state:#}");
 }
 
 /// A plan whose lights were taken, none skipped, is offered nothing when its

@@ -352,6 +352,21 @@ fn a_stopped_capture_path_is_in_the_state_with_why_and_that_a_restart_is_needed(
             .contains("selecting filter slot 2"),
         "{state}"
     );
+    // The reason is in the alert and in one message; the pause points to the
+    // alert.
+    let why = path["why"].as_str().unwrap();
+    assert_eq!(why.matches("selecting filter slot 2").count(), 1, "{why}");
+    assert_eq!(
+        state["pause"]["reason"],
+        "capture stopped: the alert \"The capture path has stopped\" says why",
+        "{state}"
+    );
+    let messages = state["messages"].to_string();
+    assert_eq!(
+        messages.matches("selecting filter slot 2").count(),
+        1,
+        "{messages}"
+    );
     assert_eq!(exposures(&core.server), 0);
     // It stays in the state, whatever the session does next, and is cleared
     // by the restart the state asks for.

@@ -16,10 +16,12 @@ use rig::{CAMERA_SERIAL, WHEEL_SERIAL, fake};
 use serde_json::{Value, json};
 
 const HOST: &str = "Host: localhost";
-const ASSETS: [(&str, &str); 3] = [
+const ASSETS: [(&str, &str); 4] = [
     ("/", "text/html; charset=utf-8"),
     ("/app.js", "text/javascript; charset=utf-8"),
     ("/style.css", "text/css; charset=utf-8"),
+    // Empty, so that a browser logs no error for the icon it asks for.
+    ("/favicon.ico", "image/x-icon"),
 ];
 
 fn configuration(home: &TempHome, server: &FakeIndiServer) -> String {

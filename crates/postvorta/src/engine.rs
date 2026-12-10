@@ -82,6 +82,15 @@ const ALERTS: usize = 20;
 /// whose parts are dropped on a thread of their own.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// Why a mount is not claimed with no session while its driver is not
+/// connected (ADR 0053).
+const MOUNT_NOT_CONNECTED: &str = "the mount's driver is not connected, and connecting it is a \
+     command that needs a session's record: connect it where it is controlled, or open a session";
+
+/// The pause of a stopped capture path: the page's alert has the reason.
+const PATH_STOPPED_PAUSE: &str =
+    "capture stopped: the alert \"The capture path has stopped\" says why";
+
 /// The most frames a plan from the interface may have. Every frame is held in
 /// memory and sent in every snapshot, so a mistyped count must not be taken.
 /// A choice, not a measurement.
@@ -206,8 +215,9 @@ enum Ask {
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
     /// The stand-down offered after a sequence with no light to take (issue
-    /// #367, ADR 0062), or with no session (ADR 0063). Nothing waits for it,
-    /// and answering it runs nothing.
+    /// #367, ADR 0062), while one of darks and bias alone is paused or stopped
+    /// (ADR 0066), or with no session (ADR 0063). Nothing waits for it, and
+    /// answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
     Flip(FlipPrompt),
@@ -831,6 +841,15 @@ impl Engine {
         let Some((_, proposal)) = self.mount_settings()? else {
             return Err("no mount is configured here".to_owned());
         };
+        // What the claim would find after the approval. A connection that is
+        // not known yet is left to the claim, which waits for it.
+        let watched = self.watched.as_ref().map(MountStatus::report);
+        if watched.is_some_and(|report| {
+            matches!(report.connection, Reading::Alert(_))
+                || report.connection.settled() == Some(&Link::Disconnected)
+        }) {
+            return Err(MOUNT_NOT_CONNECTED.to_owned());
+        }
         let text = format!(
             "approve the tracking cutoff with no session: tracking is stopped by {} s past the \
              meridian on the first side of the pier (meridian.h_max_seconds), and by {} s past \
@@ -919,10 +938,7 @@ impl Engine {
                 self.keep(claim);
                 return Ok(());
             }
-            Ok(Some(Question::Connect(_))) => "the mount's driver is not connected, and \
-                 connecting it is a command that needs a session's record: connect it \
-                 where it is controlled, or open a session"
-                .to_owned(),
+            Ok(Some(Question::Connect(_))) => MOUNT_NOT_CONNECTED.to_owned(),
             Ok(_) => "the mount asks something that only a session can answer".to_owned(),
             Err(why) => why,
         };
@@ -1234,7 +1250,7 @@ impl Engine {
                 }
             }
             Ended::Paused(pause) => {
-                let text = pause.to_string();
+                let text = self.pause_text(&pause);
                 let stopped = pause == Pause::Stopped || self.presses.count() != stops;
                 self.view.status = if stopped { "stopped" } else { "paused" };
                 self.view.pause = Some((pause_kind(&pause), text.clone()));
@@ -1243,6 +1259,15 @@ impl Engine {
                     self.ask_after(pause, text).await;
                 }
             }
+        }
+    }
+
+    /// What the pause says. A stopped capture path's reason is in its alert,
+    /// which stays until the restart, so the pause points there.
+    fn pause_text(&self, pause: &Pause) -> String {
+        match pause {
+            Pause::PathStopped(_) if self.path_stopped.is_some() => PATH_STOPPED_PAUSE.to_owned(),
+            other => other.to_string(),
         }
     }
 
@@ -1354,24 +1379,29 @@ impl Engine {
 
     /// The claim whose stand-down is offered with no sequence waiting for it:
     /// with no session, that of the `mount` command (ADR 0063); in a session,
-    /// that of a finished sequence with no light to take (ADR 0062).
+    /// that of a finished sequence with no light to take (ADR 0062), or of a
+    /// paused or stopped one whose plan has no lights (ADR 0066).
     fn offered_to(&self) -> Option<&Arc<Mount>> {
         if self.no_session_open().is_ok() {
             return self.commanded_claim();
         }
-        let done_without_lights = self.view.status == "finished"
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|live| !live.lights || live.sequence.lights_all_skipped());
-        self.mount.as_ref().filter(|_| done_without_lights)
+        let nothing_waits = self
+            .live
+            .as_ref()
+            .is_some_and(|live| match self.view.status {
+                "finished" => !live.lights || live.sequence.lights_all_skipped(),
+                // Skipped lights come back when the session is opened again.
+                "paused" | "stopped" => !live.lights,
+                _ => false,
+            });
+        self.mount.as_ref().filter(|_| nothing_waits)
     }
 
     /// A sequence with no light to take, whether its plan has none or the
-    /// operator skipped them, asks no stand-down before it runs. Once it has
-    /// finished, and with no session on the claim of the `mount` command, the
+    /// operator skipped them, asks no stand-down before it runs. Where
+    /// [`Engine::offered_to`] names a claim and no other question is open, the
     /// stand-down is offered whenever the gate has one to ask, and withdrawn
-    /// when that no longer holds (ADR 0062, ADR 0063).
+    /// when that no longer holds (ADR 0062, ADR 0063, ADR 0066).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
@@ -1426,7 +1456,7 @@ impl Engine {
                 Ok(Next::Run(json!({})))
             }
             Err(pause) => {
-                let text = pause.to_string();
+                let text = self.pause_text(&pause);
                 let stopped = pause == Pause::Stopped || self.presses.count() != stops;
                 self.view.status = if stopped { "stopped" } else { "paused" };
                 self.view.pause = Some((pause_kind(&pause), text.clone()));

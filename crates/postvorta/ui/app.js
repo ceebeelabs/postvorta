@@ -277,10 +277,17 @@ function table(headings, rows) {
   return made;
 }
 
+// The camera's list of properties nothing is attributed to. An empty one says
+// "none" only of a camera that has been heard from.
+function unattributed(names, connection) {
+  if (names.length) return words(names);
+  return connection?.state === "unknown" ? reading(connection) : "none";
+}
+
 const readingRows = (device, readings) =>
   Object.entries(readings).map(([name, r]) => [
     `${device} ${name.replaceAll("_", " ")}`,
-    name === "unattributed" ? words(r) : reading(r),
+    name === "unattributed" ? unattributed(r, readings.connection) : reading(r),
   ]);
 
 // What became of the latest Stop the core has shown. After a press here, it is
