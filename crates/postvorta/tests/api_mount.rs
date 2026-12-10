@@ -308,11 +308,28 @@ fn the_walkthrough_finishes_a_dark_and_brings_up_the_kept_claims_notice() {
     assert!(rig.phd2.state().connected);
     rig.claim_with_no_session();
     rig.confirm("mount_state");
-    says_no_phd2(&rig, false);
+    says_without_phd2(&rig, None);
+    // The claim's first connection read PHD2.
+    let state = rig.core.state();
+    for read in ["profile", "equipment"] {
+        assert_eq!(
+            state["mount"]["guider"][read]["state"], "settled",
+            "{state:#}"
+        );
+    }
     let rig = rig.typed("phd2 away");
-    says_no_phd2(&rig, true);
+    says_without_phd2(&rig, Some(EARLIER));
     let rig = rig.typed("phd2 back");
-    says_no_phd2(&rig, false);
+    says_without_phd2(&rig, None);
+    // The connection made again reads nothing, and says so (issue #410).
+    let state = rig.core.state();
+    for unread in ["profile", "equipment"] {
+        assert_eq!(
+            state["mount"]["guider"][unread],
+            json!({"state": "unknown", "why": "not_read_on_this_connection"}),
+            "{state:#}"
+        );
+    }
 }
 
 fn lights(count: u32) -> Value {
@@ -1066,19 +1083,23 @@ fn a_kept_claim_connects_phd2_again_and_its_cutoff_stops_it() {
     assert_eq!(rig.phd2.state().app_state, app_state::STOPPED);
 }
 
-/// Waits for the state to say, or to say no more, that the kept claim has no
-/// PHD2 connection.
-fn says_no_phd2(rig: &Rig, said: bool) -> Value {
-    rig.core
-        .until("what is said of the kept claim's PHD2", |state| {
-            let text = &state["mount"]["kept_cutoff_without_phd2"];
-            if said {
-                text.as_str()
-                    .is_some_and(|text| text.contains("cannot stop PHD2"))
-            } else {
-                *text == Value::Null
-            }
-        })
+/// What the notice of a missing PHD2 connection calls an open session's claim,
+/// and one with no session.
+const THIS_SESSION: &str = "of this session";
+const EARLIER: &str = "confirmed earlier";
+
+/// Waits for the state to say that the cutoff of the claim `of` has no PHD2
+/// connection, or with `None` that none is without it.
+fn says_without_phd2(rig: &Rig, of: Option<&str>) -> Value {
+    rig.core.until("what is said of a cutoff's PHD2", |state| {
+        let text = &state["mount"]["cutoff_without_phd2"];
+        match of {
+            Some(of) => text
+                .as_str()
+                .is_some_and(|text| text.contains(of) && text.contains("cannot stop PHD2")),
+            None => *text == Value::Null,
+        }
+    })
 }
 
 /// A kept claim with no PHD2 connection is said in the state before its cutoff
@@ -1088,36 +1109,61 @@ fn the_state_says_that_a_kept_claim_has_no_phd2_connection() {
     let (mut rig, session) = Rig::tracking_darks();
     rig.confirm_mount();
     rig.lose_the_session(&session);
-    says_no_phd2(&rig, false);
+    says_without_phd2(&rig, None);
     rig.phd2.go_away();
-    let state = says_no_phd2(&rig, true);
+    let state = says_without_phd2(&rig, Some(EARLIER));
     assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
     assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
     rig.phd2.come_back().unwrap();
-    says_no_phd2(&rig, false);
+    says_without_phd2(&rig, None);
 }
 
-/// The claim of an open session is not a kept one. The kept claim is still
-/// said to be without PHD2 beside a new session's claim.
+/// So is an open session's confirmed claim (issue #386). The kept claim is
+/// still said to be without PHD2 beside a new session's claim.
 #[test]
-fn only_a_kept_claim_is_said_to_have_no_phd2_connection() {
+fn the_state_says_that_an_open_sessions_claim_has_no_phd2_connection() {
     let (mut rig, _) = Rig::tracking_darks();
     rig.confirm_mount();
+    says_without_phd2(&rig, None);
+    rig.phd2.go_away();
+    let state = says_without_phd2(&rig, Some(THIS_SESSION));
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+    rig.phd2.come_back().unwrap();
+    says_without_phd2(&rig, None);
+    rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    says_without_phd2(&rig, None);
+    rig.phd2.go_away();
+    says_without_phd2(&rig, Some(EARLIER));
+}
+
+/// A cutoff due during an exposure under way is covered too.
+#[test]
+fn a_running_sequence_says_that_its_claim_has_no_phd2_connection() {
+    let mut rig = Rig::exposing_a_dark();
+    says_without_phd2(&rig, None);
+    rig.phd2.go_away();
+    says_without_phd2(&rig, Some(THIS_SESSION));
+    rig.exposing();
+    rig.phd2.come_back().unwrap();
+    says_without_phd2(&rig, None);
+}
+
+/// A mount never confirmed gets nothing from a cutoff, and nothing keeps PHD2
+/// connected for it: its claim is not said to be without it.
+#[test]
+fn an_unconfirmed_sessions_claim_is_not_said_to_have_no_phd2_connection() {
+    let (mut rig, _) = Rig::tracking_darks();
     rig.phd2.go_away();
     let state = rig.core.until("a lost PHD2", |state| {
         state["mount"]["guider"]["state"]["state"] == "unknown"
     });
     assert_eq!(
-        state["mount"]["kept_cutoff_without_phd2"],
+        state["mount"]["cutoff_without_phd2"],
         Value::Null,
         "{state:#}"
     );
-    rig.phd2.come_back().unwrap();
-    rig.open(json!([darks(1)]));
-    rig.prompt("mount_state");
-    says_no_phd2(&rig, false);
-    rig.phd2.go_away();
-    says_no_phd2(&rig, true);
 }
 
 /// A claim confirmed with no session is a kept one, also when PHD2 was never
@@ -1131,14 +1177,14 @@ fn a_claim_confirmed_with_no_session_without_phd2_is_said_to_have_none() {
     // Not kept until it is confirmed.
     let state = rig.core.state();
     assert_eq!(
-        state["mount"]["kept_cutoff_without_phd2"],
+        state["mount"]["cutoff_without_phd2"],
         Value::Null,
         "{state:#}"
     );
     rig.confirm("mount_state");
-    says_no_phd2(&rig, true);
+    says_without_phd2(&rig, Some(EARLIER));
     rig.phd2.come_back().unwrap();
-    says_no_phd2(&rig, false);
+    says_without_phd2(&rig, None);
 }
 
 #[test]

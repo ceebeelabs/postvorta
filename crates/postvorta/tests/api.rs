@@ -110,9 +110,42 @@ fn the_walkthrough_brings_up_a_finding_and_a_retake() {
     let state = core.state();
     let prompt = prompt_of(&state, "finding");
     core.done("resolve", json!({"prompt_id": prompt}));
+    // Nothing more waits for a decision, and the state says so (issue #410).
+    let state = core.state();
+    assert_eq!(state["status"], "ready_to_resume", "{state:#}");
+    assert!(state["prompt"].is_null(), "{state:#}");
+    assert_eq!(state["session"], json!(session));
+    // `resume` names the session, as before: nothing is open to go on with.
+    let (status, said) = core.command("resume", json!({}));
+    assert_eq!(status, 409, "{said}");
     core.done("resume", json!({"session": session}));
     let state = core.until_status("paused");
+    let text = state["prompt"]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with(
+            "Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+        ),
+        "{text}"
+    );
     prompt_of(&state, "retake");
+}
+
+/// Issue #410: a file the operator has to move away is not a decision, but it
+/// still needs resolving, and the status says so.
+#[test]
+fn a_file_to_move_away_leaves_the_session_needing_resolution() {
+    let core = walkthrough();
+    let session = a_light_and_a_dark(&core);
+    let data = core.home.path().join("data");
+    std::fs::write(data.join(&session).join("stray.fits"), b"not a frame").unwrap();
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "needs_resolution", "{state:#}");
+    assert!(state["prompt"].is_null(), "{state:#}");
+    assert!(
+        state["messages"].to_string().contains("Move the file away"),
+        "{state:#}"
+    );
 }
 
 /// Issue #391: the restart that `unknown` makes leaves a step to decide on.
@@ -130,7 +163,15 @@ fn the_walkthrough_brings_up_an_unknown_step() {
     let core = core.restart_at_the_filter_move(sent, LONG);
     assert_ne!(core.state()["run_id"], run);
     core.done("resume", json!({"session": session}));
-    prompt_of(&core.state(), "unknown_step");
+    let state = core.state();
+    assert_eq!(state["status"], "needs_resolution", "{state:#}");
+    let prompt = prompt_of(&state, "unknown_step");
+    core.done("resolve", json!({"prompt_id": prompt}));
+    let state = core.state();
+    assert_eq!(state["status"], "ready_to_resume", "{state:#}");
+    core.done("resume", json!({"session": session}));
+    // The session is open again: the restart leaves the cover to be asked.
+    prompt_of(&core.until_status("paused"), "uncover");
 }
 
 // The rows of the table in docs/06-session-journal.md, "Commands that are safe

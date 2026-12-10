@@ -191,6 +191,16 @@ test("a stopped capture path keeps Start and Resume off, and Stop on", () => {
   assert.equal(page.el("stop").disabled, false);
 });
 
+test("a cutoff with no PHD2 connection is said among the alerts", () => {
+  const page = load();
+  const text = "The tracking cutoff has no connection to PHD2";
+  const alerts = () => page.el("alerts").children.map((child) => child.textContent);
+  page.say({ mount: { note: "", cutoff_without_phd2: text } });
+  assert.deepEqual(alerts(), [text]);
+  page.say({ mount: { note: "", cutoff_without_phd2: null } });
+  assert.deepEqual(alerts(), []);
+});
+
 test("a new prompt's button is held back for a second", () => {
   const page = load();
   page.say({ prompt: FLIP });
@@ -464,4 +474,36 @@ test("an earlier press's answer, or lack of one, does not speak for the new pres
   assert.deepEqual(result(page), [UNSURE, ...RESULT]);
   page.advance(4000);
   assert.match(page.el("stop-said").textContent, /^Stop has NOT been answered/);
+});
+
+// ---- Going on after what reconcile found (issue #410) ----
+
+const sent = (page) => JSON.parse(page.requests.at(-1).body);
+
+test("with nothing left to decide, Resume is shown and opens the session again", () => {
+  for (const status of ["ready_to_resume", "needs_resolution"]) {
+    const page = load();
+    page.say({ status, session: "s1", sessions: ["s1"] });
+    assert.equal(page.el("resume").hidden, false, status);
+    assert.equal(page.el("skip-lights").hidden, true, status);
+    assert.equal(page.el("sessions").value, "s1", status);
+    page.el("resume").click();
+    assert.equal(sent(page).type, "resume");
+    assert.equal(sent(page).session, "s1");
+  }
+});
+
+test("Resume is not shown beside a question of an unresolved session", () => {
+  const page = load();
+  for (const status of ["ready_to_resume", "needs_resolution"]) {
+    page.say({ status, session: "s1", sessions: ["s1"], prompt: FLIP });
+    assert.equal(page.el("resume").hidden, true, status);
+  }
+});
+
+test("a paused sequence is resumed without naming a session", () => {
+  const page = load();
+  page.say({ status: "paused", session: "s1" });
+  page.el("resume").click();
+  assert.equal(sent(page).session, undefined);
 });

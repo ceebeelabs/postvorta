@@ -311,6 +311,11 @@ function drawStopResult() {
   });
 }
 
+// What reconcile found stopped the session: it has to be opened again.
+function unresolved(snapshot) {
+  return snapshot.status === "needs_resolution" || snapshot.status === "ready_to_resume";
+}
+
 function render() {
   draw("session", [state.status, state.session, state.pause, state.plan, state.unknown_steps], () => {
     const parts = [el("p", `Status: ${state.status.replaceAll("_", " ")}`, "warn")];
@@ -329,9 +334,12 @@ function render() {
     }
     byId("session").replaceChildren(...parts);
   });
-  byId("resume").hidden = !(state.status === "paused" || state.status === "stopped");
+  const goesOn = state.status === "paused" || state.status === "stopped";
+  // A session reconcile stopped is not open: with no question left, Resume
+  // opens it again (issue #410).
+  byId("resume").hidden = !(goesOn || (unresolved(state) && !state.prompt));
   // How many there are is the core's word (ADR 0056).
-  byId("skip-lights").hidden = byId("resume").hidden || !state.lights_to_skip;
+  byId("skip-lights").hidden = !goesOn || !state.lights_to_skip;
   // Only where a mount is configured and no session is open (ADR 0053).
   byId("hold-mount").hidden = !(
     (state.status === "idle" || state.status === "finished") &&
@@ -406,7 +414,7 @@ function render() {
     byId("reach").className = network ? "warn" : "";
   });
   pathStopped = state.capture_path?.stopped === true;
-  draw("alerts", [state.capture_path, network, awake, state.mount.alert, side, state.mount.cutoff, state.mount.cutoff_in_force, state.mount.kept_cutoff_without_phd2, state.cutoff_alerts], () => {
+  draw("alerts", [state.capture_path, network, awake, state.mount.alert, side, state.mount.cutoff, state.mount.cutoff_in_force, state.mount.cutoff_without_phd2, state.cutoff_alerts], () => {
     const parts = [];
     // Stays until the restart; it is not a message that scrolls away.
     if (state.capture_path?.stopped) {
@@ -421,7 +429,7 @@ function render() {
     if (state.mount.alert) parts.push(el("p", state.mount.alert, "alert"));
     if (state.mount.cutoff) parts.push(el("p", `Tracking cutoff: ${state.mount.cutoff}`, "alert"));
     if (state.mount.cutoff_in_force) parts.push(el("p", state.mount.cutoff_in_force, "alert"));
-    if (state.mount.kept_cutoff_without_phd2) parts.push(el("p", state.mount.kept_cutoff_without_phd2, "alert"));
+    if (state.mount.cutoff_without_phd2) parts.push(el("p", state.mount.cutoff_without_phd2, "alert"));
     // Its "alert" is the one above.
     if (side?.state === "watched") parts.push(el("p", side.text, "warn"));
     if (side?.state === "cut_off") parts.push(el("p", side.text, "alert"));
@@ -456,7 +464,7 @@ function render() {
     const select = byId("sessions");
     const chosen = select.value;
     select.replaceChildren(option("", "choose…"), ...[...sessions].reverse().map((id) => option(id, id)));
-    const keep = state.status === "needs_resolution" ? state.session : chosen;
+    const keep = unresolved(state) ? state.session : chosen;
     select.value = sessions.includes(keep) ? keep : "";
   });
   enable();
@@ -672,7 +680,8 @@ byId("add-block").addEventListener("click", addBlock);
 byId("again").addEventListener("click", () => {
   if (unanswered) deliver(unanswered);
 });
-byId("resume").addEventListener("click", () => command("resume", state.run_id, {}));
+byId("resume").addEventListener("click", () =>
+  command("resume", state.run_id, unresolved(state) ? { session: state.session } : {}));
 byId("skip-lights").addEventListener("click", () =>
   command("skip_lights", state.run_id, { session: state.session }));
 byId("hold-mount").addEventListener("click", () => command("mount", state.run_id, {}));

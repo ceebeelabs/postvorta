@@ -103,6 +103,11 @@ pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send +
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
+/// Said while an open session's confirmed claim has no PHD2 connection
+/// (ADR 0061).
+const SESSION_WITHOUT_PHD2: &str = "The tracking cutoff of this session's mount has no \
+     connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop \
+     PHD2, and a guide pulse may then start the RA motor again after tracking is turned off.";
 /// Said while a kept claim has no PHD2 connection (ADR 0055).
 const KEPT_WITHOUT_PHD2: &str = "The tracking cutoff of the mount as confirmed earlier has no \
      connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop \
@@ -185,6 +190,8 @@ struct Seen {
     mount: Option<MountReport>,
     /// PHD2 as the claim, of a session or kept, has it.
     claimed_guider: Option<GuiderReport>,
+    /// The claim's connection to PHD2 has not read it.
+    claimed_guider_unread: bool,
     /// PHD2 as read to decide on an unknown step.
     read_guider: Option<GuiderReport>,
 }
@@ -1468,6 +1475,7 @@ impl Engine {
             seen.mount = claimed.or_else(watched);
             let claim = self.mount.as_ref().or(self.held.as_ref());
             seen.claimed_guider = claim.map(|mount| mount.phd2.report());
+            seen.claimed_guider_unread = claim.is_some_and(|mount| mount.phd2.unread());
             let read = sources.and_then(|s| s.guider.as_ref());
             seen.read_guider = read.map(Phd2Client::report);
         }
@@ -2034,7 +2042,10 @@ impl Engine {
             self.view.say(text);
         }
         let Some((step, command)) = step else {
+            // A file to move away still needs the operator: only with none
+            // of those does the status stop saying so.
             if unexplained.is_empty() {
+                self.view.status = "ready_to_resume";
                 self.view
                     .say("nothing more waits for a decision: resume the session");
             }
@@ -2200,6 +2211,17 @@ impl Engine {
                 .is_some_and(|mount| mount.earlier_cutoff_in_force())
                 .then_some(EARLIER_IN_FORCE_NO_SESSION),
         };
+        // Of the claims whose cutoff can come to command: a confirmed one of
+        // the session, or the kept one. There are never both.
+        let without_phd2 = [
+            (
+                self.mount.as_ref().filter(|mount| mount.confirmed()),
+                SESSION_WITHOUT_PHD2,
+            ),
+            (self.held.as_ref(), KEPT_WITHOUT_PHD2),
+        ]
+        .into_iter()
+        .find_map(|(mount, text)| (!mount?.guider_connected()).then_some(text));
         let state = match shown.gate().state() {
             State::Known(phase) => phase.to_string(),
             State::Unknown(cause) => format!("unknown: {cause}"),
@@ -2207,11 +2229,7 @@ impl Engine {
         json!({
             "cutoff": cutoff.map(|cut| cut.to_string()),
             "cutoff_in_force": in_force,
-            "kept_cutoff_without_phd2": self
-                .held
-                .as_ref()
-                .is_some_and(|mount| !mount.guider_connected())
-                .then_some(KEPT_WITHOUT_PHD2),
+            "cutoff_without_phd2": without_phd2,
             "second_side": {
                 "state": side_word,
                 "text": for_operator(&side.to_string()),
@@ -2224,7 +2242,8 @@ impl Engine {
             "note": note,
             "state": for_operator(&state),
             "readings": report.map(snapshot::mount),
-            "guider": seen.claimed_guider.as_ref().map(snapshot::guider),
+            "guider": seen.claimed_guider.as_ref()
+                .map(|report| snapshot::guider(report, seen.claimed_guider_unread)),
         })
     }
 
