@@ -7,9 +7,11 @@ mod common;
 use std::fs;
 
 use common::*;
-use postvorta_model::{ImagingRole, Intent, IntentJournal, Step};
+use postvorta_model::{ImagingRole, Intent, IntentJournal, PierSide, Step};
 use postvorta_store::fs::Disk;
-use postvorta_store::journal::{CoverWord, Damage, Entry, Finding, FindingDecision, OpenError};
+use postvorta_store::journal::{
+    CoverWord, Damage, Entry, Finding, FindingDecision, OpenError, RecordedPierSide, RecordedStep,
+};
 use postvorta_store::reconcile::{CenteredRecord, Cover, PauseRecord, Report, reconcile};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/journal.jsonl");
@@ -195,7 +197,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":10");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":11");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -450,7 +452,7 @@ fn a_cover_word_carries_its_command_id_from_version_8() {
         refused(&changed, 6, Damage::NotARecord);
     }
     let mut changed = FIXTURE.to_vec();
-    changed.extend(line(&eighth(10)));
+    changed.extend(line(&eighth(11)));
     refused(&changed, 6, Damage::UnknownVersion);
 }
 
@@ -595,6 +597,79 @@ fn a_centered_target_stands_until_something_moves_the_mount() {
             .centered
             .map(|c| c.target),
         Some("M 33".to_owned())
+    );
+}
+
+/// A light exposure's intent, with the pier side given.
+fn light_intent(step: u64, number: u32, frame_type: &str, side: &str) -> String {
+    format!(
+        "\"type\":\"step_intent\",\"step\":{step},\"command\":{{\"kind\":\"exposure\",\
+         \"frame\":\"s20260102T030405Z-000000-{number:04}\",\"attempt\":1,\
+         \"frame_type\":\"{frame_type}\",\"seconds\":1.0,\"gain\":1,\"offset\":1{side}}}"
+    )
+}
+
+const EAST: &str = ",\"pier_side\":\"east\"";
+const WEST: &str = ",\"pier_side\":\"west\"";
+
+#[test]
+fn an_exposure_with_a_pier_side_is_a_version_10_record() {
+    let east = light_intent(3, 2, "light", EAST);
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&of_version(10, 6, &east)));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    assert!(matches!(
+        opened.records[5].entry,
+        Entry::StepIntent {
+            command: RecordedStep::Exposure {
+                pier_side: Some(RecordedPierSide::East),
+                ..
+            },
+            ..
+        }
+    ));
+    drop(opened);
+    // An older number, and a side the reader does not know.
+    for record in [
+        of_version(9, 6, &east),
+        of_version(10, 6, &east.replace("\"east\"", "\"unknown\"")),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&record));
+        refused(&changed, 6, Damage::NotARecord);
+    }
+}
+
+#[test]
+fn reconcile_gives_each_light_exposure_with_its_side_in_the_journals_order() {
+    let records = [
+        light_intent(3, 2, "light", EAST),
+        light_intent(4, 3, "dark", ""),
+        light_intent(5, 4, "light", WEST),
+        light_intent(6, 5, "light", ""),
+    ];
+    let mut bytes = FIXTURE.to_vec();
+    for (index, rest) in records.iter().enumerate() {
+        bytes.extend(line(&of_version(10, 6 + index as u64, rest)));
+    }
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+    let sides: Vec<_> = report
+        .light_sides
+        .iter()
+        .map(|(frame, side)| (frame.to_string(), *side))
+        .collect();
+    let frame = |number: u32| format!("s20260102T030405Z-000000-{number:04}");
+    assert_eq!(
+        sides,
+        [
+            (frame(2), Some(PierSide::East)),
+            (frame(4), Some(PierSide::West)),
+            (frame(5), None),
+        ]
     );
 }
 

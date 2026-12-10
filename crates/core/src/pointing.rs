@@ -13,12 +13,15 @@
 //! ([`Pointed::confirm_guiding_recovery`]). Nothing is sent to PHD2 in
 //! response: the only requests the watch makes read the app state.
 //!
+//! The side of the pier each light was taken on is recorded with its exposure,
+//! and used after a restart (ADR 0057).
+//!
 //! The approval of a target lapses with anything that makes the mount's
 //! position doubtful: a Stop, an unknown mount, tracking not on, or a go-to or
 //! tracking command that was not the sequence's. Nothing here is remembered
-//! across a restart, except that the flip may go to the target the journal
-//! records as centered once the operator has confirmed the mount and it
-//! still reports being on it (ADR 0054).
+//! across a restart, except the recorded sides, and that the flip may go to
+//! the target the journal records as centered once the operator has confirmed
+//! the mount and it still reports being on it (ADR 0054).
 //!
 //! How PHD2 and a mount behave rests on documentation and the fakes: not
 //! checked on hardware.
@@ -70,6 +73,9 @@ pub struct LightTarget<'a> {
     pub position: J2000,
     /// An exposure of this target was attempted in this session.
     pub imaged: bool,
+    /// The side the journal recorded with the latest light of this target
+    /// before this run, if it recorded one (ADR 0057).
+    pub recorded_side: Option<PierSide>,
 }
 
 /// A target the sequence has just centered, for the journal's record of it
@@ -207,6 +213,13 @@ pub trait Pointing<C: Camera>: Send + Sync {
         async { Err(Pause::Refused("the sequence commands no mount".to_owned())) }
     }
 
+    /// The side of the pier the mount reports, settled, for the record of the
+    /// light about to be taken. `None` with no mount, or with no settled
+    /// report.
+    fn pier_side(&self) -> Option<PierSide> {
+        None
+    }
+
     /// The last look right before the exposure is sent.
     fn ready(&self) -> Result<(), String>;
 
@@ -323,6 +336,10 @@ impl<C: Camera, P: Pointing<C>> Pointing<C> for Option<P> {
 
     fn take_centered(&mut self) -> Option<Centered> {
         self.as_mut().and_then(P::take_centered)
+    }
+
+    fn pier_side(&self) -> Option<PierSide> {
+        self.as_ref().and_then(P::pier_side)
     }
 
     async fn flip(
@@ -1125,6 +1142,10 @@ where
         self.centered.take()
     }
 
+    fn pier_side(&self) -> Option<PierSide> {
+        self.gate.pier_side_reading().settled().copied()
+    }
+
     fn rest(&mut self) {
         // The cover goes on for what follows, so the star is expected to go.
         self.guiding = false;
@@ -1478,8 +1499,9 @@ where
             Err(Refusal::Goto(GotoRefusal::WouldFlip { .. })) => return Err(flip()),
             Err(refusal) => return Err(Pause::Refused(refusal.to_string())),
         };
-        let imaged_west = match self.sides.get(target.name) {
-            Some(side) => *side == PierSide::West,
+        let side = self.sides.get(target.name).copied();
+        let imaged_west = match side.or(target.recorded_side) {
+            Some(side) => side == PierSide::West,
             // Imaged before this run, on a side that is not recorded.
             None => target.imaged,
         };
