@@ -31,7 +31,7 @@ let pathStopped = false;
 let stops = 0; // Presses of Stop on this page.
 // The latest press of Stop in this tab as the core numbered it, {run_id,
 // press}; empty while that is not known, and null before there is one. It is
-// kept over a reload (ADR 0070).
+// kept over a reload (ADR 0071).
 const PRESS_KEY = "postvorta-last-stop";
 let lastPress = recall();
 let unanswered = null; // A command that may be sent again, as it was.
