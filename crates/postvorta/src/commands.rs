@@ -161,7 +161,7 @@ impl Commands {
     }
 
     /// The operator's Stop. It asks for no ID and waits for nothing. The
-    /// answer names the press, as the state's `stop.press` does (ADR 0064).
+    /// answer names the press, as the state's `stop.press` does (ADR 0065).
     pub(crate) fn stop(&self) -> Reply {
         let press = self.presses.press();
         self.pressed.send_replace(());

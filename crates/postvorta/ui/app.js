@@ -284,7 +284,7 @@ const readingRows = (device, readings) =>
   ]);
 
 // What became of the latest Stop the core has shown. After a press here, it is
-// marked until it is that press's or a later one's (ADR 0064). Press numbers
+// marked until it is that press's or a later one's (ADR 0065). Press numbers
 // begin again with each run of the core.
 function drawStopResult() {
   if (!state) return;

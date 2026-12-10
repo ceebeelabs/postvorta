@@ -2137,7 +2137,7 @@ impl Engine {
             };
             let outcome = stopping.outcome.as_ref();
             json!({
-                // Which Stop this is of (ADR 0064).
+                // Which Stop this is of (ADR 0065).
                 "press": stopping.press,
                 "mount": one("the mount", outcome.map(|o| &o.0)),
                 "guider": one("PHD2", outcome.map(|o| &o.1)),
