@@ -5,7 +5,7 @@
 //! and connects PHD2 again when that connection is lost (ADR 0055). So does
 //! an open session's confirmed claim, while its sequence runs too (ADR 0059,
 //! ADR 0061). Either also replaces a connection on which PHD2 no longer
-//! answers (ADR 0067).
+//! answers (ADR 0068).
 //!
 //! Every command to either goes through the motion gate (ADR 0029). A Stop
 //! without a session uses a gate of its own whose records go nowhere: the Stop
@@ -94,8 +94,9 @@ pub(crate) type Points = Pointed<
 /// What reaches the core's task from the mount's side.
 pub(crate) enum News {
     Alert(Alert),
-    /// The record of an operator's answer could not be written.
-    NotRecorded(String),
+    /// A record of the operator's word could not be written: what was lost,
+    /// and why.
+    NotRecorded(&'static str, String),
     /// What became of the Stop of this press.
     Stopped {
         press: u64,
@@ -294,7 +295,7 @@ impl Mount {
     /// From here until [`Self::leave_guider`] or the claim is dropped, PHD2
     /// is connected again whenever there is no connection, so that the cutoff
     /// can stop it (ADR 0055, ADR 0059, ADR 0061). A connection on which PHD2
-    /// no longer answers is closed and made anew (ADR 0067). Neither asks
+    /// no longer answers is closed and made anew (ADR 0068). Neither asks
     /// PHD2 to change anything, and every confirmation lapses with the lost
     /// connection. With `read`, as for an open session's claim, its state is
     /// read after connecting (ADR 0015). While one task does this, a call

@@ -2581,7 +2581,7 @@ fn past_the_cutoff_skipping_the_lights_reaches_the_darks() {
         assert!(matches!(pause, Pause::SecondSideLimit(_)), "{pause}");
         let (taken, moved) = (exposures(&bench.indi), bench.mount_commands());
 
-        assert_eq!(seq.skip_lights(), 1);
+        assert_eq!(seq.skip_lights().len(), 1);
         let pause = paused(run(&mut seq, &mut events).await);
         assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
         seq.confirm_covered(1, None).await.unwrap();
@@ -2600,7 +2600,7 @@ fn with_the_lights_skipped_no_flip_is_offered_or_made() {
         let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
         let prompt = offered(&seq).await;
         let (go_tos, commands) = (bench.go_tos(), bench.phd2_commands());
-        assert!(seq.skip_lights() > 0);
+        assert!(!seq.skip_lights().is_empty());
         assert!(matches!(
             seq.offer_flip(),
             Err(postvorta_core::pointing::NoOffer::NoLights)

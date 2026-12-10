@@ -645,7 +645,7 @@ impl Client {
         Ok(())
     }
 
-    /// Closes the connection if PHD2 no longer answers on it (ADR 0067). It
+    /// Closes the connection if PHD2 no longer answers on it (ADR 0068). It
     /// asks for the app state, which only reads, and closes it if no answer
     /// comes within the read deadline, nothing else came from PHD2 meanwhile,
     /// and no other request still waits: PHD2 may take longer over one, such

@@ -1103,9 +1103,17 @@ fn the_operator_skips_the_lights_and_the_session_finishes_without_them() {
     assert_eq!(status, 409, "{said}");
     assert_eq!(frame_states(&core.state())[1], "not_taken");
 
-    let said = core.done("skip_lights", json!({"session": session}));
+    let body = core.body("skip_lights", json!({"session": session}));
+    let (status, said) = core.send(&body);
+    assert_eq!(status, 200, "{said}");
     assert_eq!(said["skipped"], 2, "{said}");
     let state = core.state();
+    // The journal says which lights were not to be taken, and by whose word.
+    let record = &core.skips(&session, 1)[0];
+    assert_eq!(record["v"], 12, "{record:#}");
+    assert_eq!(record["command_id"], body["command_id"], "{record:#}");
+    let lights = json!([state["frames"][1]["id"], state["frames"][2]["id"]]);
+    assert_eq!(record["frames"], lights, "{record:#}");
     assert_eq!(frame_states(&state), ["not_taken", "skipped", "skipped"]);
     assert_eq!(state["lights_to_skip"], 0, "{state:#}");
     // Nothing runs for it, and the darks still wait for their cover.
@@ -1139,4 +1147,7 @@ fn the_operator_skips_the_lights_and_the_session_finishes_without_them() {
     core.done("resume", json!({}));
     core.until_status("finished");
     assert_eq!(exposures(&core.server), 1);
+    // One record for each skip taken, none for one refused.
+    let skips = core.skips(&session, 2);
+    assert_eq!(skips[0]["frames"], skips[1]["frames"], "{skips:#?}");
 }

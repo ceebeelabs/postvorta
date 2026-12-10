@@ -1072,7 +1072,7 @@ fn a_kept_claim_connects_phd2_again_and_its_cutoff_stops_it() {
     rig.phd2.come_back().unwrap();
     rig.phd2_connected(1);
     // Connecting again commands nothing: at most PHD2 is asked whether it
-    // still answers (ADR 0067).
+    // still answers (ADR 0068).
     for request in &rig.phd2.received()[sent..] {
         assert_eq!(request.method, "get_app_state");
     }
@@ -1236,7 +1236,7 @@ impl Rig {
 }
 
 /// A connection that stays open to a PHD2 that no longer answers is replaced,
-/// so that the cutoff can still stop PHD2 (ADR 0067).
+/// so that the cutoff can still stop PHD2 (ADR 0068).
 #[test]
 fn a_kept_claim_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
     let (rig, session) = Rig::tracking_darks();
@@ -3196,6 +3196,8 @@ fn skipping_the_lights_of_an_unconfirmed_mount_sends_it_nothing() {
     );
     rig.core.done("skip_lights", json!({"session": session}));
     assert_eq!(rig.core.state()["prompt"]["kind"], "mount_state");
+    // Recording the skip sends nothing either.
+    rig.core.skips(&session, 1);
     thread::sleep(Duration::from_millis(500));
     let now = || {
         (
