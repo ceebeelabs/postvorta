@@ -6,7 +6,7 @@
 //! line is made from an [`Event`], and a new event carries only what is safe
 //! to write.
 //!
-//! The file is kept in bounds by [`rotate`], once for each start.
+//! A file that has grown large is moved aside by [`rotate`] at a start.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
