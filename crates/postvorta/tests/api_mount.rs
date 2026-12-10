@@ -812,7 +812,11 @@ impl Rig {
     /// A tracking mount, PHD2 guiding and a darks session that waits for the
     /// operator to look at the mount.
     fn tracking_darks() -> (Self, String) {
-        let rig = Rig::start();
+        Self::darks_on(Rig::start())
+    }
+
+    /// [`Rig::tracking_darks`] on this rig.
+    fn darks_on(rig: Self) -> (Self, String) {
         rig.connect_mount_elsewhere(true);
         rig.phd2.change(|phd2| {
             phd2.connected = true;
@@ -1140,6 +1144,158 @@ fn a_paused_session_with_an_unconfirmed_mount_does_not_connect_phd2_again() {
     rig.phd2.drop_connections();
     thread::sleep(Duration::from_millis(2500));
     assert_eq!(rig.phd2.connections(), 0);
+}
+
+impl Rig {
+    /// One that waits long enough for an image that comes late.
+    fn waiting_for_images() -> Self {
+        Self::configured(&[], |text| {
+            let wait = "exposure_download_seconds = 5\n";
+            assert!(text.contains(wait));
+            text.replace(wait, "exposure_download_seconds = 60\n")
+        })
+    }
+
+    /// A confirmed, tracking mount with a dark under way for far longer than
+    /// PHD2 is lost for.
+    fn exposing_a_dark() -> Self {
+        let (rig, _) = Rig::darks_on(Rig::waiting_for_images());
+        rig.confirm_mount();
+        rig.core.server.set_image(dark_of(delivery()));
+        rig.core.server.hang_exposure_after(0);
+        let before = exposures(&rig.core.server);
+        rig.confirm("cover");
+        rig.core
+            .until("the dark", |_| exposures(&rig.core.server) > before);
+        rig.exposing();
+        rig
+    }
+
+    /// An exposure is under way.
+    fn exposing(&self) {
+        self.core.until("an exposure", |state| {
+            state["status"] == "running" && frame_states(state).contains(&"capturing")
+        });
+    }
+}
+
+/// A cutoff due during an exposure still under way can stop PHD2 after its
+/// connection was lost (ADR 0060).
+#[test]
+fn a_running_sequence_connects_phd2_again_and_its_cutoff_stops_it() {
+    let mut rig = Rig::exposing_a_dark();
+    rig.lose_phd2_and_have_it_back();
+    rig.exposing();
+    rig.is_cut_off_at_the_limit();
+    rig.exposing();
+}
+
+#[test]
+fn a_running_sequence_with_an_unknown_mount_sends_phd2_no_command_after_connecting_again() {
+    let mut rig = Rig::exposing_a_dark();
+    // Another client stops the tracking.
+    rig.core.server.update(
+        MOUNT,
+        TRACK,
+        PulseState::Ok,
+        &[("TRACK_ON", "Off"), ("TRACK_OFF", "On")],
+    );
+    rig.alerted(true);
+    let sent = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    rig.lose_phd2_and_have_it_back();
+    rig.exposing();
+    // Past the limit by the position that is still read.
+    rig.core.server.set_sidereal_time(LST + 6.0);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!((rig.mount_sent(TRACK), rig.phd2_sent("stop_capture")), sent);
+}
+
+/// The lost guider is handled as before (ADR 0015): the exposure is finished
+/// and saved, the sequence pauses, and nothing that changes PHD2 is sent
+/// without the operator.
+#[test]
+fn a_running_sequence_still_pauses_for_a_guider_lost_and_connected_again() {
+    let mut rig = Rig::waiting_for_images();
+    let session = rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    // Centered: the next exposure is the first light.
+    rig.prompt("recalibration");
+    rig.core.server.hang_exposure_after(0);
+    let before = exposures(&rig.core.server);
+    rig.confirm("recalibration");
+    rig.core
+        .until("the light", |_| exposures(&rig.core.server) > before);
+    rig.exposing();
+    let sent = rig.phd2.received().len();
+    rig.lose_phd2_and_have_it_back();
+    rig.exposing();
+    rig.core.server.finish_exposure(CAMERA);
+    // Asked of the new connection, from the start.
+    rig.prompt("guider_connect");
+    let state = rig.core.state();
+    assert_eq!(state["pause"]["kind"], "guider_lost", "{state:#}");
+    assert_eq!(rig.frame_files(&session), 1);
+    for request in &rig.phd2.received()[sent..] {
+        assert!(request.method.starts_with("get_"), "{}", request.method);
+    }
+    rig.confirm("guider_connect");
+    rig.prompt("guider_recovery");
+}
+
+impl Rig {
+    /// PHD2's connection is lost, and made again, while the first centering
+    /// exposure of a light is under way. Its solve will be off the target, so
+    /// a correction is due.
+    fn lose_phd2_while_centering() -> Self {
+        let rig = Rig::waiting_for_images();
+        rig.open(json!([lights(1)]));
+        rig.to_the_target();
+        let off = J2000::new(Hours::new(6.0).unwrap(), Degrees::new(20.2).unwrap()).unwrap();
+        rig._solver.script(&[
+            Run::new(&solved(off), 0),
+            Run::new(&solved(target()), 0),
+            Run::new(&solved(target()), 0),
+        ]);
+        rig.core.server.hang_exposure_after(0);
+        let before = exposures(&rig.core.server);
+        rig.confirm("target");
+        rig.core.until("the centering exposure", |_| {
+            exposures(&rig.core.server) > before
+        });
+        rig.phd2.drop_connections();
+        rig.phd2_connected(1);
+        rig
+    }
+}
+
+/// A correction go-to made after the connection is back still stops PHD2's
+/// capture first, and guiding waits for the operator (ADR 0060).
+#[test]
+fn a_correction_after_phd2_is_connected_again_stops_it_first_and_does_not_guide() {
+    let rig = Rig::lose_phd2_while_centering();
+    let sent = (rig.mount_sent(GOTO), rig.phd2_sent("stop_capture"));
+    rig.core.server.finish_exposure(CAMERA);
+    rig.prompt("guider_connect");
+    assert_eq!(rig.mount_sent(GOTO), sent.0 + 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), sent.1 + 1);
+    assert_eq!(rig.phd2_sent("guide"), 0);
+}
+
+#[test]
+fn no_correction_is_sent_to_an_unknown_mount_after_phd2_is_connected_again() {
+    let rig = Rig::lose_phd2_while_centering();
+    // Another client stops the tracking.
+    rig.core.server.update(
+        MOUNT,
+        TRACK,
+        PulseState::Ok,
+        &[("TRACK_ON", "Off"), ("TRACK_OFF", "On")],
+    );
+    rig.alerted(true);
+    let sent = (rig.mount_sent(GOTO), rig.phd2_sent("stop_capture"));
+    rig.core.server.finish_exposure(CAMERA);
+    rig.core.until_status("paused");
+    assert_eq!((rig.mount_sent(GOTO), rig.phd2_sent("stop_capture")), sent);
 }
 
 /// Connecting again by itself does not make a question asked on the lost
