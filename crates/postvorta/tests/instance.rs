@@ -37,6 +37,14 @@ fn a_second_instance_is_refused() {
     let output = home.run(&["token"]);
     assert!(output.status.success(), "{}", stderr(&output));
 
+    // The log belongs to the core that runs: a refused one does not move it,
+    // however large it is.
+    let log = home.logs().join("postvorta.log");
+    std::fs::write(&log, "e".repeat(1 << 20)).unwrap();
+    assert_eq!(home.run(&[]).status.code(), Some(1));
+    assert!(std::fs::metadata(&log).unwrap().len() > 1 << 20);
+    assert!(!home.logs().join("postvorta.log.1").exists());
+
     drop(first);
     home.serve(&[]);
 }
