@@ -148,6 +148,21 @@ test("nothing unattributed is said as none, and not claimed of an unknown camera
   assert.equal(readingCells(page)["Camera unattributed"], "unknown (connection lost)");
 });
 
+test("the mount's settled position is shown in the core's words", () => {
+  const page = load();
+  const words = "RA 11h 01m 57s, Dec -05° 23′ 42″ of date";
+  const position = (reading) => {
+    page.say({ mount: { note: "", readings: { position: reading } } });
+    const cells = page.el("mount").children.at(-1).children
+      .map((row) => row.children.map((c) => c.textContent));
+    return Object.fromEntries(cells)["Mount position"];
+  };
+  const value = { ra_hours: 11.032532474279535, dec_degrees: -5.3951, text: words };
+  assert.equal(position({ state: "settled", property: "ok", value }), words);
+  assert.equal(position({ state: "busy", last: words }), `busy (last reported: ${words})`);
+  assert.equal(position({ state: "unknown", why: "connection_lost" }), "unknown (connection lost)");
+});
+
 const FLIP = { id: 7, kind: "flip", answer: "confirm", text: "Flip?" };
 const answerButton = (page) => page.el("prompt-answer").children.at(-1);
 
