@@ -1,7 +1,7 @@
 # 0058. No journal record for an unclaimed image kept whole
 
-- Status: Proposed
-- Date: 2026-12-09
+- Status: Accepted
+- Date: 2026-12-10
 
 ## Context
 
