@@ -211,7 +211,7 @@ HTTP/1.1 through [axum](https://crates.io/crates/axum), JSON, same origin as the
 - A question the core has is the snapshot's one prompt, with a one-time ID, its kind, the command that answers it and its text. A later question is another kind of the same.
 - A step with an unknown outcome is resolved only with the state it needs [as read now](06-session-journal.md#resolving-an-unknown-step), shown in the prompt. For a mount or guider step it is read from the configured mount and PHD2, and nothing is sent to either that changes them.
 - Stop reads no body. A command accepted before a Stop does not override it, and a Stop withdraws a prompt whose answer would let capture go on.
-- After a press of Stop on the page, it marks a result that is not known to be that press's or a later one's ([ADR 0065](adr/0065-name-the-press-a-stop-result-belongs-to.md)).
+- After a press of Stop on the page, it marks a result that is not known to be that press's or a later one's ([ADR 0065](adr/0065-name-the-press-a-stop-result-belongs-to.md)). A reload of the tab keeps the press ([ADR 0070](adr/0070-keep-the-last-stop-press-over-a-reload.md)).
 - After the capture path stops, `start` and `resume` are refused until a restart. After a lost INDI connection the session is resumed by its ID.
 - **Limits** (choices, not measurements): 64 connections, 16 of them event streams; 10 s for a request's head, which also ends an idle connection, and 10 s for its body of at most 64 KiB; a client that takes nothing for 30 s is dropped; 16 commands may wait; a plan has at most 10,000 frames.
 - The token is checked again before each event, so after a rotation a stream ends at its next change.
@@ -366,8 +366,9 @@ All **not checked on hardware**. Record versions; never record serials, coordina
 2. Log in from the tablet. Try without and with a wrong token.
 3. Lock the tablet for 10 minutes, toggle Wi-Fi, restart the core.
 4. Open seven tabs.
+5. With a mount configured (the mount walkthrough of [section 7](#7-the-interface) will do), press Stop and wait for its result. Switch off the tablet's Wi-Fi, press Stop, switch it on and reload the page: the result is marked as perhaps an earlier press's ([ADR 0070](adr/0070-keep-the-last-stop-press-over-a-reload.md)).
 
-**Record:** browser and version; whether the stream resumed and showed current state; stale prompts refused; time for a preview to appear; behavior with seven tabs. (Command IDs: also [06, #6](06-session-journal.md#6-command-ids-from-the-tablet-over-plain-http).)
+**Record:** browser and version; whether the stream resumed and showed current state; stale prompts refused; time for a preview to appear; behavior with seven tabs; whether the result was still marked after the reload. (Command IDs: also [06, #6](06-session-journal.md#6-command-ids-from-the-tablet-over-plain-http).)
 
 ### A3. `bench`: Losing a driver with `-r 0`
 **Equipment:** Mac, EQ6-R Pro, ZWO camera. **Safety:** attended, far from limits, hand on the mount power switch.
