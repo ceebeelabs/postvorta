@@ -27,6 +27,8 @@ const STOP_VERSION: u64 = 7;
 const COVER_COMMAND_VERSION: u64 = 8;
 /// Adds the `target_centered` record.
 const CENTERED_VERSION: u64 = 9;
+/// Adds `pier_side` to the `exposure` step.
+const PIER_SIDE_VERSION: u64 = 10;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -34,6 +36,12 @@ fn version(entry: &Entry) -> u64 {
             command: RecordedStep::Disconnect { .. },
             ..
         } => DISCONNECT_VERSION,
+        Entry::StepIntent {
+            command: RecordedStep::Exposure {
+                pier_side: Some(_), ..
+            },
+            ..
+        } => PIER_SIDE_VERSION,
         Entry::TargetCentered { .. } => CENTERED_VERSION,
         Entry::FindingAccepted { .. } => ACCEPTANCE_VERSION,
         Entry::ImageNotKept { .. } => UNCLAIMED_VERSION,
@@ -129,7 +137,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=CENTERED_VERSION) => v,
+        Some(v @ FIRST_VERSION..=PIER_SIDE_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };

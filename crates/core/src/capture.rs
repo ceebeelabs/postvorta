@@ -27,8 +27,8 @@ use crate::stop::StopSignal;
 use postvorta_fits::{Bayer, BayerPattern, Expected, Kind, Text};
 use postvorta_model::{
     Camera, CameraReport, CoolerSetting, ExposureRequest, FilterWheel, FilterWheelReport, FrameId,
-    FrameType, Intent, IntentJournal, Link, Outcome, Reading, Step, StepId, StepResult, Why,
-    for_operator,
+    FrameType, Intent, IntentJournal, Link, Outcome, PierSide, Reading, Step, StepId, StepResult,
+    Why, for_operator,
 };
 use postvorta_store::commit::{Frames, Saved};
 use postvorta_store::journal::Journal;
@@ -269,6 +269,8 @@ struct Parts<C, W, A> {
     /// Mark the frame about to be taken if Stop is pressed while it is
     /// exposed.
     mark_stop: bool,
+    /// The side of the pier to record with the next exposure.
+    pier_side: Option<PierSide>,
     /// Told of each frame once it is saved.
     on_saved: Option<Told>,
 }
@@ -337,6 +339,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
                 stopped: None,
                 stop: StopSignal::default(),
                 mark_stop: false,
+                pier_side: None,
                 on_saved: None,
             })),
         }
@@ -366,6 +369,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// (ADR 0045).
     pub(crate) fn mark_stop(&mut self, mark: bool) {
         self.parts.mark_stop = mark;
+    }
+
+    /// The side of the pier that the next frame's exposure intent records. It
+    /// is used once.
+    pub(crate) fn record_pier_side(&mut self, side: Option<PierSide>) {
+        self.parts.pier_side = side;
     }
 
     /// Has `told` called with each frame once it is saved: after the commit
@@ -524,6 +533,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         mut ready: impl FnMut(&CameraReport) -> Result<(), String> + Send,
     ) -> Result<Saved, CaptureError> {
         use CaptureError::Refused;
+        // Taken first, so that a refused frame leaves none for another.
+        let pier_side = self.parts.pier_side.take();
         if let Some(why) = &self.parts.stopped {
             return Err(CaptureError::Stopped(why.clone()));
         }
@@ -595,6 +606,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
                 frame,
                 attempt,
                 request,
+                pier_side,
             },
             command_id: None,
             cutoff: false,
