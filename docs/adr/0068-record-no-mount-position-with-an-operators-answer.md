@@ -13,7 +13,7 @@ Which positions are safe depends on what the mount did before: slews, tracking c
 
 We will never record the mount's position in `operator_answered`, whatever the mount reports. This amends ADR 0064: its `position` member and the rule for when to keep it no longer apply. The rest of ADR 0064 stands.
 
-A `position` in an existing record is still read and shown. It is never written, and the format version stays 11, since the member was already optional.
+A `position` in an existing record is still read and shown. It is never written, and the journal's format version does not change, since the member was already optional.
 
 ## Considered options
 
