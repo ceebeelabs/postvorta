@@ -24,6 +24,9 @@ pub enum CrashPoint {
     AfterFolderCreate,
     /// A quarantined file has its final name, and its folder is not yet synced.
     AfterQuarantineRename,
+    /// An unclaimed image has its final name, and its folder is not yet
+    /// synced.
+    AfterUnclaimedRename,
     AfterCommitIntent,
     AfterRename,
     AfterDirSync,
