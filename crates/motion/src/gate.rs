@@ -23,7 +23,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -708,6 +708,14 @@ where
 {
     fn lock(&self) -> MutexGuard<'_, Inner<C>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the gate's lock is held at this moment. It changes nothing. It
+    /// is for the test that shows that the lock is held while a go-to's
+    /// coordinates are queued; it is no ground for a decision.
+    #[doc(hidden)]
+    pub fn lock_is_held(&self) -> bool {
+        matches!(self.inner.try_lock(), Err(TryLockError::WouldBlock))
     }
 
     /// Takes in the report, and latches the end of each waiting tracking

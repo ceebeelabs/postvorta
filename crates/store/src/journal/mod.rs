@@ -837,6 +837,9 @@ fn copy_aside(files: &dyn FileSystem, directory: &Path, torn: &[u8]) -> Result<P
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Marked {
     Exposure,
+    Filter,
+    Goto,
+    Dither,
     Saved,
     Acceptance,
     Flip,
@@ -870,6 +873,18 @@ impl Writer {
                 command: RecordedStep::Exposure { .. },
                 ..
             } => Marked::Exposure,
+            Entry::StepIntent {
+                command: RecordedStep::Filter { .. },
+                ..
+            } => Marked::Filter,
+            Entry::StepIntent {
+                command: RecordedStep::Goto { .. },
+                ..
+            } => Marked::Goto,
+            Entry::StepIntent {
+                command: RecordedStep::Dither { .. },
+                ..
+            } => Marked::Dither,
             Entry::StepIntent {
                 command: RecordedStep::Flip { .. },
                 ..
@@ -910,6 +925,9 @@ impl Writer {
         }
         match marked {
             Marked::Exposure => crash::reached(CrashPoint::AfterExposureIntent),
+            Marked::Filter => crash::reached(CrashPoint::AfterFilterIntent),
+            Marked::Goto => crash::reached(CrashPoint::AfterGotoIntent),
+            Marked::Dither => crash::reached(CrashPoint::AfterDitherIntent),
             Marked::Saved => crash::reached(CrashPoint::AfterSaved),
             Marked::Acceptance => crash::reached(CrashPoint::AfterAcceptance),
             Marked::Flip => crash::reached(CrashPoint::AfterFlipIntent),
