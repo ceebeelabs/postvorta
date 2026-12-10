@@ -3058,6 +3058,7 @@ mod tests {
             centered: None,
             stopped_during: std::collections::BTreeSet::new(),
             answers: Vec::new(),
+            skipped_lights: std::collections::BTreeSet::new(),
         };
         let paused = "The sequence last paused at 2026-01-01T00:00:00Z: the cover";
 
