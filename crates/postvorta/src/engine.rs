@@ -113,6 +113,13 @@ const EARLIER_IN_FORCE: &str = "The tracking cutoff of an earlier confirmation h
      stood down: the mount was confirmed while it tracked, so go-to and tracking on are refused. \
      To stand it down, stop the mount if it still tracks and confirm the stopped mount when \
      asked, or let a confirmed flip do so.";
+/// The same, of the claim the `mount` command made, where there is no
+/// session's question and no flip (ADR 0060).
+const EARLIER_IN_FORCE_NO_SESSION: &str = "The tracking cutoff of an earlier confirmation has not \
+     been stood down: the mount was confirmed while it tracked, so go-to and tracking on are \
+     refused. To stand it down, confirm the stopped mount when asked, after Stop or the cutoff has \
+     stopped it. If the mount's state is unknown, use the mount command again with no session \
+     open.";
 const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
      cutoff sends nothing while the mount's state is unknown.";
 
@@ -174,7 +181,8 @@ enum Ask {
     /// With the connection to PHD2 it was asked on, if one was up.
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
-    /// The stand-down offered after a plan with no lights (issue #367).
+    /// The stand-down offered after a plan with no lights (issue #367), or
+    /// with no session (ADR 0060).
     /// Nothing waits for it, and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
@@ -1302,17 +1310,34 @@ impl Engine {
         }
     }
 
+    /// The claim the `mount` command made, once the operator confirmed it.
+    fn commanded_claim(&self) -> Option<&Arc<Mount>> {
+        self.held.as_ref().filter(|mount| mount.sessionless)
+    }
+
+    /// The claim whose stand-down is offered with no sequence waiting for it:
+    /// with no session, that of the `mount` command (ADR 0060); in a session,
+    /// that of a plan with no lights which has finished.
+    fn offered_to(&self) -> Option<&Arc<Mount>> {
+        if self.no_session_open().is_ok() {
+            return self.commanded_claim();
+        }
+        let darks_done =
+            self.view.status == "finished" && self.live.as_ref().is_some_and(|live| !live.lights);
+        self.mount.as_ref().filter(|_| darks_done)
+    }
+
     /// A plan with no lights moves nothing, so it asks no stand-down before
-    /// it runs. Once it has finished, the stand-down is offered whenever the
-    /// gate has one to ask, and withdrawn when that no longer holds. A plan
-    /// whose lights were all skipped is not offered it (ADR 0056).
+    /// it runs. Once it has finished, and with no session on the claim of the
+    /// `mount` command, the stand-down is offered whenever the gate has one to
+    /// ask, and withdrawn when that no longer holds. A plan whose lights were
+    /// all skipped is not offered it (ADR 0056).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
         {
             let holds = self
-                .mount
-                .as_ref()
+                .offered_to()
                 .is_some_and(|mount| mount.gate().stand_down_still_asked(asked));
             if !holds {
                 self.view.prompt = None;
@@ -1323,12 +1348,10 @@ impl Engine {
             }
             return;
         }
-        let darks_done =
-            self.view.status == "finished" && self.live.as_ref().is_some_and(|live| !live.lights);
-        if !darks_done || self.view.prompt.is_some() {
+        if self.view.prompt.is_some() {
             return;
         }
-        let Some(mount) = self.mount.as_ref() else {
+        let Some(mount) = self.offered_to() else {
             return;
         };
         if let Ok(prompt) = mount.gate().ask_stand_down() {
@@ -1449,7 +1472,7 @@ impl Engine {
                 Ok(Next::Run(json!({})))
             }
             Ask::StandDown(prompt) => {
-                let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate();
+                let gate = self.offered_to().ok_or(ANSWERED)?.gate();
                 gate.stand_down(prompt).map_err(not_stood_down)?;
                 Ok(Next::Answer(json!({})))
             }
@@ -2016,17 +2039,20 @@ impl Engine {
             (Some(mount), Some(_)) if !mount.confirmed() => EARLIER_NOTE,
             _ => CLAIMED_NOTE,
         };
+        let in_force = match &self.mount {
+            Some(mount) => mount.earlier_cutoff_in_force().then_some(EARLIER_IN_FORCE),
+            None => self
+                .commanded_claim()
+                .is_some_and(|mount| mount.earlier_cutoff_in_force())
+                .then_some(EARLIER_IN_FORCE_NO_SESSION),
+        };
         let state = match shown.gate().state() {
             State::Known(phase) => format!("{phase:?}").to_lowercase(),
             State::Unknown(cause) => format!("unknown: {cause}"),
         };
         json!({
             "cutoff": cutoff.map(|cut| cut.to_string()),
-            "cutoff_in_force": self
-                .mount
-                .as_ref()
-                .is_some_and(|mount| mount.earlier_cutoff_in_force())
-                .then_some(EARLIER_IN_FORCE),
+            "cutoff_in_force": in_force,
             "kept_cutoff_without_phd2": self
                 .held
                 .as_ref()
