@@ -97,8 +97,9 @@ Put its program at `/usr/local/bin/astap_cli`, or name its path in the
 configuration; macOS may ask for it to be signed
 ([docs/04-plate-solving.md](docs/04-plate-solving.md#4-installing-and-running-on-macos-with-apple-silicon)).
 Then install a [star database](https://sourceforge.net/projects/astap-program/files/star_databases/)
-that suits the height of your field: D50 for 0.2° to 6°, D80 below that. Its
-`.pkg` installs to `/usr/local/opt/astap/`.
+that suits the height of your field: D50 for 0.2° to 6°, D80 from 0.15° to
+0.2°. This guide does not identify a suitable database for a field below 0.15°.
+The database's `.pkg` installs to `/usr/local/opt/astap/`.
 
 **4. Postvorta.** Install [rustup](https://rustup.rs/), then in a clone of this
 repository:
