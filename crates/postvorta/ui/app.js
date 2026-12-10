@@ -304,6 +304,11 @@ function drawStopResult() {
   });
 }
 
+// What reconcile found stopped the session: it has to be opened again.
+function unresolved(snapshot) {
+  return snapshot.status === "needs_resolution" || snapshot.status === "ready_to_resume";
+}
+
 function render() {
   draw("session", [state.status, state.session, state.pause, state.plan, state.unknown_steps], () => {
     const parts = [el("p", `Status: ${state.status.replaceAll("_", " ")}`, "warn")];
@@ -322,9 +327,12 @@ function render() {
     }
     byId("session").replaceChildren(...parts);
   });
-  byId("resume").hidden = !(state.status === "paused" || state.status === "stopped");
+  const goesOn = state.status === "paused" || state.status === "stopped";
+  // A session reconcile stopped is not open: with no question left, Resume
+  // opens it again (issue #410).
+  byId("resume").hidden = !(goesOn || (unresolved(state) && !state.prompt));
   // How many there are is the core's word (ADR 0056).
-  byId("skip-lights").hidden = byId("resume").hidden || !state.lights_to_skip;
+  byId("skip-lights").hidden = !goesOn || !state.lights_to_skip;
   // Only where a mount is configured and no session is open (ADR 0053).
   byId("hold-mount").hidden = !(
     (state.status === "idle" || state.status === "finished") &&
@@ -449,7 +457,7 @@ function render() {
     const select = byId("sessions");
     const chosen = select.value;
     select.replaceChildren(option("", "choose…"), ...[...sessions].reverse().map((id) => option(id, id)));
-    const keep = state.status === "needs_resolution" ? state.session : chosen;
+    const keep = unresolved(state) ? state.session : chosen;
     select.value = sessions.includes(keep) ? keep : "";
   });
   enable();
@@ -665,7 +673,8 @@ byId("add-block").addEventListener("click", addBlock);
 byId("again").addEventListener("click", () => {
   if (unanswered) deliver(unanswered);
 });
-byId("resume").addEventListener("click", () => command("resume", state.run_id, {}));
+byId("resume").addEventListener("click", () =>
+  command("resume", state.run_id, unresolved(state) ? { session: state.session } : {}));
 byId("skip-lights").addEventListener("click", () =>
   command("skip_lights", state.run_id, { session: state.session }));
 byId("hold-mount").addEventListener("click", () => command("mount", state.run_id, {}));
