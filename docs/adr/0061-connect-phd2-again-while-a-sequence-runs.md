@@ -1,6 +1,6 @@
 # 0061. Connect PHD2 again while a sequence runs
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 
 ## Context
