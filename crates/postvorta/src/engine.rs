@@ -694,18 +694,13 @@ impl Engine {
         self.held = claim;
     }
 
-    /// While the open session's sequence does not run, no question may come
-    /// to connect PHD2 again, and its confirmed claim's cutoff has to be able
-    /// to stop it (ADR 0059).
+    /// The open session's confirmed claim has a cutoff that has to be able to
+    /// stop PHD2, whether the sequence runs or not (ADR 0059, ADR 0061).
     fn keep_guider(&self) {
-        let Some(mount) = &self.mount else {
-            return;
-        };
-        let idle = matches!(self.view.status, "paused" | "stopped" | "finished");
-        if idle && mount.confirmed() {
+        if let Some(mount) = &self.mount
+            && mount.confirmed()
+        {
             mount.keep_guider_connected(true);
-        } else {
-            mount.leave_guider();
         }
     }
 
