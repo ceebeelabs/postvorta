@@ -30,7 +30,7 @@ use postvorta_model::{
     FrameType, Intent, IntentJournal, Link, Outcome, PierSide, Reading, Step, StepId, StepResult,
     Why, for_operator,
 };
-use postvorta_store::commit::{Frames, Saved};
+use postvorta_store::commit::{Cause, Frames, NotSaved, Saved};
 use postvorta_store::journal::Journal;
 use postvorta_store::reconcile::{FrameReport, Status};
 
@@ -188,6 +188,30 @@ fn said(outcome: &Outcome) -> &str {
         Outcome::Done => "done",
         Outcome::Refused(why) | Outcome::Failed(why) | Outcome::Unknown(why) => why,
     }
+}
+
+/// What the camera's answer adds to why the frame was not saved. A sink that
+/// failed hands its reason to the camera, and a camera that failed hands its
+/// own to the sink, so the answer can end in what the commit already says.
+/// `None` if that is all it holds.
+fn unsaid<'a>(camera: &'a str, not_saved: &NotSaved) -> Option<&'a str> {
+    let whole = not_saved.to_string();
+    let delivery = match &not_saved.cause {
+        Cause::Delivery(reason) => Some(reason.as_str()),
+        _ => None,
+    };
+    for said in [Some(whole.as_str()), delivery].into_iter().flatten() {
+        if camera == said {
+            return None;
+        }
+        if let Some(rest) = camera
+            .strip_suffix(said)
+            .and_then(|rest| rest.strip_suffix(": "))
+        {
+            return Some(rest);
+        }
+    }
+    Some(camera)
 }
 
 fn result_of(outcome: &Outcome) -> StepResult {
@@ -651,7 +675,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
             why.push(not_saved.to_string());
         }
         if outcome != Outcome::Done {
-            why.push(format!("the camera: {}", said(&outcome)));
+            let camera = match &committed {
+                Err(not_saved) => unsaid(said(&outcome), not_saved),
+                Ok(_) => Some(said(&outcome)),
+            };
+            why.extend(camera.map(|camera| format!("the camera: {camera}")));
         }
         if let Err(error) = recorded {
             why.push(error.to_string());

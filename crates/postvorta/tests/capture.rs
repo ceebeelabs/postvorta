@@ -72,6 +72,16 @@ fn refused(error: CaptureError) -> String {
     }
 }
 
+/// A delivery that failed on its way names why in the commit's reason, and the
+/// camera's answer does not say it again.
+fn says_the_delivery_failure_once(error: &str) {
+    let (_, after) = error
+        .split_once("the delivery failed: ")
+        .unwrap_or_else(|| panic!("no delivery failure: {error}"));
+    let reason = after.split(';').next().unwrap();
+    assert_eq!(error.matches(reason).count(), 1, "{error}");
+}
+
 /// The path sends nothing more, for this frame or another.
 async fn sends_nothing_more(rig: &mut Rig) {
     // What was under way when it stopped has arrived by now.
@@ -228,6 +238,7 @@ fn a_short_blob_saves_nothing_and_stops() {
             rig.server.short_next_blob(length);
             let error = why(rig.path.light(&light(1)).await.unwrap_err());
             assert!(error.contains("frame not saved"), "{error}");
+            says_the_delivery_failure_once(&error);
             assert_eq!(rig.path.stopped(), Some(error.as_str()));
             sends_nothing_more(&mut rig).await;
             drop(rig.path);
@@ -243,6 +254,7 @@ fn a_lost_image_connection_saves_nothing_and_stops() {
         rig.server.cut_next_blob(2880 + 10);
         let error = why(rig.path.light(&light(1)).await.unwrap_err());
         assert!(error.contains("frame not saved"), "{error}");
+        says_the_delivery_failure_once(&error);
         sends_nothing_more(&mut rig).await;
         drop(rig.path);
         nothing_saved(&rig.root);
@@ -267,6 +279,7 @@ fn a_disconnect_during_the_exposure_saves_nothing_and_stops() {
         });
         let error = why(result.unwrap_err());
         assert!(error.contains("frame not saved"), "{error}");
+        says_the_delivery_failure_once(&error);
         sends_nothing_more(&mut rig).await;
         drop(rig.path);
         nothing_saved(&rig.root);
@@ -291,6 +304,15 @@ fn an_image_narrower_than_the_camera_reads_is_quarantined_not_saved() {
         let error = why(rig.path.light(&light(1)).await.unwrap_err());
         assert!(error.contains("NAXIS1 differs"), "{error}");
         assert!(error.contains("quarantine/"), "{error}");
+        // The camera's answer quotes the commit's reason back: it is not said
+        // again.
+        for once in ["frame not saved", "NAXIS1 differs", "was kept"] {
+            assert_eq!(error.matches(once).count(), 1, "{once}: {error}");
+        }
+        assert!(
+            error.ends_with("; the camera: the image was not delivered"),
+            "{error}"
+        );
         sends_nothing_more(&mut rig).await;
         drop(rig.path);
         let quarantined = format!("quarantine/{}.a1.fits", frame(1));
