@@ -780,7 +780,8 @@ fn an_operators_answer_is_a_version_11_record_that_decides_nothing() {
     }
 }
 
-/// [`ANSWERED`] of a tracking mount, whose position is recorded.
+/// [`ANSWERED`] of a tracking mount, with the position that a record written
+/// before ADR 0068 can hold.
 fn answered_while_tracking() -> String {
     ANSWERED
         .replacen(

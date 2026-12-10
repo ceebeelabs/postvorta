@@ -34,8 +34,8 @@ use postvorta_indi::{
 };
 use postvorta_model::{
     Availability, CameraReport, DeviceEvent, FilterWheelReport, FrameId, GuiderReport,
-    GuiderStatus, InWords, Link, MountReport, MountStatus, Outcome, Park, PierSide, Reading,
-    SessionId, Solver, Tracking, UtcSecond, Why, for_operator,
+    GuiderStatus, InWords, Link, MountReport, MountStatus, Outcome, PierSide, Reading, SessionId,
+    Solver, UtcSecond, Why, for_operator,
 };
 use postvorta_motion::{
     CutReport, FlipPrompt, NoStandDown, Plan as Meridian, Proposal, SecondSide, StandDownPrompt,
@@ -47,8 +47,8 @@ use postvorta_store::commit::Unclaimed;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{
     CameraReadings, Disconnectable, Entry, Environment, Finding, FindingDecision, GuiderReadings,
-    Journal, MountReadings, Readings, RecordedPosition, RecordedReading, RecordedStep, Role,
-    SessionStart, WheelReadings, Writers, utc,
+    Journal, MountReadings, Readings, RecordedReading, RecordedStep, Role, SessionStart,
+    WheelReadings, Writers, utc,
 };
 use postvorta_store::reconcile::{Acceptance, Report, Resolution};
 use serde_json::{Value, json};
@@ -2677,7 +2677,8 @@ fn never<T>() -> RecordedReading<T> {
 }
 
 /// The record of what the devices reported. Only what is named here is kept:
-/// no serial number, name, profile or sidereal time (ADR 0064).
+/// no serial number, name, profile, mount position or sidereal time (ADRs 0064
+/// and 0068).
 fn record_of(
     mount: Option<MountReport>,
     camera: Option<CameraReport>,
@@ -2691,16 +2692,9 @@ fn record_of(
             tracking: RecordedReading::of(&report.tracking, |&v| v.into()),
             park: RecordedReading::of(&report.park, |&v| v.into()),
             pier_side: RecordedReading::of(&report.pier_side, |&v| v.into()),
-            // A parked or home position with a time gives the site's
-            // longitude: only a tracking mount's is kept.
-            position: (report.tracking.settled() == Some(&Tracking::On)
-                && report.park.settled() != Some(&Park::Parked))
-            .then(|| {
-                RecordedReading::of(&report.position, |p| RecordedPosition {
-                    ra_hours: p.ra().get(),
-                    dec_degrees: p.dec().get(),
-                })
-            }),
+            // Never kept: with the record's time and a known pose, it gives
+            // the site's latitude or longitude (ADR 0068).
+            position: None,
             sync_points: RecordedReading::of(&report.sync_points, |&n| n),
             // Its last report, in words, would hold the driver's names.
             sync_delta: RecordedReading::of_without_last(&report.sync_delta, |delta| {
@@ -2989,7 +2983,9 @@ fn notes(report: &Report, repaired: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use postvorta_model::{Axis, Degrees, Hours, IdleOrOk, NamedNumber, OfDate, Shown};
+    use postvorta_model::{
+        Axis, Degrees, Hours, IdleOrOk, NamedNumber, OfDate, Park, Shown, Tracking,
+    };
     use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
 
     use super::*;
@@ -3032,96 +3028,42 @@ mod tests {
         }
     }
 
-    /// What the record holds of a mount that reports these, with a position.
-    /// A declination of 90 is where a mount at its home position points.
-    fn recorded_mount(
-        tracking: Reading<Tracking>,
-        park: Reading<Park>,
-        position: Reading<OfDate>,
-    ) -> Value {
-        let report = MountReport {
-            tracking,
-            park,
-            position,
-            ..unread_mount()
-        };
-        let record = record_of(Some(report), None, None, None);
-        serde_json::to_value(&record.mount).unwrap()
-    }
-
-    fn at_the_pole() -> OfDate {
-        OfDate::new(Hours::new(5.25).unwrap(), Degrees::new(90.0).unwrap()).unwrap()
-    }
-
-    fn settled<T>(value: T) -> Reading<T> {
-        Reading::reported(value, IdleOrOk::Ok)
-    }
-
-    /// A position is kept only while the mount tracks (ADR 0064): a parked or
-    /// home position with a time gives the site's longitude.
+    /// No record holds the mount's position, whatever the mount reports: with
+    /// the record's time and a known pose it gives the site's latitude or
+    /// longitude (ADR 0068).
     #[test]
-    fn the_record_holds_the_position_of_a_tracking_mount() {
-        let on = || settled(Tracking::On);
-        let record = recorded_mount(on(), settled(Park::Unparked), settled(at_the_pole()));
-        assert_eq!(
-            record["position"],
-            json!({"state": "settled", "property": "ok",
-                "value": {"ra_hours": 5.25, "dec_degrees": 90.0}})
-        );
-        // A position that cannot be read is unknown, not absent.
-        let unread = Reading::Unknown(Why::Stale);
-        let record = recorded_mount(on(), settled(Park::Unparked), unread);
-        assert_eq!(
-            record["position"],
-            json!({"state": "unknown", "why": "stale"})
-        );
-    }
-
-    #[test]
-    fn the_record_holds_no_position_of_a_parked_mount() {
-        // Also where it says it tracks while parked.
-        for tracking in [Tracking::Off, Tracking::On] {
-            let record = recorded_mount(
-                settled(tracking),
-                settled(Park::Parked),
-                settled(at_the_pole()),
-            );
-            assert_eq!(record.get("position"), None, "{record:#}");
+    fn the_record_holds_no_position_of_the_mount() {
+        fn settled<T>(value: T) -> Reading<T> {
+            Reading::reported(value, IdleOrOk::Ok)
         }
-    }
-
-    #[test]
-    fn the_record_holds_no_position_of_a_mount_at_home() {
-        // Home is not a reading of its own: the mount is unparked, does not
-        // track and points at the pole.
-        let record = recorded_mount(
-            settled(Tracking::Off),
-            settled(Park::Unparked),
-            settled(at_the_pole()),
-        );
-        assert_eq!(record.get("position"), None, "{record:#}");
-    }
-
-    #[test]
-    fn the_record_holds_no_position_of_a_mount_that_is_not_known_to_track() {
+        let pose = || OfDate::new(Hours::new(5.25).unwrap(), Degrees::new(37.5).unwrap()).unwrap();
         let trackings = [
+            settled(Tracking::On),
             settled(Tracking::Off),
             Reading::Busy(Shown::last(Tracking::On)),
             Reading::Alert(Shown::last(Tracking::On)),
             Reading::Unknown(Why::ConnectionLost),
         ];
         for tracking in trackings {
-            let positions = [
-                settled(at_the_pole()),
-                // Its last report, in words, would hold the position too.
-                Reading::Busy(Shown::last(at_the_pole())),
-                Reading::Alert(Shown::last(at_the_pole())),
-                Reading::Unknown(Why::Stale),
-            ];
-            for position in positions {
-                let record = recorded_mount(tracking.clone(), settled(Park::Unparked), position);
-                assert_eq!(record.get("position"), None, "{record:#}");
-                assert!(!record.to_string().contains("5.25"), "{record:#}");
+            for park in [settled(Park::Unparked), settled(Park::Parked)] {
+                let positions = [
+                    settled(pose()),
+                    // Its last report, in words, would hold the position too.
+                    Reading::Busy(Shown::last(pose())),
+                    Reading::Alert(Shown::last(pose())),
+                    Reading::Unknown(Why::Stale),
+                ];
+                for position in positions {
+                    let report = MountReport {
+                        tracking: tracking.clone(),
+                        park: park.clone(),
+                        position,
+                        ..unread_mount()
+                    };
+                    let record = record_of(Some(report), None, None, None);
+                    let mount = record.mount.as_ref().unwrap();
+                    assert_eq!(mount.position, None, "{record:?}");
+                }
             }
         }
     }
