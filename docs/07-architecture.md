@@ -62,8 +62,9 @@ State on 2026-12-05. Licenses and releases from crates.io, commit dates from the
 | [png](https://crates.io/crates/png) | 0.18.1 (2026-02-14) | [2026-09-23](https://api.github.com/repos/image-rs/image-png/commits?per_page=1) | MIT OR Apache-2.0 |
 | [getrandom](https://crates.io/crates/getrandom) | 0.4.3 (2026-06-17) | [2026-12-04](https://api.github.com/repos/rust-random/getrandom/commits?per_page=1) | MIT OR Apache-2.0 |
 | [base64](https://crates.io/crates/base64) | 0.23.1 (2026-08-04) | [2026-11-19](https://api.github.com/repos/marshallpierce/rust-base64/commits?per_page=1) | MIT OR Apache-2.0 |
-| [tracing](https://crates.io/crates/tracing) | 0.1.44 (2025-12-18) | [2026-11-12](https://api.github.com/repos/tokio-rs/tracing/commits?per_page=1) | MIT |
 | [`caffeinate`](https://github.com/apple-oss-distributions/PowerManagement/blob/PowerManagement-1846.120.8.0.1/caffeinate/caffeinate.8) | ships with macOS (not checked on the Mac) | not checked | separate program, not linked |
+
+The log needs no logging crate. It is a typed writer in the binary: a line is made from an event, and no event takes free text, which is what keeps private values out ([section 10](#10-configuration-and-where-things-live)).
 
 `serde_json`, `crc32fast` and `rustix` are covered in [06](06-session-journal.md). INDI, PHD2, ASTAP and the coordinate library are covered in parts A to E.
 
@@ -295,7 +296,7 @@ After any sleep, the existing rules apply: lost connections or stale reports mak
 | --- | --- |
 | Configuration (TOML) | `~/Library/Application Support/Postvorta/config.toml`; `--config` overrides |
 | Token, guiding calibration record, instance lock | same folder |
-| Logs | `~/Library/Logs/Postvorta/` |
+| Log | `~/Library/Logs/Postvorta/postvorta.log`, appended to; not rotated or limited in size |
 | Sessions, journals, frames | `<data root>/<session-id>/…` as in [05](05-fits.md#6-file-names-and-folders) and [06](06-session-journal.md) |
 | Solver scratch | a new directory per attempt in the system temporary directory, outside the data root |
 

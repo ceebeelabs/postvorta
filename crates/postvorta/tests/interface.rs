@@ -102,29 +102,33 @@ fn words(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The known limitations that the page and the README both state.
+const LIMITATIONS: [&str; 7] = [
+    "Supervised only. If the Mac sleeps, loses power or crashes, Postvorta cannot act. \
+     Assume nothing else stops the mount; the driver's horizon limits are not protection.",
+    "A laptop must stay open and on mains power. Closing the lid still puts it to sleep.",
+    "Verified with Siril only. Not tested with WBPP.",
+    "Verified on one rig at most. Only equipment in the hardware table (docs/hardware.md) \
+     has been run on real hardware.",
+    "Cameras that cannot be told apart. Postvorta stops; two connected cameras of one \
+     model are unsupported, even with different serials.",
+    "Plain HTTP. Anyone who can capture the traffic can use the token. Use a trusted \
+     network only, and never forward it to the internet.",
+    "Extra tabs on one device can stall, their Stop button too. Keep one tab open.",
+];
+
 #[test]
 fn the_page_states_each_limitation_before_the_start_form() {
     let core = start();
     let answer = get(&core.served, "/");
     let page = body(&answer);
     let said = words(page);
-    for statement in [
-        "Supervised only. If the Mac sleeps, loses power or crashes, Postvorta cannot act. \
-         Assume nothing else stops the mount; the driver's horizon limits are not protection.",
-        "A laptop must stay open and on mains power. Closing the lid still puts it to sleep.",
-        "Verified with Siril only. Not tested with WBPP.",
-        "Verified on one rig at most. Only equipment in the hardware table (docs/hardware.md) \
-         has been run on real hardware.",
-        "Cameras that cannot be told apart. Postvorta stops; two connected cameras of one \
-         model are unsupported, even with different serials.",
-        "Plain HTTP. Anyone who can capture the traffic can use the token. Use a trusted \
-         network only, and never forward it to the internet.",
-        "Extra tabs on one device can stall",
+    for statement in LIMITATIONS.into_iter().chain([
         "A decision stays in the journal. If the files later return to the state it \
          described",
         "it applies again without a new stop. A decision is checked against the report in \
          hand, so it has effect only while the files still match it.",
-    ] {
+    ]) {
         assert!(said.contains(statement), "not in the page: {statement}");
     }
     // Enter in a field of the plan must not start a session.
@@ -274,4 +278,34 @@ fn no_control_character_reaches_the_json() {
     let reason = state["pause"]["reason"].as_str().unwrap();
     assert!(reason.contains("Odd Wheel Name"), "{reason:?}");
     none(&state);
+}
+
+/// The README's text with its Markdown marks taken out, a link as `text (to)`.
+fn readme() -> String {
+    include_str!("../../../README.md")
+        .replace("](", " (")
+        .replace(['[', '*', '`'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_readme_states_each_limitation_and_credits_gaia() {
+    let said = readme();
+    for statement in LIMITATIONS.into_iter().chain([
+        "The log file is not rotated or limited in size. It is \
+         ~/Library/Logs/Postvorta/postvorta.log",
+        "ESA/Gaia/DPAC",
+    ]) {
+        assert!(said.contains(statement), "not in the README: {statement}");
+    }
+}
+
+/// The README says the hardware table is empty. When a row is added, change it.
+#[test]
+fn the_readme_is_right_about_the_hardware_table() {
+    let table = include_str!("../../../docs/hardware.md");
+    let rows = table.lines().filter(|line| line.starts_with('|')).count();
+    assert_eq!(readme().contains("The table has no entry yet."), rows == 2);
 }
