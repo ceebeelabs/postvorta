@@ -83,6 +83,13 @@ struct Outgoing {
     deadline: Instant,
 }
 
+/// A request whose answer is waited for.
+struct Waiter {
+    reply: oneshot::Sender<Reply>,
+    /// It only reads: its method is a `get_` one.
+    reads_only: bool,
+}
+
 struct Connection {
     generation: u64,
     queue: mpsc::UnboundedSender<Outgoing>,
@@ -151,7 +158,7 @@ struct Held {
 struct Inner {
     generations: u64,
     connection: Option<Connection>,
-    pending: HashMap<u64, oneshot::Sender<Reply>>,
+    pending: HashMap<u64, Waiter>,
     next_id: u64,
     observed: Observed,
     /// The connection [`Client::refresh`] last read.
@@ -244,7 +251,9 @@ impl Inner {
         self.state_rev += 1;
         self.observed = Observed::all(Why::ConnectionLost);
         for (_, waiter) in self.pending.drain() {
-            let _ = waiter.send(Reply::Lost(format!("the connection was lost: {why}")));
+            let _ = waiter
+                .reply
+                .send(Reply::Lost(format!("the connection was lost: {why}")));
         }
         self.tell(GuiderEvent::Lost {
             reason: why.to_string(),
@@ -282,7 +291,7 @@ impl Inner {
             Message::Reply { id, outcome } => {
                 // A reply nobody waits for any more is dropped.
                 if let Some(waiter) = self.pending.remove(&id) {
-                    let _ = waiter.send(match outcome {
+                    let _ = waiter.reply.send(match outcome {
                         Ok(value) => Reply::Result(value),
                         Err(message) => Reply::Error(message),
                     });
@@ -648,8 +657,10 @@ impl Client {
     /// Closes the connection if PHD2 no longer answers on it (ADR 0068). It
     /// asks for the app state, which only reads, and closes it if no answer
     /// comes within the read deadline, nothing else came from PHD2 meanwhile,
-    /// and no other request still waits: PHD2 may take longer over one, such
-    /// as `set_connected`. The loss is reported as any other. Without a
+    /// and no other request that does more than read still waits: PHD2 may
+    /// take longer over one, such as `set_connected`. A waiting read does not
+    /// keep the connection, or reads repeated while PHD2 is silent would keep
+    /// it for good. The loss is reported as any other. Without a
     /// connection nothing is done.
     pub async fn drop_if_silent(&self) {
         let (generation, heard) = {
@@ -666,8 +677,11 @@ impl Client {
         }
         let mut inner = self.shared.lock();
         // One whose caller gave up waits for nothing.
-        let waited_for = inner.pending.values().any(|waiter| !waiter.is_closed());
-        if inner.heard == heard && !waited_for {
+        let busy = inner
+            .pending
+            .values()
+            .any(|waiter| !waiter.reads_only && !waiter.reply.is_closed());
+        if inner.heard == heard && !busy {
             inner.lose(generation, "PHD2 no longer answers");
         }
     }
@@ -854,7 +868,11 @@ impl Client {
             }
             inner.next_id = id;
             let (sender, answer) = oneshot::channel();
-            inner.pending.insert(id, sender);
+            let waiter = Waiter {
+                reply: sender,
+                reads_only: method.starts_with("get_"),
+            };
+            inner.pending.insert(id, waiter);
             (id, answer, deadline)
         };
         let reply = timeout_at(deadline, answer).await;
@@ -981,7 +999,7 @@ async fn write(
             let mut inner = shared.lock();
             if inner.token() != Some(token) {
                 if let Some(waiter) = inner.pending.remove(&outgoing.id) {
-                    let _ = waiter.send(Reply::Lost(
+                    let _ = waiter.reply.send(Reply::Lost(
                         "information from PHD2 was lost before the command was written; \
                          it was not sent"
                             .to_string(),

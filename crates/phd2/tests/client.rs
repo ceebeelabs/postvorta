@@ -398,6 +398,41 @@ fn a_request_nobody_waits_for_does_not_keep_a_silent_connection() {
 }
 
 #[test]
+fn repeated_unanswered_state_reads_do_not_keep_a_silent_connection() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let read = Duration::from_secs(5);
+        let (client, _control) = Client::new(
+            server.address(),
+            expected(),
+            Deadlines {
+                read,
+                ..deadlines()
+            },
+        );
+        client.connect(LONG).await.unwrap();
+        caught_up(&client).await;
+        server.stall_connections();
+        // As during a long exposure: the probes start at 0 and 6 s, and the
+        // monitor's reads at 0.5 and 6.5 s, so one read waits at each time a
+        // probe gives up.
+        let probes = async {
+            client.drop_if_silent().await;
+            sleep(Duration::from_secs(1)).await;
+            client.drop_if_silent().await;
+        };
+        let reads = async {
+            sleep(Duration::from_millis(500)).await;
+            client.read_state().await;
+            sleep(Duration::from_secs(1)).await;
+            client.read_state().await;
+        };
+        tokio::join!(probes, reads);
+        assert!(client.standing().is_none());
+    });
+}
+
+#[test]
 fn an_absent_phd2_is_said_to_be_absent() {
     runtime(async {
         let mut server = FakePhd2Server::start().unwrap();

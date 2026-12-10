@@ -1269,6 +1269,34 @@ fn a_running_sequence_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it(
     rig.exposing();
 }
 
+/// During a light exposure the sequence reads PHD2's state again and again,
+/// at the same pace as the connection is asked whether it still answers. Those
+/// unanswered reads do not keep it (ADR 0068).
+#[test]
+fn a_long_light_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
+    let rig = Rig::configured(&[], |text| {
+        let read = "read_seconds = 2\n";
+        let download = "exposure_download_seconds = 5\n";
+        assert!(text.contains(read) && text.contains(download));
+        text.replace(read, "read_seconds = 5\n")
+            .replace(download, "exposure_download_seconds = 60\n")
+    });
+    rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    // Centered: the next exposure is the first light.
+    rig.prompt("recalibration");
+    rig.core.server.hang_exposure_after(0);
+    let before = exposures(&rig.core.server);
+    rig.confirm("recalibration");
+    rig.core
+        .until("the light", |_| exposures(&rig.core.server) > before);
+    rig.exposing();
+    rig.stall_phd2_and_have_it_replaced();
+    rig.exposing();
+    rig.is_cut_off_at_the_limit();
+    rig.exposing();
+}
+
 /// A claim that is let go connects PHD2 no more.
 #[test]
 fn a_dropped_claim_does_not_connect_phd2_again() {

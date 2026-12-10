@@ -15,13 +15,16 @@ A claim connects PHD2 again when its connection is lost ([ADR 0055](0055-connect
 
 - no answer came within `read_seconds`, the configured wait for a request that only reads;
 - nothing else came from PHD2 on the connection since the question was sent;
-- no other request on it is still waiting for its answer. PHD2 may take longer over one, such as `set_connected`, which has its own deadline.
+- no request on it that does more than read is still waiting for its answer. PHD2 may take longer over one, such as `set_connected`, which has its own deadline.
+
+**A waiting read does not keep the connection.** A read, a `get_` method, is itself unanswered, so it says nothing for PHD2. During a long exposure the sequence reads the app state about as often as the connection is probed, so one such read can be waiting every time a probe gives up.
 
 **The closed connection is a lost one** in every respect: a running sequence pauses for a lost guider ([ADR 0015](0015-guider-loss-pauses-the-sequence.md)), every confirmation about PHD2 lapses, and an answer to a question asked on it is not taken.
 
 ## Considered options
 
 - **One unanswered read closes it (chosen).** The wait is the operator's own `read_seconds`, so no new setting or limit is needed.
+- **Any waiting request keeps the connection.** Simpler, but repeated reads can then keep a silent connection for as long as an exposure lasts.
 - **Several unanswered reads in a row.** Fewer connections replaced for a PHD2 that is only slow, but later, and the number would be a guess.
 - **TCP keepalive.** Shows that the other machine's network stack answers, not that PHD2 does.
 - **Ask only when the cutoff comes.** Rejected for connecting in ADR 0055, for the time it takes before the limit.
