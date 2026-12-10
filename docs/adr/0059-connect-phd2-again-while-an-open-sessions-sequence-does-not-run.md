@@ -1,7 +1,7 @@
 # 0059. Connect PHD2 again while an open session's sequence does not run
 
-- Status: Proposed
-- Date: 2026-12-09
+- Status: Accepted
+- Date: 2026-12-10
 
 ## Context
 
