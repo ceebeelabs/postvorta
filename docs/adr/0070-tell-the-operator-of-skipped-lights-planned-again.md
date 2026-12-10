@@ -1,6 +1,6 @@
 # 0070. Tell the operator that skipped lights are planned again
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 
 ## Context
