@@ -722,8 +722,6 @@ const ANSWERED: &str = "\"type\":\"operator_answered\",\"prompt\":\"mount_state\
     \"tracking\":{\"state\":\"busy\",\"last\":\"On\"},\
     \"park\":{\"state\":\"alert\"},\
     \"pier_side\":{\"state\":\"unknown\",\"why\":\"never_reported\"},\
-    \"position\":{\"state\":\"settled\",\"property\":\"idle\",\
-    \"value\":{\"ra_hours\":1.5,\"dec_degrees\":20.0}},\
     \"sync_points\":{\"state\":\"settled\",\"property\":\"ok\",\"value\":0},\
     \"sync_delta\":{\"state\":\"unknown\",\"why\":\"deleted\"}},\
     \"camera\":{\"connection\":{\"state\":\"unknown\",\"why\":\"stale\"},\
@@ -751,7 +749,7 @@ fn an_operators_answer_is_a_version_11_record_that_decides_nothing() {
         "the operator's answer to the mount state prompt was accepted at \
          2026-01-02T03:04:06.000Z with these readings: mount: connection connected, tracking \
          busy (last On), park in alert, pier side unknown (never reported), position \
-         {\"dec_degrees\":20.0,\"ra_hours\":1.5}, sync points 0, sync delta unknown (deleted); \
+         not recorded, sync points 0, sync delta unknown (deleted); \
          camera: connection unknown (stale), cooler unknown (unreadable), temperature in C \
          unknown (connection lost), exposure in s busy"
     );
@@ -782,10 +780,47 @@ fn an_operators_answer_is_a_version_11_record_that_decides_nothing() {
     }
 }
 
+/// [`ANSWERED`] of a tracking mount, whose position is recorded.
+fn answered_while_tracking() -> String {
+    ANSWERED
+        .replacen(
+            "{\"state\":\"busy\",\"last\":\"On\"}",
+            "{\"state\":\"settled\",\"property\":\"ok\",\"value\":\"on\"}",
+            1,
+        )
+        .replacen(
+            "\"sync_points\"",
+            "\"position\":{\"state\":\"settled\",\"property\":\"idle\",\
+             \"value\":{\"ra_hours\":1.5,\"dec_degrees\":20.0}},\"sync_points\"",
+            1,
+        )
+}
+
+#[test]
+fn a_recorded_position_is_shown() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&of_version(11, 6, &answered_while_tracking())));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+    let shown = report.answers[0].to_string();
+    assert!(
+        shown.contains("tracking on, ")
+            && shown.contains("position {\"dec_degrees\":20.0,\"ra_hours\":1.5}"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn the_writer_writes_an_answer_as_it_is_read() {
+    for answered in [ANSWERED.to_owned(), answered_while_tracking()] {
+        written_as_read(&answered);
+    }
+}
+
+fn written_as_read(answered: &str) {
     let mut bytes = FIXTURE.to_vec();
-    bytes.extend(line(&of_version(11, 6, ANSWERED)));
+    bytes.extend(line(&of_version(11, 6, answered)));
     let root = TempRoot::new();
     root.put(&bytes);
     let entry = root.open(disk()).unwrap().records.pop().unwrap().entry;

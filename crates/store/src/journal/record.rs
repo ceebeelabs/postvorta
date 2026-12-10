@@ -234,8 +234,11 @@ pub struct MountReadings {
     pub tracking: RecordedReading<Switch>,
     pub park: RecordedReading<RecordedPark>,
     pub pier_side: RecordedReading<RecordedPierSide>,
-    /// Epoch of date.
-    pub position: RecordedReading<RecordedPosition>,
+    /// Epoch of date. Absent unless the mount reported that it was tracking
+    /// and not parked: a parked or home position with a time gives the site's
+    /// longitude (ADR 0064). Absent is not unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<RecordedReading<RecordedPosition>>,
     /// How many sync points the driver holds.
     pub sync_points: RecordedReading<u32>,
     /// The numbers of the driver's sync delta, in its order, without the
@@ -278,7 +281,10 @@ impl fmt::Display for Readings {
                 mount.tracking,
                 mount.park,
                 mount.pier_side,
-                mount.position,
+                mount
+                    .position
+                    .as_ref()
+                    .map_or_else(|| "not recorded".to_owned(), ToString::to_string),
                 mount.sync_points,
                 mount.sync_delta
             )?;

@@ -15,14 +15,16 @@ Rule 1 leans on the operator's confirmations: the mount's state, a target, a fli
 
 | Device | Kept | Left out where |
 | --- | --- | --- |
-| mount | `connection`, `tracking`, `park`, `pier_side`, `position` (RA and Dec of date), `sync_points`, `sync_delta` | no mount is configured |
+| mount | `connection`, `tracking`, `park`, `pier_side`, `position` (RA and Dec of date, only while the mount tracks), `sync_points`, `sync_delta` | no mount is configured |
 | camera | `connection`, `cooler`, `temperature_celsius`, `exposure_seconds` | never |
 | filter wheel | `connection`, `slot` | the configuration says there is none |
 | PHD2 | `state`, `equipment`, as claimed or as read to decide on an unknown step | there is no claim and no such read |
 
 **No serial number and no site coordinate.** The members are a closed list of switches, sides, counts, a temperature, a duration, a slot number and a position on the sky. No name, profile, filter name or other text of a device is kept, and the sync delta is its numbers without the names the driver gives them. A busy or alerting sync delta is recorded with its state alone, since the words of its last report would hold those names. The sidereal time, which with the record's time gives the longitude, is not kept, nor is an hour angle. A position is a point on the sky, not a place on Earth, and none of the members holds a latitude, longitude or elevation.
 
-**One limit of that.** The position of a mount that is not tracking, in a mechanical pose that is known (parked or at its home position), depends on the sidereal time and, for some poses, on the latitude. Someone who knows the pose can work these out from the position and the record's time. The record keeps the position because issue #388 asks for it. What a real driver reports in such a pose was not checked.
+**The position only while the mount tracks** (the owner's decision). A parked or home position with a timestamp gives the site's longitude, and journals are attached to public bug reports. `position` is kept only where `tracking` is settled `on` and `park` is not settled `parked`. Where the mount is parked, at home or otherwise not tracking, or does not say that it tracks (busy, alert or unknown), the record has no `position` member at all, and so no last report of one either. Absent is not `unknown`, which means that the reading was not available. A mount that reports tracking with a position it cannot give has `position` `unknown`. The core has no reading of its own for the home position: the rule covers it as a mount that does not track.
+
+**What the rule does not cover.** A mount that began to track in a known pose and has not slewed since keeps the right ascension of the moment it began. With that moment, which a `tracking_on` step in the journal may give, a position recorded while it tracks still gives the sidereal time. Whether a real driver reports tracking or a new position first, as tracking begins, was not checked.
 
 **Which prompts.** Every answer to a prompt that has a session's journal to go to: `cutoff_limit` (written to the session the approval opens), `mount_connect`, `mount_state`, `cutoff_stand_down`, `guider_connect`, `guiding`, `dither_scale`, `guider_recovery`, `recalibration`, `calibration_side`, `flip`, `target`, `sync_data`, `cover`, `uncover`, `devices_changed`, `retake`, `finding` and `unknown_step`. There is none for a claim made with no session (ADR 0053), whose limit and mount confirmation have no journal. `start`, `resume`, `skip_lights`, `mount` and Stop answer no prompt and have none.
 
@@ -35,12 +37,13 @@ Rule 1 leans on the operator's confirmations: the mount's state, a target, a fli
 - **A record of its own (chosen).** One shape for every prompt, and no change to a record that decides something.
 - **A field on the records an answer already makes.** Most answers make none.
 - **The published snapshot as it is.** It holds names and text from drivers, and its form is the interface's, which may change.
-- **Position only while the mount tracks.** It would close the limit above, and would drop the position from the confirmations of a stopped mount, which are the ones after a start.
+- **The position in every state.** Issue #388 lists it, and it would show where a stopped mount pointed when it was confirmed. The owner decided against it for the longitude it can give away.
 - **Awaiting the write before acting.** A full disk would then hold up the confirmation that arms the tracking cutoff.
 
 ## Consequences
 
 - The journal says what each confirmation was given against, as the core held it. It does not say what the page showed.
+- The confirmations of a mount that does not track, those after a start among them, do not say where it pointed, though the page showed it.
 - An older core refuses a journal that holds the record. Journals without it read as before.
 - A `cutoff_limit` record can stand in the journal of a session that then failed to open, for example because the mount could not be claimed.
 - A stop of the core right after an answer can lose its record. A stop during a driver or PHD2 connect loses it and keeps the command's intent.

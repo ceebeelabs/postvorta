@@ -311,8 +311,18 @@ pub fn assert_held(recorded: &Value, state: &Value) {
     }
     let mount = &state["mount"]["readings"];
     if mount.is_object() {
-        for name in ["connection", "tracking", "park", "pier_side", "position"] {
+        for name in ["connection", "tracking", "park", "pier_side"] {
             same(&recorded["mount"][name], &mount[name], name);
+        }
+        // Kept only while the mount tracks (ADR 0064).
+        if mount["tracking"]["value"] == "on" && mount["park"]["value"] != "parked" {
+            same(
+                &recorded["mount"]["position"],
+                &mount["position"],
+                "position",
+            );
+        } else {
+            assert_eq!(recorded["mount"].get("position"), None, "{recorded:#}");
         }
     } else {
         assert!(recorded["mount"].is_null(), "{recorded:#}");

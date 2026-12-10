@@ -509,6 +509,10 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
 
     // Confirmed: the cutoff acts. No sequence step does it.
     rig.confirm("mount_state");
+    // The mount was tracking, so its position is recorded.
+    let mount = answers_of(&rig, &session, "mount_state");
+    assert_eq!(mount["tracking"]["value"], "on", "{mount:#}");
+    assert_eq!(mount["position"]["state"], "settled", "{mount:#}");
     rig.core
         .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
     rig.core.until("a mount that does not track", |state| {
@@ -815,12 +819,23 @@ fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
             "calibration_side",
         ],
     );
+    // The mount was confirmed stopped: its position is not recorded.
+    let state = answers_of(&rig, &session, "mount_state");
+    assert_eq!(state["tracking"]["value"], "off", "{state:#}");
+    assert_eq!(state.get("position"), None, "{state:#}");
     // Asked before the driver was connected, what it would report was unknown.
     let answers = rig.core.answers(&session);
     let connect = answers.iter().find(|r| r["prompt"] == "mount_connect");
     let mount = &connect.unwrap()["readings"]["mount"];
     assert_eq!(mount["connection"]["value"], "disconnected", "{mount:#}");
     assert_eq!(mount["tracking"]["state"], "unknown", "{mount:#}");
+}
+
+/// The mount's readings in the first record of an answer to `kind`.
+fn answers_of(rig: &Rig, session: &str, kind: &str) -> Value {
+    let mut answers = rig.core.answers(session).into_iter();
+    let record = answers.find(|record| record["prompt"] == kind);
+    record.unwrap()["readings"]["mount"].take()
 }
 
 /// Kills the core while the step is under way, then resolves it from the
