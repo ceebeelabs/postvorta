@@ -1086,7 +1086,7 @@ impl Engine {
         if skipped == 0 {
             return Err("no light is left to skip".to_owned());
         }
-        // Why they are not taken (ADR 0066). Not awaited, like an answer's.
+        // Why they are not taken (ADR 0067). Not awaited, like an answer's.
         self.record(Entry::LightsSkipped {
             frames,
             command_id: command_id.to_owned(),

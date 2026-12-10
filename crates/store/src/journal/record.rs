@@ -176,7 +176,7 @@ pub enum Entry {
         command_id: String,
         readings: Box<Readings>,
     },
-    /// The operator skipped these lights (ADR 0066): the sequence then open
+    /// The operator skipped these lights (ADR 0067): the sequence then open
     /// does not take them. It says why they were not taken and nothing is
     /// decided from it: opening the session again brings them back. Since
     /// format version 12.

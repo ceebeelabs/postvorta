@@ -759,7 +759,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
     /// The operator's word that the lights not yet saved are not to be taken,
     /// and which those are. Nothing is sent to a device, and no file is
     /// touched. A frame that waits for the operator is left waiting. The
-    /// caller records the skip in the journal (ADR 0066).
+    /// caller records the skip in the journal (ADR 0067).
     pub fn skip_lights(&mut self) -> Vec<FrameId> {
         let left: Vec<FrameId> = self.lights_left().collect();
         self.skipped.extend(&left);

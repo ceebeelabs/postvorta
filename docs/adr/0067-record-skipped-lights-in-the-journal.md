@@ -1,4 +1,4 @@
-# 0066. Record skipped lights in the journal
+# 0067. Record skipped lights in the journal
 
 - Status: Proposed
 - Date: 2026-12-10
