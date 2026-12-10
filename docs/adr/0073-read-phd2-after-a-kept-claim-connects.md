@@ -1,4 +1,4 @@
-# 0070. Read PHD2 after a claim with no session connects
+# 0073. Read PHD2 after a claim with no session connects
 
 - Status: Proposed
 - Date: 2026-12-10

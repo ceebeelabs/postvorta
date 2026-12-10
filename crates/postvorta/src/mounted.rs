@@ -298,7 +298,7 @@ impl Mount {
     /// no longer answers is closed and made anew (ADR 0069). Neither asks
     /// PHD2 to change anything, and every confirmation lapses with the lost
     /// connection. A connection that has not been read is read, for an open
-    /// session's claim (ADR 0015) and a kept one (ADR 0070). While one task
+    /// session's claim (ADR 0015) and a kept one (ADR 0073). While one task
     /// does this, a call starts no other.
     pub(crate) fn keep_guider_connected(&self) {
         let mut task = self
