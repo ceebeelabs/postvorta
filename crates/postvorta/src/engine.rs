@@ -94,6 +94,11 @@ pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send +
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
+/// Said while an open session's confirmed claim has no PHD2 connection
+/// (ADR 0061).
+const SESSION_WITHOUT_PHD2: &str = "The tracking cutoff of this session's mount has no \
+     connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop \
+     PHD2, and a guide pulse may then start the RA motor again after tracking is turned off.";
 /// Said while a kept claim has no PHD2 connection (ADR 0055).
 const KEPT_WITHOUT_PHD2: &str = "The tracking cutoff of the mount as confirmed earlier has no \
      connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop \
@@ -2182,6 +2187,17 @@ impl Engine {
                 .is_some_and(|mount| mount.earlier_cutoff_in_force())
                 .then_some(EARLIER_IN_FORCE_NO_SESSION),
         };
+        // Of the claims whose cutoff can come to command: a confirmed one of
+        // the session, or the kept one. There are never both.
+        let without_phd2 = [
+            (
+                self.mount.as_ref().filter(|mount| mount.confirmed()),
+                SESSION_WITHOUT_PHD2,
+            ),
+            (self.held.as_ref(), KEPT_WITHOUT_PHD2),
+        ]
+        .into_iter()
+        .find_map(|(mount, text)| (!mount?.guider_connected()).then_some(text));
         let state = match shown.gate().state() {
             State::Known(phase) => phase.to_string(),
             State::Unknown(cause) => format!("unknown: {cause}"),
@@ -2189,11 +2205,7 @@ impl Engine {
         json!({
             "cutoff": cutoff.map(|cut| cut.to_string()),
             "cutoff_in_force": in_force,
-            "kept_cutoff_without_phd2": self
-                .held
-                .as_ref()
-                .is_some_and(|mount| !mount.guider_connected())
-                .then_some(KEPT_WITHOUT_PHD2),
+            "cutoff_without_phd2": without_phd2,
             "second_side": {
                 "state": side_word,
                 "text": for_operator(&side.to_string()),
