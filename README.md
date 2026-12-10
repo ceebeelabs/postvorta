@@ -28,8 +28,9 @@ coordinates programs that already do those jobs:
 
 Postvorta moves real equipment. The alpha is a **supervised** tool: you stay
 with the telescope for the whole session. It will not run a night unattended. A
-meridian flip happens only when you confirm it, and after a crash nothing moves
-until you say so.
+meridian flip happens only when you confirm it. After a crash, Postvorta starts
+no further motion until you confirm, but the mount may go on moving, tracking
+included.
 
 Known limitations:
 

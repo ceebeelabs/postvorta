@@ -122,7 +122,7 @@ Field of view ranges are from the [macOS installer readme](https://sourceforge.n
 
 The documentation gives densities of 500, 2000, 5000 and 8000 stars per square degree for this family, and states 5000 for D50. V50 is a photometry database for which I found no field range, so Postvorta does not select it.
 
-**Which one:** install **D50** for a field of 0.2° to 6°. Use D80 from 0.15° to 0.2°, or if solves in sparse or narrow fields fail. No suitable database is identified here for a field below 0.15°.
+**Which one:** install **D50** for a field of 0.2° to 6°. Use D80 from 0.15° to 0.2°, or if solves in a sparse or narrow field within its range, 0.15° to 6°, fail. No suitable database is identified here for a field below 0.15°.
 
 The reference rig images with an Explore Scientific ED102 CF and a Starfield 0.8x reducer: 714 mm native (102 mm, f/7), about 571 mm reduced. With the ASI1600MM Pro's 17.7 x 13.4 mm sensor that is a field of about 1.78° x 1.34° at about 1.37 arcsec per pixel. These are the maintainer's nominal figures, not measured. The field height is inside D50's range, so D50 is the recommendation for this rig. The database bench check records the solved focal length.
 
