@@ -358,13 +358,13 @@ fn a_failed_create_reports_no_journal() {
 
 #[test]
 fn a_failed_open_or_repair_loses_nothing() {
-    let torn = {
+    let prefix = {
         let root = TempRoot::new();
         drop(root.create(disk()).unwrap());
-        let mut bytes = root.bytes();
-        bytes.extend(b"0123abcd {\"v\"");
-        bytes
+        root.bytes()
     };
+    let suffix: &[u8] = b"0123abcd {\"v\"";
+    let torn = [&prefix[..], suffix].concat();
     // The calls of an open, in order. The probe takes Sync 0 and SyncDir 0.
     // The torn copy takes Sync 1 and SyncDir 1. The truncation follows, and
     // then the journal's own sync (Sync 2) and directory sync (SyncDir 2).
@@ -399,7 +399,8 @@ fn a_failed_open_or_repair_loses_nothing() {
         assert!(root.open(environment(files.clone())).is_err(), "{op:?}");
         assert_eq!(files.unused_faults(), 0, "{op:?}");
         let copy = std::fs::read(root.directory().join("journal.torn-1")).unwrap();
-        assert!(torn.ends_with(&copy));
+        assert_eq!(root.bytes(), prefix, "{op:?}");
+        assert_eq!(copy, suffix, "{op:?}");
     }
 }
 

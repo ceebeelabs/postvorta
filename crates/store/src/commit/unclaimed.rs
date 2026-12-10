@@ -12,6 +12,8 @@
 
 use std::fmt;
 use std::io::ErrorKind;
+#[cfg(feature = "crash-points")]
+use std::sync::TryLockError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -74,6 +76,9 @@ struct Shared {
     /// images that were not kept come in the order of their records.
     /// `take_notices` never takes it, so the interface never waits for a sync.
     order: Mutex<()>,
+    /// What a test does between an image's journal record and its notice.
+    #[cfg(feature = "crash-points")]
+    between: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// Where the images go that no exposure waits for. Hand it to the camera with
@@ -90,11 +95,29 @@ impl Frames {
             software_version: Text::new(software_version)?,
             notices: Mutex::new(Vec::new()),
             order: Mutex::new(()),
+            #[cfg(feature = "crash-points")]
+            between: std::sync::OnceLock::new(),
         })))
     }
 }
 
 impl Unclaimed {
+    /// From now on `hook` runs for every image that is not kept whole, after
+    /// its journal record and before its notice. Once per keeper.
+    #[cfg(feature = "crash-points")]
+    pub fn between_record_and_notice(&self, hook: impl Fn() + Send + Sync + 'static) {
+        assert!(
+            self.0.between.set(Box::new(hook)).is_ok(),
+            "the hook is set once"
+        );
+    }
+
+    /// Whether the lock that orders records and notices is held now.
+    #[cfg(feature = "crash-points")]
+    pub fn order_is_held(&self) -> bool {
+        matches!(self.0.order.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
     /// What has become of the images since this was last called, oldest first.
     /// Nothing is shown until the caller asks, and the journal has what could
     /// not be kept.
@@ -150,6 +173,10 @@ impl Shared {
                 .stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             why.push_str(&format!("; this was not recorded: {error}"));
+        }
+        #[cfg(feature = "crash-points")]
+        if let Some(between) = self.between.get() {
+            between();
         }
         self.notify(match path {
             Some(path) => Notice::NotWhole {

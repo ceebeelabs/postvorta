@@ -10,7 +10,8 @@
 mod common;
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use common::delivery::*;
 use common::stop::*;
@@ -461,4 +462,65 @@ fn notices_and_journal_records_of_concurrent_deliveries_are_in_one_order() {
         assert_eq!(journaled.len(), THREADS, "round {round}");
         assert_eq!(noticed, journaled, "round {round}");
     }
+}
+
+/// One delivery is held between its journal record and its notice while
+/// another is lost. The second is let overtake it if nothing holds it back, so
+/// the notices come out of order without the lock, every time.
+#[test]
+fn a_delivery_held_before_its_notice_is_not_overtaken() {
+    let root = TempRoot::new();
+    let (frames, keeper) = keeper(&root, Disk);
+    let (recorded, paused) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let hook = Mutex::new((recorded, released));
+    let first = AtomicBool::new(true);
+    keeper.between_record_and_notice(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            let hook = hook.lock().unwrap();
+            hook.0.send(()).unwrap();
+            hook.1.recv().unwrap();
+        }
+    });
+    let lose = |reason: &'static str| {
+        let mut sink = keeper.sink().unwrap();
+        sink.begin(1).unwrap();
+        sink.fail(reason);
+    };
+    std::thread::scope(|scope| {
+        let held = scope.spawn(|| lose("delivery 1"));
+        paused.recv().unwrap();
+        let ordered = keeper.order_is_held();
+        let other = scope.spawn(|| lose("delivery 2"));
+        // With the lock held the second cannot end before the first does.
+        let other = if ordered {
+            Some(other)
+        } else {
+            other.join().unwrap();
+            None
+        };
+        release.send(()).unwrap();
+        held.join().unwrap();
+        if let Some(other) = other {
+            other.join().unwrap();
+        }
+    });
+    let noticed: Vec<String> = keeper
+        .take_notices()
+        .into_iter()
+        .map(|notice| match notice {
+            Notice::Dropped { why } => why,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    drop((frames, keeper));
+    let journaled: Vec<String> = entries(&root)
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::ImageNotKept { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(journaled.len(), 2);
+    assert_eq!(noticed, journaled);
 }

@@ -10,7 +10,7 @@ use postvorta_model::{
     Link, Motor, MountReport, MountStatus, NamedNumber, NoPulse, OnCoordSet, Outcome, Park,
     PierSide, Reading, TargetPierSide, Tracking, Why,
 };
-use postvorta_testkit::indi::{FakeIndiServer, Kind, MOUNT, Member, Property, State};
+use postvorta_testkit::indi::{CAMERA, FakeIndiServer, Kind, MOUNT, Member, Property, State};
 use tokio::time::{Instant, sleep};
 
 /// A client that only reads, and the status built on it.
@@ -698,5 +698,56 @@ fn the_loss_count_grows_for_a_loss_that_is_over_before_the_next_read() {
         rig.client.connect(LONG).await.unwrap();
         let report = reports(&rig, |r| r.tracking.settled().is_some()).await;
         assert_eq!(report.connection_losses, during);
+    });
+}
+
+/// `CONNECT` that was on and can no longer be read is a loss: nothing says the
+/// connection held.
+#[test]
+fn a_connect_that_becomes_unreadable_raises_the_loss_count() {
+    runtime(async {
+        let rig = rig().await;
+        let other = other(&rig.server).await;
+        other.connect().await;
+        reports(&rig, |r| r.tracking.settled().is_some()).await;
+        let before = rig.status.report().connection_losses;
+
+        rig.server
+            .update(MOUNT, "CONNECTION", State::Ok, &[("CONNECT", "Maybe")]);
+        let report = reports(&rig, |r| r.connection.settled().is_none()).await;
+        assert_eq!(report.connection_losses, before + 1);
+    });
+}
+
+#[test]
+fn another_devices_loss_leaves_the_mounts_count_unchanged() {
+    runtime(async {
+        let rig = rig().await;
+        let other = other(&rig.server).await;
+        other.connect().await;
+        reports(&rig, |r| r.tracking.settled().is_some()).await;
+        let on = [("CONNECT", "On"), ("DISCONNECT", "Off")];
+        rig.server.update(CAMERA, "CONNECTION", State::Ok, &on);
+        until(&rig.client, |s| {
+            s.switch(CAMERA, "CONNECTION", "CONNECT").settled() == Some(&true)
+        })
+        .await;
+        let mount = rig.status.report().connection_losses;
+        let camera = rig.client.snapshot().connection_losses(CAMERA);
+
+        let off = [("CONNECT", "Off"), ("DISCONNECT", "On")];
+        rig.server.update(CAMERA, "CONNECTION", State::Ok, &off);
+        until(&rig.client, |s| s.connection_losses(CAMERA) == camera + 1).await;
+        assert_eq!(rig.status.report().connection_losses, mount);
+
+        // The same for a device that is deleted.
+        rig.server.update(CAMERA, "CONNECTION", State::Ok, &on);
+        until(&rig.client, |s| {
+            s.switch(CAMERA, "CONNECTION", "CONNECT").settled() == Some(&true)
+        })
+        .await;
+        rig.server.delete(CAMERA, None);
+        until(&rig.client, |s| s.connection_losses(CAMERA) == camera + 2).await;
+        assert_eq!(rig.status.report().connection_losses, mount);
     });
 }

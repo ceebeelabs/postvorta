@@ -657,6 +657,32 @@ fn a_connect_confirmation_is_withdrawn_by_anything_that_happens_after_it() {
     assert_eq!(rig.log.steps(), [Step::Stop]);
 }
 
+/// A loss that is over before the next report shows in the count alone, with
+/// the connection reading as before.
+#[test]
+fn a_change_of_the_loss_count_alone_withdraws_a_connect_prompt() {
+    for lost in [false, true] {
+        let rig = Rig::new();
+        for _ in 0..3 {
+            rig.poll();
+        }
+        let prompt = rig.gate.ask_connect().unwrap();
+        if lost {
+            rig.mount.with(|sim| sim.report.connection_losses += 1);
+        }
+        rig.poll();
+        let answer = block_on(rig.gate.connect(prompt, None));
+        if lost {
+            assert_eq!(answer.unwrap_err(), Refusal::Withdrawn);
+            assert!(rig.mount.received().is_empty());
+            assert!(rig.log.steps().is_empty());
+        } else {
+            assert_eq!(answer.unwrap().outcome, Outcome::Done);
+            assert_eq!(rig.mount.received(), ["connect"]);
+        }
+    }
+}
+
 #[test]
 fn a_command_while_another_is_in_progress_is_refused() {
     let rig = Rig::known(false);
@@ -1619,23 +1645,31 @@ fn a_change_that_makes_the_mount_unknown_waits_for_the_coordinates_to_be_queued(
     use std::sync::mpsc;
     let rig = tracking_at(4.0, 40.0, PierSide::West);
     let (started, begun) = mpsc::channel::<()>();
-    let started = Mutex::new(started);
+    let (answer, answered) = mpsc::channel::<bool>();
+    let hook = Mutex::new((started, answered));
+    // Whether the gate's lock was held as the coordinates were being queued.
+    let held = Arc::new(AtomicBool::new(false));
     rig.mount.with(|sim| {
+        let held = held.clone();
         sim.queue_hook = Some(Arc::new(move || {
-            // Inside the gate's check-and-queue step: another thread's report
-            // of an Alert starts now and has to wait for it to end.
-            started.lock().unwrap().send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
+            // Inside the gate's check-and-queue step: the other thread looks
+            // at the lock and has the position go to Alert, and only then is
+            // the step let go on.
+            let hook = hook.lock().unwrap();
+            hook.0.send(()).unwrap();
+            held.store(hook.1.recv().unwrap(), Ordering::SeqCst);
         }));
     });
     let seen_by_the_other = std::thread::scope(|scope| {
         let rig = &rig;
         let other = scope.spawn(move || {
             begun.recv().unwrap();
+            let held = rig.gate.lock_is_held();
             rig.mount
                 .with(|sim| sim.report.position = Reading::Alert(Shown::nothing()));
-            // Takes the gate's lock for the report: it returns only once the
-            // step has ended.
+            answer.send(held).unwrap();
+            // Takes the gate's lock for the report: with the lock held it
+            // returns only once the step has ended.
             let state = rig.gate.state();
             (state, rig.mount.with(|sim| sim.coordinates))
         });
@@ -1643,6 +1677,10 @@ fn a_change_that_makes_the_mount_unknown_waits_for_the_coordinates_to_be_queued(
         assert_eq!(executed.outcome, Outcome::Done);
         other.join().unwrap()
     });
+    assert!(
+        held.load(Ordering::SeqCst),
+        "a report could have been taken between the check and the queueing"
+    );
     // The coordinates were queued first, and the mount is unknown after.
     assert_eq!(seen_by_the_other.1, 1);
     assert!(matches!(seen_by_the_other.0, State::Unknown(_)));
