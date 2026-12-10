@@ -1,7 +1,7 @@
 # 0060. Run the page's script in tests with Node
 
-- Status: Proposed
-- Date: 2026-12-09
+- Status: Accepted
+- Date: 2026-12-10
 
 ## Context
 
