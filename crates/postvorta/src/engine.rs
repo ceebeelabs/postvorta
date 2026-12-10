@@ -50,7 +50,7 @@ use postvorta_store::journal::{
     Journal, MountReadings, Readings, RecordedReading, RecordedStep, Role, SessionStart,
     WheelReadings, Writers, utc,
 };
-use postvorta_store::reconcile::{Acceptance, Report, Resolution};
+use postvorta_store::reconcile::{Acceptance, InJournal, Report, Resolution};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -2977,19 +2977,39 @@ async fn open_existing(
     Ok(Reopened::Ready(Box::new(opened)))
 }
 
-/// What reconcile found that the operator is told.
+/// What reconcile found that the operator is told, on every open.
+///
+/// An unclaimed `.fits` file that no record names is routine (the core writes
+/// none for an image it kept whole, ADR 0058), so those are one count. Every
+/// other file set aside is named. The pause reason comes after the files:
+/// the state holds [`MESSAGES`], and the oldest go first.
 fn notes(report: &Report, repaired: bool) -> Vec<String> {
     let mut notes = Vec::new();
     if repaired {
         notes.push("an unfinished journal record was repaired".to_owned());
     }
-    notes.extend(report.last_pause.iter().map(ToString::to_string));
     notes.extend(
         report
             .set_aside
             .iter()
+            .filter(|path| path.starts_with("quarantine/"))
             .map(|path| format!("set aside: {path}")),
     );
+    let (routine, named): (Vec<_>, Vec<_>) = report
+        .unclaimed
+        .iter()
+        .partition(|file| file.journal == InJournal::NoRecord && file.path.ends_with(".fits"));
+    notes.extend(named.iter().map(ToString::to_string));
+    match routine.len() {
+        0 => {}
+        1 => notes.push(
+            "1 file under unclaimed/ is kept; it does not count as a saved frame.".to_owned(),
+        ),
+        count => notes.push(format!(
+            "{count} files under unclaimed/ are kept; none counts as a saved frame."
+        )),
+    }
+    notes.extend(report.last_pause.iter().map(ToString::to_string));
     // The latest only: the messages are few, and the journal has them all.
     notes.extend(report.answers.last().map(ToString::to_string));
     notes
@@ -3000,9 +3020,81 @@ mod tests {
     use postvorta_model::{
         Axis, Degrees, Hours, IdleOrOk, NamedNumber, OfDate, Park, Shown, Tracking,
     };
+    use postvorta_store::reconcile::{Cover, PauseRecord, UnclaimedFile};
     use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
 
     use super::*;
+
+    /// Issue #421: the unclaimed `.fits` files that no record names are one
+    /// count; every other file set aside is named; and the pause reason comes
+    /// after them, where they cannot push it out of the messages.
+    #[test]
+    fn files_set_aside_are_counted_when_routine_and_named_when_not() {
+        let unclaimed = |name: &str, reason: Option<&str>| UnclaimedFile {
+            path: format!("unclaimed/{name}"),
+            journal: reason.map_or(InJournal::NoRecord, |reason| InJournal::NotKept {
+                reason: reason.to_owned(),
+            }),
+        };
+        let report = |quarantined: &[&str], unclaimed: Vec<UnclaimedFile>| Report {
+            frames: Vec::new(),
+            problems: Vec::new(),
+            accepted: Vec::new(),
+            unknown_steps: Vec::new(),
+            set_aside: quarantined
+                .iter()
+                .map(|name| format!("quarantine/{name}"))
+                .chain(unclaimed.iter().map(|file| file.path.clone()))
+                .collect(),
+            unclaimed,
+            name_disagreements: Vec::new(),
+            torn_journals: Vec::new(),
+            last_pause: Some(PauseRecord {
+                at: "2026-01-01T00:00:00Z".to_owned(),
+                reason: "the cover".to_owned(),
+            }),
+            cover: Cover::default(),
+            light_sides: Vec::new(),
+            centered: None,
+            stopped_during: std::collections::BTreeSet::new(),
+            answers: Vec::new(),
+        };
+        let paused = "The sequence last paused at 2026-01-01T00:00:00Z: the cover";
+
+        let not_whole = unclaimed("image-0002.fits", Some("the sync failed"));
+        let part = unclaimed("image-0003.part", None);
+        let all = report(
+            &["x.fits", "y.part"],
+            vec![
+                unclaimed("image-0001.fits", None),
+                not_whole.clone(),
+                part.clone(),
+                unclaimed("image-0004.fits", None),
+            ],
+        );
+        assert_eq!(
+            notes(&all, true),
+            [
+                "an unfinished journal record was repaired",
+                "set aside: quarantine/x.fits",
+                "set aside: quarantine/y.part",
+                &not_whole.to_string(),
+                &part.to_string(),
+                "2 files under unclaimed/ are kept; none counts as a saved frame.",
+                paused,
+            ]
+        );
+
+        let one = report(&[], vec![unclaimed("image-0001.fits", None)]);
+        assert_eq!(
+            notes(&one, false),
+            [
+                "1 file under unclaimed/ is kept; it does not count as a saved frame.",
+                paused,
+            ]
+        );
+        assert_eq!(notes(&report(&[], Vec::new()), false), [paused]);
+    }
 
     /// The names in a driver's sync data are its own text, which may name
     /// anything: the record holds none, whatever the reading's state (ADR
