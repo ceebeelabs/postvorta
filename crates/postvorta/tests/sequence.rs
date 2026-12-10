@@ -588,6 +588,7 @@ fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
             name_disagreements: vec![],
             torn_journals: vec![],
             last_pause: None,
+            answers: Vec::new(),
             cover: Cover::NotKnown,
             light_sides: Vec::new(),
             centered: None,
@@ -616,6 +617,7 @@ fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
                 command_id: "command-1".into(),
                 shown_state: Some("the camera reports its temperature".into()),
             },
+            |_| {},
         )
         .await
         .map_err(|error: ResolutionError| error.to_string())

@@ -1,9 +1,10 @@
-//! The records of format versions 1 to 10 (docs/06-session-journal.md,
+//! The records of format versions 1 to 11 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
 //! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
 //! the `guiding_interrupted` record and version 6 the `sequence_paused` and
 //! `cover_confirmed` records, version 9 the `target_centered` record and
-//! version 10 `pier_side` to the `exposure` step.
+//! version 10 `pier_side` to the `exposure` step, and version 11 the
+//! `operator_answered` record.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -12,8 +13,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use postvorta_model::{
-    CoolerSetting, Degrees, DeviceRole, FrameId, FrameType, Hours, ImagingRole, OfDate, PierSide,
-    Settle, Step, StepResult, for_journal,
+    CoolerSetting, CoolerState, Degrees, DeviceRole, FrameId, FrameType, GuiderState, Hours,
+    IdleOrOk, ImagingRole, InWords, Link, OfDate, Park, PierSide, Reading, Settle, Shown, Step,
+    StepResult, Tracking, Why, for_journal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -164,6 +166,16 @@ pub enum Entry {
         mount_ra_hours: f64,
         mount_dec_degrees: f64,
     },
+    /// The core accepted the operator's answer to a prompt, and these are the
+    /// readings it held then (ADR 0064). Nothing is decided from it. Since
+    /// format version 11.
+    OperatorAnswered {
+        /// The prompt's kind, a name of our own.
+        prompt: String,
+        /// The ID of the operator's command that answered it.
+        command_id: String,
+        readings: Box<Readings>,
+    },
 }
 
 impl Entry {
@@ -184,7 +196,8 @@ impl Entry {
             | Self::OperatorResolved { .. }
             | Self::FindingAccepted { .. }
             | Self::CoverConfirmed { .. }
-            | Self::TargetCentered { .. } => return,
+            | Self::TargetCentered { .. }
+            | Self::OperatorAnswered { .. } => return,
         };
         *text = for_journal(text);
     }
@@ -198,8 +211,329 @@ pub enum CoverWord {
     Off,
 }
 
-/// Every `type` of versions 1 to 10.
-pub(super) const TYPES: [&str; 15] = [
+/// The devices' readings as the core held them. Only the members named here
+/// are kept: no name, serial number, profile, sidereal time or other text a
+/// device gave (ADR 0064). A device is absent where the core had none to
+/// publish.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Readings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<MountReadings>,
+    pub camera: CameraReadings,
+    /// Absent where the configuration says there is no wheel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_wheel: Option<WheelReadings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guider: Option<GuiderReadings>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountReadings {
+    pub connection: RecordedReading<RecordedLink>,
+    pub tracking: RecordedReading<Switch>,
+    pub park: RecordedReading<RecordedPark>,
+    pub pier_side: RecordedReading<RecordedPierSide>,
+    /// Epoch of date. Absent unless the mount reported that it was tracking
+    /// and not parked: a parked or home position with a time gives the site's
+    /// longitude (ADR 0064). Absent is not unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<RecordedReading<RecordedPosition>>,
+    /// How many sync points the driver holds.
+    pub sync_points: RecordedReading<u32>,
+    /// The numbers of the driver's sync delta, in its order, without the
+    /// names it gives them. A busy or alerting one has no `last`, which would
+    /// hold the names.
+    pub sync_delta: RecordedReading<Vec<f64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraReadings {
+    pub connection: RecordedReading<RecordedLink>,
+    pub cooler: RecordedReading<Switch>,
+    pub temperature_celsius: RecordedReading<f64>,
+    pub exposure_seconds: RecordedReading<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WheelReadings {
+    pub connection: RecordedReading<RecordedLink>,
+    pub slot: RecordedReading<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuiderReadings {
+    pub state: RecordedReading<RecordedGuiderState>,
+    pub equipment: RecordedReading<RecordedLink>,
+}
+
+impl fmt::Display for Readings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(mount) = &self.mount {
+            write!(
+                f,
+                "mount: connection {}, tracking {}, park {}, pier side {}, position {}, sync \
+                 points {}, sync delta {}; ",
+                mount.connection,
+                mount.tracking,
+                mount.park,
+                mount.pier_side,
+                position_words(mount.position.as_ref()),
+                mount.sync_points,
+                mount.sync_delta
+            )?;
+        }
+        let camera = &self.camera;
+        write!(
+            f,
+            "camera: connection {}, cooler {}, temperature in C {}, exposure in s {}",
+            camera.connection, camera.cooler, camera.temperature_celsius, camera.exposure_seconds
+        )?;
+        if let Some(wheel) = &self.filter_wheel {
+            write!(
+                f,
+                "; filter wheel: connection {}, slot {}",
+                wheel.connection, wheel.slot
+            )?;
+        }
+        if let Some(guider) = &self.guider {
+            write!(
+                f,
+                "; PHD2: state {}, equipment {}",
+                guider.state, guider.equipment
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The recorded position, as a step's is worded rather than as it is written.
+fn position_words(position: Option<&RecordedReading<RecordedPosition>>) -> String {
+    match position {
+        None => "not recorded".to_owned(),
+        Some(RecordedReading::Settled { value, .. }) => value.to_string(),
+        Some(unsettled) => unsettled.to_string(),
+    }
+}
+
+/// One reading, never a value without its state (ADR 0028).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecordedReading<T> {
+    Unknown {
+        why: RecordedWhy,
+    },
+    /// `last` is the last report in words, which is not a value.
+    Busy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last: Option<String>,
+    },
+    Alert {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last: Option<String>,
+    },
+    /// The device's property state was Idle or Ok.
+    Settled {
+        property: RecordedProperty,
+        value: T,
+    },
+}
+
+impl<T> RecordedReading<T> {
+    /// `reading` as it is recorded, with `value` for a settled one.
+    pub fn of<U: InWords>(reading: &Reading<U>, value: impl Fn(&U) -> T) -> Self {
+        Self::with_last(reading, value, Shown::described)
+    }
+
+    /// [`Self::of`] without the words of a busy or alerting property's last
+    /// report, for one whose report holds text of the driver's.
+    pub fn of_without_last<U>(reading: &Reading<U>, value: impl Fn(&U) -> T) -> Self {
+        Self::with_last(reading, value, |_| None)
+    }
+
+    fn with_last<U>(
+        reading: &Reading<U>,
+        value: impl Fn(&U) -> T,
+        words: impl Fn(&Shown<U>) -> Option<String>,
+    ) -> Self {
+        match reading {
+            Reading::Unknown(why) => Self::Unknown { why: (*why).into() },
+            Reading::Busy(last) => Self::Busy { last: words(last) },
+            Reading::Alert(last) => Self::Alert { last: words(last) },
+            Reading::Settled(settled) => match reading.settled() {
+                Some(found) => Self::Settled {
+                    property: match settled.state() {
+                        IdleOrOk::Idle => RecordedProperty::Idle,
+                        IdleOrOk::Ok => RecordedProperty::Ok,
+                    },
+                    value: value(found),
+                },
+                // A settled reading always has its value.
+                None => Self::Unknown {
+                    why: RecordedWhy::Unreadable,
+                },
+            },
+        }
+    }
+}
+
+/// A word of the record as it is shown: its name there, with spaces.
+fn words(value: &impl Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(text)) => text.replace('_', " "),
+        Ok(other) => other.to_string(),
+        Err(_) => "not shown".to_owned(),
+    }
+}
+
+impl<T: Serialize> fmt::Display for RecordedReading<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let last = |last: &Option<String>| match last {
+            Some(last) => format!(" (last {last})"),
+            None => String::new(),
+        };
+        match self {
+            Self::Unknown { why } => write!(f, "unknown ({})", words(why)),
+            Self::Busy { last: shown } => write!(f, "busy{}", last(shown)),
+            Self::Alert { last: shown } => write!(f, "in alert{}", last(shown)),
+            Self::Settled { value, .. } => f.write_str(&words(value)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedProperty {
+    Idle,
+    Ok,
+}
+
+/// Why a reading is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedWhy {
+    NeverReported,
+    Deleted,
+    Stale,
+    Unreadable,
+    ConnectionLost,
+}
+
+impl From<Why> for RecordedWhy {
+    fn from(why: Why) -> Self {
+        match why {
+            Why::NeverReported => Self::NeverReported,
+            Why::Deleted => Self::Deleted,
+            Why::Stale => Self::Stale,
+            Why::Unreadable => Self::Unreadable,
+            Why::ConnectionLost => Self::ConnectionLost,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedLink {
+    Connected,
+    Disconnected,
+}
+
+impl From<Link> for RecordedLink {
+    fn from(link: Link) -> Self {
+        match link {
+            Link::Connected => Self::Connected,
+            Link::Disconnected => Self::Disconnected,
+        }
+    }
+}
+
+/// Something that is on or off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Switch {
+    On,
+    Off,
+}
+
+impl From<Tracking> for Switch {
+    fn from(tracking: Tracking) -> Self {
+        match tracking {
+            Tracking::On => Self::On,
+            Tracking::Off => Self::Off,
+        }
+    }
+}
+
+impl From<CoolerState> for Switch {
+    fn from(cooler: CoolerState) -> Self {
+        match cooler {
+            CoolerState::On => Self::On,
+            CoolerState::Off => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedPark {
+    Parked,
+    Unparked,
+}
+
+impl From<Park> for RecordedPark {
+    fn from(park: Park) -> Self {
+        match park {
+            Park::Parked => Self::Parked,
+            Park::Unparked => Self::Unparked,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedPosition {
+    pub ra_hours: f64,
+    pub dec_degrees: f64,
+}
+
+impl fmt::Display for RecordedPosition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        of_date(f, self.ra_hours, self.dec_degrees)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedGuiderState {
+    Stopped,
+    Selected,
+    Calibrating,
+    Guiding,
+    LostLock,
+    Paused,
+    Looping,
+}
+
+impl From<GuiderState> for RecordedGuiderState {
+    fn from(state: GuiderState) -> Self {
+        match state {
+            GuiderState::Stopped => Self::Stopped,
+            GuiderState::Selected => Self::Selected,
+            GuiderState::Calibrating => Self::Calibrating,
+            GuiderState::Guiding => Self::Guiding,
+            GuiderState::LostLock => Self::LostLock,
+            GuiderState::Paused => Self::Paused,
+            GuiderState::Looping => Self::Looping,
+        }
+    }
+}
+
+/// Every `type` of versions 1 to 11.
+pub(super) const TYPES: [&str; 16] = [
     "session_started",
     "run_started",
     "step_intent",
@@ -215,6 +549,7 @@ pub(super) const TYPES: [&str; 15] = [
     "sequence_paused",
     "cover_confirmed",
     "target_centered",
+    "operator_answered",
 ];
 
 /// The kind and parameters of a `step_intent`.

@@ -193,13 +193,15 @@ pub async fn new_session(
 
 /// An existing session, reconciled. It stops if reconcile says so, or if a
 /// step other than an exposure has an unknown outcome that the operator has
-/// not resolved. It sends no device command.
+/// not resolved. It sends no device command. `note` is given the journal once
+/// it is reconciled, whether or not the session then stops.
 pub async fn open_session(
     data_root: PathBuf,
     id: SessionId,
     run: String,
     environment: Environment,
     files: Box<dyn FileSystem>,
+    note: impl FnOnce(&Journal) + Send + 'static,
 ) -> Result<Session, SessionError> {
     blocking(move || {
         let lock = DataLock::acquire(&data_root).map_err(failed)?;
@@ -207,6 +209,7 @@ pub async fn open_session(
         let (plan, planned) = started(&opened.records)?;
         let repaired = opened.repaired.clone();
         let (journal, report) = reconcile(opened, files.as_ref()).map_err(failed)?;
+        note(&journal);
         if report.must_stop() || unresolved(&report).next().is_some() {
             return Err(SessionError::Stopped {
                 report: Box::new(report),
@@ -244,6 +247,8 @@ fn started(records: &[Record]) -> Result<(serde_json::Value, Vec<FrameId>), Sess
 /// The operator accepts one finding of an existing session, as
 /// [`resolve_step`] does for a step: reconcile, record, close. No file is
 /// changed. Returns what reconcile found, without the accepted finding.
+/// `note` is given the journal once the decision is recorded, and not where it
+/// is refused.
 pub async fn accept_finding(
     data_root: PathBuf,
     id: SessionId,
@@ -251,6 +256,7 @@ pub async fn accept_finding(
     environment: Environment,
     files: Box<dyn FileSystem>,
     acceptance: Acceptance,
+    note: impl FnOnce(&Journal) + Send + 'static,
 ) -> Result<Report, String> {
     let done = BlockingThreads
         .run(move || {
@@ -260,6 +266,7 @@ pub async fn accept_finding(
             let (journal, mut report) =
                 reconcile(opened, files.as_ref()).map_err(|error| error.to_string())?;
             accept(&journal, &mut report, acceptance).map_err(|error| error.to_string())?;
+            note(&journal);
             Ok(report)
         })
         .await;
@@ -273,7 +280,7 @@ pub async fn accept_finding(
 /// than a filter move or an exposure needs the device's state, read now and
 /// shown to the operator, in the resolution. It does not make the mount known. It reaches no
 /// device, so it moves nothing. Returns what reconcile found, without the
-/// resolved step.
+/// resolved step. `note` is as for [`accept_finding`].
 pub async fn resolve_step(
     data_root: PathBuf,
     id: SessionId,
@@ -281,6 +288,7 @@ pub async fn resolve_step(
     environment: Environment,
     files: Box<dyn FileSystem>,
     resolution: Resolution,
+    note: impl FnOnce(&Journal) + Send + 'static,
 ) -> Result<Report, ResolutionError> {
     let done = BlockingThreads
         .run(move || {
@@ -291,6 +299,7 @@ pub async fn resolve_step(
             let (journal, mut report) = reconcile(opened, files.as_ref())
                 .map_err(|e| ResolutionError::Failed(e.to_string()))?;
             resolve(&journal, &mut report, resolution).map_err(ResolutionError::Refused)?;
+            note(&journal);
             Ok(report)
         })
         .await;

@@ -768,6 +768,7 @@ fn a_resolved_filter_move_lets_the_session_open_and_capture() {
                 command_id: "command-1".into(),
                 shown_state: None,
             },
+            |_| {},
         )
         .await
         .unwrap();
@@ -824,6 +825,7 @@ fn a_mount_step_with_no_outcome_is_not_resolved_here_and_sends_nothing() {
                 command_id: "command-1".into(),
                 shown_state: None,
             },
+            |_| {},
         )
         .await
         .unwrap_err();
