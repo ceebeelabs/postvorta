@@ -1,6 +1,6 @@
 # 0067. Record skipped lights in the journal
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 
 ## Context
