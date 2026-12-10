@@ -148,6 +148,78 @@ fn a_file_to_move_away_leaves_the_session_needing_resolution() {
     );
 }
 
+/// Issue #421: more routine files under `unclaimed/` than the state holds
+/// messages are one line, on every open, and push nothing out. Both ways a
+/// session on disk is opened say it, and no file or record changes for it.
+#[test]
+fn many_unclaimed_files_are_one_message_and_the_pause_reason_stays() {
+    let core = walkthrough();
+    let session = a_light_and_a_dark(&core);
+    let folder = core.home.path().join("data").join(&session);
+    std::fs::create_dir_all(folder.join("unclaimed")).unwrap();
+    std::fs::create_dir_all(folder.join("quarantine")).unwrap();
+    for number in 1..=60 {
+        let path = folder.join(format!("unclaimed/image-{number:04}.fits"));
+        std::fs::write(path, b"kept").unwrap();
+    }
+    std::fs::write(folder.join("unclaimed/image-0061.part"), b"cut short").unwrap();
+    std::fs::write(folder.join("quarantine/x.fits"), b"refused").unwrap();
+    let count = "60 files under unclaimed/ are kept; none counts as a saved frame.";
+
+    // What was said about this open, from the count of messages before it.
+    let said = |core: &Core, status: &str| {
+        let before = core.state()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .map_or(0, |message| message["number"].as_u64().unwrap());
+        core.done("resume", json!({"session": session}));
+        let state = core.until_status(status);
+        let said: Vec<String> = state["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["number"].as_u64().unwrap() > before)
+            .map(|message| message["text"].as_str().unwrap().to_owned())
+            .collect();
+        said
+    };
+    let check = |said: &[String]| {
+        let at = |what: &str| {
+            let found = said.iter().position(|text| text.contains(what));
+            found.unwrap_or_else(|| panic!("no {what:?} in {said:#?}"))
+        };
+        let paused = at("The sequence last paused at ");
+        assert!(at("set aside: quarantine/x.fits") < paused);
+        assert!(at("unclaimed/image-0061.part has no journal record") < paused);
+        assert!(at(count) < paused);
+        assert!(
+            !said.iter().any(|text| text.contains("image-0001.fits")),
+            "{said:#?}"
+        );
+    };
+
+    let journal = core.journal(&session);
+    check(&said(&core, "finished"));
+    check(&said(&core, "finished"));
+    // Opening it records the new run and nothing about the files.
+    let added = core.journal(&session)[journal.len()..].to_owned();
+    assert!(!added.contains("unclaimed/"), "{added}");
+    assert!(!added.contains("quarantine/"), "{added}");
+
+    // A session that reconcile stops says the same.
+    std::fs::write(folder.join("stray.fits"), b"not a frame").unwrap();
+    check(&said(&core, "needs_resolution"));
+    assert_eq!(
+        std::fs::read_dir(folder.join("unclaimed")).unwrap().count(),
+        61
+    );
+    assert_eq!(
+        std::fs::read(folder.join("quarantine/x.fits")).unwrap(),
+        b"refused"
+    );
+}
+
 /// Issue #391: the restart that `unknown` makes leaves a step to decide on.
 #[test]
 fn the_walkthrough_brings_up_an_unknown_step() {
