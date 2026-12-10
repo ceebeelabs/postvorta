@@ -50,6 +50,12 @@ fn darks(count: u32) -> Value {
     json!({"type": "dark", "seconds": 0.05, "count": count, "gain": 139, "offset": 21})
 }
 
+/// The prompts that the records say were answered, in order.
+fn prompts(answers: &[Value]) -> Vec<&str> {
+    let prompts = answers.iter().map(|record| record["prompt"].as_str());
+    prompts.map(Option::unwrap).collect()
+}
+
 /// The delivered image of a dark: the card has the same length.
 fn dark_image() -> Vec<u8> {
     let mut bytes = delivery();
@@ -217,7 +223,7 @@ fn an_old_run_id_is_refused() {
 fn a_prompt_answered_or_withdrawn_is_refused() {
     let core = start();
     core.server.set_image(dark_image());
-    core.start_plan(json!([darks(1), darks(1)]));
+    let session = core.start_plan(json!([darks(1), darks(1)]));
     let state = core.until_status("paused");
     let first = prompt_of(&state, "cover").to_owned();
     assert_eq!(state["pause"]["kind"], "needs_cover");
@@ -227,16 +233,20 @@ fn a_prompt_answered_or_withdrawn_is_refused() {
     let state = core.until_status("paused");
     let second = prompt_of(&state, "cover").to_owned();
     assert_ne!(first, second);
-    let (status, said) = core.command("confirm", json!({"prompt_id": first}));
+    let again = core.body("confirm", json!({"prompt_id": first}));
+    let (status, said) = core.send(&again);
     assert_eq!(status, 409, "{said}");
+    core.not_recorded(&session, &again["command_id"]);
     assert_eq!(exposures(&core.server), 1);
 
     // Withdrawn by a Stop.
     core.stop();
     let state = core.until_status("stopped");
     assert_eq!(state["prompt"], Value::Null);
-    let (status, said) = core.command("confirm", json!({"prompt_id": second}));
+    let withdrawn = core.body("confirm", json!({"prompt_id": second}));
+    let (status, said) = core.send(&withdrawn);
     assert_eq!(status, 409, "{said}");
+    core.not_recorded(&session, &withdrawn["command_id"]);
     assert_eq!(exposures(&core.server), 1);
 
     // Resumed, it asks again.
@@ -252,20 +262,27 @@ fn a_prompt_answered_or_withdrawn_is_refused() {
 fn a_device_change_is_confirmed_before_the_sequence_goes_on() {
     let core = start();
     core.server.set_image(dark_image());
-    core.start_plan(json!([darks(1)]));
+    let session = core.start_plan(json!([darks(1)]));
     let state = core.until_status("paused");
-    let cover = prompt_of(&state, "cover").to_owned();
+    prompt_of(&state, "cover");
+    core.lose_the_temperature();
     core.server.add_filter_wheel("Another Wheel");
     // The event is looked at when the sequence next runs.
     thread::sleep(Duration::from_millis(200));
-    core.done("confirm", json!({"prompt_id": cover}));
+    core.answer("confirm", "cover", json!({}));
     let state = core.until("the change", |state| {
         state["pause"]["kind"] == "devices_changed"
     });
-    let changed = prompt_of(&state, "devices_changed").to_owned();
+    prompt_of(&state, "devices_changed");
     assert_eq!(exposures(&core.server), 0);
-    core.done("confirm", json!({"prompt_id": changed}));
+    core.answer("confirm", "devices_changed", json!({}));
     core.until_status("finished");
+    let answers = core.answers(&session);
+    assert_eq!(prompts(&answers), ["cover", "devices_changed"]);
+    for record in answers {
+        let temperature = &record["readings"]["camera"]["temperature_celsius"];
+        assert_eq!(temperature["state"], "unknown", "{record:#}");
+    }
 }
 
 /// The state says that the capture path has
@@ -675,9 +692,33 @@ fn an_unknown_cooler_step_is_resolved_with_the_state_shown() {
     );
     let sent = rig::commands(&core.server);
     // Confirm does not answer it, and it stays open.
-    let (status, said) = core.command("confirm", json!({"prompt_id": prompt}));
+    let confirmed = core.body("confirm", json!({"prompt_id": prompt}));
+    let (status, said) = core.send(&confirmed);
     assert_eq!(status, 409, "{said}");
-    core.done("resolve", json!({"prompt_id": prompt}));
+    core.not_recorded(&session, &confirmed["command_id"]);
+    // The cooler changed since it was shown: the answer is stale.
+    core.server.update(
+        CAMERA,
+        "CCD_COOLER",
+        State::Ok,
+        &[("COOLER_ON", "On"), ("COOLER_OFF", "Off")],
+    );
+    core.until("the cooler on", |state| {
+        state["readings"]["camera"]["cooler"]["value"] == "on"
+    });
+    let stale = core.body("resolve", json!({"prompt_id": prompt}));
+    let (status, said) = core.send(&stale);
+    assert_eq!(status, 409, "{said}");
+    assert!(
+        said["reason"].as_str().unwrap().contains("changed"),
+        "{said}"
+    );
+    core.not_recorded(&session, &stale["command_id"]);
+    let prompt = prompt_of(&core.state(), "unknown_step").to_owned();
+    core.answer("resolve", "unknown_step", json!({}));
+    let record = core.answers(&session).pop().unwrap();
+    let camera = &record["readings"]["camera"];
+    assert_eq!(camera["cooler"]["value"], "on", "{record:#}");
     let (status, said) = core.command("resolve", json!({"prompt_id": prompt}));
     assert_eq!(status, 409, "{said}");
     // Deciding sends nothing.
@@ -707,7 +748,7 @@ fn an_unknown_filter_move_is_resolved_before_the_session_goes_on() {
 
     core.done("resume", json!({"session": session}));
     let state = core.state();
-    let prompt = prompt_of(&state, "unknown_step");
+    prompt_of(&state, "unknown_step");
     // The wheel's slot as read now, and the steps that wait.
     let text = state["prompt"]["text"].as_str().unwrap();
     assert!(text.contains("Wheel now: slot 1 (Red)."), "{text}");
@@ -716,7 +757,14 @@ fn an_unknown_filter_move_is_resolved_before_the_session_goes_on() {
     let command = steps[0]["command"].as_str().unwrap();
     assert!(command.starts_with("select filter slot "), "{command}");
     assert_eq!(exposures(&core.server), 0);
-    core.done("resolve", json!({"prompt_id": prompt}));
+    core.lose_the_temperature();
+    core.answer("resolve", "unknown_step", json!({}));
+    let record = core.answers(&session).pop().unwrap();
+    let camera = &record["readings"]["camera"];
+    assert_eq!(
+        camera["temperature_celsius"]["state"], "unknown",
+        "{record:#}"
+    );
     assert_eq!(core.state()["unknown_steps"], json!([]));
     core.done("resume", json!({"session": session}));
     let state = core.until_status("paused");
@@ -737,22 +785,38 @@ fn a_finding_is_resolved_and_the_frame_taken_again_only_on_request() {
 
     core.done("resume", json!({"session": session}));
     let state = core.state();
-    let prompt = prompt_of(&state, "finding");
+    prompt_of(&state, "finding");
     assert_eq!(frame_states(&state), ["needs_attention"]);
-    core.done("resolve", json!({"prompt_id": prompt}));
+    core.answer("resolve", "finding", json!({}));
+    // Nothing is connected to decide on a finding.
+    let record = core.answers(&session).pop().unwrap();
+    let temperature = &record["readings"]["camera"]["temperature_celsius"];
+    assert_eq!(
+        *temperature,
+        json!({"state": "unknown", "why": "never_reported"})
+    );
     core.done("resume", json!({"session": session}));
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "retake");
     let frame = state["prompt"]["frames"][0].clone();
     assert_eq!(exposures(&core.server), 1);
-    let (status, said) = core.command("resolve", json!({"prompt_id": prompt}));
+    let unnamed = core.body("resolve", json!({"prompt_id": prompt}));
+    let (status, said) = core.send(&unnamed);
     assert_eq!(status, 409, "{said}");
-    core.done("resolve", json!({"prompt_id": prompt, "frame": frame}));
+    core.not_recorded(&session, &unnamed["command_id"]);
+    core.lose_the_temperature();
+    core.answer("resolve", "retake", json!({"frame": frame}));
     let state = core.until_status("paused");
     // The cover's state is not known after a restart.
-    let prompt = prompt_of(&state, "uncover");
-    core.done("confirm", json!({"prompt_id": prompt}));
+    prompt_of(&state, "uncover");
+    core.answer("confirm", "uncover", json!({}));
     core.until_status("finished");
+    let answers = core.answers(&session);
+    assert_eq!(prompts(&answers), ["finding", "retake", "uncover"]);
+    for record in answers {
+        let temperature = &record["readings"]["camera"]["temperature_celsius"];
+        assert_eq!(temperature["state"], "unknown", "{record:#}");
+    }
     assert_eq!(core.files(&session), [name]);
 }
 
