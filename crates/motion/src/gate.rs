@@ -537,6 +537,12 @@ impl<C: Clock> Inner<C> {
         }
     }
 
+    /// Whether `prompt` is the gate `gate`'s question about `cut`, with
+    /// nothing having happened since.
+    fn holds(&self, gate: u64, prompt: &StandDownPrompt, cut: CutReport) -> bool {
+        prompt.gate == gate && prompt.epoch == self.epoch && prompt.cut.number == cut.number
+    }
+
     /// Lifts the refusals of a finished cutoff, if the mount is known to be
     /// stopped. Only after an operator's confirmation, which has dropped the
     /// earlier targets: no other call.
@@ -790,6 +796,16 @@ where
         })
     }
 
+    /// Whether `prompt` would still be taken: nothing that withdraws it has
+    /// happened since it was made. It sends nothing.
+    pub fn stand_down_still_asked(&self, prompt: &StandDownPrompt) -> bool {
+        self.observe();
+        let mut inner = self.lock();
+        inner
+            .finished_cutoff()
+            .is_ok_and(|cut| inner.holds(self.id, prompt, cut))
+    }
+
     /// The operator says that the mount is stopped and may be moved again.
     /// The gate then allows what the cutoff refused, and the next cutoff is
     /// timed from what counts after a confirmation. Nothing is sent. Only an
@@ -798,8 +814,7 @@ where
         let report = self.observe();
         let mut inner = self.lock();
         let cut = inner.finished_cutoff()?;
-        if prompt.gate != self.id || prompt.epoch != inner.epoch || prompt.cut.number != cut.number
-        {
+        if !inner.holds(self.id, &prompt, cut) {
             return Err(NoStandDown::Withdrawn);
         }
         inner.epoch += 1;
