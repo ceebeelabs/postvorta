@@ -5,8 +5,10 @@
 //! (docs/07-architecture.md, section 10). So nothing here takes free text: a
 //! line is made from an [`Event`], and a new event carries only what is safe
 //! to write.
+//!
+//! The file is kept in bounds by [`rotate`], once for each start.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -18,9 +20,16 @@ use crate::config::ConfigError;
 use crate::token::TokenError;
 
 const NAME: &str = "postvorta.log";
+/// Where [`rotate`] puts the log it moves aside.
+const OLD: &str = "postvorta.log.1";
+/// The size at which a log is moved aside: a choice. A line is short and few
+/// are written in a run, so this holds many runs.
+const LIMIT: u64 = 1 << 20;
 
 pub(crate) enum Event<'a> {
     Started,
+    /// [`rotate`] failed.
+    NotRotated(ErrorKind),
     AlreadyRunning,
     LockFailed(ErrorKind),
     ConfigUnreadable(ErrorKind),
@@ -54,6 +63,20 @@ pub(crate) enum Event<'a> {
     AwakeUnknown(ErrorKind),
 }
 
+/// Moves a log in `folder` that has reached [`LIMIT`] aside, over the one
+/// moved before. Only a regular file is moved: a link the operator put there is
+/// left. Only the holder of the instance lock may call this, before it starts
+/// anything that writes the log, so that two never move it at once.
+pub(crate) fn rotate(folder: &Path) -> io::Result<()> {
+    let log = folder.join(NAME);
+    match fs::symlink_metadata(&log) {
+        Ok(found) if found.is_file() && found.len() >= LIMIT => fs::rename(log, folder.join(OLD)),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug)]
 pub struct Log(File);
 
@@ -74,6 +97,9 @@ impl Log {
             .unwrap_or_else(|| "time-unknown".to_string());
         let what = match event {
             Event::Started => format!("started, version {}", env!("CARGO_PKG_VERSION")),
+            Event::NotRotated(kind) => {
+                format!("the log was not moved aside and goes on growing: {kind}")
+            }
             Event::AlreadyRunning => "stopped: another instance holds the lock".to_string(),
             Event::LockFailed(kind) => format!("stopped: the instance lock failed: {kind}"),
             Event::ConfigUnreadable(kind) => {

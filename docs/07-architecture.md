@@ -296,7 +296,7 @@ After any sleep, the existing rules apply: lost connections or stale reports mak
 | --- | --- |
 | Configuration (TOML) | `~/Library/Application Support/Postvorta/config.toml`; `--config` overrides |
 | Token, guiding calibration record, instance lock | same folder |
-| Log | `~/Library/Logs/Postvorta/postvorta.log`, appended to; not rotated or limited in size |
+| Log | `~/Library/Logs/Postvorta/postvorta.log`, appended to; one of 1 MiB or more at a start is renamed to `postvorta.log.1`, replacing the one there (the size is a choice) |
 | Sessions, journals, frames | `<data root>/<session-id>/…` as in [05](05-fits.md#6-file-names-and-folders) and [06](06-session-journal.md) |
 | Solver scratch | a new directory per attempt in the system temporary directory, outside the data root |
 
