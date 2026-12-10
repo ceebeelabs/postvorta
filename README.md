@@ -195,8 +195,8 @@ The full list, the alpha's scope and the research plan are in the
 ## Credits
 
 Plate solving is done by [ASTAP](https://www.hnsky.org/astap.htm), a separate
-program that you install. Its star databases, D50 among them, are extracts of
-Gaia DR3 and are credited to ESA/Gaia/DPAC.
+program that you install. Its D05, D20, D50, V50 and G05 star databases are
+extracts of Gaia DR3 and are credited to ESA/Gaia/DPAC.
 
 ## The name
 
