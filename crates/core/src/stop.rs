@@ -27,9 +27,10 @@ impl Presses {
         }
     }
 
-    /// A press. It waits for nothing.
-    pub fn press(&self) {
-        self.count.fetch_add(1, Ordering::SeqCst);
+    /// A press. It waits for nothing, and gives the press's number: the count
+    /// with it.
+    pub fn press(&self) -> u64 {
+        self.count.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn count(&self) -> u64 {
@@ -75,7 +76,7 @@ mod tests {
         let presses = Presses::default();
         let before = presses.since(presses.count());
         assert!(!before.pressed());
-        presses.press();
+        assert_eq!(presses.press(), 1);
         assert!(before.pressed());
         assert!(!presses.since(presses.count()).pressed());
         assert!(!StopSignal::default().pressed());

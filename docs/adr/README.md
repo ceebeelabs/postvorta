@@ -97,3 +97,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0062](0062-offer-the-stand-down-after-skipped-lights.md) | Offer the cutoff stand-down after a sequence whose lights were skipped | Accepted |
 | [0063](0063-stand-a-cutoff-down-with-no-session.md) | Stand a tracking cutoff down with no session | Accepted |
 | [0064](0064-record-the-readings-with-each-operator-answer.md) | Record the readings held when an operator's answer is taken | Accepted |
+| [0065](0065-name-the-press-a-stop-result-belongs-to.md) | Name the press a Stop result belongs to | Accepted |

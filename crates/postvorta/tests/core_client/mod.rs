@@ -254,8 +254,11 @@ impl Core {
         said["session"].as_str().unwrap().to_owned()
     }
 
-    pub fn stop(&self) {
-        assert_eq!(self.post("/api/stop", "").status(), 200);
+    /// Presses Stop and gives the core's answer.
+    pub fn stop(&self) -> Value {
+        let (status, said) = reply(&self.post("/api/stop", ""));
+        assert_eq!(status, 200, "{said}");
+        said
     }
 
     pub fn events(&self) -> Events {

@@ -29,6 +29,9 @@ let sending = false;
 // The capture path has stopped in this run: only a restart goes on.
 let pathStopped = false;
 let stops = 0; // Presses of Stop on this page.
+// The latest of them as the core numbered it, {run_id, press}; empty while that
+// is not known, and null before this page has pressed Stop.
+let lastPress = null;
 let unanswered = null; // A command that may be sent again, as it was.
 const drawn = new Map(); // What each part of the page was last made from.
 
@@ -108,24 +111,37 @@ async function deliver(one) {
 
 async function stop() {
   stops += 1;
+  const mine = stops;
+  lastPress = {};
+  drawStopResult();
   unanswered = null;
   byId("again").hidden = true;
   const said = byId("stop-said");
   said.hidden = false;
   said.textContent = "Sending Stop…";
+  // An earlier press's answer, or the lack of one, says nothing of this one.
+  const say = (text) => {
+    if (mine === stops) said.textContent = text;
+  };
   const late = setTimeout(() => {
-    said.textContent = "Stop has NOT been answered. Check the equipment and stop it by hand.";
+    say("Stop has NOT been answered. Check the equipment and stop it by hand.");
   }, 5000);
   try {
     const answer = await fetch("/api/stop", { method: "POST" });
+    // Answered, however long the rest of it takes.
+    clearTimeout(late);
     if (answer.status === 200) {
-      said.textContent = "Postvorta received Stop. This does not say that anything has stopped.";
+      say("Postvorta received Stop. This does not say that anything has stopped.");
+      // Without the number the result stays marked.
+      const reply = await answer.text().then(JSON.parse).catch(() => ({}));
+      if (mine === stops) lastPress = { run_id: reply.run_id, press: reply.press };
+      drawStopResult();
     } else {
-      said.textContent = `Stop was REFUSED (${answer.status}). Check the equipment and stop it by hand.`;
+      say(`Stop was REFUSED (${answer.status}). Check the equipment and stop it by hand.`);
       if (answer.status === 401) showLogin();
     }
   } catch {
-    said.textContent = "Stop did NOT reach Postvorta. Check the equipment and stop it by hand.";
+    say("Stop did NOT reach Postvorta. Check the equipment and stop it by hand.");
   }
   clearTimeout(late);
 }
@@ -267,6 +283,27 @@ const readingRows = (device, readings) =>
     name === "unattributed" ? words(r) : reading(r),
   ]);
 
+// What became of the latest Stop the core has shown. After a press here, it is
+// marked until it is that press's or a later one's (ADR 0065). Press numbers
+// begin again with each run of the core.
+function drawStopResult() {
+  if (!state) return;
+  draw("stop-result", [state.run_id, state.stop, lastPress], () => {
+    const result = byId("stop-result");
+    result.hidden = !state.stop;
+    if (!state.stop) return;
+    const current = !lastPress ||
+      (lastPress.run_id === state.run_id && state.stop.press >= lastPress.press);
+    const parts = [["the mount", state.stop.mount], ["PHD2", state.stop.guider]].map(([who, one]) =>
+      el("p", one.state === "sending" ? `Stop is being sent to ${who}.` : one.text,
+        one.state === "done" ? "warn" : "alert"));
+    if (!current) {
+      parts.unshift(el("p", "NOT known to be the result of your last press of Stop; it may be an earlier press's:", "alert"));
+    }
+    result.replaceChildren(...parts);
+  });
+}
+
 function render() {
   draw("session", [state.status, state.session, state.pause, state.plan, state.unknown_steps], () => {
     const parts = [el("p", `Status: ${state.status.replaceAll("_", " ")}`, "warn")];
@@ -387,14 +424,7 @@ function render() {
     byId("alerts").replaceChildren(...parts);
   });
 
-  draw("stop-result", state.stop, () => {
-    const result = byId("stop-result");
-    result.hidden = !state.stop;
-    if (!state.stop) return;
-    result.replaceChildren(...[["the mount", state.stop.mount], ["PHD2", state.stop.guider]].map(([who, one]) =>
-      el("p", one.state === "sending" ? `Stop is being sent to ${who}.` : one.text,
-        one.state === "done" ? "warn" : "alert")));
-  });
+  drawStopResult();
 
   draw("prompt", [state.run_id, state.prompt?.id], () => drawPrompt(state.run_id, state.prompt));
 
