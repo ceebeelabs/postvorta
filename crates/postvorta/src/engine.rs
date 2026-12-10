@@ -174,8 +174,8 @@ enum Ask {
     /// With the connection to PHD2 it was asked on, if one was up.
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
-    /// The stand-down offered after a plan with no lights (issue #367).
-    /// Nothing waits for it, and answering it runs nothing.
+    /// The stand-down offered after a sequence with no light to take (issue
+    /// #367, ADR 0060). Nothing waits for it, and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
     Flip(FlipPrompt),
@@ -1302,10 +1302,10 @@ impl Engine {
         }
     }
 
-    /// A plan with no lights moves nothing, so it asks no stand-down before
-    /// it runs. Once it has finished, the stand-down is offered whenever the
-    /// gate has one to ask, and withdrawn when that no longer holds. A plan
-    /// whose lights were all skipped is not offered it (ADR 0056).
+    /// A sequence with no light to take, whether its plan has none or the
+    /// operator skipped them, asks no stand-down before it runs. Once it has
+    /// finished, the stand-down is offered whenever the gate has one to ask,
+    /// and withdrawn when that no longer holds (ADR 0060).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
@@ -1323,9 +1323,12 @@ impl Engine {
             }
             return;
         }
-        let darks_done =
-            self.view.status == "finished" && self.live.as_ref().is_some_and(|live| !live.lights);
-        if !darks_done || self.view.prompt.is_some() {
+        let done_without_lights = self.view.status == "finished"
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| !live.lights || live.sequence.lights_all_skipped());
+        if !done_without_lights || self.view.prompt.is_some() {
             return;
         }
         let Some(mount) = self.mount.as_ref() else {

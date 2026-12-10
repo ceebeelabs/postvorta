@@ -92,3 +92,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0057](0057-record-the-pier-side-with-each-light.md) | Record the pier side with each light | Accepted |
 | [0058](0058-no-journal-record-for-a-whole-unclaimed-image.md) | No journal record for an unclaimed image kept whole | Accepted |
 | [0059](0059-connect-phd2-again-while-an-open-sessions-sequence-does-not-run.md) | Connect PHD2 again while an open session's sequence does not run | Accepted |
+| [0060](0060-offer-the-stand-down-after-skipped-lights.md) | Offer the cutoff stand-down after a sequence whose lights were skipped | Proposed |
