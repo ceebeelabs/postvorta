@@ -98,9 +98,9 @@ impl fmt::Display for FlipRefusal {
                 f.write_str("the tracking limits are not approved, so H_min is not known")
             }
             Self::Parked => f.write_str("the mount reports that it is parked"),
-            Self::TargetPierSide(side) => write!(f, "the target pier side is {side:?}, not AUTO"),
+            Self::TargetPierSide(side) => write!(f, "the target pier side is {side}, not AUTO"),
             Self::NotRead(item) => write!(f, "the mount's {item} is not settled"),
-            Self::NotWest(side) => write!(f, "the mount is on the {side:?} side, not the West"),
+            Self::NotWest(side) => write!(f, "the mount is on the {side} side, not the west"),
             Self::NotTracking => f.write_str("the mount is not tracking"),
             Self::TooEarly => {
                 f.write_str("the target is not yet far enough past the meridian for the flip")

@@ -251,7 +251,7 @@ impl Mount {
         }
         self.gate()
             .confirm_state(prompt, Some(acknowledged))
-            .map_err(|why| format!("the mount's state was not confirmed: {why:?}"))?;
+            .map_err(|why| format!("the mount's state was not confirmed: {why}"))?;
         self.confirmed.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -436,7 +436,7 @@ impl Mount {
                     Err(why) if Instant::now() >= until => {
                         return Err(format!(
                             "the mount's state is unknown ({cause}) and cannot be confirmed from \
-                             its reports: {why:?}"
+                             its reports: {why}"
                         ));
                     }
                     Err(_) => sleep(AGAIN).await,

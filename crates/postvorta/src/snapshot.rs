@@ -6,8 +6,8 @@
 
 use postvorta_core::sequence::FrameState;
 use postvorta_model::{
-    CameraReport, FilterWheelReport, FrameId, GuiderReport, IdleOrOk, MountReport, Reading, Why,
-    for_operator,
+    CameraReport, FilterWheelReport, FrameId, GuiderReport, IdleOrOk, InWords, MountReport,
+    Reading, Why, for_operator,
 };
 use serde_json::{Value, json};
 
@@ -37,7 +37,7 @@ pub(crate) fn plain(value: &mut Value) {
 
 /// One reading. `value` writes a settled value; a busy or alerting property
 /// has at most the text of its last report.
-fn reading<T: std::fmt::Debug>(reading: &Reading<T>, value: impl Fn(&T) -> Value) -> Value {
+fn reading<T: InWords>(reading: &Reading<T>, value: impl Fn(&T) -> Value) -> Value {
     match reading {
         Reading::Unknown(why) => json!({ "state": "unknown", "why": why_word(*why) }),
         Reading::Busy(last) => json!({ "state": "busy", "last": last.described() }),
@@ -66,9 +66,9 @@ fn why_word(why: Why) -> &'static str {
     }
 }
 
-/// A word for an enum that has no other text.
-fn word(value: &impl std::fmt::Debug) -> Value {
-    Value::from(format!("{value:?}").to_lowercase())
+/// A value that is shown as its words.
+fn word(value: &impl InWords) -> Value {
+    Value::from(value.in_words())
 }
 
 /// The camera's readings; each is unknown, never reported, without a camera.
@@ -207,7 +207,7 @@ pub(crate) fn preview(shown: Option<crate::preview::Shown>) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use postvorta_model::{CoolerState, Shown};
+    use postvorta_model::{CoolerState, Degrees, FrameSize, GuiderState, Hours, OfDate, Shown};
 
     use super::*;
 
@@ -232,7 +232,7 @@ mod tests {
         );
         assert_eq!(
             reading(&Reading::Busy(Shown::last(CoolerState::On)), word),
-            json!({"state": "busy", "last": "On"})
+            json!({"state": "busy", "last": "on"})
         );
         assert_eq!(
             reading(&Reading::Alert(Shown::<CoolerState>::nothing()), word),
@@ -241,6 +241,27 @@ mod tests {
         assert_eq!(
             reading(&Reading::reported(CoolerState::Off, IdleOrOk::Idle), word),
             json!({"state": "settled", "property": "idle", "value": "off"})
+        );
+    }
+
+    #[test]
+    fn the_last_report_of_a_busy_property_is_in_words() {
+        let at = OfDate::new(Hours::new(1.5).unwrap(), Degrees::new(2.0).unwrap()).unwrap();
+        assert_eq!(
+            reading(&Reading::Busy(Shown::last(at)), |_| Value::Null),
+            json!({"state": "busy", "last": "RA 01h 30m 00s, Dec +02° 00′ 00″ of date"})
+        );
+        assert_eq!(
+            reading(&Reading::Alert(Shown::last(GuiderState::LostLock)), word),
+            json!({"state": "alert", "last": "lost lock"})
+        );
+        let size = FrameSize {
+            width: 8,
+            height: 6,
+        };
+        assert_eq!(
+            reading(&Reading::Busy(Shown::last(size)), |_| Value::Null),
+            json!({"state": "busy", "last": "width 8, height 6"})
         );
     }
 }

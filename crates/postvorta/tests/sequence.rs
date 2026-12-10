@@ -566,7 +566,7 @@ fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
 
         let error = reopen(&root, &spy).await.err().unwrap();
         let shown = error.to_string();
-        assert!(shown.contains("Cooler"), "{shown}");
+        assert!(shown.contains("(set the cooler to -10 °C)"), "{shown}");
         assert_eq!(server.received().len(), 0);
 
         // A report with that step open does not make a sequence either.

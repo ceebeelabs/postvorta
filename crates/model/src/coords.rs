@@ -3,6 +3,8 @@
 //! J2000 and epoch-of-date coordinates are different types. This crate has no
 //! conversion between them.
 
+use std::fmt;
+
 /// A finite number of hours.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct Hours(f64);
@@ -98,6 +100,33 @@ pub struct J2000 {
 pub struct OfDate {
     ra: Hours,
     dec: Degrees,
+}
+
+/// Whole hours or degrees, minutes and seconds of a number of seconds.
+fn parts(seconds: u64) -> (u64, u64, u64) {
+    (seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+/// As the operator reads it on a mount, to the whole second:
+/// `RA 11h 01m 57s, Dec -05° 23′ 42″ of date`.
+impl fmt::Display for OfDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Rounded before it is split, so that a part never reads 60. Both
+        // numbers are in range, so the casts lose nothing.
+        let ra = (self.ra.get() * 3600.0).round() as u64 % (24 * 3600);
+        let dec = (self.dec.get().abs() * 3600.0).round() as u64;
+        let sign = if self.dec.get() < 0.0 && dec > 0 {
+            '-'
+        } else {
+            '+'
+        };
+        let (h, m, s) = parts(ra);
+        let (degrees, minutes, seconds) = parts(dec);
+        write!(
+            f,
+            "RA {h:02}h {m:02}m {s:02}s, Dec {sign}{degrees:02}° {minutes:02}′ {seconds:02}″ of date"
+        )
+    }
 }
 
 macro_rules! position {
