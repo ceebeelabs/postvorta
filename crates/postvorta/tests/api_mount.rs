@@ -3142,6 +3142,8 @@ fn skipping_the_lights_of_an_unconfirmed_mount_sends_it_nothing() {
     );
     rig.core.done("skip_lights", json!({"session": session}));
     assert_eq!(rig.core.state()["prompt"]["kind"], "mount_state");
+    // Recording the skip sends nothing either.
+    rig.core.skips(&session, 1);
     thread::sleep(Duration::from_millis(500));
     let now = || {
         (

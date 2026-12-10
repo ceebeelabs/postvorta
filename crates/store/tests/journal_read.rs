@@ -197,7 +197,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":12");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":13");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -452,7 +452,7 @@ fn a_cover_word_carries_its_command_id_from_version_8() {
         refused(&changed, 6, Damage::NotARecord);
     }
     let mut changed = FIXTURE.to_vec();
-    changed.extend(line(&eighth(12)));
+    changed.extend(line(&eighth(13)));
     refused(&changed, 6, Damage::UnknownVersion);
 }
 
@@ -762,7 +762,7 @@ fn an_operators_answer_is_a_version_11_record_that_decides_nothing() {
     // one of the record's.
     for (from, to, damage) in [
         ("\"v\":11", "\"v\":10", Damage::NotARecord),
-        ("\"v\":11", "\"v\":12", Damage::UnknownVersion),
+        ("\"v\":11", "\"v\":13", Damage::UnknownVersion),
         (
             "\"camera\":{",
             "\"camera\":{\"serial\":\"x\",",
@@ -839,4 +839,50 @@ fn written_as_read(answered: &str) {
         root.open(disk()).unwrap().records.pop().unwrap().entry,
         entry
     );
+}
+
+const SKIPPED: &str = "\"type\":\"lights_skipped\",\
+    \"frames\":[\"s20260102T030405Z-0a0b0c-0001\"],\"command_id\":\"c-1\"";
+
+#[test]
+fn skipped_lights_are_a_version_12_record_that_decides_nothing() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&of_version(12, 6, SKIPPED)));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let opened = root.open(disk()).unwrap();
+    let entry = opened.records[5].entry.clone();
+    let Entry::LightsSkipped { frames, command_id } = &entry else {
+        panic!("{entry:?}");
+    };
+    assert_eq!(command_id, "c-1");
+    assert_eq!(frames.len(), 1);
+    // A reopened session is as if nothing had been skipped.
+    assert_eq!(reconcile(opened, &Disk).unwrap().1, derived(&[]));
+
+    // The writer writes it as it is read.
+    let root = TempRoot::new();
+    root.put(FIXTURE);
+    let opened = root.open(disk()).unwrap();
+    wait(opened.journal.append(entry.clone())).unwrap();
+    drop(opened);
+    let written = String::from_utf8(root.bytes()).unwrap();
+    assert!(
+        written.lines().last().unwrap().contains("{\"v\":12,"),
+        "{written}"
+    );
+    assert_eq!(
+        root.open(disk()).unwrap().records.pop().unwrap().entry,
+        entry
+    );
+
+    for (from, to) in [
+        ("\"v\":12", "\"v\":11"),
+        ("\"command_id\"", "\"extra\":1,\"command_id\""),
+        (",\"command_id\":\"c-1\"", ""),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&of_version(12, 6, SKIPPED).replacen(from, to, 1)));
+        refused(&changed, 6, Damage::NotARecord);
+    }
 }

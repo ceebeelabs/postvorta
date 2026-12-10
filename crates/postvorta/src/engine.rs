@@ -662,9 +662,9 @@ impl Engine {
     fn on_news(&mut self, news: News) {
         match news {
             News::Alert(alert) => self.view.alert(alert.to_string()),
-            News::NotRecorded(why) => self.view.say(format!(
-                "the readings your answer was given with were not recorded: {why}"
-            )),
+            News::NotRecorded(what, why) => {
+                self.view.say(format!("{what} not recorded: {why}"));
+            }
             News::Stopped {
                 press,
                 mount,
@@ -689,7 +689,7 @@ impl Engine {
         let done = match command {
             Command::Start { plan, undithered } => self.start(plan, &undithered, stops).await,
             Command::Mount => self.hold_mount(stops),
-            Command::SkipLights { session } => self.skip_lights(session),
+            Command::SkipLights { session } => self.skip_lights(&id, session),
             Command::Resume { session: None } => self.go_on(stops),
             Command::Resume {
                 session: Some(session),
@@ -1089,7 +1089,7 @@ impl Engine {
     /// question asked for the sake of a light, the flip among them, is
     /// withdrawn. Those about the mount's connection and state and about a
     /// lost guider stay: the cutoff and the darks need their answers.
-    fn skip_lights(&mut self, session: SessionId) -> Result<Next, String> {
+    fn skip_lights(&mut self, command_id: &str, session: SessionId) -> Result<Next, String> {
         if self.view.session != Some(session) {
             return Err("that session is not the open one".to_owned());
         }
@@ -1097,10 +1097,16 @@ impl Engine {
             (Some(live), "paused" | "stopped") => live,
             _ => return Err("there is no paused sequence with lights to skip".to_owned()),
         };
-        let skipped = live.sequence.skip_lights();
+        let frames = live.sequence.skip_lights();
+        let skipped = frames.len();
         if skipped == 0 {
             return Err("no light is left to skip".to_owned());
         }
+        // Why they are not taken (ADR 0067). Not awaited, like an answer's.
+        self.record(Entry::LightsSkipped {
+            frames,
+            command_id: command_id.to_owned(),
+        });
         let for_a_light = |prompt: &Prompt| {
             matches!(
                 prompt.ask,
@@ -1503,8 +1509,9 @@ impl Engine {
         )
     }
 
-    /// Appends `answered` to the open session's journal. Without one (a mount
-    /// claimed with no session) there is nowhere to record it.
+    /// Appends the record of the operator's word to the open session's journal.
+    /// Without one (a mount claimed with no session) there is nowhere to
+    /// record it.
     fn record(&self, answered: Entry) {
         if let Some(live) = &self.live {
             let journal = live.sequence.capture().journal();
@@ -2649,10 +2656,14 @@ fn noting(
         let Some(answered) = answered else {
             return;
         };
+        let what = match answered {
+            Entry::LightsSkipped { .. } => "the skip of the lights was",
+            _ => "the readings your answer was given with were",
+        };
         let written = journal.append(answered);
         tokio::spawn(async move {
             if let Err(error) = written.await {
-                let _ = news.send(News::NotRecorded(error.to_string()));
+                let _ = news.send(News::NotRecorded(what, error.to_string()));
             }
         });
     }

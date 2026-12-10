@@ -93,8 +93,9 @@ pub(crate) type Points = Pointed<
 /// What reaches the core's task from the mount's side.
 pub(crate) enum News {
     Alert(Alert),
-    /// The record of an operator's answer could not be written.
-    NotRecorded(String),
+    /// A record of the operator's word could not be written: what was lost,
+    /// and why.
+    NotRecorded(&'static str, String),
     /// What became of the Stop of this press.
     Stopped {
         press: u64,

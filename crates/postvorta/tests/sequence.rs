@@ -1492,8 +1492,11 @@ fn skipped_lights_are_not_taken_and_the_darks_after_them_are() {
         let (_keep, mut events) = events();
         let ids = ids(&plan);
         assert_eq!(sequence.lights_to_skip(), 3);
-        assert_eq!(sequence.skip_lights(), 3);
-        assert_eq!((sequence.lights_to_skip(), sequence.skip_lights()), (0, 0));
+        assert_eq!(sequence.skip_lights().len(), 3);
+        assert_eq!(
+            (sequence.lights_to_skip(), sequence.skip_lights().len()),
+            (0, 0)
+        );
         assert!(sequence.lights_all_skipped());
 
         assert!(matches!(
@@ -1541,7 +1544,7 @@ fn skipping_leaves_the_saved_lights_as_they_are() {
             Pause::NeedsCover { .. }
         ));
         let before = saved_files(&bench.root);
-        assert_eq!(sequence.skip_lights(), 1);
+        assert_eq!(sequence.skip_lights().len(), 1);
         assert_eq!(sequence.frame_states()[0].1, FrameState::Saved);
         bench.server.set_image(image("Dark Frame"));
         sequence.confirm_covered(1, None).await.unwrap();
