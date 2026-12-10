@@ -1,4 +1,4 @@
-# 0070. Stand a tracking cutoff down on a claim kept after its session
+# 0071. Stand a tracking cutoff down on a claim kept after its session
 
 - Status: Proposed
 - Date: 2026-12-10
