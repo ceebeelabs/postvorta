@@ -84,7 +84,7 @@ pub struct Report {
     /// It is shown and stops nothing: nothing is decided from it.
     pub answers: Vec<AnsweredRecord>,
     /// The frames that any `lights_skipped` record names (ADR 0067), saved
-    /// since or not. The operator is told of those planned again (ADR 0069):
+    /// since or not. The operator is told of those planned again (ADR 0070):
     /// nothing is decided from it.
     pub skipped_lights: BTreeSet<FrameId>,
 }

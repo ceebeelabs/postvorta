@@ -1,4 +1,4 @@
-# 0069. Tell the operator that skipped lights are planned again
+# 0070. Tell the operator that skipped lights are planned again
 
 - Status: Proposed
 - Date: 2026-12-10

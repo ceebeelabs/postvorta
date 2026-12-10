@@ -859,7 +859,7 @@ fn skipped_lights_are_a_version_12_record_that_decides_nothing() {
     assert_eq!(command_id, "c-1");
     assert_eq!(frames.len(), 1);
     // Reconcile gives the frames, to be told to the operator, and is
-    // otherwise as if nothing had been skipped (ADR 0069).
+    // otherwise as if nothing had been skipped (ADR 0070).
     let expected = Report {
         skipped_lights: frames.iter().copied().collect(),
         ..derived(&[])

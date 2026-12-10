@@ -306,6 +306,133 @@ fn losing_the_connection_is_reported_and_nothing_is_reconnected() {
 }
 
 #[test]
+fn a_connection_that_no_longer_answers_is_closed() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, _control) = open(&server, expected()).await;
+        caught_up(&client).await;
+        server.stall_connections();
+        client.drop_if_silent().await;
+        assert!(client.standing().is_none());
+        assert!(matches!(event(&client).await, GuiderEvent::Lost { .. }));
+        assert!(matches!(
+            client.report().state,
+            Reading::Unknown(Why::ConnectionLost)
+        ));
+        // Another is answered.
+        client.connect(LONG).await.unwrap();
+        client.drop_if_silent().await;
+        assert!(client.standing().is_some());
+    });
+}
+
+#[test]
+fn a_connection_that_answers_is_kept_whatever_the_answer() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, _control) = open(&server, expected()).await;
+        caught_up(&client).await;
+        client.drop_if_silent().await;
+        server.fail_next("get_app_state", "busy");
+        client.drop_if_silent().await;
+        assert!(client.standing().is_some());
+        assert_eq!(sent(&server, "get_app_state"), 2);
+        assert_eq!(server.received().len(), 2);
+    });
+}
+
+#[test]
+fn a_connection_that_still_sends_events_is_kept() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, _control) = open(&server, expected()).await;
+        caught_up(&client).await;
+        // The answer is held back for longer than it is waited for, and an
+        // event comes meanwhile.
+        server.before_reply(
+            "get_app_state",
+            &["LoopingExposures"],
+            Duration::from_secs(3),
+        );
+        client.drop_if_silent().await;
+        assert!(client.standing().is_some());
+    });
+}
+
+#[test]
+fn a_connection_with_another_request_waiting_is_kept() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, control) = open(&server, expected()).await;
+        caught_up(&client).await;
+        control.confirm_connect().unwrap();
+        // `set_connected` may take longer than a read, and PHD2 answer
+        // nothing meanwhile.
+        server.before_reply("set_connected", &[], Duration::from_secs(3));
+        let connecting = control.connect_profile("Guide");
+        let probe = async {
+            while sent(&server, "set_connected") == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            client.drop_if_silent().await;
+            client.standing()
+        };
+        let (_, standing) = tokio::join!(connecting, probe);
+        assert!(standing.is_some());
+    });
+}
+
+#[test]
+fn a_request_nobody_waits_for_does_not_keep_a_silent_connection() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, _control) = open(&server, expected()).await;
+        caught_up(&client).await;
+        server.stall_connections();
+        // Given up on before its deadline, as when its task is aborted.
+        let given_up = timeout(Duration::from_millis(100), client.drop_if_silent()).await;
+        assert!(given_up.is_err());
+        client.drop_if_silent().await;
+        assert!(client.standing().is_none());
+    });
+}
+
+#[test]
+fn repeated_unanswered_state_reads_do_not_keep_a_silent_connection() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let read = Duration::from_secs(5);
+        let (client, _control) = Client::new(
+            server.address(),
+            expected(),
+            Deadlines {
+                read,
+                ..deadlines()
+            },
+        );
+        client.connect(LONG).await.unwrap();
+        caught_up(&client).await;
+        server.stall_connections();
+        // As during a long exposure: the probes start at 0 and 6 s, and the
+        // monitor's reads at 0.5 and 6.5 s, so one read waits at each time a
+        // probe gives up.
+        let probes = async {
+            client.drop_if_silent().await;
+            sleep(Duration::from_secs(1)).await;
+            client.drop_if_silent().await;
+        };
+        let reads = async {
+            sleep(Duration::from_millis(500)).await;
+            client.read_state().await;
+            sleep(Duration::from_secs(1)).await;
+            client.read_state().await;
+        };
+        tokio::join!(probes, reads);
+        assert!(client.standing().is_none());
+    });
+}
+
+#[test]
 fn an_absent_phd2_is_said_to_be_absent() {
     runtime(async {
         let mut server = FakePhd2Server::start().unwrap();
