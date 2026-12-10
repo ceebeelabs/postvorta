@@ -33,8 +33,9 @@ use postvorta_indi::{
     Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus, IndiMountStatus,
 };
 use postvorta_model::{
-    Availability, DeviceEvent, FrameId, GuiderStatus, Link, MountStatus, Outcome, PierSide,
-    Reading, SessionId, Solver, UtcSecond, for_operator,
+    Availability, CameraReport, DeviceEvent, FilterWheelReport, FrameId, GuiderReport,
+    GuiderStatus, Link, MountReport, MountStatus, Outcome, PierSide, Reading, SessionId, Solver,
+    UtcSecond, Why, for_operator,
 };
 use postvorta_motion::{
     CutReport, FlipPrompt, NoStandDown, Plan as Meridian, Proposal, SecondSide, StandDownPrompt,
@@ -45,8 +46,9 @@ use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{
-    Disconnectable, Environment, Finding, FindingDecision, RecordedStep, Role, SessionStart,
-    Writers, utc,
+    CameraReadings, Disconnectable, Entry, Environment, Finding, FindingDecision, GuiderReadings,
+    Journal, MountReadings, Readings, RecordedPosition, RecordedReading, RecordedStep, Role,
+    SessionStart, WheelReadings, Writers, utc,
 };
 use postvorta_store::reconcile::{Acceptance, Report, Resolution};
 use serde_json::{Value, json};
@@ -348,6 +350,8 @@ struct WithMount {
     meridian: Meridian,
     support: PathBuf,
     news: UnboundedSender<News>,
+    /// The record of the operator's approval, for the session's journal.
+    answered: Option<Entry>,
 }
 
 enum Reopened {
@@ -615,6 +619,9 @@ impl Engine {
     fn on_news(&mut self, news: News) {
         match news {
             News::Alert(alert) => self.view.alert(alert.to_string()),
+            News::NotRecorded(why) => self.view.say(format!(
+                "the readings your answer was given with were not recorded: {why}"
+            )),
             News::Stopped {
                 press,
                 mount,
@@ -767,7 +774,7 @@ impl Engine {
         let opening = Opening::Start(Box::new(plan));
         match self.mount_settings()? {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
-            None => self.open(opening, None).await,
+            None => self.open(opening, None, None).await,
         }
     }
 
@@ -899,10 +906,13 @@ impl Engine {
     }
 
     /// Opens a session, new or on disk, and with `mount` claims it and PHD2.
+    /// `answered` is the record of the operator's answer that asked for it,
+    /// written to its journal.
     async fn open(
         &mut self,
         opening: Opening,
         mount: Option<(MountSetup, Meridian)>,
+        answered: Option<Entry>,
     ) -> Result<Next, String> {
         let deadlines = ready_to_start(&self.config)?;
         // The session's claim takes over; one not confirmed sent nothing.
@@ -920,6 +930,7 @@ impl Engine {
             meridian,
             support: self.support.clone(),
             news: self.news.clone(),
+            answered,
         });
         let (session, plan) = match opening {
             Opening::Start(plan) => {
@@ -1079,7 +1090,7 @@ impl Engine {
         let opening = Opening::Reopen(session);
         match self.mount_settings()? {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
-            None => self.open(opening, None).await,
+            None => self.open(opening, None, None).await,
         }
     }
 
@@ -1376,6 +1387,47 @@ impl Engine {
         }
     }
 
+    /// The devices' readings as the core holds them now, from the sources the
+    /// state is published from (ADR 0061).
+    fn readings(&self) -> Readings {
+        let sources = self.view.sources.as_ref();
+        let mount = self.config.mount.as_ref().and_then(|_| {
+            let watched = || self.watched.as_ref().map(MountStatus::report);
+            let report = self.mount.as_ref().map(|mount| mount.report());
+            report.or_else(watched)
+        });
+        let guider = self.config.mount.as_ref().and_then(|_| {
+            // As read to decide on an unknown step, or else the claim's.
+            let read = sources.and_then(|s| s.guider.as_ref());
+            let claimed = || self.mount.as_ref().or(self.held.as_ref()).map(|m| &m.phd2);
+            read.or_else(claimed).map(Phd2Client::report)
+        });
+        let camera = sources.and_then(|s| s.camera.as_ref());
+        let wheel = sources.and_then(|s| s.wheel.as_ref());
+        record_of(
+            mount,
+            camera.map(IndiCameraStatus::report),
+            (!self.config.no_filter_wheel).then(|| wheel.map(IndiFilterWheelStatus::report)),
+            guider,
+        )
+    }
+
+    /// Appends `answered` to the open session's journal. Without one (a mount
+    /// claimed with no session) there is nowhere to record it.
+    fn record(&self, answered: Entry) {
+        if let Some(live) = &self.live {
+            let journal = live.sequence.capture().journal();
+            self.noting(Some(answered))(&journal);
+        }
+    }
+
+    /// Appends `answered`, if there is one, to a journal. Nothing waits for
+    /// the write: a disk that stalls holds up neither the answer nor Stop, and
+    /// a failure is told to the operator.
+    fn noting(&self, answered: Option<Entry>) -> impl FnOnce(&Journal) + Send + use<> {
+        noting(self.news.clone(), answered)
+    }
+
     /// Takes the open prompt, if it is the one named and `verb` answers it.
     /// A prompt is answered at most once.
     fn take_prompt(&mut self, id: &str, verb: &str) -> Result<Prompt, String> {
@@ -1418,7 +1470,15 @@ impl Engine {
                 _ => {}
             }
         }
+        // Held before the answer changes anything.
+        let readings = Box::new(self.readings());
         let Prompt { ask, text, .. } = self.take_prompt(id, "confirm")?;
+        // Written only where the answer is taken.
+        let answered = Entry::OperatorAnswered {
+            prompt: ask.kind().to_owned(),
+            command_id: command_id.to_owned(),
+            readings,
+        };
         match ask {
             Ask::HoldLimit => self.claim_without_session(stops).await,
             Ask::CutoffLimit(opening) => {
@@ -1426,11 +1486,12 @@ impl Engine {
                 let meridian = proposal
                     .approve(proposal.h_max(), proposal.h_end())
                     .map_err(|refusal| refusal.to_string())?;
-                self.open(opening, Some((setup, meridian))).await
+                self.open(opening, Some((setup, meridian)), Some(answered))
+                    .await
             }
             Ask::Mount(question) if self.mount.is_none() && self.claiming.is_some() => {
                 // With no session nothing runs on: the answer is all.
-                if let Err(why) = self.answer(question, command_id, stops).await {
+                if let Err(why) = self.answer(question, command_id, stops, answered).await {
                     // Asked anew, from what holds now.
                     let _ = self.claim_question(stops).await;
                     return Err(why);
@@ -1438,8 +1499,8 @@ impl Engine {
                 Ok(Next::Answer(json!({})))
             }
             Ask::Mount(question) => {
-                let answered = self.answer(question, command_id, stops).await;
-                if let Err(why) = answered {
+                let taken = self.answer(question, command_id, stops, answered).await;
+                if let Err(why) = taken {
                     // Asked anew, from what holds now.
                     if let Ok(Some((ask, text))) = self.mount_question().await {
                         self.view.ask(ask, text);
@@ -1451,9 +1512,18 @@ impl Engine {
             Ask::StandDown(prompt) => {
                 let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate();
                 gate.stand_down(prompt).map_err(not_stood_down)?;
+                self.record(answered);
                 Ok(Next::Answer(json!({})))
             }
-            Ask::Flip(prompt) => self.flip(prompt, stops).await,
+            Ask::Flip(prompt) => {
+                // Before the flip, so that a stop of the core during it
+                // does not lose the record. A lapsed offer gets none.
+                let mount = self.mount.as_ref();
+                if mount.is_some_and(|m| m.gate().flip_still_asked(&prompt)) {
+                    self.record(answered);
+                }
+                self.flip(prompt, stops).await
+            }
             Ask::CalibrationSide(side) => {
                 let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate().clone();
                 // The record is synced to disk: not on the runtime's thread,
@@ -1465,6 +1535,7 @@ impl Engine {
                     self.view.ask(Ask::CalibrationSide(side), text);
                     return Err(why);
                 }
+                self.record(answered);
                 Ok(Next::Answer(json!({})))
             }
             Ask::Target { expected } => {
@@ -1474,13 +1545,15 @@ impl Engine {
                     self.view.ask(Ask::Target { expected }, text);
                     return Err(why);
                 }
+                self.record(answered);
                 Ok(Next::Run(json!({})))
             }
             Ask::SyncData(sync) => {
                 // If it changed, the sequence shows what it is now.
                 let acknowledged = self.points()?.acknowledge_sync(&sync);
-                if let Err(why) = acknowledged {
-                    self.view.say(why);
+                match acknowledged {
+                    Ok(()) => self.record(answered),
+                    Err(why) => self.view.say(why),
                 }
                 Ok(Next::Run(json!({})))
             }
@@ -1495,6 +1568,7 @@ impl Engine {
                     self.view.ask(Ask::Recalibration(on), text);
                     return Err(why);
                 }
+                self.record(answered);
                 Ok(Next::Run(json!({})))
             }
             ask @ (Ask::Cover { .. } | Ask::Uncover { .. } | Ask::DevicesChanged) => {
@@ -1522,7 +1596,10 @@ impl Engine {
                     .await;
                 self.live = Some(live);
                 match confirmed {
-                    Ok(()) => Ok(Next::Run(json!({}))),
+                    Ok(()) => {
+                        self.record(answered);
+                        Ok(Next::Run(json!({})))
+                    }
                     Err(why) => {
                         // Asked anew: the answer was not taken.
                         self.view.ask(ask, text);
@@ -1548,15 +1625,20 @@ impl Engine {
         question: Question,
         command_id: &str,
         stops: u64,
+        answered: Entry,
     ) -> Result<(), String> {
+        // With no session there is no journal to record it in.
         if self.mount.is_none() && self.claiming.is_some() {
             return self.answer_without_session(question).await;
         }
         let mount = self.mount.clone().ok_or(ANSWERED)?;
         match question {
             Question::Connect(prompt) => {
-                self.during(async { mount.connect(prompt, command_id).await })
-                    .await
+                let sent = self
+                    .during(async { mount.connect(prompt, command_id).await })
+                    .await?;
+                self.record(answered);
+                sent
             }
             Question::State(prompt) => {
                 // Exactly what was shown is acknowledged.
@@ -1568,6 +1650,7 @@ impl Engine {
                     .and_then(|held| held.gate().cutoff_report())
                     .or(self.earlier_cutoff);
                 mount.confirm_state(prompt, &sync, earlier)?;
+                self.record(answered);
                 // This claim's cutoff watches from here on.
                 self.held = None;
                 self.earlier_cutoff = None;
@@ -1583,24 +1666,37 @@ impl Engine {
                 }
                 Ok(())
             }
-            Question::StandDown(prompt) => mount.gate().stand_down(prompt).map_err(not_stood_down),
+            Question::StandDown(prompt) => {
+                mount.gate().stand_down(prompt).map_err(not_stood_down)?;
+                self.record(answered);
+                Ok(())
+            }
             Question::GuiderConnect(asked) => {
                 self.may_begin(stops)?;
                 mount.guider_still(Some(asked))?;
-                self.during(async { mount.connect_guider(command_id).await })
-                    .await
+                let sent = self
+                    .during(async { mount.connect_guider(command_id).await })
+                    .await?;
+                self.record(answered);
+                sent
             }
             Question::Guiding(asked) => {
                 mount.guider_still(Some(asked))?;
-                mount.gate().confirm_guiding()
+                mount.gate().confirm_guiding()?;
+                self.record(answered);
+                Ok(())
             }
             Question::DitherScale(asked) => {
                 mount.guider_still(Some(asked))?;
-                mount.gate().confirm_dither_scale()
+                mount.gate().confirm_dither_scale()?;
+                self.record(answered);
+                Ok(())
             }
             Question::GuiderRecovery(asked) => {
                 mount.guider_still(Some(asked))?;
-                self.points()?.confirm_guiding_recovery()
+                self.points()?.confirm_guiding_recovery()?;
+                self.record(answered);
+                Ok(())
             }
         }
     }
@@ -1637,7 +1733,14 @@ impl Engine {
         frame: Option<FrameId>,
         stops: u64,
     ) -> Result<Next, String> {
+        // Held before the answer changes anything.
+        let readings = Box::new(self.readings());
         let prompt = self.take_prompt(id, "resolve")?;
+        let answered = Entry::OperatorAnswered {
+            prompt: prompt.ask.kind().to_owned(),
+            command_id: command_id.to_owned(),
+            readings,
+        };
         if let Ask::Retake { frames } = &prompt.ask {
             let may = self.may_begin(stops);
             let wanted = frame.filter(|frame| frames.contains(frame));
@@ -1651,6 +1754,7 @@ impl Engine {
                 self.view.prompt = Some(prompt);
                 return Err(why);
             }
+            self.record(answered);
             return Ok(Next::Run(json!({})));
         }
         let Some(session) = self.resolving.as_ref().map(|r| r.session) else {
@@ -1664,6 +1768,7 @@ impl Engine {
         let run = self.run_id.clone();
         let command_id = command_id.to_owned();
         let environment = recording(self.writers.clone());
+        let note = self.noting(Some(answered));
         let report = match prompt.ask {
             Ask::Finding {
                 frame,
@@ -1681,7 +1786,7 @@ impl Engine {
                 self.during(async move {
                     unlocked(&root).await?;
                     let files = Box::new(Disk);
-                    accept_finding(root, session, run, environment, files, acceptance).await
+                    accept_finding(root, session, run, environment, files, acceptance, note).await
                 })
                 .await
             }
@@ -1705,7 +1810,7 @@ impl Engine {
                 self.during(async move {
                     unlocked(&root).await?;
                     let files = Box::new(Disk);
-                    resolve_step(root, session, run, environment, files, resolution)
+                    resolve_step(root, session, run, environment, files, resolution, note)
                         .await
                         .map_err(|error| error.to_string())
                 })
@@ -2431,6 +2536,89 @@ fn new_id() -> Result<SessionId, String> {
     Ok(SessionId::new(start, random))
 }
 
+/// What appends `answered`, if there is one, to the journal it is given
+/// ([`Engine::noting`]).
+fn noting(
+    news: UnboundedSender<News>,
+    answered: Option<Entry>,
+) -> impl FnOnce(&Journal) + Send + use<> {
+    move |journal| {
+        let Some(answered) = answered else {
+            return;
+        };
+        let written = journal.append(answered);
+        tokio::spawn(async move {
+            if let Err(error) = written.await {
+                let _ = news.send(News::NotRecorded(error.to_string()));
+            }
+        });
+    }
+}
+
+/// A reading of a device that was never read.
+fn never<T>() -> RecordedReading<T> {
+    RecordedReading::Unknown {
+        why: Why::NeverReported.into(),
+    }
+}
+
+/// The record of what the devices reported. Only what is named here is kept:
+/// no serial number, name, profile or sidereal time (ADR 0061).
+fn record_of(
+    mount: Option<MountReport>,
+    camera: Option<CameraReport>,
+    wheel: Option<Option<FilterWheelReport>>,
+    guider: Option<GuiderReport>,
+) -> Readings {
+    let number = |n: &f64| *n;
+    Readings {
+        mount: mount.map(|report| MountReadings {
+            connection: RecordedReading::of(&report.connection, |&v| v.into()),
+            tracking: RecordedReading::of(&report.tracking, |&v| v.into()),
+            park: RecordedReading::of(&report.park, |&v| v.into()),
+            pier_side: RecordedReading::of(&report.pier_side, |&v| v.into()),
+            position: RecordedReading::of(&report.position, |p| RecordedPosition {
+                ra_hours: p.ra().get(),
+                dec_degrees: p.dec().get(),
+            }),
+            sync_points: RecordedReading::of(&report.sync_points, |&n| n),
+            sync_delta: RecordedReading::of(&report.sync_delta, |delta| {
+                delta.iter().map(|one| one.value).collect()
+            }),
+        }),
+        camera: camera.map_or_else(
+            || CameraReadings {
+                connection: never(),
+                cooler: never(),
+                temperature_celsius: never(),
+                exposure_seconds: never(),
+            },
+            |report| CameraReadings {
+                connection: RecordedReading::of(&report.connection, |&v| v.into()),
+                cooler: RecordedReading::of(&report.cooler, |&v| v.into()),
+                temperature_celsius: RecordedReading::of(&report.temperature_celsius, number),
+                exposure_seconds: RecordedReading::of(&report.exposure_seconds, number),
+            },
+        ),
+        filter_wheel: wheel.map(|report| {
+            report.map_or_else(
+                || WheelReadings {
+                    connection: never(),
+                    slot: never(),
+                },
+                |report| WheelReadings {
+                    connection: RecordedReading::of(&report.connection, |&v| v.into()),
+                    slot: RecordedReading::of(&report.slot, |&n| n),
+                },
+            )
+        }),
+        guider: guider.map(|report| GuiderReadings {
+            state: RecordedReading::of(&report.state, |&v| v.into()),
+            equipment: RecordedReading::of(&report.equipment, |&v| v.into()),
+        }),
+    }
+}
+
 /// Connects the devices of the configuration, through their role checks, and
 /// waits for what a capture reads of them.
 async fn connect(
@@ -2598,6 +2786,9 @@ async fn open_new(
     // The core's task may be the last to hold it, and a Stop must not stand
     // still with it while a stalled disk is written to.
     session.journal.drop_without_waiting();
+    if let Some(with) = &mount {
+        noting(with.news.clone(), with.answered.clone())(&session.journal);
+    }
     assemble(config, deadlines, session, plan, mount, previews).await
 }
 
@@ -2611,12 +2802,20 @@ async fn open_existing(
     previews: Previews,
 ) -> Result<Reopened, String> {
     unlocked(&config.data_root).await?;
+    let answered = mount
+        .as_ref()
+        .map(|with| noting(with.news.clone(), with.answered.clone()));
     let opened = open_session(
         config.data_root.clone(),
         id,
         run,
         recording(writers),
         Box::new(Disk),
+        move |journal| {
+            if let Some(note) = answered {
+                note(journal);
+            }
+        },
     )
     .await;
     let session = match opened {
@@ -2662,6 +2861,8 @@ fn notes(report: &Report, repaired: bool) -> Vec<String> {
             .iter()
             .map(|path| format!("set aside: {path}")),
     );
+    // The latest only: the messages are few, and the journal has them all.
+    notes.extend(report.answers.last().map(ToString::to_string));
     notes
 }
 

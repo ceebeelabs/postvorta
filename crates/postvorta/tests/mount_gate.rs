@@ -624,6 +624,7 @@ fn a_resolved_go_to_lets_the_session_open_and_the_gate_still_holds() {
                 command_id: "c1".into(),
                 shown_state: None,
             },
+            |_| {},
         )
         .await;
         assert!(none.is_err(), "no state was shown");
@@ -640,6 +641,7 @@ fn a_resolved_go_to_lets_the_session_open_and_the_gate_still_holds() {
                 command_id: "c1".into(),
                 shown_state: Some("mount reports: tracking, not parked".into()),
             },
+            |_| {},
         )
         .await
         .unwrap();

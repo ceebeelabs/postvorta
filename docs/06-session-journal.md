@@ -89,10 +89,11 @@ JSON is written without raw newlines, one value per line, as in [JSON Lines](htt
 | `sequence_paused` | reason: why the sequence paused ([The sequence's records](#the-sequences-records)) |
 | `cover_confirmed` | the plan's block, counted from 1, and `on` or `off`: the operator's word on whether the telescope or camera is covered; the command ID that gave it, if the record is of format version 8 or later |
 | `target_centered` | the target's name and J2000 position, and the mount's reported position in the epoch of date when the centering ended: what a restart may take as the target of the meridian flip once the operator confirms the mount ([ADR 0054](adr/0054-flip-after-a-restart-from-the-journals-centered-target.md)). A later `goto`, `flip`, `tracking_on`, `tracking_off` or `stop` step withdraws it |
+| `operator_answered` | the prompt's kind, the command ID, and the readings the core held when it accepted the answer ([Readings with an answer](#readings-with-an-answer)) |
 
 The `step_intent` kinds are `connect`, `disconnect`, `cooler`, `filter`, `exposure`, `goto`, `flip`, `tracking_on`, `tracking_off`, `guide`, `dither`, `guide_stop` and `stop`. A cutoff adds `reason: "cutoff"`. A meridian flip is one `flip` step; its centering go-tos are separate `goto` steps. `connect` names the device's role. `disconnect` names `camera` or `filter_wheel`, never the mount, whose disconnect would stop both axes ([ADR 0004](adr/0004-device-identity-and-roles.md) disconnects a device whose serial does not match).
 
-The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 10 for an `exposure` with `pier_side`, 9 for a `target_centered`, 8 for a `cover_confirmed` with a `command_id`, 7 for a `commit_intent` with `stop_during_exposure`, 6 for `sequence_paused` and `cover_confirmed` without a `command_id`, 5 for `guiding_interrupted`, 4 for `image_not_kept`, 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
+The journal records no site coordinates and no device serial numbers. A new journal file is synced, and then its directory. A lock file held with [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html) (stable since Rust 1.89) stops a second core from using the same data: it is `postvorta.lock` in the data root, so one writer at a time uses a data root. A line's `v` is the lowest format version that has its content: 11 for an `operator_answered`, 10 for an `exposure` with `pier_side`, 9 for a `target_centered`, 8 for a `cover_confirmed` with a `command_id`, 7 for a `commit_intent` with `stop_during_exposure`, 6 for `sequence_paused` and `cover_confirmed` without a `command_id`, 5 for `guiding_interrupted`, 4 for `image_not_kept`, 3 for `finding_accepted`, 2 for a `disconnect` step, 1 for everything else, so one journal can hold all of them and an older reader refuses exactly what it does not know. The field names are those in `crates/store/src/journal/record.rs`; its reader refuses a field it does not know, and content under a version older than the one that added it.
 
 ### The sequence's records
 
@@ -111,6 +112,23 @@ A resumed sequence takes a light only with the cover off; on or not known, it as
 The reason of a pause is what the operator is told, with some things left out, since the journal holds no site coordinates, device serial numbers or personal details: the target's hour angle and the time left before the tracking cutoff (either one, beside the record's time, gives the longitude), the name of a device that appeared or went (it is the driver's own text), and the text from outside described below. A go-to refused during centering and the outcome of an exposure withdrawn for a device change leave the same out.
 
 What a running sequence says of a frame that is not saved comes from the records it has written, in the words reconcile uses. After a restart reconcile also looks at the files, and may say more.
+
+### Readings with an answer
+
+When the core accepts the operator's answer to a prompt, it appends `operator_answered` with the readings it held then: what its state was read from, not what a browser rendered, which the core cannot know. Nothing is decided from the record. Reconcile lists these records, and opening a session again shows the latest ([ADR 0061](adr/0061-record-the-readings-with-each-operator-answer.md)).
+
+Each reading keeps its state: `settled` with `property` (`idle` or `ok`) and `value`, `busy` or `alert` with `last` where there is one, or `unknown` with `why`.
+
+| Member of `readings` | Readings | Absent where |
+| --- | --- | --- |
+| `mount` | `connection`, `tracking`, `park`, `pier_side`, `position` (`ra_hours`, `dec_degrees`, of date), `sync_points`, `sync_delta` (numbers only) | no mount is configured |
+| `camera` | `connection`, `cooler`, `temperature_celsius`, `exposure_seconds` | never |
+| `filter_wheel` | `connection`, `slot` | the configuration says there is none |
+| `guider` | `state`, `equipment` of PHD2 | PHD2 is neither claimed nor read |
+
+No name, profile or other text of a device is kept, and neither is the sidereal time or an hour angle. So the record holds no serial number and no site coordinate. A position is a point on the sky; ADR 0061 says what can still be worked out from the position of a parked mount.
+
+Every prompt's answer has the record where there is a session's journal. A claim made with no session has none. The record is written only for an answer that is taken: one refused as stale writes nothing. It is submitted before a flip, and for the other prompts once the answer has been taken, and nothing waits for the write. So a stop of the core right after an answer can lose it. A failed append is told to the operator, and like any failed append it ends the journal's writing; the frame commit is not changed by it, and no committed frame is.
 
 ### Text from outside the journal
 
@@ -240,7 +258,7 @@ The operator can decide on any step that has `step_outcome: unknown`. The core a
 - The decision writes the record and nothing else. It reaches no device, so it moves no mount and sends nothing.
 - An exposure is then repeated as a new attempt, as in the table above, with no prompt of its own.
 - A filter move is not assumed done or undone. The capture path reads the wheel's position again and selects the slot again before the next exposure, and stops if the wheel does not report it.
-- Any other step (a go-to, flip, tracking change, guiding, dither, connect, cooler, stop) is resolved only with the device's state as read now, which the caller got and showed to the operator before they decided (ADR 0008, ADR 0010). Without it the decision is refused, nothing is recorded and the step stays unknown. The state shown is not written to the journal, because the record is a version 1 line.
+- Any other step (a go-to, flip, tracking change, guiding, dither, connect, cooler, stop) is resolved only with the device's state as read now, which the caller got and showed to the operator before they decided (ADR 0008, ADR 0010). Without it the decision is refused, nothing is recorded and the step stays unknown. The state shown is not part of this record, which is a version 1 line; the readings the core held are in the `operator_answered` record that follows ([Readings with an answer](#readings-with-an-answer)).
 - The old command is never replayed, and deciding sends no device command. It does not make the mount known: the gate starts unknown on every start and holds until the operator confirms the mount's state (ADR 0010).
 - A step that is not unknown, or is already resolved, is refused and nothing is recorded.
 - On every later start reconcile replays the record: the step is no longer listed and no longer stops the session. Only `reissue` counts; a `done` or `stop` decision in a journal does not resolve a step.

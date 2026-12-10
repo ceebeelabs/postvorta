@@ -10,6 +10,9 @@ use common::delivery::*;
 use common::*;
 use postvorta_model::FrameSink;
 use postvorta_store::commit::{Cause, Frames};
+use postvorta_store::fs::Disk;
+use postvorta_store::journal::{CameraReadings, Entry, Readings, RecordedReading, RecordedWhy};
+use postvorta_store::reconcile::{Status, reconcile};
 
 /// The journal and the commit share the faults, which start once the session
 /// exists.
@@ -123,4 +126,61 @@ fn a_delivery_under_way_is_not_saved_after_a_failed_sync() {
     assert_eq!(waiting_result.wait().unwrap_err().cause, Cause::Stopped);
     assert!(!root.directory().join(saved(1)).exists());
     assert!(!root.directory().join(part(2, 1)).exists());
+}
+
+/// A failed append of the record of an operator's answer (ADR 0061) loses and
+/// changes no frame: the committed one stays saved, and nothing more is saved
+/// through a journal that cannot be written.
+#[test]
+fn a_failed_append_of_an_operators_answer_leaves_every_frame_as_it_was() {
+    for op in [Op::Append, Op::Sync] {
+        let root = TempRoot::new();
+        let faults = Faulty::default();
+        let journal = Arc::new(root.create(environment(faults.clone())).unwrap());
+        let frames = Frames::new(journal.clone(), Box::new(faults.clone()));
+        let saved = commit(&frames, 1, 1).unwrap();
+        let path = root.directory().join(&saved.path);
+        let bytes = std::fs::read(&path).unwrap();
+
+        faults.fail(op, 0);
+        wait(journal.append(answered())).unwrap_err();
+        assert_eq!(faults.unused_faults(), 0, "{op:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{op:?}");
+        commit(&frames, 2, 1).unwrap_err();
+        drop((frames, journal));
+
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{op:?}");
+        let (_, report) = reconcile(root.open(disk()).unwrap(), &Disk).unwrap();
+        assert!(report.answers.is_empty(), "{op:?}");
+        let [one] = report.frames.as_slice() else {
+            panic!("{op:?}: {:?}", report.frames);
+        };
+        assert!(
+            matches!(one.status, Status::Saved { .. }),
+            "{op:?}: {one:?}"
+        );
+    }
+}
+
+fn answered() -> Entry {
+    fn unknown<T>() -> RecordedReading<T> {
+        RecordedReading::Unknown {
+            why: RecordedWhy::NeverReported,
+        }
+    }
+    Entry::OperatorAnswered {
+        prompt: "cover".into(),
+        command_id: "command-1".into(),
+        readings: Box::new(Readings {
+            mount: None,
+            camera: CameraReadings {
+                connection: unknown(),
+                cooler: unknown(),
+                temperature_celsius: unknown(),
+                exposure_seconds: unknown(),
+            },
+            filter_wheel: None,
+            guider: None,
+        }),
+    }
 }

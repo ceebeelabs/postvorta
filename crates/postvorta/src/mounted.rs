@@ -93,6 +93,8 @@ pub(crate) type Points = Pointed<
 /// What reaches the core's task from the mount's side.
 pub(crate) enum News {
     Alert(Alert),
+    /// The record of an operator's answer could not be written.
+    NotRecorded(String),
     /// What became of the Stop of this press.
     Stopped {
         press: u64,
@@ -473,19 +475,25 @@ impl Mount {
         }
     }
 
-    /// The operator said that the mount's driver may be connected.
+    /// The operator said that the mount's driver may be connected. The outer
+    /// error is the gate's refusal of the answer; the inner one is how a
+    /// command that it took ended.
     pub(crate) async fn connect(
         &self,
         prompt: ConnectPrompt,
         command_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Result<(), String>, String> {
         let done = self.gate().connect(prompt, Some(command_id)).await;
-        succeeded(&done.map_err(|why| why.to_string())?.outcome)
+        Ok(succeeded(&done.map_err(|why| why.to_string())?.outcome))
     }
 
     /// The operator said that PHD2's equipment may be connected. The profile
-    /// and the equipment are checked against the configuration.
-    pub(crate) async fn connect_guider(&self, command_id: &str) -> Result<(), String> {
+    /// and the equipment are checked against the configuration. The errors are
+    /// as for [`Self::connect`].
+    pub(crate) async fn connect_guider(
+        &self,
+        command_id: &str,
+    ) -> Result<Result<(), String>, String> {
         let connection = self
             .phd2
             .standing()
@@ -497,10 +505,12 @@ impl Mount {
             .connect_guider(&self.setup.expected.profile, Some(command_id))
             .await
             .map_err(|why| why.to_string())?;
-        succeeded(&done.outcome)?;
+        if let Err(why) = succeeded(&done.outcome) {
+            return Ok(Err(why));
+        }
         self.phd2.refresh().await;
         self.checked.store(connection, Ordering::SeqCst);
-        Ok(())
+        Ok(Ok(()))
     }
 }
 

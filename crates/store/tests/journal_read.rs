@@ -197,7 +197,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":11");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":12");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -452,7 +452,7 @@ fn a_cover_word_carries_its_command_id_from_version_8() {
         refused(&changed, 6, Damage::NotARecord);
     }
     let mut changed = FIXTURE.to_vec();
-    changed.extend(line(&eighth(11)));
+    changed.extend(line(&eighth(12)));
     refused(&changed, 6, Damage::UnknownVersion);
 }
 
@@ -713,4 +713,95 @@ fn a_journal_with_no_record_never_started() {
         _ => panic!("expected a session that never started"),
     }
     assert_eq!(root.bytes(), b"");
+}
+
+/// An answer with an unknown, a busy, an alerting and a settled reading.
+const ANSWERED: &str = "\"type\":\"operator_answered\",\"prompt\":\"mount_state\",\
+    \"command_id\":\"c-1\",\"readings\":{\"mount\":{\
+    \"connection\":{\"state\":\"settled\",\"property\":\"ok\",\"value\":\"connected\"},\
+    \"tracking\":{\"state\":\"busy\",\"last\":\"On\"},\
+    \"park\":{\"state\":\"alert\"},\
+    \"pier_side\":{\"state\":\"unknown\",\"why\":\"never_reported\"},\
+    \"position\":{\"state\":\"settled\",\"property\":\"idle\",\
+    \"value\":{\"ra_hours\":1.5,\"dec_degrees\":20.0}},\
+    \"sync_points\":{\"state\":\"settled\",\"property\":\"ok\",\"value\":0},\
+    \"sync_delta\":{\"state\":\"unknown\",\"why\":\"deleted\"}},\
+    \"camera\":{\"connection\":{\"state\":\"unknown\",\"why\":\"stale\"},\
+    \"cooler\":{\"state\":\"unknown\",\"why\":\"unreadable\"},\
+    \"temperature_celsius\":{\"state\":\"unknown\",\"why\":\"connection_lost\"},\
+    \"exposure_seconds\":{\"state\":\"busy\"}}}";
+
+#[test]
+fn an_operators_answer_is_a_version_11_record_that_decides_nothing() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&of_version(11, 6, ANSWERED)));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+    // It is listed and shown, and changes nothing else of the report.
+    let [answer] = report.answers.as_slice() else {
+        panic!("{:?}", report.answers);
+    };
+    assert_eq!(
+        (answer.prompt.as_str(), answer.command_id.as_str()),
+        ("mount_state", "c-1")
+    );
+    assert_eq!(
+        answer.to_string(),
+        "the operator's answer to the mount state prompt was accepted at \
+         2026-01-02T03:04:06.000Z with these readings: mount: connection connected, tracking \
+         busy (last On), park in alert, pier side unknown (never reported), position \
+         {\"dec_degrees\":20.0,\"ra_hours\":1.5}, sync points 0, sync delta unknown (deleted); \
+         camera: connection unknown (stale), cooler unknown (unreadable), temperature in C \
+         unknown (connection lost), exposure in s busy"
+    );
+    let mut without = report.clone();
+    without.answers.clear();
+    assert_eq!(without, derived(&[]));
+    assert!(!report.must_stop());
+
+    // An older number, a number nobody has defined, and a member that is not
+    // one of the record's.
+    for (from, to, damage) in [
+        ("\"v\":11", "\"v\":10", Damage::NotARecord),
+        ("\"v\":11", "\"v\":12", Damage::UnknownVersion),
+        (
+            "\"camera\":{",
+            "\"camera\":{\"serial\":\"x\",",
+            Damage::NotARecord,
+        ),
+        (
+            "\"park\":{",
+            "\"park\":{\"value\":\"parked\",",
+            Damage::NotARecord,
+        ),
+    ] {
+        let mut changed = FIXTURE.to_vec();
+        changed.extend(line(&of_version(11, 6, ANSWERED).replacen(from, to, 1)));
+        refused(&changed, 6, damage);
+    }
+}
+
+#[test]
+fn the_writer_writes_an_answer_as_it_is_read() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&of_version(11, 6, ANSWERED)));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let entry = root.open(disk()).unwrap().records.pop().unwrap().entry;
+
+    let root = TempRoot::new();
+    root.put(FIXTURE);
+    let opened = root.open(disk()).unwrap();
+    wait(opened.journal.append(entry.clone())).unwrap();
+    drop(opened);
+    let written = String::from_utf8(root.bytes()).unwrap();
+    assert!(
+        written.lines().last().unwrap().contains("{\"v\":11,"),
+        "{written}"
+    );
+    assert_eq!(
+        root.open(disk()).unwrap().records.pop().unwrap().entry,
+        entry
+    );
 }

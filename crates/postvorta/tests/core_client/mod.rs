@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use postvorta_testkit::indi::FakeIndiServer;
+use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
 use serde_json::{Value, json};
 
 use crate::common::{Answer, Served, TempHome};
@@ -193,8 +193,135 @@ impl Core {
         fs::read_to_string(path.join("journal.jsonl")).unwrap()
     }
 
+    /// The `operator_answered` records of a session.
+    pub fn answers(&self, session: &str) -> Vec<Value> {
+        self.journal(session)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line[9..]).unwrap())
+            .filter(|record| record["type"] == "operator_answered")
+            .collect()
+    }
+
+    /// Answers the open prompt of `kind` with `verb` and checks that the
+    /// journal then holds the readings the state showed with it (ADR 0061).
+    /// With no session there is no journal, and nothing is checked.
+    pub fn answer(&self, verb: &str, kind: &str, more: Value) -> Value {
+        let id = self.until(kind, |state| state["prompt"]["kind"] == kind)["prompt"]["id"].clone();
+        let mut members = json!({"prompt_id": id});
+        members
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let body = self.body(verb, members);
+        let state = self.state();
+        let (status, said) = self.send(&body);
+        assert_eq!(status, 200, "{kind}: {said}");
+        let session = said["session"].as_str().or(state["session"].as_str());
+        if let Some(session) = session {
+            let record = self.recorded(session, &body["command_id"]);
+            assert_eq!(record["v"], 11, "{record:#}");
+            assert_eq!(record["prompt"], kind, "{record:#}");
+            assert_held(&record["readings"], &state);
+        }
+        said
+    }
+
+    /// Takes the camera's temperature away, so that a reading is unknown from
+    /// here on.
+    pub fn lose_the_temperature(&self) {
+        self.server.delete(CAMERA, Some("CCD_TEMPERATURE"));
+        self.until("no temperature", |state| {
+            state["readings"]["camera"]["temperature_celsius"]["state"] == "unknown"
+        });
+    }
+
+    /// The record of the answer the command `id` gave, once it is written.
+    pub fn recorded(&self, session: &str, id: &Value) -> Value {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let mut found = self.answers(session);
+            found.retain(|record| record["command_id"] == *id);
+            assert!(found.len() <= 1, "{found:#?}");
+            if let Some(record) = found.pop() {
+                return record;
+            }
+            assert!(Instant::now() < deadline, "no record of {id}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Checks that no record of an answer by the command `id` was written.
+    pub fn not_recorded(&self, session: &str, id: &Value) {
+        // A write that had been begun would be done by now.
+        thread::sleep(Duration::from_millis(300));
+        let found = self.answers(session);
+        assert!(
+            found.iter().all(|record| record["command_id"] != *id),
+            "{found:#?}"
+        );
+    }
+
     pub fn sessions(&self) -> usize {
         self.state()["sessions"].as_array().unwrap().len()
+    }
+}
+
+/// Checks that `recorded` are the readings of `state`. Only the readings the
+/// state gives are compared: the sync data and PHD2 as read for an unknown
+/// step are not in it.
+pub fn assert_held(recorded: &Value, state: &Value) {
+    let same = |recorded: &Value, shown: &Value, what: &str| {
+        let mut shown = shown.clone();
+        if let Some(shown) = shown.as_object_mut() {
+            shown.retain(|_, value| !value.is_null());
+        }
+        // The snapshot writes the guider's state as one word.
+        if shown["value"] == "lostlock" {
+            shown["value"] = json!("lost_lock");
+        }
+        // A stopped mount's right ascension runs with the sidereal time.
+        if what == "position" && shown["state"] == "settled" && recorded["state"] == "settled" {
+            for (member, within) in [("ra_hours", 0.01), ("dec_degrees", 0.1)] {
+                let number = |value: &Value| value["value"][member].as_f64().unwrap();
+                assert!(
+                    (number(recorded) - number(&shown)).abs() < within,
+                    "{what}: {recorded} is not {shown}"
+                );
+            }
+            return;
+        }
+        assert_eq!(*recorded, shown, "{what}");
+    };
+    for name in [
+        "connection",
+        "cooler",
+        "temperature_celsius",
+        "exposure_seconds",
+    ] {
+        let shown = &state["readings"]["camera"][name];
+        same(&recorded["camera"][name], shown, name);
+    }
+    let wheel = &state["readings"]["filter_wheel"];
+    if wheel["absent_by_configuration"] == true {
+        assert!(recorded["filter_wheel"].is_null(), "{recorded:#}");
+    } else {
+        for name in ["connection", "slot"] {
+            same(&recorded["filter_wheel"][name], &wheel[name], name);
+        }
+    }
+    let mount = &state["mount"]["readings"];
+    if mount.is_object() {
+        for name in ["connection", "tracking", "park", "pier_side", "position"] {
+            same(&recorded["mount"][name], &mount[name], name);
+        }
+    } else {
+        assert!(recorded["mount"].is_null(), "{recorded:#}");
+    }
+    let guider = &state["mount"]["guider"];
+    if guider.is_object() {
+        for name in ["state", "equipment"] {
+            same(&recorded["guider"][name], &guider[name], name);
+        }
     }
 }
 
