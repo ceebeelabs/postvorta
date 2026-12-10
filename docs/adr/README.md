@@ -102,3 +102,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0067](0067-record-skipped-lights-in-the-journal.md) | Record skipped lights in the journal | Accepted |
 | [0068](0068-record-no-mount-position-with-an-operators-answer.md) | Record no mount position with an operator's answer | Accepted |
 | [0069](0069-replace-a-phd2-connection-that-no-longer-answers.md) | Replace a PHD2 connection that no longer answers | Accepted |
+| [0070](0070-stand-a-cutoff-down-on-a-claim-kept-after-its-session.md) | Stand a tracking cutoff down on a claim kept after its session | Proposed |

@@ -129,13 +129,13 @@ const EARLIER_IN_FORCE: &str = "The tracking cutoff of an earlier confirmation h
      stood down: the mount was confirmed while it tracked, so go-to and tracking on are refused. \
      To stand it down, stop the mount if it still tracks and confirm the stopped mount when \
      asked, or let a confirmed flip do so.";
-/// The same, of the claim the `mount` command made, where there is no
-/// session's question and no flip (ADR 0063).
+/// The same, of a claim that has no session, the `mount` command's or one
+/// kept after its session, where there is no session's question and no flip
+/// (ADR 0063, ADR 0070).
 const EARLIER_IN_FORCE_NO_SESSION: &str = "The tracking cutoff of an earlier confirmation has not \
      been stood down: the mount was confirmed while it tracked, so go-to and tracking on are \
      refused. To stand it down, confirm the stopped mount when asked, after Stop or the cutoff has \
-     stopped it. If the mount's state is unknown, use the mount command again with no session \
-     open.";
+     stopped it. If the mount's state is unknown, use the mount command with no session open.";
 const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
      cutoff sends nothing while the mount's state is unknown.";
 
@@ -1372,18 +1372,14 @@ impl Engine {
         }
     }
 
-    /// The claim the `mount` command made, once the operator confirmed it.
-    fn commanded_claim(&self) -> Option<&Arc<Mount>> {
-        self.held.as_ref().filter(|mount| mount.sessionless)
-    }
-
     /// The claim whose stand-down is offered with no sequence waiting for it:
-    /// with no session, that of the `mount` command (ADR 0063); in a session,
-    /// that of a finished sequence with no light to take (ADR 0062), or of a
-    /// paused or stopped one whose plan has no lights (ADR 0066).
+    /// with no session, the kept one, whether the `mount` command made it or a
+    /// session did (ADR 0063, ADR 0070); in a session, that of a finished
+    /// sequence with no light to take (ADR 0062), or of a paused or stopped
+    /// one whose plan has no lights (ADR 0066).
     fn offered_to(&self) -> Option<&Arc<Mount>> {
         if self.no_session_open().is_ok() {
-            return self.commanded_claim();
+            return self.held.as_ref();
         }
         let nothing_waits = self
             .live
@@ -1401,7 +1397,7 @@ impl Engine {
     /// operator skipped them, asks no stand-down before it runs. Where
     /// [`Engine::offered_to`] names a claim and no other question is open, the
     /// stand-down is offered whenever the gate has one to ask, and withdrawn
-    /// when that no longer holds (ADR 0062, ADR 0063, ADR 0066).
+    /// when that no longer holds (ADR 0062, ADR 0063, ADR 0066, ADR 0070).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
@@ -2220,7 +2216,8 @@ impl Engine {
         let in_force = match &self.mount {
             Some(mount) => mount.earlier_cutoff_in_force().then_some(EARLIER_IN_FORCE),
             None => self
-                .commanded_claim()
+                .held
+                .as_ref()
                 .is_some_and(|mount| mount.earlier_cutoff_in_force())
                 .then_some(EARLIER_IN_FORCE_NO_SESSION),
         };
