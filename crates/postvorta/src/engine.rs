@@ -114,7 +114,7 @@ const EARLIER_IN_FORCE: &str = "The tracking cutoff of an earlier confirmation h
      To stand it down, stop the mount if it still tracks and confirm the stopped mount when \
      asked, or let a confirmed flip do so.";
 /// The same, of the claim the `mount` command made, where there is no
-/// session's question and no flip (ADR 0060).
+/// session's question and no flip (ADR 0063).
 const EARLIER_IN_FORCE_NO_SESSION: &str = "The tracking cutoff of an earlier confirmation has not \
      been stood down: the mount was confirmed while it tracked, so go-to and tracking on are \
      refused. To stand it down, confirm the stopped mount when asked, after Stop or the cutoff has \
@@ -182,7 +182,7 @@ enum Ask {
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
     /// The stand-down offered after a plan with no lights (issue #367), or
-    /// with no session (ADR 0060).
+    /// with no session (ADR 0063).
     /// Nothing waits for it, and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
@@ -1316,7 +1316,7 @@ impl Engine {
     }
 
     /// The claim whose stand-down is offered with no sequence waiting for it:
-    /// with no session, that of the `mount` command (ADR 0060); in a session,
+    /// with no session, that of the `mount` command (ADR 0063); in a session,
     /// that of a plan with no lights which has finished.
     fn offered_to(&self) -> Option<&Arc<Mount>> {
         if self.no_session_open().is_ok() {
