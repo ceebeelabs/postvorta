@@ -1,6 +1,6 @@
 # 0068. Record no mount position with an operator's answer
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 
 ## Context
