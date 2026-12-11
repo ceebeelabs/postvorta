@@ -897,6 +897,25 @@ mod tests {
             answer[9..12].parse().unwrap()
         }
 
+        /// The status of `request` once the check answers it, asked again
+        /// while it is 503. A look at the file may run past the request that
+        /// asked for it: one that began while the program hung goes on until
+        /// the deadline ends it, and a loaded machine can be slow to start
+        /// the program.
+        async fn once_checked(address: SocketAddr, request: String) -> u16 {
+            let asking = async {
+                loop {
+                    let seen = status(address, request.clone()).await;
+                    if seen != 503 {
+                        return seen;
+                    }
+                }
+            };
+            timeout(Duration::from_secs(30), asking)
+                .await
+                .expect("the check never answered")
+        }
+
         fn current(folder: &Folder) -> String {
             token::read(&folder.0).unwrap().reveal().to_owned()
         }
@@ -913,7 +932,8 @@ mod tests {
                 assert!(began.elapsed() < Duration::from_secs(3));
                 // The check answers: the next request is looked at again.
                 std::fs::remove_file(folder.0.join("hang")).unwrap();
-                assert_ne!(status(address, command_now).await, 503);
+                // 400: the token passed, and the request has no command.
+                assert_eq!(once_checked(address, command_now).await, 400);
             });
         }
 
@@ -931,10 +951,8 @@ mod tests {
         fn stop_with_the_last_verified_token_is_sent_while_the_check_is_stuck() {
             stuck_rig("last", async |folder, request, address| {
                 let verified = current(folder);
-                assert_eq!(
-                    status(address, request("POST", "/api/stop", &verified)).await,
-                    200
-                );
+                let first = request("POST", "/api/stop", &verified);
+                assert_eq!(once_checked(address, first).await, 200);
                 std::fs::write(folder.0.join("hang"), "").unwrap();
                 token::rotate(&folder.0).unwrap();
                 // Still stuck: the same token goes on being the last verified.
@@ -962,7 +980,11 @@ mod tests {
                     503
                 );
                 // Once the check answers, the rotated-away token is refused.
+                // Until then a Stop with it is still sent, so wait with a
+                // request that has no such exception. 404: it passed.
                 std::fs::remove_file(folder.0.join("hang")).unwrap();
+                let probe = request("GET", "/api/probe", &new);
+                assert_eq!(once_checked(address, probe).await, 404);
                 assert_eq!(
                     status(address, request("POST", "/api/stop", &verified)).await,
                     401
