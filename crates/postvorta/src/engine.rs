@@ -136,6 +136,13 @@ const EARLIER_IN_FORCE_NO_SESSION: &str = "The tracking cutoff of an earlier con
      been stood down: the mount was confirmed while it tracked, so go-to and tracking on are \
      refused. To stand it down, confirm the stopped mount when asked, after Stop or the cutoff has \
      stopped it. If the mount's state is unknown, use the mount command with no session open.";
+/// The same, of a kept claim while a session is being resolved, which is
+/// offered nothing: the confirmation of that session's mount takes the cutoff
+/// over (ADR 0052, ADR 0072).
+const EARLIER_IN_FORCE_RESOLVING: &str = "The tracking cutoff of an earlier confirmation has not \
+     been stood down: the mount was confirmed while it tracked, so go-to and tracking on are \
+     refused. To stand it down, finish resolving and resume the session, then confirm its mount \
+     when asked, after Stop or the cutoff has stopped it.";
 const CLAIMED_NOTE: &str = "A session holds the mount and its tracking cutoff is running. A \
      cutoff sends nothing while the mount's state is unknown.";
 
@@ -2219,7 +2226,10 @@ impl Engine {
                 .held
                 .as_ref()
                 .is_some_and(|mount| mount.earlier_cutoff_in_force())
-                .then_some(EARLIER_IN_FORCE_NO_SESSION),
+                .then_some(match self.resolving {
+                    Some(_) => EARLIER_IN_FORCE_RESOLVING,
+                    None => EARLIER_IN_FORCE_NO_SESSION,
+                }),
         };
         // Of the claims whose cutoff can come to command: a confirmed one of
         // the session, or the kept one. There are never both.
