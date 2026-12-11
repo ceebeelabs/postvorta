@@ -1493,3 +1493,53 @@ fn a_plan_is_not_checked_early_against_a_device_with_another_serial() {
         assert_eq!(folders(&core), 2);
     }
 }
+
+/// How many connections to the INDI server have sent it anything.
+fn connections(core: &Core) -> usize {
+    let received = core.server.received();
+    let mut ids: Vec<u64> = received.iter().map(|r| r.connection).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
+}
+
+/// Issue #471: a device the server does not list is waited for once. The
+/// refusal and the session it leaves are the role check's, which would
+/// connect to the server again to wait a second time.
+#[test]
+fn a_device_the_server_does_not_list_is_waited_for_once() {
+    for (device, role, wheel) in [
+        (CAMERA, "camera", true),
+        (FILTER_WHEEL, "filter wheel", true),
+        (CAMERA, "camera", false),
+    ] {
+        let core = Core::start_with(fake(), |home, server| {
+            let config = configuration(home, server)
+                .replace("connect_seconds = 5\n", "connect_seconds = 1\n");
+            let assigned = format!("device = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n");
+            if wheel {
+                config
+            } else {
+                config.replace(&assigned, "none = true\n")
+            }
+        });
+        let mut block = block_with("offset", 139);
+        if !wheel {
+            block.as_object_mut().unwrap().remove("filter_slot");
+        }
+        // The wheel is read only after a camera that reports connected.
+        if device == FILTER_WHEEL {
+            refused(&core, block.clone());
+        }
+        core.server.remove_device(device);
+        let (before, sent) = (folders(&core), device_commands(&core));
+        let connected = connections(&core);
+        let said = refused(&core, block);
+        let why = format!("the {role} is not listed by the INDI server");
+        assert!(said.contains(&why), "{said}");
+        assert_eq!(connections(&core), connected + 1, "{role}, wheel: {wheel}");
+        assert_eq!(folders(&core), before + 1);
+        assert_eq!(device_commands(&core), sent);
+        assert_eq!(core.state()["status"], "idle");
+    }
+}

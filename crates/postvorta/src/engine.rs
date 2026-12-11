@@ -33,7 +33,7 @@ use postvorta_core::sequence::{
 use postvorta_core::stop::Presses;
 use postvorta_indi::{
     Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus, IndiMountStatus,
-    reads_as_assigned,
+    RoleStop, reads_as_assigned,
 };
 use postvorta_model::{
     Availability, CameraReport, DeviceEvent, FilterWheelReport, FrameId, GuiderReport,
@@ -2750,52 +2750,56 @@ fn record_of(
 /// ones. It sends no device command and has no session to record one in.
 /// Otherwise it refuses nothing: the session connects the devices and checks
 /// the plan then.
+///
+/// Where the server does not list one of them, this returns the stop the
+/// session's role check would end in. This has waited the connect deadline
+/// for the device, so the session stops with it and does not wait again.
 async fn check_connected(
     config: &Config,
     deadlines: StepDeadlines,
     plan: &Plan,
     id: SessionId,
-) -> Result<(), String> {
+) -> Result<Option<RoleStop>, String> {
     let Some(camera) = &config.camera else {
-        return Ok(());
+        return Ok(None);
     };
     // Its handles are dropped: it can command nothing.
     let (client, _) = Client::new(config.indi_address);
     let within = deadlines.camera_connect;
     if client.connect(within).await.is_err() {
-        return Ok(());
+        return Ok(None);
     }
     let serial = camera.serial.as_ref();
-    if !reads_as_assigned(&client, &camera.device, ImagingRole::Camera, serial, within).await {
-        return Ok(());
+    match reads_as_assigned(&client, &camera.device, ImagingRole::Camera, serial, within).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(stop) => return Ok(Some(stop)),
     }
     let wheel = if config.no_filter_wheel {
         None
     } else {
         let (Some(wheel), Some(wheel_deadlines)) = (&config.filter_wheel, deadlines.wheel) else {
-            return Ok(());
+            return Ok(None);
         };
+        if wheel.device == camera.device {
+            return Ok(None);
+        }
         let (serial, within) = (wheel.serial.as_ref(), wheel_deadlines.connect);
-        if wheel.device == camera.device
-            || !reads_as_assigned(
-                &client,
-                &wheel.device,
-                ImagingRole::FilterWheel,
-                serial,
-                within,
-            )
-            .await
-        {
-            return Ok(());
+        let role = ImagingRole::FilterWheel;
+        match reads_as_assigned(&client, &wheel.device, role, serial, within).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(stop) => return Ok(Some(stop)),
         }
         let report = IndiFilterWheelStatus::new(client.clone(), &wheel.device).report();
         if !plan.slots().is_empty() && report.slot_names.settled().is_none() {
-            return Ok(());
+            return Ok(None);
         }
         Some(report)
     };
     let camera = IndiCameraStatus::new(client.clone(), &camera.device).report();
-    check_new_session(plan, id, &camera, wheel.as_ref()).map_err(|error| error.to_string())
+    check_new_session(plan, id, &camera, wheel.as_ref()).map_err(|error| error.to_string())?;
+    Ok(None)
 }
 
 /// Connects the devices of the configuration, through their role checks, and
@@ -2964,7 +2968,7 @@ async fn open_new(
     let id = new_id()?;
     // Before the session folder is made, so that a plan refused here leaves
     // none.
-    check_connected(&config, deadlines, &plan, id).await?;
+    let unlisted = check_connected(&config, deadlines, &plan, id).await?;
     let start = SessionStart {
         plan: plan.to_json(),
         frames: plan.shots(id).iter().map(|(_, shot)| shot.frame).collect(),
@@ -2984,6 +2988,10 @@ async fn open_new(
     session.journal.drop_without_waiting();
     if let Some(with) = &mount {
         noting(with.news.clone(), with.answered.clone())(&session.journal);
+    }
+    // The session is left on disk, as when its own role check stops.
+    if let Some(stop) = unlisted {
+        return Err(stop.to_string());
     }
     assemble(config, deadlines, session, plan, mount, previews).await
 }
