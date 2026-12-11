@@ -1503,43 +1503,55 @@ fn connections(core: &Core) -> usize {
     ids.len()
 }
 
-/// Issue #471: a device the server does not list is waited for once. The
-/// refusal and the session it leaves are the role check's, which would
-/// connect to the server again to wait a second time.
+/// The configuration with a short wait for a device to be listed, and with no
+/// wheel if not `wheel`.
+fn short_connect(home: &TempHome, server: &FakeIndiServer, wheel: bool) -> String {
+    let config =
+        configuration(home, server).replace("connect_seconds = 5\n", "connect_seconds = 1\n");
+    let assigned = format!("device = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n");
+    if wheel {
+        config
+    } else {
+        config.replace(&assigned, "none = true\n")
+    }
+}
+
+/// Issues #471 and #476: a device the server does not list is waited for once,
+/// and the start is refused in the role check's words, with no session folder,
+/// no command and one connection to the server.
 #[test]
-fn a_device_the_server_does_not_list_is_waited_for_once() {
+fn a_device_the_server_does_not_list_leaves_no_session() {
     for (device, role, wheel) in [
         (CAMERA, "camera", true),
         (FILTER_WHEEL, "filter wheel", true),
         (CAMERA, "camera", false),
     ] {
-        let core = Core::start_with(fake(), |home, server| {
-            let config = configuration(home, server)
-                .replace("connect_seconds = 5\n", "connect_seconds = 1\n");
-            let assigned = format!("device = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n");
-            if wheel {
-                config
-            } else {
-                config.replace(&assigned, "none = true\n")
+        // On a first start no device is connected yet; later both are.
+        for connected in [false, true] {
+            let core = Core::start_with(fake(), |home, server| short_connect(home, server, wheel));
+            let mut block = block_with("offset", 139);
+            if !wheel {
+                block.as_object_mut().unwrap().remove("filter_slot");
             }
-        });
-        let mut block = block_with("offset", 139);
-        if !wheel {
-            block.as_object_mut().unwrap().remove("filter_slot");
+            if connected {
+                refused(&core, block.clone());
+            }
+            core.server.remove_device(device);
+            let (before, sent) = (folders(&core), device_commands(&core));
+            let connections_before = connections(&core);
+            let said = refused(&core, block);
+            let why = format!("the {role} is not listed by the INDI server");
+            assert!(said.contains(&why), "{said}");
+            assert_eq!(
+                connections(&core),
+                connections_before + 1,
+                "{role}, wheel: {wheel}, connected: {connected}"
+            );
+            assert_eq!(folders(&core), before);
+            assert_eq!(device_commands(&core), sent);
+            let state = core.state();
+            assert_eq!(state["status"], "idle", "{state:#}");
+            assert!(state["session"].is_null(), "{state:#}");
         }
-        // The wheel is read only after a camera that reports connected.
-        if device == FILTER_WHEEL {
-            refused(&core, block.clone());
-        }
-        core.server.remove_device(device);
-        let (before, sent) = (folders(&core), device_commands(&core));
-        let connected = connections(&core);
-        let said = refused(&core, block);
-        let why = format!("the {role} is not listed by the INDI server");
-        assert!(said.contains(&why), "{said}");
-        assert_eq!(connections(&core), connected + 1, "{role}, wheel: {wheel}");
-        assert_eq!(folders(&core), before + 1);
-        assert_eq!(device_commands(&core), sent);
-        assert_eq!(core.state()["status"], "idle");
     }
 }
