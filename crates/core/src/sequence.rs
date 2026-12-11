@@ -1028,7 +1028,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     // The budget by the mount as it is now.
                     match pointing.calibration_fits(shot.seconds) {
                         Ok(_) => Ok(()),
-                        Err(Pause::NoRoom(why)) => Err(why.to_string()),
+                        Err(Pause::NoRoom(why)) => Err(why.marked()),
                         Err(Pause::Refused(why)) => Err(why),
                         Err(pause) => Err(pause.to_string()),
                     }
