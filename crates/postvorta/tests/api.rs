@@ -14,12 +14,13 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::TempHome;
 use core_client::*;
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, Received, State};
 use rig::{CAMERA_SERIAL, WHEEL_SERIAL, delivery, exposures, fake};
 use serde_json::{Value, json};
 
@@ -263,20 +264,71 @@ fn the_walkthrough_restart_keeps_the_address_and_the_login() {
     assert_ne!(after["run_id"], before["run_id"]);
 }
 
+/// Issue #408: while `unknown` waits for its filter move, the commands typed
+/// are carried out, and an empty line ends the walkthrough.
+#[test]
+fn the_walkthrough_reads_commands_while_unknown_waits() {
+    let core = walkthrough();
+    let session = a_light_and_a_dark(&core);
+    let run = core.state()["run_id"].clone();
+    let sent = Core::filter_moves(&core.server.received());
+    let (typed, lines) = mpsc::channel();
+    let follow = |core: Core, commands: &[&str]| {
+        for command in commands {
+            typed.send((*command).to_owned()).unwrap();
+        }
+        core.follow(&lines, None)
+    };
+
+    // A second `unknown` holds no second move.
+    let core = follow(core, &["unknown", "unknown", "remove", ""]);
+    assert_eq!(core.files(&session).len(), 1);
+    assert_eq!(core.state()["run_id"], run);
+    // A restart that is typed leaves the move waited for.
+    let core = follow(core, &["restart", ""]);
+    let restarted = core.state()["run_id"].clone();
+    assert_ne!(restarted, run);
+    assert!(core.awaiting.is_some());
+
+    let session = core.start_plan(json!([lights(1)]));
+    let moved = |received: &[Received]| Core::filter_moves(received) > sent;
+    assert!(core.server.wait_for(LONG, moved));
+    let core = follow(core, &[""]);
+    assert_ne!(core.state()["run_id"], restarted);
+    assert!(core.awaiting.is_none());
+
+    // The move after the restart is answered: the sequence ends.
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    let prompt = prompt_of(&state, "unknown_step");
+    core.done("resolve", json!({"prompt_id": prompt}));
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "uncover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    core.until_status("finished");
+}
+
 /// Issue #391: the restart that `unknown` makes leaves a step to decide on.
 #[test]
 fn the_walkthrough_brings_up_an_unknown_step() {
     let core = walkthrough();
     // A move made before is not the one waited for.
     a_light_and_a_dark(&core);
-    let sent = core.hold_the_next_filter_move();
-    // With no move there is no restart.
+    // With no move there is no restart, and the wait is given up.
     let run = core.state()["run_id"].clone();
-    let core = core.restart_at_the_filter_move(sent, Duration::from_millis(200));
+    let core = core.restart_at_the_next_filter_move(Duration::ZERO);
+    let core = core.restart_if_the_filter_moved();
+    assert!(core.awaiting.is_none());
     assert_eq!(core.state()["run_id"], run);
+    // Typed, the wait lasts, and the move gets no answer.
+    let sent = Core::filter_moves(&core.server.received());
+    let core = core.typed("unknown", None);
     let session = core.start_plan(json!([lights(1)]));
+    let moved = |received: &[Received]| Core::filter_moves(received) > sent;
+    assert!(core.server.wait_for(LONG, moved));
     let address = core.served.address;
-    let core = core.restart_at_the_filter_move(sent, LONG);
+    let core = core.restart_if_the_filter_moved();
     assert_ne!(core.state()["run_id"], run);
     assert_eq!(core.served.address, address);
     core.done("resume", json!({"session": session}));
