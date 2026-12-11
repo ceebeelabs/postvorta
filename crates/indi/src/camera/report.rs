@@ -139,6 +139,8 @@ fn report(snapshot: &Snapshot, device: &str) -> CameraReport {
         bayer: snapshot.whole(device, BAYER, bayer),
         gain: snapshot.number(device, CONTROLS, "Gain"),
         offset: snapshot.number(device, CONTROLS, "Offset"),
+        gain_range: snapshot.range(device, CONTROLS, "Gain"),
+        offset_range: snapshot.range(device, CONTROLS, "Offset"),
         temperature_celsius: temperature(snapshot, device),
         cooler: cooler(snapshot, device),
         exposure_seconds: exposure_reading(snapshot, device),

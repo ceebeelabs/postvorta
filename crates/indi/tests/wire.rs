@@ -381,3 +381,41 @@ fn a_command_left_unanswered_by_a_deletion_or_an_unreadable_reply_still_counts()
         });
     }
 }
+
+/// The range of a member of PAIR, as its two ends.
+fn range(snapshot: &Snapshot, member: &str) -> Option<(f64, f64)> {
+    let found = snapshot.range(DEVICE, "PAIR", member);
+    found.map(|r| (r.min, r.max))
+}
+
+/// A number's range is its `min` and `max`; equal ends, which `indiapi.h`
+/// says are ignored, and an end that cannot be read are no range. An update
+/// that carries them (`IUUserIOUpdateMinMax`) replaces it.
+#[test]
+fn a_range_is_what_the_definition_or_a_later_update_says() {
+    runtime(async {
+        let (client, _handle, mut peer) = connected().await;
+        let definition = NUMBERS.replacen("max='0'", "max='600'", 1);
+        peer.say(&definition).await;
+        until(&client, |s| first(s).settled().is_some()).await;
+        let snapshot = client.snapshot();
+        assert_eq!(range(&snapshot, "FIRST"), Some((0.0, 600.0)));
+        assert_eq!(range(&snapshot, "SECOND"), None);
+        assert_eq!(range(&snapshot, "THIRD"), None);
+
+        let ranged = "  <oneNumber name='SECOND'\n    min='-5'\n    max='5'\n    step='1'\n  >\n      -2\n  </oneNumber>\n";
+        let unread = "  <oneNumber name='FIRST' min='0' max='many'>\n      3\n  </oneNumber>\n";
+        peer.say(&set("state='Ok'", &format!("{unread}{ranged}")))
+            .await;
+        until(&client, |s| first(s).settled() == Some(&3.0)).await;
+        let snapshot = client.snapshot();
+        assert_eq!(range(&snapshot, "FIRST"), None);
+        assert_eq!(range(&snapshot, "SECOND"), Some((-5.0, 5.0)));
+
+        // An update with no range leaves it.
+        peer.say(&set("state='Ok'", &one("SECOND", "4"))).await;
+        until(&client, |s| second(s).settled() == Some(&4.0)).await;
+        let snapshot = client.snapshot();
+        assert_eq!(range(&snapshot, "SECOND"), Some((-5.0, 5.0)));
+    });
+}

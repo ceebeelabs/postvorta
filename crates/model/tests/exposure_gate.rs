@@ -11,6 +11,8 @@ fn camera(exposure_seconds: Reading<f64>) -> CameraReport {
         bayer: Reading::Unknown(Why::NeverReported),
         gain: Reading::Unknown(Why::NeverReported),
         offset: Reading::Unknown(Why::NeverReported),
+        gain_range: None,
+        offset_range: None,
         temperature_celsius: Reading::Unknown(Why::NeverReported),
         cooler: Reading::Unknown(Why::NeverReported),
         exposure_seconds,

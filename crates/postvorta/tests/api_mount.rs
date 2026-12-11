@@ -289,9 +289,33 @@ fn serve_for_a_walkthrough() {
     } = Rig::walkthrough();
     core.walkthrough(
         "a light: target First, RA 6, Dec 20, filter slot 2, any exposure, gain 139, offset 21; \
-         a dark or bias: gain 139, offset 21",
+         a dark or bias: gain 139, offset 21. The camera reports a gain of 0 to 600 and an \
+         offset of 0 to 100: a block with offset 139 is refused",
         Some(&mut phd2),
     );
+}
+
+/// Issue #452: a dark typed with gain 139 and offset 21 the wrong way round
+/// is refused when the session would start, and no exposure is sent. The fake
+/// camera reports a gain of 0 to 600 and an offset of 0 to 100.
+#[test]
+fn the_walkthrough_refuses_a_gain_and_offset_typed_the_wrong_way_round() {
+    let rig = Rig::walkthrough();
+    let mut swapped = darks(1);
+    swapped["gain"] = json!(21);
+    swapped["offset"] = json!(139);
+    let said = rig.core.done(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": [lights(2), swapped]}}),
+    );
+    assert_eq!(said["outcome"], "needs_confirmation", "{said}");
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    let (status, said) = rig.core.send(&body);
+    assert_eq!(status, 409, "{said}");
+    let why = "block 2 asks for offset 139; the camera reports a range of 0 to 100";
+    assert!(said.to_string().contains(why), "{said}");
+    assert_eq!(rig::exposures(&rig.core.server), 0);
 }
 
 /// Issue #391: one light and one dark finish, and after `restart` the claim of
@@ -2950,6 +2974,51 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
     assert!(!text.contains("not confirmed off yet"), "{text}");
     assert_eq!(state["mount"]["readings"]["tracking"]["value"], "off");
     assert_eq!(rig.mount_sent(GOTO), 0);
+}
+
+/// Issue #450: while a session is being resolved a kept claim is offered
+/// nothing, so its note does not say to wait for an offer. It names the way
+/// there is, which stands the cutoff down.
+#[test]
+fn the_note_of_a_kept_claim_names_no_offer_while_a_session_is_being_resolved() {
+    let (rig, second) = Rig::with_an_earlier_cutoff(json!([darks(1)]));
+    rig.lose_the_session(&second);
+    let data = rig.core.home.path().join("data");
+    let stray = data.join(&second).join("stray.fits");
+    std::fs::write(&stray, b"not a frame").unwrap();
+    rig.core.done("resume", json!({"session": second}));
+    let said = rig.confirm("cutoff_limit");
+    assert_eq!(said["outcome"], "needs_resolution", "{said}");
+
+    // The mount is stopped, and there is still no offer.
+    rig.is_offered_nothing();
+    let state = rig.core.state();
+    let note = state["mount"]["cutoff_in_force"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no note: {state:#}"));
+    assert!(
+        note.contains("has not been stood down")
+            && note.contains("go-to and tracking on are refused")
+            && note.contains("resume the session")
+            && note.contains("confirm its mount"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("mount command") && !note.contains("flip"),
+        "{note}"
+    );
+
+    // What the note says to do.
+    std::fs::remove_file(stray).unwrap();
+    let sent = commanded(&rig.core.server, MOUNT);
+    rig.core.done("resume", json!({"session": second}));
+    rig.confirm("cutoff_limit");
+    rig.confirm("mount_state");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
 }
 
 /// The state says from the confirmation on that a cutoff of an earlier claim is
