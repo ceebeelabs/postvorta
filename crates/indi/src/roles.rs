@@ -232,15 +232,41 @@ fn mismatch(
     }
 }
 
+/// Waits up to `within` for the server to list `device`, and returns what the
+/// client then holds. It only reads. `Ok(None)` where the connection was lost
+/// before that could be established.
+///
+/// The error is the stop [`verify`] would end in, where the server has not
+/// listed the device within `within`, so that the caller need not wait that
+/// long for it again.
+pub async fn read_listed(
+    client: &Client,
+    device: &str,
+    role: ImagingRole,
+    within: Duration,
+) -> Result<Option<Snapshot>, RoleStop> {
+    let listed = |s: &Snapshot| {
+        s.property(device, CONNECTION).is_ok() && s.property(device, DRIVER_INFO.0).is_ok()
+    };
+    let snapshot = wait_on(client, Instant::now() + within, listed).await;
+    // A lost connection ends the wait early and says nothing of the list.
+    if snapshot.is_none() && client.snapshot().is_connected() {
+        return Err(RoleStop {
+            role,
+            problem: Problem::NotListed,
+            aftermath: Aftermath::NotDisconnected,
+        });
+    }
+    Ok(snapshot)
+}
+
 /// Whether `device` already reports itself connected and passes the checks of
 /// [`verify`] for the role. It only asks the server for properties: nothing is
 /// connected, disconnected or journaled. `Ok(false)` also where that cannot be
 /// established within `within`. After `Ok(true)`, the client's snapshot holds
 /// every property the device had defined when it was last asked.
 ///
-/// The error is the stop [`verify`] would end in, where the server has not
-/// listed the device within `within`, so that the caller need not wait that
-/// long for it again.
+/// The error is that of [`read_listed`].
 pub async fn reads_as_assigned(
     client: &Client,
     device: &str,
@@ -250,19 +276,8 @@ pub async fn reads_as_assigned(
 ) -> Result<bool, RoleStop> {
     let deadline = || Instant::now() + within;
     let connected = |s: &Snapshot| s.device_link(device).settled() == Some(&Link::Connected);
-    let listed = |s: &Snapshot| {
-        s.property(device, CONNECTION).is_ok() && s.property(device, DRIVER_INFO.0).is_ok()
-    };
-    let Some(snapshot) = wait_on(client, deadline(), listed).await else {
-        // A lost connection ends the wait early and says nothing of the list.
-        if !client.snapshot().is_connected() {
-            return Ok(false);
-        }
-        return Err(RoleStop {
-            role,
-            problem: Problem::NotListed,
-            aftermath: Aftermath::NotDisconnected,
-        });
+    let Some(snapshot) = read_listed(client, device, role, within).await? else {
+        return Ok(false);
     };
     let by_name = role == ImagingRole::Camera || assigned.is_none();
     if !connected(&snapshot) || !is_kind(&snapshot, device, role) {

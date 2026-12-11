@@ -152,6 +152,31 @@ pub(crate) struct Needs {
     pub(crate) lost: bool,
 }
 
+const NOT_LISTED: &str = "the INDI server does not list the configured mount";
+
+/// Whether `status` has a reading of the mount's connection within `within`.
+async fn listed(status: &IndiMountStatus, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while matches!(status.report().connection, Reading::Unknown(_)) {
+        if Instant::now() >= until {
+            return false;
+        }
+        sleep(AGAIN).await;
+    }
+    true
+}
+
+/// Refuses, in the words [`attach`] would, a mount the server has not listed
+/// by the end of its connect deadline. It only reads. A lost connection
+/// refuses nothing here.
+pub(crate) async fn check_listed(client: &Client, setup: &MountSetup) -> Result<(), String> {
+    let status = IndiMountStatus::new(client.clone(), &setup.device);
+    if !listed(&status, setup.deadlines.connect).await && client.snapshot().is_connected() {
+        return Err(NOT_LISTED.to_owned());
+    }
+    Ok(())
+}
+
 /// Claims the mount and starts its gate with the tracking cutoff, which runs
 /// until the [`Mount`] is dropped. There is no other way to a `Mount`, so none
 /// is without it. PHD2's client is made and not connected. Nothing is sent.
@@ -182,12 +207,8 @@ pub(crate) async fn attach(
         .take(&setup.device)
         .ok_or("the mount's device was claimed twice")?;
     let status = IndiMountStatus::new(client.clone(), &setup.device);
-    let until = Instant::now() + within;
-    while matches!(status.report().connection, Reading::Unknown(_)) {
-        if Instant::now() >= until {
-            return Err("the INDI server does not list the configured mount".to_owned());
-        }
-        sleep(AGAIN).await;
+    if !listed(&status, within).await {
+        return Err(NOT_LISTED.to_owned());
     }
     let guider = GuiderSetup {
         address: config.phd2.address,
