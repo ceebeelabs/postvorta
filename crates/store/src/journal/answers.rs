@@ -209,7 +209,7 @@ pub fn prune(files: &dyn FileSystem, root: &Path, keep: usize, own: &str) -> io:
     // Sorted by name, which is by time.
     let ours: Vec<_> = listed
         .into_iter()
-        .filter(|one| !one.directory && is_a_log(&one.name))
+        .filter(|one| one.file && is_a_log(&one.name))
         .collect();
     let old = ours.len().saturating_sub(keep);
     let own = format!("-{}{EXTENSION}", clean(own));
