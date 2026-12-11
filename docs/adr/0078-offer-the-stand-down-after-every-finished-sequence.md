@@ -1,4 +1,4 @@
-# 0077. Offer the cutoff stand-down after every finished sequence
+# 0078. Offer the cutoff stand-down after every finished sequence
 
 - Status: Proposed
 - Date: 2026-12-11

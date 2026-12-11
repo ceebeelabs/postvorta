@@ -226,8 +226,8 @@ enum Ask {
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
     /// The stand-down offered after a finished sequence (issue #367, ADR 0062,
-    /// ADR 0077), while one with no light that is not saved is paused or
-    /// stopped (ADR 0066, ADR 0077), or with no session (ADR 0063). Nothing
+    /// ADR 0078), while one with no light that is not saved is paused or
+    /// stopped (ADR 0066, ADR 0078), or with no session (ADR 0063). Nothing
     /// waits for it, and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
@@ -411,6 +411,8 @@ struct Opened {
     /// The answers its journal held when it was reconciled.
     answers: Vec<AnsweredRecord>,
     mount: Option<Arc<Mount>>,
+    /// How many lights skipped earlier its sequence plans again.
+    planned_again: usize,
 }
 
 /// What a session with a mount is opened with: the cutoff's settings as the
@@ -863,7 +865,7 @@ impl Engine {
         let opening = Opening::Start(Box::new(plan));
         match mounted {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
-            None => self.open(opening, None, None).await,
+            None => self.open(opening, None, None, stops).await,
         }
     }
 
@@ -1008,6 +1010,7 @@ impl Engine {
         opening: Opening,
         mount: Option<(MountSetup, Meridian)>,
         answered: Option<Entry>,
+        stops: u64,
     ) -> Result<Next, String> {
         let deadlines = ready_to_start(&self.config)?;
         // The session's claim takes over; one not confirmed sent nothing.
@@ -1061,7 +1064,7 @@ impl Engine {
                     ))
                     .await;
                 match opened {
-                    Ok(Reopened::Ready(opened)) => return Ok(Next::Run(self.adopt(*opened))),
+                    Ok(Reopened::Ready(opened)) => return Ok(self.reopened(*opened, stops)),
                     Ok(Reopened::Stops {
                         report,
                         plan,
@@ -1095,6 +1098,32 @@ impl Engine {
             "session": session.to_string(),
             "outcome": "needs_resolution",
         })))
+    }
+
+    /// Takes in a session on disk. Its sequence runs, except where it would
+    /// start at once and take lights that were skipped earlier: then it waits
+    /// for Resume, so that they can be skipped first (ADR 0077). With a mount
+    /// the questions about it come first, and nothing more is held.
+    fn reopened(&mut self, opened: Opened, stops: u64) -> Next {
+        let again = opened.planned_again;
+        let answer = self.adopt(opened);
+        let starts_at_once = self.mount.is_none()
+            // A Stop since the command is the sequence's to pause for.
+            && self.presses.count() == stops
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.sequence.starts_with_a_light_unasked());
+        if again == 0 || !starts_at_once {
+            return Next::Run(answer);
+        }
+        let reason = format!(
+            "capture is waiting for Resume: {PLANNED_AGAIN}: {again}. Resume the sequence to \
+             take them, or skip the remaining lights to leave out every light not saved"
+        );
+        self.view.status = "paused";
+        self.view.pause = Some(("skipped_lights", reason));
+        Next::Answer(answer)
     }
 
     fn not_opened(&mut self, what: &str, why: String) -> String {
@@ -1193,7 +1222,7 @@ impl Engine {
         let opening = Opening::Reopen(session);
         match self.mount_settings()? {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
-            None => self.open(opening, None, None).await,
+            None => self.open(opening, None, None, stops).await,
         }
     }
 
@@ -1428,8 +1457,8 @@ impl Engine {
     /// The claim whose stand-down is offered with no sequence waiting for it:
     /// with no session, the kept one, whether the `mount` command made it or a
     /// session did (ADR 0063, ADR 0072); in a session, that of a finished
-    /// sequence (ADR 0062, ADR 0077), or of a paused or stopped one whose
-    /// lights, if its plan has any, are all saved (ADR 0066, ADR 0077).
+    /// sequence (ADR 0062, ADR 0078), or of a paused or stopped one whose
+    /// lights, if its plan has any, are all saved (ADR 0066, ADR 0078).
     fn offered_to(&self) -> Option<&Arc<Mount>> {
         if self.no_session_open().is_ok() {
             return self.held.as_ref();
@@ -1450,7 +1479,7 @@ impl Engine {
     /// runs, is asked here: where [`Engine::offered_to`] names a claim and no
     /// other question is open, the stand-down is offered whenever the gate has
     /// one to ask, and withdrawn when that no longer holds (ADR 0062, ADR 0063,
-    /// ADR 0066, ADR 0072, ADR 0077).
+    /// ADR 0066, ADR 0072, ADR 0078).
     fn offer_stand_down_when_due(&mut self) {
         if let Some(prompt) = &self.view.prompt
             && let Ask::StandDown(asked) = &prompt.ask
@@ -1645,7 +1674,7 @@ impl Engine {
                 let meridian = proposal
                     .approve(proposal.h_max(), proposal.h_end())
                     .map_err(|refusal| refusal.to_string())?;
-                self.open(opening, Some((setup, meridian)), Some(answered))
+                self.open(opening, Some((setup, meridian)), Some(answered), stops)
                     .await
             }
             Ask::Mount(question) if self.mount.is_none() && self.claiming.is_some() => {
@@ -2483,6 +2512,9 @@ impl Engine {
 
 const ANSWERED: &str = "the prompt was already answered or withdrawn";
 
+/// What is said of lights skipped earlier (ADR 0070).
+const PLANNED_AGAIN: &str = "lights skipped earlier are planned again";
+
 /// What is said of a Stop to one of the two. Nothing is claimed to have
 /// stopped unless it answered that it did.
 fn stop_text(who: &str, outcome: &Outcome) -> String {
@@ -2961,6 +2993,7 @@ async fn assemble(
     // A session on disk is resumed with what reconcile found.
     let report = session.report.clone();
     let mut notes = Vec::new();
+    let mut planned_again = 0;
     let recorded = session.plan.clone();
     let lights = plan.blocks.iter().any(|b| matches!(b, Block::Light { .. }));
     let dithers = plan
@@ -3019,7 +3052,7 @@ async fn assemble(
         .map_err(|error| error.to_string())?;
     if let Some(report) = &report {
         // A skip lasted only as long as the sequence then open (ADR 0056).
-        let again = sequence
+        planned_again = sequence
             .frame_states()
             .iter()
             .filter(|(frame, state)| {
@@ -3027,8 +3060,8 @@ async fn assemble(
                     && report.skipped_lights.contains(frame)
             })
             .count();
-        if again > 0 {
-            notes.push(format!("lights skipped earlier are planned again: {again}"));
+        if planned_again > 0 {
+            notes.push(format!("{PLANNED_AGAIN}: {planned_again}"));
         }
     }
     let frames = watched(&mut sequence);
@@ -3045,6 +3078,7 @@ async fn assemble(
         unclaimed,
         frames,
         notes,
+        planned_again,
         answers: report
             .map(|report| report.answers.clone())
             .unwrap_or_default(),
