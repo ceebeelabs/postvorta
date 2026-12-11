@@ -12,9 +12,9 @@ use postvorta_model::{
 };
 use tokio::time::Instant;
 
-use crate::connection::{self, CONNECTION, wait_for};
+use crate::connection::{self, CONNECTION, wait_for, wait_on};
 use crate::state::Value;
-use crate::{DeviceHandle, Snapshot};
+use crate::{Client, DeviceHandle, Snapshot};
 
 /// What the ZWO camera and wheel drivers name the serial (docs/01-indi.md,
 /// "Serial number").
@@ -214,6 +214,94 @@ fn published(snapshot: &Snapshot, device: &str) -> Result<Option<Serial>, Proble
     }
 }
 
+/// Why a connected device that publishes `published` is not the assigned one.
+fn mismatch(
+    snapshot: &Snapshot,
+    device: &str,
+    assigned: Option<&Serial>,
+    published: Option<&Serial>,
+    by_name: bool,
+) -> Option<Problem> {
+    match (assigned, published) {
+        (Some(assigned), Some(published)) if assigned != published => Some(Problem::SerialMismatch),
+        (Some(_), None) => Some(Problem::SerialMissing),
+        (None, Some(_)) => Some(Problem::SerialNotAssigned),
+        // The list may have grown since the first look.
+        _ if by_name && shares_model(snapshot, device) => Some(Problem::SameModel),
+        _ => None,
+    }
+}
+
+/// Waits up to `within` for the server to list `device`, and returns what the
+/// client then holds. It only reads. `Ok(None)` where the connection was lost
+/// before that could be established.
+///
+/// The error is the stop [`verify`] would end in, where the server has not
+/// listed the device within `within`, so that the caller need not wait that
+/// long for it again.
+pub async fn read_listed(
+    client: &Client,
+    device: &str,
+    role: ImagingRole,
+    within: Duration,
+) -> Result<Option<Snapshot>, RoleStop> {
+    let listed = |s: &Snapshot| {
+        s.property(device, CONNECTION).is_ok() && s.property(device, DRIVER_INFO.0).is_ok()
+    };
+    let snapshot = wait_on(client, Instant::now() + within, listed).await;
+    // A lost connection ends the wait early and says nothing of the list.
+    if snapshot.is_none() && client.snapshot().is_connected() {
+        return Err(RoleStop {
+            role,
+            problem: Problem::NotListed,
+            aftermath: Aftermath::NotDisconnected,
+        });
+    }
+    Ok(snapshot)
+}
+
+/// Whether `device` already reports itself connected and passes the checks of
+/// [`verify`] for the role. It only asks the server for properties: nothing is
+/// connected, disconnected or journaled. `Ok(false)` also where that cannot be
+/// established within `within`. After `Ok(true)`, the client's snapshot holds
+/// every property the device had defined when it was last asked.
+///
+/// The error is that of [`read_listed`].
+pub async fn reads_as_assigned(
+    client: &Client,
+    device: &str,
+    role: ImagingRole,
+    assigned: Option<&Serial>,
+    within: Duration,
+) -> Result<bool, RoleStop> {
+    let deadline = || Instant::now() + within;
+    let connected = |s: &Snapshot| s.device_link(device).settled() == Some(&Link::Connected);
+    let Some(snapshot) = read_listed(client, device, role, within).await? else {
+        return Ok(false);
+    };
+    let by_name = role == ImagingRole::Camera || assigned.is_none();
+    if !connected(&snapshot) || !is_kind(&snapshot, device, role) {
+        return Ok(false);
+    }
+    // As in `verify`: once the later request is answered, a property that is
+    // not there was not published.
+    let before = client.snapshot().definitions;
+    if !client.ask_again(device, within) {
+        return Ok(false);
+    }
+    let again = |s: &Snapshot| {
+        s.property(device, CONNECTION)
+            .is_ok_and(|p| p.defined > before)
+    };
+    let Some(snapshot) = wait_on(client, deadline(), again).await else {
+        return Ok(false);
+    };
+    Ok(connected(&snapshot)
+        && published(&snapshot, device).is_ok_and(|published| {
+            mismatch(&snapshot, device, assigned, published.as_ref(), by_name).is_none()
+        }))
+}
+
 /// Checks that the device behind `handle` is the one assigned to the role,
 /// connecting it if it is not connected.
 ///
@@ -302,15 +390,7 @@ pub async fn verify<J: IntentJournal>(
     }
 
     let published = published(&snapshot, device).map_err(stop)?;
-    let mismatch = match (assigned, &published) {
-        (Some(assigned), Some(published)) if assigned != published => Some(Problem::SerialMismatch),
-        (Some(_), None) => Some(Problem::SerialMissing),
-        (None, Some(_)) => Some(Problem::SerialNotAssigned),
-        // The list may have grown since the first look.
-        _ if by_name && shares_model(&snapshot, device) => Some(Problem::SameModel),
-        _ => None,
-    };
-    let Some(problem) = mismatch else {
+    let Some(problem) = mismatch(&snapshot, device, assigned, published.as_ref(), by_name) else {
         return Ok(Verified {
             warning: published.is_none().then(|| {
                 format!(

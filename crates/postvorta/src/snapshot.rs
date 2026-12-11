@@ -7,7 +7,7 @@
 use postvorta_core::sequence::FrameState;
 use postvorta_model::{
     CameraReport, FilterWheelReport, FrameId, GuiderReport, IdleOrOk, InWords, MountReport,
-    Reading, Why, for_operator,
+    NumberRange, Reading, Why, for_operator,
 };
 use serde_json::{Value, json};
 
@@ -105,6 +105,19 @@ pub(crate) fn camera(report: Option<CameraReport>) -> Value {
         "cooler": reading(&report.cooler, word),
         "exposure_seconds": reading(&report.exposure_seconds, number),
         "unattributed": report.unattributed,
+    })
+}
+
+/// The ranges the camera reports for gain and offset, each `null` where there
+/// is none. They are what a session start checks a plan against, and no
+/// reading: the records of readings do not have them.
+pub(crate) fn camera_ranges(report: Option<&CameraReport>) -> Value {
+    let range = |range: Option<NumberRange>| {
+        range.map_or(Value::Null, |r| json!({ "min": r.min, "max": r.max }))
+    };
+    json!({
+        "gain": range(report.and_then(|report| report.gain_range)),
+        "offset": range(report.and_then(|report| report.offset_range)),
     })
 }
 

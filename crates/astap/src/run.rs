@@ -62,6 +62,8 @@ pub(crate) fn run(mut command: Command, limit: Duration, cancel: &AtomicBool) ->
     let start = Instant::now();
     loop {
         if cancel.load(Ordering::SeqCst) {
+            #[cfg(test)]
+            crate::overlap::before_kill(command.get_program());
             kill(&mut child);
             return Ended::Canceled;
         }

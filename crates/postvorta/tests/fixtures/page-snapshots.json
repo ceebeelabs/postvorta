@@ -4,6 +4,16 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
+    },
     "capture_path": {
       "restart_needed": false,
       "stopped": false,
@@ -14,13 +24,13 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T020900Z-210ffb-0001",
+        "id": "s20261211T025208Z-13b7ef-0001",
         "state": "saved"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T020900Z-210ffb-0002",
+        "id": "s20261211T025208Z-13b7ef-0002",
         "state": "not_taken"
       }
     ],
@@ -91,8 +101,8 @@
           "property": "ok",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.001402826658197,
-            "ra_hours": 6.027275895107437,
+            "dec_degrees": 20.00140272006296,
+            "ra_hours": 6.02727320588322,
             "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
           }
         },
@@ -140,14 +150,14 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T020900Z-210ffb-0001",
+      "frame": "s20261211T025208Z-13b7ef-0001",
       "gray": true,
       "state": "ready"
     },
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "433056d10b98c53bf67f14681bbe6157",
+      "id": "23b8b0c3a91eb1ee16181a348d1453f3",
       "kind": "cover",
       "pier_side": null,
       "text": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
@@ -229,10 +239,10 @@
       }
     },
     "revision": 41,
-    "run_id": "8ab90060e65062ef15130d727d20d5ec",
-    "session": "s20261211T020900Z-210ffb",
+    "run_id": "10df2dc13cca4646a76b1f3476c6e288",
+    "session": "s20261211T025208Z-13b7ef",
     "sessions": [
-      "s20261211T020900Z-210ffb"
+      "s20261211T025208Z-13b7ef"
     ],
     "status": "paused",
     "stop": null,
@@ -243,6 +253,10 @@
     "access": {
       "reachable_from_network": false,
       "transport": "http"
+    },
+    "camera_ranges": {
+      "gain": null,
+      "offset": null
     },
     "capture_path": {
       "restart_needed": false,
@@ -311,7 +325,7 @@
       }
     },
     "revision": 1,
-    "run_id": "f9e1f4c99e21e7f244406846f92951a5",
+    "run_id": "9d2979f63c787ff499cc54f65293e43c",
     "session": null,
     "sessions": [],
     "status": "idle",
@@ -323,6 +337,10 @@
     "access": {
       "reachable_from_network": false,
       "transport": "http"
+    },
+    "camera_ranges": {
+      "gain": null,
+      "offset": null
     },
     "capture_path": {
       "restart_needed": false,
@@ -357,7 +375,7 @@
       },
       {
         "number": 2,
-        "text": "the session was not opened: <home>/data/s20261211T020935Z-5b0440/journal.jsonl: No such file or directory (os error 2)"
+        "text": "the session was not opened: <home>/data/s20261211T025243Z-829840/journal.jsonl: No such file or directory (os error 2)"
       },
       {
         "number": 3,
@@ -417,7 +435,7 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 11.002113152519735,
+            "ra_hours": 11.002144400989664,
             "text": "RA 11h 00m 08s, Dec +90° 00′ 00″ of date"
           }
         },
@@ -439,7 +457,7 @@
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "2e05dc4a2b8cd5b40b7e098085b969e8",
+      "id": "a6b74b938262f4e5a91e97e6f2c7c92f",
       "kind": "cutoff_stand_down",
       "pier_side": null,
       "text": "the tracking limit on the first side of the pier was reached: tracking was confirmed off; PHD2 did not confirm that it stopped; a command of the cutoff could not be recorded. The mount reports that it is stopped. Look at it: confirming lets it be moved again, and a new tracking cutoff is timed for what it does next."
@@ -499,11 +517,11 @@
         }
       }
     },
-    "revision": 52,
-    "run_id": "7eb486412adfce211a5af5d2b921a5d4",
+    "revision": 55,
+    "run_id": "3d699d372e8b22d41809a00e3b05cb59",
     "session": null,
     "sessions": [
-      "s20261211T020935Z-5b0448"
+      "s20261211T025243Z-829848"
     ],
     "status": "idle",
     "stop": null,
@@ -515,6 +533,10 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": null,
+      "offset": null
+    },
     "capture_path": {
       "restart_needed": false,
       "stopped": false,
@@ -524,8 +546,8 @@
     "frames": [
       {
         "attempts": null,
-        "detail": "A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits)",
-        "id": "s20261211T020910Z-a1e44e-0001",
+        "detail": "A saved frame is missing or changed. (s20261211T025218Z-20a874-0001, First/Green/lights/s20261211T025218Z-20a874-0001.fits)",
+        "id": "s20261211T025218Z-20a874-0001",
         "state": "needs_attention"
       }
     ],
@@ -563,12 +585,12 @@
     "prompt": {
       "answer": "resolve",
       "frames": [
-        "s20261211T020910Z-a1e44e-0001"
+        "s20261211T025218Z-20a874-0001"
       ],
-      "id": "06de13f46069eabd3f4651f0d6cf6b91",
+      "id": "692f43838ec92344ba86b54018abbcda",
       "kind": "finding",
       "pier_side": null,
-      "text": "A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Resolving it says that this frame is gone. No file is changed."
+      "text": "A saved frame is missing or changed. (s20261211T025218Z-20a874-0001, First/Green/lights/s20261211T025218Z-20a874-0001.fits) Resolving it says that this frame is gone. No file is changed."
     },
     "readings": {
       "camera": {
@@ -626,10 +648,10 @@
       }
     },
     "revision": 3,
-    "run_id": "54c9985d550d2e8b35d89b76122cd0df",
-    "session": "s20261211T020910Z-a1e44e",
+    "run_id": "1546d988a71fd143a764bb3b6293621e",
+    "session": "s20261211T025218Z-20a874",
     "sessions": [
-      "s20261211T020910Z-a1e44e"
+      "s20261211T025218Z-20a874"
     ],
     "status": "needs_resolution",
     "stop": null,
@@ -641,6 +663,16 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
+    },
     "capture_path": {
       "restart_needed": false,
       "stopped": false,
@@ -651,13 +683,13 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T020924Z-3c9052-0001",
+        "id": "s20261211T025232Z-c8238e-0001",
         "state": "not_taken"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T020924Z-3c9052-0002",
+        "id": "s20261211T025232Z-c8238e-0002",
         "state": "not_taken"
       }
     ],
@@ -674,11 +706,11 @@
       },
       {
         "number": 2,
-        "text": "The sequence last paused at 2026-12-11T02:09:29.694Z: guiding was not started: Postvorta has no record of a calibration it made and the operator checked; the saved calibration's pier side is not established, so no guide was sent: recalibration can be offered to the operator for confirmation; nothing was sent"
+        "text": "The sequence last paused at 2026-12-11T02:52:37.552Z: guiding was not started: Postvorta has no record of a calibration it made and the operator checked; the saved calibration's pier side is not established, so no guide was sent: recalibration can be offered to the operator for confirmation; nothing was sent"
       },
       {
         "number": 3,
-        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T02:09:27.578Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
+        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T02:52:35.585Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
         "number": 4,
@@ -736,8 +768,8 @@
           "property": "ok",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.00140282567552,
-            "ra_hours": 6.027297563494846,
+            "dec_degrees": 20.001402719111482,
+            "ra_hours": 6.027253464209323,
             "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
           }
         },
@@ -780,7 +812,7 @@
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "644b8a7a7357bc32a70f65a0ec4b7a8a",
+      "id": "b67810f67328c6c0815025699cce1105",
       "kind": "flip",
       "pier_side": null,
       "text": "the target is past the meridian with the mount on the west side. Confirming flips the mount to the east side: PHD2 stops, the mount slews to the same target, and centering starts again from a zero offset. Look at the mount first"
@@ -861,11 +893,11 @@
         }
       }
     },
-    "revision": 19,
-    "run_id": "1c56e92246cdff757a5ea4045b3eb0ea",
-    "session": "s20261211T020924Z-3c9052",
+    "revision": 20,
+    "run_id": "82900891b7637eb17749813d19d56996",
+    "session": "s20261211T025232Z-c8238e",
     "sessions": [
-      "s20261211T020924Z-3c9052"
+      "s20261211T025232Z-c8238e"
     ],
     "status": "paused",
     "stop": null,
@@ -876,6 +908,16 @@
     "access": {
       "reachable_from_network": false,
       "transport": "http"
+    },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
     },
     "capture_path": {
       "restart_needed": false,
@@ -896,7 +938,7 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T020953Z-4fbab2-0001",
+        "id": "s20261211T025302Z-886ee3-0001",
         "state": "saved"
       }
     ],
@@ -913,7 +955,7 @@
       },
       {
         "number": 2,
-        "text": "the session was not opened: <home>/data/s20261211T020945Z-6d6ee0/journal.jsonl: No such file or directory (os error 2)"
+        "text": "the session was not opened: <home>/data/s20261211T025254Z-3f7071/journal.jsonl: No such file or directory (os error 2)"
       },
       {
         "number": 3,
@@ -933,7 +975,7 @@
       },
       {
         "number": 7,
-        "text": "the operator's answer to the cutoff limit prompt was accepted at 2026-12-11T02:09:53.263Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported); PHD2: state stopped, equipment connected"
+        "text": "the operator's answer to the cutoff limit prompt was accepted at 2026-12-11T02:53:02.376Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported); PHD2: state stopped, equipment connected"
       },
       {
         "number": 8,
@@ -992,7 +1034,7 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 4.766341742423322,
+            "ra_hours": 4.766286852736228,
             "text": "RA 04h 45m 59s, Dec +90° 00′ 00″ of date"
           }
         },
@@ -1023,14 +1065,14 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T020953Z-4fbab2-0001",
+      "frame": "s20261211T025302Z-886ee3-0001",
       "gray": true,
       "state": "ready"
     },
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "34ede9996aea4baf047e04b22062f22c",
+      "id": "cec5e63cf3f1535b186a7df210207823",
       "kind": "cutoff_stand_down",
       "pier_side": null,
       "text": "the tracking limit on the first side of the pier was reached: tracking was confirmed off. The mount reports that it is stopped. Look at it: confirming lets it be moved again, and a new tracking cutoff is timed for what it does next."
@@ -1111,12 +1153,12 @@
         }
       }
     },
-    "revision": 111,
-    "run_id": "1bc9d91a53c740f024099e8710bfe007",
-    "session": "s20261211T020953Z-4fbab2",
+    "revision": 117,
+    "run_id": "9ea45d727fb1cf77759ba89dbf43ad5f",
+    "session": "s20261211T025302Z-886ee3",
     "sessions": [
-      "s20261211T020945Z-6d6ee1",
-      "s20261211T020953Z-4fbab2"
+      "s20261211T025254Z-3f7070",
+      "s20261211T025302Z-886ee3"
     ],
     "status": "finished",
     "stop": {
@@ -1138,6 +1180,16 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
+    },
     "capture_path": {
       "restart_needed": true,
       "stopped": true,
@@ -1148,7 +1200,7 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T020914Z-2f0a6b-0001",
+        "id": "s20261211T025222Z-c591c6-0001",
         "state": "not_taken"
       }
     ],
@@ -1269,10 +1321,10 @@
       }
     },
     "revision": 7,
-    "run_id": "b5ee95ff89ee76af5fc97879332a5b03",
-    "session": "s20261211T020914Z-2f0a6b",
+    "run_id": "4cba9f68fb0b6f2ed633abe4a2c44d48",
+    "session": "s20261211T025222Z-c591c6",
     "sessions": [
-      "s20261211T020914Z-2f0a6b"
+      "s20261211T025222Z-c591c6"
     ],
     "status": "paused",
     "stop": null,
@@ -1284,6 +1336,16 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
+    },
     "capture_path": {
       "restart_needed": false,
       "stopped": false,
@@ -1293,8 +1355,8 @@
     "frames": [
       {
         "attempts": null,
-        "detail": "A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it",
-        "id": "s20261211T020910Z-a1e44e-0001",
+        "detail": "A saved frame is missing or changed. (s20261211T025218Z-20a874-0001, First/Green/lights/s20261211T025218Z-20a874-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it",
+        "id": "s20261211T025218Z-20a874-0001",
         "state": "needs_attention"
       }
     ],
@@ -1311,11 +1373,11 @@
       },
       {
         "number": 2,
-        "text": "the operator's answer to the finding prompt was accepted at 2026-12-11T02:09:13.140Z with these readings: camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
+        "text": "the operator's answer to the finding prompt was accepted at 2026-12-11T02:52:20.818Z with these readings: camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
         "number": 3,
-        "text": "frames need the operator: s20261211T020910Z-a1e44e-0001: A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+        "text": "frames need the operator: s20261211T025218Z-20a874-0001: A saved frame is missing or changed. (s20261211T025218Z-20a874-0001, First/Green/lights/s20261211T025218Z-20a874-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
       }
     ],
     "mount": {
@@ -1324,7 +1386,7 @@
     },
     "pause": {
       "kind": "needs_attention",
-      "reason": "frames need the operator: s20261211T020910Z-a1e44e-0001: A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+      "reason": "frames need the operator: s20261211T025218Z-20a874-0001: A saved frame is missing or changed. (s20261211T025218Z-20a874-0001, First/Green/lights/s20261211T025218Z-20a874-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
     },
     "plan": {
       "blocks": [
@@ -1348,12 +1410,12 @@
     "prompt": {
       "answer": "resolve",
       "frames": [
-        "s20261211T020910Z-a1e44e-0001"
+        "s20261211T025218Z-20a874-0001"
       ],
-      "id": "80c2e89228893b5293058af18ed7a8f7",
+      "id": "664b67d3c77865056d97b0e79f3c1810",
       "kind": "retake",
       "pier_side": null,
-      "text": "frames need the operator: s20261211T020910Z-a1e44e-0001: A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+      "text": "frames need the operator: s20261211T025218Z-20a874-0001: A saved frame is missing or changed. (s20261211T025218Z-20a874-0001, First/Green/lights/s20261211T025218Z-20a874-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
     },
     "readings": {
       "camera": {
@@ -1434,10 +1496,10 @@
       }
     },
     "revision": 8,
-    "run_id": "54c9985d550d2e8b35d89b76122cd0df",
-    "session": "s20261211T020910Z-a1e44e",
+    "run_id": "1546d988a71fd143a764bb3b6293621e",
+    "session": "s20261211T025218Z-20a874",
     "sessions": [
-      "s20261211T020910Z-a1e44e"
+      "s20261211T025218Z-20a874"
     ],
     "status": "paused",
     "stop": null,
@@ -1449,6 +1511,16 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
+    },
     "capture_path": {
       "restart_needed": false,
       "stopped": false,
@@ -1459,13 +1531,13 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T020900Z-210ffb-0001",
+        "id": "s20261211T025208Z-13b7ef-0001",
         "state": "saved"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T020900Z-210ffb-0002",
+        "id": "s20261211T025208Z-13b7ef-0002",
         "state": "not_taken"
       }
     ],
@@ -1544,8 +1616,8 @@
           "property": "idle",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.001402826658197,
-            "ra_hours": 6.027556127706183,
+            "dec_degrees": 20.00140272006296,
+            "ra_hours": 6.027538295862715,
             "text": "RA 06h 01m 39s, Dec +20° 00′ 05″ of date"
           }
         },
@@ -1593,7 +1665,7 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T020900Z-210ffb-0001",
+      "frame": "s20261211T025208Z-13b7ef-0001",
       "gray": true,
       "state": "ready"
     },
@@ -1675,10 +1747,10 @@
       }
     },
     "revision": 48,
-    "run_id": "8ab90060e65062ef15130d727d20d5ec",
-    "session": "s20261211T020900Z-210ffb",
+    "run_id": "10df2dc13cca4646a76b1f3476c6e288",
+    "session": "s20261211T025208Z-13b7ef",
     "sessions": [
-      "s20261211T020900Z-210ffb"
+      "s20261211T025208Z-13b7ef"
     ],
     "status": "stopped",
     "stop": {
@@ -1700,6 +1772,16 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
+    },
     "capture_path": {
       "restart_needed": false,
       "stopped": false,
@@ -1710,7 +1792,7 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T020917Z-d1dc65-0001",
+        "id": "s20261211T025225Z-732369-0001",
         "state": "not_taken"
       }
     ],
@@ -1774,8 +1856,8 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 11.001318666666311,
-            "text": "RA 11h 00m 05s, Dec +90° 00′ 00″ of date"
+            "ra_hours": 11.001242925589212,
+            "text": "RA 11h 00m 04s, Dec +90° 00′ 00″ of date"
           }
         },
         "tracking": {
@@ -1817,7 +1899,7 @@
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "9caa01557c1e597515ff2a88adab9203",
+      "id": "27a612723fc3da2eb1ce7f4948bf646f",
       "kind": "target",
       "pier_side": "west",
       "text": "approve the target First, at hour angle -1.026 h: the mount is on the west side and is expected on the west side"
@@ -1898,11 +1980,11 @@
         }
       }
     },
-    "revision": 32,
-    "run_id": "78518b477d73447b5d9d8e969fddb440",
-    "session": "s20261211T020917Z-d1dc65",
+    "revision": 33,
+    "run_id": "615cb0f9d3340120281a789c3db58743",
+    "session": "s20261211T025225Z-732369",
     "sessions": [
-      "s20261211T020917Z-d1dc65"
+      "s20261211T025225Z-732369"
     ],
     "status": "paused",
     "stop": null,
@@ -1914,6 +1996,16 @@
       "reachable_from_network": false,
       "transport": "http"
     },
+    "camera_ranges": {
+      "gain": {
+        "max": 600.0,
+        "min": 0.0
+      },
+      "offset": {
+        "max": 100.0,
+        "min": 0.0
+      }
+    },
     "capture_path": {
       "restart_needed": false,
       "stopped": false,
@@ -1924,7 +2016,7 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T020917Z-d1dc65-0001",
+        "id": "s20261211T025225Z-732369-0001",
         "state": "not_taken"
       }
     ],
@@ -1937,11 +2029,11 @@
     "messages": [
       {
         "number": 1,
-        "text": "The sequence last paused at 2026-12-11T02:09:20.248Z: approve the target First: the mount is on the west side and is expected on the west side"
+        "text": "The sequence last paused at 2026-12-11T02:52:27.762Z: approve the target First: the mount is on the west side and is expected on the west side"
       },
       {
         "number": 2,
-        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T02:09:21.795Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
+        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T02:52:29.317Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       }
     ],
     "mount": {
@@ -1970,7 +2062,7 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 11.001926837583882,
+            "ra_hours": 11.001839276420323,
             "text": "RA 11h 00m 07s, Dec +90° 00′ 00″ of date"
           }
         },
@@ -2005,10 +2097,10 @@
     "prompt": {
       "answer": "resolve",
       "frames": [],
-      "id": "c5a2b55fe17f33f5220de97955d5eec5",
+      "id": "a9e4cb3905bcd80c6740eef515653dfe",
       "kind": "unknown_step",
       "pier_side": null,
-      "text": "the outcome of step 6 (go to RA 06h 01m 38s, Dec +20° 00′ 05″ of date) is unknown. Now: mount connected, tracking off, park unparked, pier side west. Position: RA 11h 00m 06s, Dec +90° 00′ 00″ of date. Resolving it treats the step as not done; nothing is sent."
+      "text": "the outcome of step 6 (go to RA 06h 01m 38s, Dec +20° 00′ 05″ of date) is unknown. Now: mount connected, tracking off, park unparked, pier side west. Position: RA 11h 00m 05s, Dec +90° 00′ 00″ of date. Resolving it treats the step as not done; nothing is sent."
     },
     "readings": {
       "camera": {
@@ -2087,10 +2179,10 @@
       }
     },
     "revision": 12,
-    "run_id": "5b371040f5d31208658f9a5cb1df5212",
-    "session": "s20261211T020917Z-d1dc65",
+    "run_id": "221583ac21936f5e886ee570693833ea",
+    "session": "s20261211T025225Z-732369",
     "sessions": [
-      "s20261211T020917Z-d1dc65"
+      "s20261211T025225Z-732369"
     ],
     "status": "needs_resolution",
     "stop": null,

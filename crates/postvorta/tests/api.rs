@@ -14,12 +14,13 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::TempHome;
 use core_client::*;
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, State};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, Received, State};
 use rig::{CAMERA_SERIAL, WHEEL_SERIAL, delivery, exposures, fake};
 use serde_json::{Value, json};
 
@@ -263,20 +264,71 @@ fn the_walkthrough_restart_keeps_the_address_and_the_login() {
     assert_ne!(after["run_id"], before["run_id"]);
 }
 
+/// Issue #408: while `unknown` waits for its filter move, the commands typed
+/// are carried out, and an empty line ends the walkthrough.
+#[test]
+fn the_walkthrough_reads_commands_while_unknown_waits() {
+    let core = walkthrough();
+    let session = a_light_and_a_dark(&core);
+    let run = core.state()["run_id"].clone();
+    let sent = Core::filter_moves(&core.server.received());
+    let (typed, lines) = mpsc::channel();
+    let follow = |core: Core, commands: &[&str]| {
+        for command in commands {
+            typed.send((*command).to_owned()).unwrap();
+        }
+        core.follow(&lines, None)
+    };
+
+    // A second `unknown` holds no second move.
+    let core = follow(core, &["unknown", "unknown", "remove", ""]);
+    assert_eq!(core.files(&session).len(), 1);
+    assert_eq!(core.state()["run_id"], run);
+    // A restart that is typed leaves the move waited for.
+    let core = follow(core, &["restart", ""]);
+    let restarted = core.state()["run_id"].clone();
+    assert_ne!(restarted, run);
+    assert!(core.awaiting.is_some());
+
+    let session = core.start_plan(json!([lights(1)]));
+    let moved = |received: &[Received]| Core::filter_moves(received) > sent;
+    assert!(core.server.wait_for(LONG, moved));
+    let core = follow(core, &[""]);
+    assert_ne!(core.state()["run_id"], restarted);
+    assert!(core.awaiting.is_none());
+
+    // The move after the restart is answered: the sequence ends.
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    let prompt = prompt_of(&state, "unknown_step");
+    core.done("resolve", json!({"prompt_id": prompt}));
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "uncover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    core.until_status("finished");
+}
+
 /// Issue #391: the restart that `unknown` makes leaves a step to decide on.
 #[test]
 fn the_walkthrough_brings_up_an_unknown_step() {
     let core = walkthrough();
     // A move made before is not the one waited for.
     a_light_and_a_dark(&core);
-    let sent = core.hold_the_next_filter_move();
-    // With no move there is no restart.
+    // With no move there is no restart, and the wait is given up.
     let run = core.state()["run_id"].clone();
-    let core = core.restart_at_the_filter_move(sent, Duration::from_millis(200));
+    let core = core.restart_at_the_next_filter_move(Duration::ZERO);
+    let core = core.restart_if_the_filter_moved();
+    assert!(core.awaiting.is_none());
     assert_eq!(core.state()["run_id"], run);
+    // Typed, the wait lasts, and the move gets no answer.
+    let sent = Core::filter_moves(&core.server.received());
+    let core = core.typed("unknown", None);
     let session = core.start_plan(json!([lights(1)]));
+    let moved = |received: &[Received]| Core::filter_moves(received) > sent;
+    assert!(core.server.wait_for(LONG, moved));
     let address = core.served.address;
-    let core = core.restart_at_the_filter_move(sent, LONG);
+    let core = core.restart_if_the_filter_moved();
     assert_ne!(core.state()["run_id"], run);
     assert_eq!(core.served.address, address);
     core.done("resume", json!({"session": session}));
@@ -608,6 +660,25 @@ fn a_stop_while_the_session_opens_leaves_no_exposure() {
         state["status"] != "starting" && state["status"] != "stopping"
     });
     assert_eq!(exposures(&core.server), 0, "{state:#}");
+}
+
+/// The ranges the page shows where the plan is typed (issue #462): what the
+/// camera reports, and nothing before it has or once it has withdrawn it.
+#[test]
+fn the_state_has_the_cameras_gain_and_offset_ranges() {
+    let core = start();
+    let none = json!({"gain": null, "offset": null});
+    assert_eq!(core.state()["camera_ranges"], none);
+
+    core.server.set_image(dark_image());
+    core.start_plan(json!([darks(1)]));
+    core.until_status("paused");
+    assert_eq!(
+        core.state()["camera_ranges"],
+        json!({"gain": {"min": 0.0, "max": 600.0}, "offset": {"min": 0.0, "max": 100.0}})
+    );
+    core.server.delete(CAMERA, Some("CCD_CONTROLS"));
+    core.until("the ranges to go", |state| state["camera_ranges"] == none);
 }
 
 #[test]
@@ -1313,4 +1384,174 @@ fn after_a_restart_the_operator_is_told_of_skipped_lights_until_they_are_saved()
     core.done("resume", json!({"session": session}));
     let state = core.until_status("finished");
     assert_eq!(said_times(&state, PLANNED_AGAIN), 0, "{state:#}");
+}
+
+/// The session folders on disk.
+fn folders(core: &Core) -> usize {
+    fs::read_dir(core.home.path().join("data"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+        .count()
+}
+
+/// The commands the fake has received: INDI's elements named `new...`.
+fn device_commands(core: &Core) -> usize {
+    let received = core.server.received();
+    let commands = received
+        .iter()
+        .filter(|r| r.element.name.starts_with("new"));
+    commands.count()
+}
+
+/// What a start of one block is refused for.
+fn refused(core: &Core, block: Value) -> String {
+    let plan = json!({"plan": {"cooling": null, "blocks": [block]}});
+    let (status, said) = core.command("start", plan);
+    assert_eq!(status, 409, "{said}");
+    said.to_string()
+}
+
+fn block_with(member: &str, value: u32) -> Value {
+    let mut block = lights(1);
+    block[member] = json!(value);
+    block
+}
+
+/// Issue #461: a first start with the devices not yet connected is refused as
+/// before, with a session left on disk. The devices stay connected, and from
+/// then on a refused start leaves no folder and sends no command, in the same
+/// words.
+#[test]
+fn a_start_refused_by_connected_devices_makes_no_session() {
+    // Offset 139 is outside the fake camera's range, and it has no slot 99.
+    for (member, value, why) in [
+        ("offset", 139, "block 1 asks for offset 139"),
+        ("filter_slot", 99, "the filter wheel has no named slot 99"),
+    ] {
+        let core = walkthrough();
+        let first = refused(&core, block_with(member, value));
+        assert!(first.contains(why), "{first}");
+        assert_eq!(folders(&core), 1);
+        let sent = device_commands(&core);
+        assert_eq!(refused(&core, block_with(member, value)), first);
+        assert_eq!(folders(&core), 1);
+        assert_eq!(core.sessions(), 1);
+        assert_eq!(device_commands(&core), sent);
+        let state = core.state();
+        assert_eq!(state["status"], "idle", "{state:#}");
+        assert!(state["session"].is_null(), "{state:#}");
+        // A plan the devices accept starts as ever.
+        a_light_and_a_dark(&core);
+        assert_eq!(folders(&core), 2);
+    }
+}
+
+/// Issue #461: so does a rig with no filter wheel, from its camera alone.
+#[test]
+fn a_start_refused_by_a_connected_camera_with_no_wheel_makes_no_session() {
+    let core = Core::start_with(fake(), |home, server| {
+        let with_wheel = configuration(home, server);
+        let wheel = format!("device = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n");
+        with_wheel.replace(&wheel, "none = true\n")
+    });
+    let mut block = block_with("offset", 139);
+    block.as_object_mut().unwrap().remove("filter_slot");
+    let first = refused(&core, block.clone());
+    assert!(first.contains("asks for offset 139"), "{first}");
+    assert_eq!(folders(&core), 1);
+    assert_eq!(refused(&core, block), first);
+    assert_eq!(folders(&core), 1);
+}
+
+/// Issue #461: where a device does not report itself connected, the start goes
+/// on as before and is refused once the session has connected it.
+#[test]
+fn a_plan_is_not_checked_early_against_a_device_that_is_not_connected() {
+    for device in [CAMERA, FILTER_WHEEL] {
+        let core = start();
+        let first = refused(&core, block_with("offset", 139));
+        let off = [("CONNECT", "Off"), ("DISCONNECT", "On")];
+        core.server.update(device, "CONNECTION", State::Idle, &off);
+        assert_eq!(refused(&core, block_with("offset", 139)), first);
+        assert_eq!(folders(&core), 2, "{device}");
+    }
+}
+
+/// Issue #461: nor against one that publishes another serial than the assigned
+/// one: the session's role check says so, as before.
+#[test]
+fn a_plan_is_not_checked_early_against_a_device_with_another_serial() {
+    for (device, role) in [(CAMERA, "camera"), (FILTER_WHEEL, "filter wheel")] {
+        let core = start();
+        refused(&core, block_with("offset", 139));
+        let mut serial = core.server.property(device, "Serial Number").unwrap();
+        serial.members[0].value = "EXAMPLE-OTHER-0002".to_owned();
+        core.server.define(serial);
+        let said = refused(&core, block_with("offset", 139));
+        let why = format!("the {role}'s serial does not match the assigned one");
+        assert!(said.contains(&why), "{said}");
+        assert_eq!(folders(&core), 2);
+    }
+}
+
+/// How many connections to the INDI server have sent it anything.
+fn connections(core: &Core) -> usize {
+    let received = core.server.received();
+    let mut ids: Vec<u64> = received.iter().map(|r| r.connection).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
+}
+
+/// The configuration with a short wait for a device to be listed, and with no
+/// wheel if not `wheel`.
+fn short_connect(home: &TempHome, server: &FakeIndiServer, wheel: bool) -> String {
+    let config =
+        configuration(home, server).replace("connect_seconds = 5\n", "connect_seconds = 1\n");
+    let assigned = format!("device = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n");
+    if wheel {
+        config
+    } else {
+        config.replace(&assigned, "none = true\n")
+    }
+}
+
+/// Issues #471 and #476: a device the server does not list is waited for once,
+/// and the start is refused in the role check's words, with no session folder,
+/// no command and one connection to the server.
+#[test]
+fn a_device_the_server_does_not_list_leaves_no_session() {
+    for (device, role, wheel) in [
+        (CAMERA, "camera", true),
+        (FILTER_WHEEL, "filter wheel", true),
+        (CAMERA, "camera", false),
+    ] {
+        // On a first start no device is connected yet; later both are.
+        for connected in [false, true] {
+            let core = Core::start_with(fake(), |home, server| short_connect(home, server, wheel));
+            let mut block = block_with("offset", 139);
+            if !wheel {
+                block.as_object_mut().unwrap().remove("filter_slot");
+            }
+            if connected {
+                refused(&core, block.clone());
+            }
+            core.server.remove_device(device);
+            let (before, sent) = (folders(&core), device_commands(&core));
+            let connections_before = connections(&core);
+            let said = refused(&core, block);
+            let why = format!("the {role} is not listed by the INDI server");
+            assert!(said.contains(&why), "{said}");
+            assert_eq!(
+                connections(&core),
+                connections_before + 1,
+                "{role}, wheel: {wheel}, connected: {connected}"
+            );
+            assert_eq!(folders(&core), before);
+            assert_eq!(device_commands(&core), sent);
+            let state = core.state();
+            assert_eq!(state["status"], "idle", "{state:#}");
+            assert!(state["session"].is_null(), "{state:#}");
+        }
+    }
 }
