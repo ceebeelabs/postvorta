@@ -3455,32 +3455,179 @@ fn a_stopped_sequence_with_every_light_skipped_is_offered_no_stand_down() {
     assert!(state["mount"]["cutoff_in_force"].is_string(), "{state:#}");
 }
 
-/// A plan whose lights were taken, none skipped, is offered nothing when its
-/// cutoff finishes after the last frame.
-#[test]
-fn a_finished_sequence_with_its_lights_taken_is_offered_no_stand_down() {
-    let rig = Rig::start();
-    rig.open(json!([lights(1)]));
-    rig.to_calibration();
-    rig.confirm("recalibration");
-    let state = rig.core.until_status("finished");
-    assert_eq!(frame_states(&state), ["saved"]);
-    // The calibration's question would hold any other back.
-    if state["prompt"]["kind"] == "calibration_side" {
-        rig.confirm("calibration_side");
-        rig.core.until_status("finished");
+impl Rig {
+    /// A finished session whose lights were all saved, with no question left,
+    /// whose cutoff then runs.
+    fn with_the_lights_saved_and_then_a_cutoff() -> (Self, String) {
+        let rig = Self::start();
+        let session = rig.open(json!([lights(1)]));
+        rig.to_calibration();
+        rig.confirm("recalibration");
+        let state = rig.core.until_status("finished");
+        assert_eq!(frame_states(&state), ["saved"]);
+        // The calibration's question would hold any other back.
+        if state["prompt"]["kind"] == "calibration_side" {
+            rig.confirm("calibration_side");
+            rig.core.until_status("finished");
+        }
+        rig.core
+            .until("no question", |state| state["prompt"].is_null());
+        rig.past_the_limit();
+        rig.core.until("the cutoff finished", |state| {
+            state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+        });
+        (rig, session)
     }
-    rig.core
-        .until("no question", |state| state["prompt"].is_null());
-    rig.past_the_limit();
-    rig.core.until("the cutoff finished", |state| {
-        state["mount"]["cutoff"]
-            .as_str()
-            .is_some_and(|text| text.contains("tracking was confirmed off"))
+}
+
+/// Issue #404, ADR 0078: a session whose lights were all saved is offered the
+/// stand-down when its cutoff finishes after the last frame. Answering it
+/// sends nothing and runs nothing.
+#[test]
+fn a_cutoff_that_finishes_after_the_last_light_is_offered_to_be_stood_down() {
+    let (rig, session) = Rig::with_the_lights_saved_and_then_a_cutoff();
+    let text = rig.prompt("cutoff_stand_down")["text"].clone();
+    let text = text.as_str().unwrap();
+    assert!(text.contains("tracking was confirmed off"), "{text}");
+    let sent = commanded(&rig.core.server, MOUNT);
+    let taken = exposures(&rig.core.server);
+
+    rig.confirm("cutoff_stand_down");
+    rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
     });
     thread::sleep(Duration::from_millis(500));
     let state = rig.core.state();
+    assert_eq!(state["status"], "finished", "{state:#}");
     assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(
+        rig.core
+            .answers(&session)
+            .iter()
+            .any(|answer| answer["prompt"] == "cutoff_stand_down")
+    );
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+    assert_eq!(exposures(&rig.core.server), taken);
+}
+
+/// The unknown state after saved lights: the offer is withdrawn, its answer is
+/// refused, the cutoff's report stays and nothing is sent.
+#[test]
+fn the_offer_after_saved_lights_lapses_when_the_mount_becomes_unknown() {
+    let (rig, _) = Rig::with_the_lights_saved_and_then_a_cutoff();
+    let offered = rig.prompt("cutoff_stand_down")["id"].clone();
+    rig.connect_mount_elsewhere(true);
+    rig.core
+        .until("no offer", |state| state["prompt"].is_null());
+    let sent = commanded(&rig.core.server, MOUNT);
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": offered}));
+    assert_eq!(status, 409, "{said}");
+    thread::sleep(Duration::from_millis(500));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(state["mount"]["cutoff"].is_string(), "{state:#}");
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+}
+
+impl Rig {
+    /// A session whose one light is saved and whose dark waits for its cover,
+    /// whose cutoff then runs.
+    fn with_the_light_saved_a_dark_left_and_then_a_cutoff() -> Self {
+        let rig = Self::start();
+        rig.open(json!([lights(1), long_dark()]));
+        rig.to_calibration();
+        rig.confirm("recalibration");
+        let state = rig.core.until("the dark's cover", |state| {
+            state["prompt"]["kind"] == "cover"
+        });
+        assert_eq!(frame_states(&state), ["saved", "not_taken"]);
+        rig.past_the_limit();
+        rig.core.until("the cutoff finished", |state| {
+            state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+        });
+        // The cover's question comes first.
+        assert_eq!(rig.core.state()["prompt"]["kind"], "cover");
+        rig
+    }
+}
+
+/// Issue #404, ADR 0078: with every light saved, the stand-down is offered
+/// while the sequence is stopped before its darks. Answering it sends nothing
+/// and does not resume.
+#[test]
+fn a_stopped_sequence_with_every_light_saved_offers_to_stand_the_cutoff_down() {
+    let rig = Rig::with_the_light_saved_a_dark_left_and_then_a_cutoff();
+    rig.core.stop();
+    rig.core.until_status("stopped");
+    rig.prompt("cutoff_stand_down");
+    let sent = commanded(&rig.core.server, MOUNT);
+    let taken = exposures(&rig.core.server);
+
+    rig.confirm("cutoff_stand_down");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    assert_eq!(state["status"], "stopped", "{state:#}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.core.state()["prompt"], Value::Null);
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+    assert_eq!(exposures(&rig.core.server), taken);
+}
+
+/// The unknown state while such a sequence is stopped: the offer is withdrawn,
+/// its answer is refused, the cutoff's report stays and nothing is sent.
+#[test]
+fn the_offer_after_saved_lights_to_a_stopped_sequence_lapses_when_the_mount_becomes_unknown() {
+    let rig = Rig::with_the_light_saved_a_dark_left_and_then_a_cutoff();
+    rig.core.stop();
+    rig.core.until_status("stopped");
+    let offered = rig.prompt("cutoff_stand_down")["id"].clone();
+    rig.connect_mount_elsewhere(true);
+    rig.core
+        .until("no offer", |state| state["prompt"].is_null());
+    let sent = commanded(&rig.core.server, MOUNT);
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": offered}));
+    assert_eq!(status, 409, "{said}");
+    thread::sleep(Duration::from_millis(500));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(state["mount"]["cutoff"].is_string(), "{state:#}");
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+}
+
+/// Resuming such a sequence still asks before its darks (ADR 0048).
+#[test]
+fn resuming_with_every_light_saved_asks_for_the_stand_down_first() {
+    let rig = Rig::with_the_light_saved_a_dark_left_and_then_a_cutoff();
+    rig.core.stop();
+    rig.core.until_status("stopped");
+    rig.prompt("cutoff_stand_down");
+    rig.core.done("resume", json!({}));
+    rig.core.until("the question before the darks", |state| {
+        state["status"] == "paused" && state["prompt"]["kind"] == "cutoff_stand_down"
+    });
+    rig.confirm("cutoff_stand_down");
+    rig.core.server.set_image(dark_of(image_of_800_ms()));
+    rig.confirm("cover");
+    rig.core.until_status("finished");
+}
+
+/// A sequence stopped with a light still to take is offered nothing: resuming
+/// it asks.
+#[test]
+fn a_stopped_sequence_with_a_light_left_is_offered_no_stand_down() {
+    let (rig, _) = Rig::with_an_earlier_cutoff(json!([lights(1), long_dark()]));
+    rig.prompt("guider_connect");
+    rig.core.stop();
+    rig.core.until_status("stopped");
+    thread::sleep(Duration::from_millis(500));
+    let state = rig.core.state();
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert!(state["mount"]["cutoff_in_force"].is_string(), "{state:#}");
 }
 
 /// Issue #291: the lights are skipped while the flip is offered. The offer is

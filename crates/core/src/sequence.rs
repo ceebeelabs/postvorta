@@ -794,6 +794,15 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         self.skipped.len()
     }
 
+    /// Every planned light is saved, which holds too for a plan with none. One
+    /// that is skipped or waits for the operator is not saved.
+    pub fn lights_all_saved(&self) -> bool {
+        let history = self.capture.history();
+        (self.shots.iter())
+            .filter(|(_, shot)| matches!(shot.subject, Subject::Light { .. }))
+            .all(|(_, shot)| history.is_saved(shot.frame))
+    }
+
     /// Lights were skipped and none is left to take, so nothing in this
     /// sequence needs the mount on a target any more.
     pub fn lights_all_skipped(&self) -> bool {
