@@ -110,7 +110,7 @@ Reconcile gives the latest `sequence_paused`, with its time, and what the record
 
 A resumed sequence takes a light only with the cover off; on or not known, it asks the operator. So the first light after a restart is asked about unless the journal says the cover is off. A dark or bias block asks for the cover again after any restart.
 
-The reason of a pause is what the operator is told, with some things left out, since the journal holds no site coordinates, device serial numbers or personal details: the target's hour angle and the time left before the tracking cutoff (either one, beside the record's time, gives the longitude), the name of a device that appeared or went (it is the driver's own text), and the text from outside described below. A go-to refused during centering and the outcome of an exposure withdrawn for a device change leave the same out.
+The reason of a pause is what the operator is told, with some things left out, since the journal holds no site coordinates, device serial numbers or personal details: the target's hour angle and the time left before the tracking cutoff (either one, beside the record's time, gives the longitude), the name of a device that appeared or went (it is the driver's own text), and the text from outside described below. A go-to refused during centering and the outcome of an exposure withdrawn for a device change leave the same out. So does the last check of a dark or a bias before it is sent: where it does not fit before the cutoff, the time left is left out of the step's outcome and of the pause that follows.
 
 What a running sequence says of a frame that is not saved comes from the records it has written, in the words reconcile uses. After a restart reconcile also looks at the files, and may say more.
 

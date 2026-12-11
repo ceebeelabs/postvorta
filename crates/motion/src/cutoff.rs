@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use postvorta_model::{
     HourAngle, Intent, IntentJournal, JournalError, MountControl, MountStatus, OfDate, Outcome,
-    PierSide, SiderealTime, Step, StepId, StepKind,
+    PierSide, SiderealTime, Step, StepId, StepKind, for_operator, live_only,
 };
 
 use crate::gate::{Attachment, Executed, MotionGate, Refusal};
@@ -143,19 +143,27 @@ pub enum NoRoom {
     NotALength,
 }
 
-impl fmt::Display for NoRoom {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl NoRoom {
+    /// The refusal with the time left marked as not for the journal
+    /// ([`live_only`]): beside the record's time it gives the site's
+    /// longitude.
+    pub fn marked(&self) -> String {
         match self {
-            Self::None => f.write_str("no time is left before the tracking cutoff"),
-            Self::NotALength => f.write_str("the exposure length is not a time"),
-            Self::Short { left, needed } => write!(
-                f,
+            Self::None => "no time is left before the tracking cutoff".to_owned(),
+            Self::NotALength => "the exposure length is not a time".to_owned(),
+            Self::Short { left, needed } => format!(
                 "the exposure and its margin need {} s and {} s are left before the tracking \
                  cutoff",
                 needed.as_secs_f64(),
-                left.as_secs_f64()
+                live_only(left.as_secs_f64())
             ),
         }
+    }
+}
+
+impl fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&for_operator(&self.marked()))
     }
 }
 
