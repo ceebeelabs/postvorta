@@ -931,7 +931,8 @@ test("while the button is hidden for the driver's connection, the page says what
 
 // ---- The recorded answers (issue #417) ----
 
-const recorded = (at, prompt) => ({ at, prompt, readings: `camera: cooler off at ${at}` });
+const recorded = (at, prompt) =>
+  ({ at, prompt, choice: null, readings: `camera: cooler off at ${at}` });
 const answers = (page) => page.el("answers").children;
 const rows = (page) => answers(page)[0].children[0].children.slice(1)
   .map((row) => row.children.map((cell) => cell.textContent));
@@ -939,11 +940,11 @@ const rows = (page) => answers(page)[0].children[0].children.slice(1)
 test("every recorded answer is listed, the newest first", () => {
   const page = load();
   const first = recorded("2026-01-01T00:00:00.000Z", "mount_state");
-  const second = recorded("2026-01-01T00:05:00.000Z", "cover");
+  const second = { ...recorded("2026-01-01T00:05:00.000Z", "target"), choice: "expected pier side east" };
   page.say({ session: "s", answers: [first, second] });
   assert.deepEqual(rows(page), [
-    [second.at, "cover", second.readings],
-    [first.at, "mount state", first.readings],
+    [second.at, "target", second.choice, second.readings],
+    [first.at, "mount state", "", first.readings],
   ]);
   const third = recorded("2026-01-01T00:09:00.000Z", "flip");
   page.say({ session: "s", answers: [first, second, third] });

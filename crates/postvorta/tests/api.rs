@@ -1141,6 +1141,19 @@ fn a_finding_is_resolved_and_the_frame_taken_again_only_on_request() {
     core.until_status("finished");
     let answers = core.answers(&session);
     assert_eq!(prompts(&answers), ["finding", "retake", "uncover"]);
+    // The frame the operator chose to take again (issue #416).
+    assert_eq!(answers[1]["choice"], json!({ "retake_frame": frame }));
+    // Listed with it, and nothing for an answer with no choice.
+    let state = listed(&core, &session);
+    let chosen = format!("frame to take again {}", frame.as_str().unwrap());
+    assert_eq!(state["answers"][1]["choice"], chosen.as_str(), "{state:#}");
+    assert_eq!(state["answers"][2]["choice"], Value::Null, "{state:#}");
+    // Opening the session again says the latest, with its choice.
+    let before = state["answers"].clone();
+    let core = core.restart_after_kill();
+    core.done("resume", json!({ "session": session }));
+    let state = core.until("the whole list", |state| state["answers"] == before);
+    assert_eq!(state["answers"][1]["choice"], chosen.as_str(), "{state:#}");
     for record in answers {
         let temperature = &record["readings"]["camera"]["temperature_celsius"];
         assert_eq!(temperature["state"], "unknown", "{record:#}");

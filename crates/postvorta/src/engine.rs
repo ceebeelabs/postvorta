@@ -49,9 +49,9 @@ use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{
-    CameraReadings, Disconnectable, Entry, Environment, Finding, FindingDecision, GuiderReadings,
-    Journal, MountReadings, Readings, RecordedReading, RecordedStep, Role, SessionStart,
-    WheelReadings, Writers, utc,
+    CameraReadings, Choice, Disconnectable, Entry, Environment, Finding, FindingDecision,
+    GuiderReadings, Journal, MountReadings, Readings, RecordedReading, RecordedStep, Role,
+    SessionStart, WheelReadings, Writers, utc,
 };
 use postvorta_store::reconcile::{Acceptance, AnsweredRecord, InJournal, Report, Resolution};
 use serde_json::{Value, json};
@@ -1662,10 +1662,11 @@ impl Engine {
         let readings = Box::new(self.readings());
         let Prompt { ask, text, .. } = self.take_prompt(id, "confirm")?;
         // Written only where the answer is taken.
-        let answered = Entry::OperatorAnswered {
+        let mut answered = Entry::OperatorAnswered {
             prompt: ask.kind().to_owned(),
             command_id: command_id.to_owned(),
             readings,
+            choice: None,
         };
         match ask {
             Ask::HoldLimit => self.claim_without_session(stops).await,
@@ -1674,6 +1675,13 @@ impl Engine {
                 let meridian = proposal
                     .approve(proposal.h_max(), proposal.h_end())
                     .map_err(|refusal| refusal.to_string())?;
+                chose(
+                    &mut answered,
+                    Choice::CutoffLimits {
+                        h_max_seconds: meridian.h_max().as_secs_f64(),
+                        h_end_seconds: meridian.h_end().as_secs_f64(),
+                    },
+                );
                 self.open(opening, Some((setup, meridian)), Some(answered), stops)
                     .await
             }
@@ -1733,6 +1741,7 @@ impl Engine {
                     self.view.ask(Ask::Target { expected }, text);
                     return Err(why);
                 }
+                chose(&mut answered, Choice::ExpectedPierSide(side.into()));
                 self.record(answered);
                 Ok(Next::Run(json!({})))
             }
@@ -1924,10 +1933,11 @@ impl Engine {
         // Held before the answer changes anything.
         let readings = Box::new(self.readings());
         let prompt = self.take_prompt(id, "resolve")?;
-        let answered = Entry::OperatorAnswered {
+        let mut answered = Entry::OperatorAnswered {
             prompt: prompt.ask.kind().to_owned(),
             command_id: command_id.to_owned(),
             readings,
+            choice: None,
         };
         if let Ask::Retake { frames } = &prompt.ask {
             let may = self.may_begin(stops);
@@ -1942,6 +1952,7 @@ impl Engine {
                 self.view.prompt = Some(prompt);
                 return Err(why);
             }
+            chose(&mut answered, Choice::RetakeFrame(frame));
             self.record(answered);
             return Ok(Next::Run(json!({})));
         }
@@ -2493,6 +2504,8 @@ impl Engine {
             "answers": view.open_answers().map(|one| json!({
                 "at": one.at,
                 "prompt": one.prompt,
+                // `null` for a prompt that takes no choice (ADR 0079).
+                "choice": one.choice.map(|choice| choice.to_string()),
                 "readings": one.readings.to_string(),
             })).collect::<Vec<_>>(),
         });
@@ -2748,6 +2761,13 @@ fn new_id() -> Result<SessionId, String> {
     let mut random = [0; 3];
     getrandom::fill(&mut random).map_err(|error| format!("no random bytes: {error}"))?;
     Ok(SessionId::new(start, random))
+}
+
+/// Puts what the operator chose into the record of their answer.
+fn chose(answered: &mut Entry, with: Choice) {
+    if let Entry::OperatorAnswered { choice, .. } = answered {
+        *choice = Some(with);
+    }
 }
 
 /// What appends `answered`, if there is one, to the journal it is given

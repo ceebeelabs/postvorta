@@ -533,8 +533,9 @@ function render() {
       return;
     }
     const wrap = el("div", undefined, "scrolls");
-    wrap.append(table(["Accepted (UTC)", "Prompt", "Readings then"],
-      [...state.answers].reverse().map((a) => [a.at, a.prompt.replaceAll("_", " "), a.readings])));
+    wrap.append(table(["Accepted (UTC)", "Prompt", "Chosen", "Readings then"],
+      [...state.answers].reverse()
+        .map((a) => [a.at, a.prompt.replaceAll("_", " "), a.choice ?? "", a.readings])));
     byId("answers").replaceChildren(wrap);
   });
 

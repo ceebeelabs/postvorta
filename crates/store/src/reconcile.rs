@@ -24,8 +24,8 @@ use crate::crash::{self, CrashPoint};
 use crate::folders::{self, Unprepared};
 use crate::fs::{FileSystem, Listed};
 use crate::journal::{
-    CoverWord, Decision, Durations, Entry, Finding, FindingDecision, FrameKind, Journal, Opened,
-    Readings, Record, RecordedResult, RecordedStep,
+    Choice, CoverWord, Decision, Durations, Entry, Finding, FindingDecision, FrameKind, Journal,
+    Opened, Readings, Record, RecordedResult, RecordedStep,
 };
 
 const QUARANTINE: &str = "quarantine";
@@ -101,6 +101,8 @@ pub struct AnsweredRecord {
     pub prompt: String,
     pub command_id: String,
     pub readings: Readings,
+    /// What the operator chose with the answer, for a prompt that takes one.
+    pub choice: Option<Choice>,
 }
 
 impl AnsweredRecord {
@@ -110,6 +112,7 @@ impl AnsweredRecord {
             prompt,
             command_id,
             readings,
+            choice,
         } = &record.entry
         else {
             return None;
@@ -120,6 +123,7 @@ impl AnsweredRecord {
             prompt: prompt.clone(),
             command_id: command_id.clone(),
             readings: (**readings).clone(),
+            choice: *choice,
         })
     }
 }
@@ -128,11 +132,14 @@ impl fmt::Display for AnsweredRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the operator's answer to the {} prompt was accepted at {} with these readings: {}",
+            "the operator's answer to the {} prompt was accepted at {}",
             self.prompt.replace('_', " "),
-            self.at,
-            self.readings
-        )
+            self.at
+        )?;
+        if let Some(choice) = &self.choice {
+            write!(f, ", choosing {choice},")?;
+        }
+        write!(f, " with these readings: {}", self.readings)
     }
 }
 

@@ -424,6 +424,11 @@ fn a_session_points_centers_guides_and_dithers_and_asks_each_question_once() {
     assert!(commanded(&rig.core.server, MOUNT).is_empty());
     let said = rig.confirm("cutoff_limit");
     let session = said["session"].as_str().unwrap().to_owned();
+    // The limits that were approved (issue #416).
+    assert_eq!(
+        rig.core.answers(&session)[0]["choice"],
+        json!({"cutoff_limits": {"h_max_seconds": 900.0, "h_end_seconds": 3600.0}})
+    );
 
     // The driver is not connected: nothing is sent until the answer.
     rig.prompt("mount_connect");
@@ -453,6 +458,13 @@ fn a_session_points_centers_guides_and_dithers_and_asks_each_question_once() {
     assert!(prompt["pier_side"].is_string(), "{prompt}");
     assert_eq!(rig.mount_sent(GOTO), 0);
     rig.confirm("target");
+    // The side that was shown is the one approved (issue #416).
+    let answers = rig.core.answers(&session);
+    let approved = answers.iter().find(|r| r["prompt"] == "target").unwrap();
+    assert_eq!(
+        approved["choice"],
+        json!({"expected_pier_side": prompt["pier_side"]})
+    );
 
     // No calibration is recorded: it is offered, and nothing is guided.
     let prompt = rig.prompt("recalibration");
@@ -988,6 +1000,29 @@ fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
     let mount = &connect.unwrap()["readings"]["mount"];
     assert_eq!(mount["connection"]["value"], "disconnected", "{mount:#}");
     assert_eq!(mount["tracking"]["state"], "unknown", "{mount:#}");
+}
+
+/// Issue #416: near the meridian no side is predicted, so the record has the
+/// one the operator named.
+#[test]
+fn the_pier_side_the_operator_names_is_recorded_with_the_answer() {
+    let rig = Rig::start();
+    // The target is on the meridian.
+    rig.core.server.set_sidereal_time(6.0);
+    let session = rig.open(json!([lights(1)]));
+    rig.to_the_target();
+    assert_eq!(rig.prompt("target")["pier_side"], Value::Null);
+    let unnamed = rig
+        .core
+        .body("confirm", json!({"prompt_id": rig.prompt("target")["id"]}));
+    let (status, said) = rig.core.send(&unnamed);
+    assert_eq!(status, 409, "{said}");
+    rig.core.not_recorded(&session, &unnamed["command_id"]);
+    rig.core
+        .answer("confirm", "target", json!({"pier_side": "east"}));
+    let answers = rig.core.answers(&session);
+    let approved = answers.iter().find(|r| r["prompt"] == "target").unwrap();
+    assert_eq!(approved["choice"], json!({"expected_pier_side": "east"}));
 }
 
 /// The mount's readings in the first record of an answer to `kind`.
