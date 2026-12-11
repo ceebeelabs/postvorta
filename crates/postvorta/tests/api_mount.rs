@@ -2949,6 +2949,51 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
     assert_eq!(rig.mount_sent(GOTO), 0);
 }
 
+/// Issue #450: while a session is being resolved a kept claim is offered
+/// nothing, so its note does not say to wait for an offer. It names the way
+/// there is, which stands the cutoff down.
+#[test]
+fn the_note_of_a_kept_claim_names_no_offer_while_a_session_is_being_resolved() {
+    let (rig, second) = Rig::with_an_earlier_cutoff(json!([darks(1)]));
+    rig.lose_the_session(&second);
+    let data = rig.core.home.path().join("data");
+    let stray = data.join(&second).join("stray.fits");
+    std::fs::write(&stray, b"not a frame").unwrap();
+    rig.core.done("resume", json!({"session": second}));
+    let said = rig.confirm("cutoff_limit");
+    assert_eq!(said["outcome"], "needs_resolution", "{said}");
+
+    // The mount is stopped, and there is still no offer.
+    rig.is_offered_nothing();
+    let state = rig.core.state();
+    let note = state["mount"]["cutoff_in_force"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no note: {state:#}"));
+    assert!(
+        note.contains("has not been stood down")
+            && note.contains("go-to and tracking on are refused")
+            && note.contains("resume the session")
+            && note.contains("confirm its mount"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("mount command") && !note.contains("flip"),
+        "{note}"
+    );
+
+    // What the note says to do.
+    std::fs::remove_file(stray).unwrap();
+    let sent = commanded(&rig.core.server, MOUNT);
+    rig.core.done("resume", json!({"session": second}));
+    rig.confirm("cutoff_limit");
+    rig.confirm("mount_state");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+}
+
 /// The state says from the confirmation on that a cutoff of an earlier claim is
 /// in force, why, and how it is stood down, also after the new claim's cutoff
 /// has acted on the mount (issues #348, #360). The order is forced: the cutoff
