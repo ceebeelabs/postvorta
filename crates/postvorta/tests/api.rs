@@ -1500,12 +1500,10 @@ fn stopped_lights_with_the_cover_off(core: &Core) -> String {
 }
 
 /// Opens `session`, whose skipped lights are then held for Resume, and
-/// gives the state and how many they are.
-fn held(core: &Core, session: &str) -> (Value, usize) {
-    let (taken, skips) = (
-        exposures(&core.server),
-        core.records(session, "lights_skipped"),
-    );
+/// gives the state and how many they are. The skip's record is written after
+/// its reply (ADR 0067), so this waits for the `recorded` skips first.
+fn held(core: &Core, session: &str, recorded: usize) -> (Value, usize) {
+    let (taken, skips) = (exposures(&core.server), core.skips(session, recorded));
     let said = core.done("resume", json!({"session": session}));
     assert_eq!(said["session"], session, "{said}");
     let state = core.state();
@@ -1537,7 +1535,7 @@ fn skipped_lights_are_held_until_resume() {
     let core = start();
     let session = stopped_lights_with_the_cover_off(&core);
     core.done("skip_lights", json!({"session": session}));
-    let (_, count) = held(&core, &session);
+    let (_, count) = held(&core, &session, 1);
 
     core.stop();
     let state = core.until_status("stopped");
@@ -1546,7 +1544,7 @@ fn skipped_lights_are_held_until_resume() {
 
     let core = core.restart_after_kill();
     core.server.set_image(delivery());
-    let (_, again) = held(&core, &session);
+    let (_, again) = held(&core, &session, 1);
     assert_eq!(again, count);
     // The sequence did not run: it has not paused.
     assert_eq!(core.records(&session, "sequence_paused").len(), pauses);
@@ -1563,7 +1561,7 @@ fn held_lights_can_be_skipped_before_anything_is_taken() {
     let core = start();
     let session = stopped_lights_with_the_cover_off(&core);
     core.done("skip_lights", json!({"session": session}));
-    let (_, count) = held(&core, &session);
+    let (_, count) = held(&core, &session, 1);
     let taken = exposures(&core.server);
 
     let said = core.done("skip_lights", json!({"session": session}));
