@@ -2103,19 +2103,108 @@ fn a_cutoff_that_ran_with_no_session_is_offered_to_be_stood_down() {
     assert_eq!(commanded(&rig.core.server, MOUNT), sent);
 }
 
-/// A claim kept after its session is still not stood down (ADR 0052).
+impl Rig {
+    /// A claim kept after its session, whose own cutoff has run and stopped
+    /// the mount. The session after it did not open.
+    fn kept_after_a_cutoff() -> Self {
+        let (rig, session) = Self::tracking_darks();
+        rig.confirm_mount();
+        rig.lose_the_session(&session);
+        rig.past_the_limit();
+        rig.core.until("the cutoff finished", |state| {
+            state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+        });
+        rig
+    }
+}
+
+/// Issue #407: the stand-down is offered on a claim kept after its session
+/// too, once its cutoff has finished. Answering sends nothing.
 #[test]
-fn a_claim_kept_after_its_session_is_offered_no_stand_down() {
-    let (rig, session) = Rig::tracking_darks();
-    rig.confirm_mount();
-    rig.lose_the_session(&session);
-    rig.past_the_limit();
-    rig.core.until("the cutoff finished", |state| {
-        state["mount"]["cutoff"]
-            .as_str()
-            .is_some_and(|text| text.contains("tracking was confirmed off"))
+fn a_claim_kept_after_its_session_is_offered_the_stand_down() {
+    let rig = Rig::kept_after_a_cutoff();
+    let offer = rig.prompt("cutoff_stand_down");
+    let text = offer["text"].as_str().unwrap();
+    assert!(text.contains("tracking was confirmed off"), "{text}");
+    let state = rig.core.state();
+    // It is not an earlier claim's.
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    assert_eq!(state["session"], Value::Null, "{state:#}");
+    let sent = commanded(&rig.core.server, MOUNT);
+    rig.confirm("cutoff_stand_down");
+    rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
     });
     rig.is_offered_nothing();
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+}
+
+/// The mount of a kept claim starts to track without being told, so its state
+/// is unknown: the offer is withdrawn, its answer is refused, the cutoff's
+/// report stays and nothing is sent.
+#[test]
+fn the_offer_on_a_kept_claim_lapses_when_the_mount_becomes_unknown() {
+    let rig = Rig::kept_after_a_cutoff();
+    let offered = rig.prompt("cutoff_stand_down")["id"].clone();
+    rig.connect_mount_elsewhere(true);
+    rig.core
+        .until("no offer", |state| state["prompt"].is_null());
+    let sent = commanded(&rig.core.server, MOUNT);
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": offered}));
+    assert_eq!(status, 409, "{said}");
+    rig.is_offered_nothing();
+    let state = rig.core.state();
+    assert!(state["mount"]["cutoff"].is_string(), "{state:#}");
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+}
+
+/// Issue #407: a claim that took over an earlier cutoff in a session still
+/// says it is in force once that session is gone, and offers to stand it down
+/// when the mount is stopped.
+#[test]
+fn an_earlier_cutoff_is_said_and_stood_down_on_a_claim_kept_after_its_session() {
+    let rig = Rig::kept_after_a_cutoff();
+    rig.core.server.set_sidereal_time(LST);
+    let second = rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    // Lets the first claim go, so that its cutoff does not act beside this.
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    rig.connect_mount_elsewhere(true);
+    rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+    });
+    rig.core.done("resume", json!({"session": second}));
+    rig.confirm("cutoff_limit");
+    rig.confirm("mount_state");
+    rig.core.until("the earlier cutoff said", |state| {
+        state["mount"]["cutoff_in_force"].is_string()
+    });
+    rig.lose_the_session(&second);
+
+    let state = rig.core.state();
+    let note = state["mount"]["cutoff_in_force"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no note: {state:#}"));
+    assert!(
+        note.contains("has not been stood down") && note.contains("mount command"),
+        "{note}"
+    );
+    assert!(!note.contains("flip"), "{note}");
+    rig.stop_and_be_offered();
+    assert!(rig.core.state()["mount"]["cutoff_in_force"].is_string());
+    let sent = commanded(&rig.core.server, MOUNT);
+    rig.confirm("cutoff_stand_down");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff"].is_null()
+    });
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+    rig.is_offered_nothing();
+    assert_eq!(commanded(&rig.core.server, MOUNT), sent);
 }
 
 /// The state says the stand-in runs, and the one started last does.
