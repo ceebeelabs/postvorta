@@ -68,7 +68,10 @@ fn a_failed_header_check_with_readable_pixels_is_quarantined_and_not_saved() {
     let error = result.wait().unwrap_err();
     assert!(matches!(error.cause, Cause::Quarantined(_)), "{error}");
     assert_eq!(error.kept, Some(quarantined(1, 1)));
-    assert!(error.to_string().contains("GAIN differs"), "{error}");
+    // The alert gives both values, so that a typing mistake can be told from
+    // a camera fault.
+    let said = "GAIN differs from the request or the camera (expected 139, delivered 140)";
+    assert!(error.to_string().contains(said), "{error}");
     drop((sink, frames));
 
     // One file, with its final name, in the folder of its own.
@@ -96,7 +99,7 @@ fn a_failed_header_check_with_readable_pixels_is_quarantined_and_not_saved() {
         unreachable!();
     };
     assert_eq!(*attempt, 1);
-    assert!(reason.contains("GAIN differs"), "{reason}");
+    assert!(reason.contains(said), "{reason}");
     assert_eq!(kept_path.as_deref(), Some(quarantined(1, 1).as_str()));
     assert_private(root.path());
 }
