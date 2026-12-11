@@ -739,7 +739,7 @@ impl Engine {
     /// Keeps a confirmed claim that has no session, in place of any earlier.
     fn keep(&mut self, claim: Option<Arc<Mount>>) {
         if let Some(mount) = &claim {
-            mount.keep_guider_connected(false);
+            mount.keep_guider_connected();
         }
         self.held = claim;
     }
@@ -750,7 +750,7 @@ impl Engine {
         if let Some(mount) = &self.mount
             && mount.confirmed()
         {
-            mount.keep_guider_connected(true);
+            mount.keep_guider_connected();
         }
     }
 
