@@ -113,4 +113,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0078](0078-offer-the-stand-down-after-every-finished-sequence.md) | Offer the cutoff stand-down after every finished sequence | Accepted |
 | [0079](0079-record-the-choice-made-with-an-operators-answer.md) | Record the choice made with an operator's answer | Accepted |
 | [0080](0080-record-answers-made-with-no-session.md) | Record the operator's answers made with no session | Accepted |
-| [0081](0081-wait-for-phd2-inside-the-cutoff-window.md) | Wait for PHD2 inside the cutoff window | Proposed |
+| [0081](0081-wait-for-phd2-inside-the-cutoff-window.md) | Wait for PHD2 inside the cutoff window | Accepted |

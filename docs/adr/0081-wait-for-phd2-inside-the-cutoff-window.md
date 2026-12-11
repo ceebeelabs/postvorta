@@ -2,7 +2,7 @@
 
 <!-- Write `Proposed`; the owner sets the final status. Date is the last status change. -->
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
