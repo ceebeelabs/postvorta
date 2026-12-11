@@ -4322,7 +4322,10 @@ fn a_new_cutoff_replaces_the_finished_report_that_was_held_and_the_refusals_hold
 
     // First report: the finished cutoff, held while nothing stands it down.
     let held = rig.gate.cutoff_report().unwrap();
-    assert_eq!((held.number, held.tracking_off), (1, TrackingOff::Confirmed));
+    assert_eq!(
+        (held.number, held.tracking_off),
+        (1, TrackingOff::Confirmed)
+    );
 
     // The operator finds the mount tracking past its limit and confirms it.
     // The cutoff is not ticked, so the first report is still the one held.
