@@ -105,4 +105,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0070](0070-tell-the-operator-of-skipped-lights-planned-again.md) | Tell the operator that skipped lights are planned again | Accepted |
 | [0071](0071-keep-the-last-stop-press-over-a-reload.md) | Keep the page's last Stop press over a reload | Accepted |
 | [0072](0072-stand-a-cutoff-down-on-a-claim-kept-after-its-session.md) | Stand a tracking cutoff down on a claim kept after its session | Accepted |
-| [0073](0073-read-phd2-after-a-kept-claim-connects.md) | Read PHD2 after a claim with no session connects | Proposed |
+| [0073](0073-read-phd2-after-a-kept-claim-connects.md) | Read PHD2 after a claim with no session connects | Accepted |

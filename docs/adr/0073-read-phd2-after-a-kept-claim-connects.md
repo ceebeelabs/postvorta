@@ -1,7 +1,7 @@
 # 0073. Read PHD2 after a claim with no session connects
 
-- Status: Proposed
-- Date: 2026-12-10
+- Status: Accepted
+- Date: 2026-12-11
 
 ## Context
 
