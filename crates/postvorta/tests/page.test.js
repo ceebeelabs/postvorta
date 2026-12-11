@@ -11,7 +11,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const ui = (name) => readFileSync(join(__dirname, "..", "ui", name), "utf8");
-const BUTTONS = ["resume", "skip-lights", "hold-mount", "start", "open", "again"];
+const BUTTONS = ["resume", "skip-lights", "hold-mount", "start", "open", "again", "start-anyway"];
 
 class Element {
   constructor(tag) {
@@ -408,7 +408,7 @@ test("the buttons are off while a command is being sent", async () => {
 test("a stopped capture path keeps Start and Resume off, and Stop on", () => {
   const page = load();
   page.say({ capture_path: { stopped: true, why: "a test" } });
-  assert.deepEqual(page.off(), ["resume", "start"]);
+  assert.deepEqual(page.off(), ["resume", "start", "start-anyway"]);
   assert.equal(page.el("stop").disabled, false);
 });
 
@@ -573,6 +573,73 @@ test("a position that cannot be read starts nothing", () => {
     const page = start(fields);
     assert.equal(page.requests.length, 0);
     assert.match(page.el("plan-said").textContent, /^Block 1, (RA|Dec): /);
+  }
+});
+
+// ---- A dark or bias block that matches no light ----
+
+const WARNING = "block 2 (dark) has gain 21 and offset 80";
+const HELD = { status: "needs_confirmation", reason: WARNING };
+
+// A start that the core held back with its warning.
+async function held() {
+  const page = start({});
+  page.requests[0].answer(409, HELD);
+  await page.settle();
+  return page;
+}
+
+test("a held start shows the warning, and its confirmation sends the same plan", async () => {
+  const page = await held();
+  assert.equal(page.el("mismatch").hidden, false);
+  assert.equal(page.el("mismatch-text").textContent, WARNING);
+  // Not at once, so that a double tap does not confirm it unread.
+  assert.equal(page.el("start-anyway").disabled, true);
+  page.advance(1000);
+  page.el("start-anyway").click();
+  const [first, again] = page.requests.map((request) => JSON.parse(request.body));
+  assert.equal(first.confirm_calibration_mismatch, undefined);
+  assert.equal(again.confirm_calibration_mismatch, true);
+  assert.equal(again.type, "start");
+  assert.deepEqual(again.plan, first.plan);
+  assert.notEqual(again.command_id, first.command_id);
+  assert.equal(page.el("mismatch").hidden, true);
+});
+
+test("the confirmation is not offered without a warning", async () => {
+  const page = start({});
+  assert.equal(page.el("mismatch").hidden, true);
+  page.requests[0].answer(409, { status: "refused", reason: "no camera is configured" });
+  await page.settle();
+  assert.equal(page.el("mismatch").hidden, true);
+});
+
+test("an edit of the plan, a Stop or a new run withdraws the offer", async () => {
+  const withdrawals = [
+    (page) => page.el("plan").listeners.input(),
+    (page) => page.el("plan").listeners.change(),
+    (page) => page.el("add-block").click(),
+    (page) => page.run("blocks[0].box.children.at(-1)").click(),
+    (page) => page.el("stop").click(),
+    (page) => page.say({ run_id: "another" }),
+  ];
+  for (const withdraw of withdrawals) {
+    const page = await held();
+    withdraw(page);
+    assert.equal(page.el("mismatch").hidden, true, String(withdraw));
+  }
+});
+
+test("a warning for a plan that was edited or stopped meanwhile offers nothing", async () => {
+  for (const meanwhile of [
+    (page) => page.el("plan").listeners.input(),
+    (page) => page.el("stop").click(),
+  ]) {
+    const page = start({});
+    meanwhile(page);
+    page.requests[0].answer(409, HELD);
+    await page.settle();
+    assert.equal(page.el("mismatch").hidden, true, String(meanwhile));
   }
 });
 

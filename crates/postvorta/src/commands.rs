@@ -43,6 +43,12 @@ impl Reply {
         Self::with(409, "refused", why)
     }
 
+    /// Nothing was done: the same may be asked again with the operator's
+    /// confirmation of what `warning` says.
+    pub(crate) fn needs_confirmation(warning: impl Into<String>) -> Self {
+        Self::with(409, "needs_confirmation", warning)
+    }
+
     fn with(status: u16, word: &str, why: impl Into<String>) -> Self {
         let reason = crate::snapshot::plain_text(&why.into());
         Self {
@@ -57,7 +63,13 @@ impl Reply {
 pub(crate) enum Command {
     /// A new session with this plan, which is the whole of it. `undithered`
     /// are the blocks that say nothing of dithering.
-    Start { plan: Plan, undithered: Vec<usize> },
+    /// `confirmed_mismatch` is the operator's confirmation of dark or bias
+    /// blocks that match no light block.
+    Start {
+        plan: Plan,
+        undithered: Vec<usize>,
+        confirmed_mismatch: bool,
+    },
     /// The paused sequence goes on, or the session `session` on disk is
     /// opened.
     Resume { session: Option<SessionId> },
@@ -267,7 +279,7 @@ fn is_id(id: &str) -> bool {
 fn command(request: &Map<String, Value>) -> Result<Command, String> {
     let kind = text(request, "type").ok_or("type is missing")?;
     let own: &[&str] = match kind {
-        "start" => &["plan"],
+        "start" => &["plan", "confirm_calibration_mismatch"],
         "resume" => &["session"],
         "mount" => &[],
         "skip_lights" => &["session"],
@@ -295,6 +307,12 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
             Command::Start {
                 plan: Plan::from_json(given).map_err(|error| error.to_string())?,
                 undithered: undithered(given),
+                confirmed_mismatch: match request.get("confirm_calibration_mismatch") {
+                    None => false,
+                    Some(value) => value
+                        .as_bool()
+                        .ok_or("confirm_calibration_mismatch is true or false")?,
+                },
             }
         }
         "resume" => Command::Resume {
@@ -462,6 +480,7 @@ mod tests {
         wrong(r#","type":"resolve","prompt_id":"p","frame":7"#);
         wrong(r#","type":"resolve","prompt_id":"p","frame":"nonsense""#);
         wrong(r#","type":"start","plan":[]"#);
+        wrong(r#","type":"start","plan":{"blocks":[]},"confirm_calibration_mismatch":"true""#);
         wrong(r#","type":"start","plan":{"blocks":[],"zzz":1}"#);
         wrong(r#","type":7"#);
         // The common keys too.
