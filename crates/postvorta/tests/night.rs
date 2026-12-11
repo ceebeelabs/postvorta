@@ -514,6 +514,26 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
         };
         let kind = header.iter().find(|c| c.starts_with("IMAGETYP")).unwrap();
         assert!(kind.contains(wanted), "{id}: {kind}");
+        // A light carries the name of the slot it was taken through: the
+        // first two through slot 1, the next two through slot 2. Darks and
+        // bias frames name no filter.
+        let filter = header.iter().find(|c| c.starts_with("FILTER "));
+        let wanted_filter = match planned.iter().position(|p| p == id).unwrap() {
+            0..=1 => Some("Red"),
+            2..=3 => Some("Green"),
+            _ => None,
+        };
+        match wanted_filter {
+            Some(name) => {
+                assert!(
+                    filter.is_some_and(
+                        |c| c.starts_with("FILTER  = ") && c.contains(&format!("'{name}"))
+                    ),
+                    "{id}: {filter:?}"
+                )
+            }
+            None => assert_eq!(filter, None, "{id}"),
+        }
     }
 
     // The two filters: lights through slot 1 and 2, in that order.
@@ -556,6 +576,20 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
         wheel,
         ["CONNECTION", "FILTER_SLOT"].map(String::from).into()
     );
+    // The slots asked for, in the order asked: one request for each light,
+    // two through slot 1 and then two through slot 2.
+    let slots: Vec<String> = core
+        .server
+        .received()
+        .into_iter()
+        .filter(|r| r.element.name.starts_with("new"))
+        .filter(|r| r.element.attribute("device") == Some(FILTER_WHEEL))
+        .filter(|r| r.element.attribute("name") == Some("FILTER_SLOT"))
+        .flat_map(|r| r.element.children)
+        .filter(|c| c.attribute("name") == Some("FILTER_SLOT_VALUE"))
+        .map(|c| c.text)
+        .collect();
+    assert_eq!(slots, ["1", "1", "2", "2"], "{slots:?}");
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     for request in phd2.received() {
         *tally.entry(request.method).or_default() += 1;
