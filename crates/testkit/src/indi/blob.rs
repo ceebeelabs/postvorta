@@ -75,13 +75,30 @@ pub(super) fn message(
     out.into_bytes()
 }
 
-/// Rewrites the `IMAGETYP` and `EXPTIME` cards of the first header block, if
-/// it has them. `kind` of `None` leaves the type as it is.
-pub(super) fn say_what_was_asked(image: &mut [u8], kind: Option<&str>, seconds: f64) {
+/// What an exposure was asked for with. A `None` leaves its card as it is.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Asked {
+    pub kind: Option<&'static str>,
+    pub seconds: f64,
+    pub gain: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// Rewrites the `IMAGETYP`, `EXPTIME`, `GAIN` and `OFFSET` cards of the first
+/// header block, if it has them.
+pub(super) fn say_what_was_asked(image: &mut [u8], asked: Asked) {
+    let Asked {
+        kind,
+        seconds,
+        gain,
+        offset,
+    } = asked;
     for card in image.as_chunks_mut::<80>().0.iter_mut().take(36) {
-        let text = match (&card[..9], kind) {
-            (b"IMAGETYP=", Some(kind)) => format!("IMAGETYP= '{kind}'"),
-            (b"EXPTIME =", _) => format!("EXPTIME = {seconds:>20}"),
+        let text = match (&card[..9], kind, gain, offset) {
+            (b"IMAGETYP=", Some(kind), ..) => format!("IMAGETYP= '{kind}'"),
+            (b"EXPTIME =", ..) => format!("EXPTIME = {seconds:>20}"),
+            (b"GAIN    =", _, Some(gain), _) => format!("GAIN    = {gain:>20}"),
+            (b"OFFSET  =", .., Some(offset)) => format!("OFFSET  = {offset:>20}"),
             _ => continue,
         };
         card.copy_from_slice(format!("{text:<80}").as_bytes());

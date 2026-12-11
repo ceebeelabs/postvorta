@@ -220,10 +220,10 @@ struct Inner {
     /// How many exposures are still taken before one that does not end.
     hang_after: Option<usize>,
     image: Vec<u8>,
-    /// The image says the type and exposure of the latest request.
+    /// The image says what the latest exposure was asked for with.
     follows_the_request: bool,
-    /// The `IMAGETYP` and the seconds of the latest exposure.
-    asked: Option<(Option<&'static str>, f64)>,
+    /// What the latest exposure was asked for with.
+    asked: Option<blob::Asked>,
     stopping: bool,
 }
 
@@ -521,7 +521,12 @@ impl Inner {
         };
         self.cancel(device, "CCD_EXPOSURE");
         self.update(device, "CCD_EXPOSURE", State::Busy, &[(member, value)]);
-        self.asked = Some((self.image_type(device), seconds));
+        self.asked = Some(blob::Asked {
+            kind: self.image_type(device),
+            seconds,
+            gain: self.control(device, "Gain"),
+            offset: self.control(device, "Offset"),
+        });
         match self.hang_after {
             Some(0) => {
                 self.hang_after = None;
@@ -549,6 +554,13 @@ impl Inner {
             "FRAME_BIAS" => Some("Bias Frame"),
             _ => None,
         }
+    }
+
+    /// What the camera control `member` is set to, if the camera has it.
+    fn control(&mut self, device: &str, member: &str) -> Option<f64> {
+        let property = self.find(device, "CCD_CONTROLS")?;
+        let found = property.members.iter().find(|m| m.name == member)?;
+        found.value.parse().ok()
     }
 
     fn move_filter(&mut self, device: &str, values: &[(&str, &str)]) {
@@ -627,8 +639,8 @@ impl Inner {
         }
         let fault = self.blob_fault;
         let mut image = self.image.clone();
-        if let (true, Some((kind, seconds))) = (self.follows_the_request, self.asked) {
-            blob::say_what_was_asked(&mut image, kind, seconds);
+        if let (true, Some(asked)) = (self.follows_the_request, self.asked) {
+            blob::say_what_was_asked(&mut image, asked);
         }
         let bytes = blob::message(device, name, &image, fault, self.plain_blobs);
         let slowly = self.blob_pause.take();
@@ -829,9 +841,10 @@ impl FakeIndiServer {
         self.shared.lock().image = bytes;
     }
 
-    /// From now on each image says, in its `IMAGETYP` and `EXPTIME` cards,
-    /// the frame type and exposure that were asked for. An image without
-    /// those cards goes as it is.
+    /// From now on each image says, in its `IMAGETYP`, `EXPTIME`, `GAIN` and
+    /// `OFFSET` cards, the frame type and exposure that were asked for and
+    /// the gain and offset the camera was set to then. A card the image lacks
+    /// is not added.
     pub fn image_follows_the_request(&self) {
         self.shared.lock().follows_the_request = true;
     }
