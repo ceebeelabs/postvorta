@@ -4171,3 +4171,146 @@ fn the_recorded_states_fill_what_the_page_shows() {
     unfilled("state", &states, &mut found);
     assert_eq!(found, Vec::<String>::new());
 }
+
+/// Issue #415, ADR 0080: the answers made with no session are recorded in a
+/// log of the run, outside the session folders.
+#[test]
+fn the_answers_made_with_no_session_are_recorded_in_the_runs_log() {
+    let rig = Rig::tracking_with_no_session();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    rig.core.server.set_sidereal_time(LST);
+    rig.confirm("mount_state");
+    rig.core.until("a running cutoff", |state| {
+        state["mount"]["cutoff_running"] == true && state["prompt"].is_null()
+    });
+    let records = rig.core.logged(2);
+    let kinds: Vec<_> = records.iter().map(|r| r["prompt"].clone()).collect();
+    assert_eq!(kinds, ["cutoff_limit", "mount_state"], "{records:#?}");
+    assert_eq!(
+        records[0]["choice"]["cutoff_limits"]["h_max_seconds"],
+        900.0
+    );
+    assert_eq!(
+        records[0]["choice"]["cutoff_limits"]["h_end_seconds"],
+        3600.0
+    );
+    assert!(records[1]["choice"].is_null(), "{records:#?}");
+    for (record, seq) in records.iter().zip([1, 2]) {
+        assert_eq!(record["type"], "operator_answered");
+        assert_eq!(record["v"], 15);
+        assert_eq!(record["seq"], seq);
+        // The readings are ADR 0064's: no position and no serial number.
+        let readings = record["readings"].to_string();
+        assert!(!readings.contains("position"), "{readings}");
+        assert!(!readings.contains("serial"), "{readings}");
+    }
+    assert!(
+        records[1]["readings"]["mount"]["tracking"]["value"] == "on",
+        "{records:#?}"
+    );
+    // One file, of this run, and no session's folder.
+    let logs = rig.core.answer_logs();
+    assert_eq!(logs.len(), 1);
+    assert!(
+        logs[0]
+            .0
+            .ends_with(&format!("-{}.jsonl", records[0]["run"].as_str().unwrap()))
+    );
+    assert_eq!(rig.core.sessions(), 0);
+}
+
+#[test]
+fn the_stand_down_with_no_session_is_recorded() {
+    let rig = Rig::kept_after_a_cutoff();
+    // Made with a session, and so in its journal, not in the log.
+    assert!(rig.core.answer_logs().is_empty());
+    rig.prompt("cutoff_stand_down");
+    rig.confirm("cutoff_stand_down");
+    let records = rig.core.logged(1);
+    assert_eq!(records[0]["prompt"], "cutoff_stand_down", "{records:#?}");
+    assert_eq!(records[0]["v"], 15);
+}
+
+#[test]
+fn a_session_answers_go_to_its_journal_and_leave_no_log() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    assert!(!rig.core.answers(&session).is_empty());
+    assert!(rig.core.answer_logs().is_empty());
+    assert!(!rig.core.answer_folder().exists());
+}
+
+#[test]
+fn an_answer_that_is_not_taken_writes_no_record() {
+    let rig = Rig::tracking_with_no_session();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    rig.core.stop();
+    rig.core.until("the question withdrawn", |state| {
+        state["prompt"].is_null() && state["stop"]["mount"]["state"] == "done"
+    });
+    // Only the limits' approval was taken.
+    let records = rig.core.logged(1);
+    assert_eq!(records[0]["prompt"], "cutoff_limit");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.core.logged(1).len(), 1);
+}
+
+#[test]
+fn a_log_that_cannot_be_written_is_said_and_delays_nothing() {
+    let rig = Rig::tracking_with_no_session();
+    // A file where the folder goes: nothing can be made in it.
+    fs::write(rig.core.answer_folder(), b"").unwrap();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    rig.core.server.set_sidereal_time(LST);
+    rig.confirm("mount_state");
+    let state = rig.core.until("the cutoff and the message", |state| {
+        state["mount"]["cutoff_running"] == true
+            && state["messages"].to_string().contains("not recorded")
+    });
+    assert_eq!(state["session"], Value::Null, "{state:#}");
+    assert_eq!(state["mount"]["alert"], Value::Null, "{state:#}");
+    // Stop is sent all the same.
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"] == "done"
+    });
+    assert_eq!(rig.mount_sent(ABORT), 1);
+}
+
+#[test]
+fn at_start_the_files_of_the_thirty_most_recent_runs_are_kept() {
+    let rig = Rig::start();
+    let folder = rig.core.answer_folder();
+    fs::create_dir_all(&folder).unwrap();
+    for n in 0..33 {
+        fs::write(
+            folder.join(format!("20260101T{n:02}0000000Z-r{n}.jsonl")),
+            b"",
+        )
+        .unwrap();
+    }
+    fs::write(folder.join("notes.txt"), b"").unwrap();
+    let _running = rig.restart();
+    let until = Instant::now() + Duration::from_secs(10);
+    let listed = || -> Vec<String> {
+        fs::read_dir(&folder)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    while listed().len() > 31 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let names = listed();
+    assert_eq!(names.len(), 31, "{names:?}");
+    assert!(names.contains(&"notes.txt".to_owned()));
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.contains("-r0.") || name.contains("-r2."))
+    );
+    assert!(names.iter().any(|name| name.contains("-r3.")));
+}
