@@ -27,6 +27,10 @@ use crate::{Cause, Clock, Contradiction, Phase, State};
 /// command is sent without it (ADR 0024). A design choice, not a measurement.
 pub const JOURNAL_WAIT: Duration = Duration::from_secs(2);
 
+/// The least time between a refused `stop_capture` and the next one, which
+/// is sent only once PHD2's state is read again (ADR 0081).
+const GUIDER_AGAIN: Duration = Duration::from_secs(1);
+
 /// Seconds of clock time for each hour of hour angle: about 3590 (a sidereal
 /// hour is a little shorter than a clock hour). The documents give "about
 /// 3590"; the exact figure is a little more, so this is on the safe side for
@@ -627,6 +631,10 @@ enum Stage<'g> {
     Guider {
         intent: Option<Intended<'g>>,
         sending: Option<(StepId, Boxed<'g, Option<Outcome>>)>,
+        /// After a stop that was refused, with nothing sent (PHD2 is away):
+        /// the earliest time to try again, and what the refusal said. It is
+        /// tried again only once PHD2's state is read again (ADR 0081).
+        again: Option<(Instant, String)>,
     },
     /// Waiting for neither guide pulse to be busy.
     Drain,
@@ -930,6 +938,7 @@ where
                         self.stage = Stage::Guider {
                             intent: None,
                             sending: None,
+                            again: None,
                         };
                     }
                 }
@@ -992,10 +1001,19 @@ where
     }
 
     /// Stops PHD2's capture. It is skipped without a guider and when PHD2
-    /// already reads `Stopped`. By the limit it is given up on, with an alert.
+    /// already reads `Stopped`. A stop that is refused, nothing having been
+    /// sent because PHD2 is not connected, waits while the window lasts
+    /// without sending anything, and is sent again only once PHD2's state is
+    /// read again, which the background reconnect brings about (ADR 0081). The cutoff makes no connection
+    /// of its own. By the limit it is given up on, with an alert.
     async fn guider(&mut self, state: &State, past: bool, now: Instant, new: &mut Vec<Alert>) {
         let gate = self.gate;
-        let Stage::Guider { intent, sending } = &mut self.stage else {
+        let Stage::Guider {
+            intent,
+            sending,
+            again,
+        } = &mut self.stage
+        else {
             return;
         };
         // Skipped only while nothing was submitted: a stop that was submitted
@@ -1004,6 +1022,19 @@ where
         if unstarted && (!gate.guider_present() || gate.guider_stopped() == Some(true)) {
             self.stage = Stage::Drain;
             return;
+        }
+        if let Some((at, why)) = again.as_ref() {
+            if past {
+                let why = why.clone();
+                self.raise(Alert::GuiderNotStopped(why), new);
+                self.stage = Stage::Drain;
+                return;
+            }
+            // Nothing is sent, or journaled, while the connection is not back.
+            if now < *at || !gate.guider_reads_state() {
+                return;
+            }
+            *again = None;
         }
         if sending.is_none() {
             if let State::Unknown(cause) = state {
@@ -1026,7 +1057,7 @@ where
                 }
             }
         }
-        let Stage::Guider { sending, .. } = &mut self.stage else {
+        let Stage::Guider { sending, again, .. } = &mut self.stage else {
             return;
         };
         let Some((id, future)) = sending else {
@@ -1038,6 +1069,16 @@ where
                 // `None`: there is no guider, which was checked above.
                 let outcome = answer.unwrap_or(Outcome::Done);
                 gate.record_cutoff_outcome(id, &outcome);
+                // Refused: nothing was sent, so PHD2 is away, or the stop was
+                // withdrawn. Sending it again cannot do harm, and the limit
+                // ends the wait.
+                if let Outcome::Refused(why) = &outcome
+                    && !past
+                {
+                    *sending = None;
+                    *again = Some((now + GUIDER_AGAIN, why.clone()));
+                    return;
+                }
                 if outcome != Outcome::Done || gate.guider_stopped() != Some(true) {
                     let why = match &outcome {
                         Outcome::Done => "PHD2 does not read Stopped".to_string(),
