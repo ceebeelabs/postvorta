@@ -43,6 +43,8 @@ pub trait FileSystem: Send + Sync {
 pub struct Listed {
     pub name: String,
     pub directory: bool,
+    /// A regular file: not a directory, a link or another kind of entry.
+    pub file: bool,
 }
 
 pub trait FrameFile: Write + Seek + Send {
@@ -107,9 +109,11 @@ impl FileSystem for Disk {
         let mut found = fs::read_dir(directory)?
             .map(|entry| {
                 let entry = entry?;
+                let kind = entry.file_type()?;
                 Ok(Listed {
                     name: entry.file_name().to_string_lossy().into_owned(),
-                    directory: entry.file_type()?.is_dir(),
+                    directory: kind.is_dir(),
+                    file: kind.is_file(),
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
