@@ -29,9 +29,11 @@ let sending = false;
 // The capture path has stopped in this run: only a restart goes on.
 let pathStopped = false;
 let stops = 0; // Presses of Stop on this page.
-// The latest of them as the core numbered it, {run_id, press}; empty while that
-// is not known, and null before this page has pressed Stop.
-let lastPress = null;
+// The latest press of Stop in this tab as the core numbered it, {run_id,
+// press}; empty while that is not known, and null before there is one. It is
+// kept over a reload (ADR 0071).
+const PRESS_KEY = "postvorta-last-stop";
+let lastPress = recall();
 let unanswered = null; // A command that may be sent again, as it was.
 const drawn = new Map(); // What each part of the page was last made from.
 
@@ -42,6 +44,23 @@ function draw(name, from, build) {
   if (drawn.get(name) === key) return;
   drawn.set(name, key);
   build();
+}
+
+// A browser that keeps nothing must not keep the page, or Stop, from working.
+function recall() {
+  try {
+    return JSON.parse(sessionStorage.getItem(PRESS_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function remember() {
+  try {
+    sessionStorage.setItem(PRESS_KEY, JSON.stringify(lastPress));
+  } catch {
+    // The page still knows of the press until it is reloaded.
+  }
 }
 
 // ---- Commands (ADR 0009) ----
@@ -113,6 +132,7 @@ async function stop() {
   stops += 1;
   const mine = stops;
   lastPress = {};
+  remember();
   drawStopResult();
   unanswered = null;
   byId("again").hidden = true;
@@ -134,7 +154,10 @@ async function stop() {
       say("Postvorta received Stop. This does not say that anything has stopped.");
       // Without the number the result stays marked.
       const reply = await answer.text().then(JSON.parse).catch(() => ({}));
-      if (mine === stops) lastPress = { run_id: reply.run_id, press: reply.press };
+      if (mine === stops) {
+        lastPress = { run_id: reply.run_id, press: reply.press };
+        remember();
+      }
       drawStopResult();
     } else {
       say(`Stop was REFUSED (${answer.status}). Check the equipment and stop it by hand.`);
@@ -592,11 +615,12 @@ function number(text, what, whole) {
 }
 
 // The parts of a position written with marks, each part followed by its own:
-// h, m and s for hours; degree, minute and second marks (typed or typographic)
-// for degrees. null if the text is not written that way. Hours never take
+// h, m and s for hours; degree, minute and second marks for degrees (' and ",
+// the prime signs, or the closing curly quotes ’ and ” that a keyboard may put
+// for ' and "). null if the text is not written that way. Hours never take
 // degree marks, which would be wrong by a factor of 15.
 function marked(text, hours) {
-  const [first, second, third] = hours ? ["h", "m", "s"] : ["°", "['′]", '["″]'];
+  const [first, second, third] = hours ? ["h", "m", "s"] : ["°", "['′’]", '["″”]'];
   const part = "(\\d+(?:\\.\\d*)?|\\.\\d+)\\s*";
   const form = new RegExp(`^${part}${first}(?:\\s*${part}${second}(?:\\s*${part}${third})?)?$`);
   const found = form.exec(text);
