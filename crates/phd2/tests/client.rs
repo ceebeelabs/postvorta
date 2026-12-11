@@ -306,6 +306,34 @@ fn losing_the_connection_is_reported_and_nothing_is_reconnected() {
 }
 
 #[test]
+fn a_connection_has_answered_only_once_a_request_on_it_has() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (client, _control) = open(&server, expected()).await;
+        // What PHD2 sends unasked is no answer.
+        caught_up(&client).await;
+        assert!(!client.has_answered());
+        client.drop_if_silent().await;
+        assert!(client.has_answered());
+        // The next connection starts over, and an error is an answer too.
+        server.drop_connections();
+        timeout(LONG, async {
+            while client.standing().is_some() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the loss was not seen");
+        assert!(!client.has_answered());
+        client.connect(LONG).await.unwrap();
+        assert!(!client.has_answered());
+        server.fail_next("get_app_state", "busy");
+        client.drop_if_silent().await;
+        assert!(client.has_answered());
+    });
+}
+
+#[test]
 fn a_connection_that_no_longer_answers_is_closed() {
     runtime(async {
         let server = FakePhd2Server::start().unwrap();

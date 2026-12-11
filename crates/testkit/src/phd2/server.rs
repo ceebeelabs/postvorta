@@ -98,6 +98,8 @@ enum Damage {
 struct Inner {
     state: PhdState,
     connections: Vec<Connection>,
+    /// Whether a new connection is stalled from the start.
+    stall_new: bool,
     accepted: u64,
     received: Vec<Request>,
     malformed: Vec<(u64, &'static str)>,
@@ -692,6 +694,7 @@ impl FakePhd2Server {
             inner: Mutex::new(Inner {
                 state: PhdState::default(),
                 connections: Vec::new(),
+                stall_new: false,
                 accepted: 0,
                 received: Vec::new(),
                 malformed: Vec::new(),
@@ -922,6 +925,12 @@ impl FakePhd2Server {
         }
     }
 
+    /// Fault: while `on`, a new connection is accepted, sent nothing and has
+    /// none of its requests run. Turning it off leaves those stalled.
+    pub fn stall_new_connections(&self, on: bool) {
+        self.shared.lock().stall_new = on;
+    }
+
     /// Fault: closes every connection. New ones are still accepted.
     pub fn drop_connections(&self) {
         self.shared.lock().disconnect_all();
@@ -1029,7 +1038,7 @@ fn accept(stream: TcpStream, shared: &Arc<Shared>) {
         id,
         stream,
         queue,
-        stalled: false,
+        stalled: inner.stall_new,
     };
     for bytes in inner.catch_up() {
         connection.send(Outgoing::Bytes(bytes));
