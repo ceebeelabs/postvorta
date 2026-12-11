@@ -286,9 +286,33 @@ fn serve_for_a_walkthrough() {
     } = Rig::walkthrough();
     core.walkthrough(
         "a light: target First, RA 6, Dec 20, filter slot 2, any exposure, gain 139, offset 21; \
-         a dark or bias: gain 139, offset 21",
+         a dark or bias: gain 139, offset 21. The camera reports a gain of 0 to 600 and an \
+         offset of 0 to 100: a block with offset 139 is refused",
         Some(&mut phd2),
     );
+}
+
+/// Issue #452: a dark typed with gain 139 and offset 21 the wrong way round
+/// is refused when the session would start, and no exposure is sent. The fake
+/// camera reports a gain of 0 to 600 and an offset of 0 to 100.
+#[test]
+fn the_walkthrough_refuses_a_gain_and_offset_typed_the_wrong_way_round() {
+    let rig = Rig::walkthrough();
+    let mut swapped = darks(1);
+    swapped["gain"] = json!(21);
+    swapped["offset"] = json!(139);
+    let said = rig.core.done(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": [lights(2), swapped]}}),
+    );
+    assert_eq!(said["outcome"], "needs_confirmation", "{said}");
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    let (status, said) = rig.core.send(&body);
+    assert_eq!(status, 409, "{said}");
+    let why = "block 2 asks for offset 139; the camera reports a range of 0 to 100";
+    assert!(said.to_string().contains(why), "{said}");
+    assert_eq!(rig::exposures(&rig.core.server), 0);
 }
 
 /// Issue #391: one light and one dark finish, and after `restart` the claim of

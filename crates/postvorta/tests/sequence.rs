@@ -29,7 +29,7 @@ use postvorta_store::journal::{
     Cooler, Entry, Environment, Finding, FindingDecision, Journal, RecordedStep, SessionStart,
 };
 use postvorta_store::reconcile::{Acceptance, Cover, Report, Resolution, accept, reconcile};
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, State};
+use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, Property, State};
 use rig::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -722,6 +722,148 @@ fn a_filter_slot_the_wheel_does_not_name_is_refused_before_a_start() {
     });
 }
 
+/// A dark block with these controls, the second block of a plan.
+fn dark_with(gain: i32, offset: i32) -> Block {
+    Block::Dark {
+        seconds: 0.05,
+        count: 1,
+        gain,
+        offset,
+    }
+}
+
+/// What a new sequence of `plan` is refused for, with a camera that reports
+/// what `change` makes of the fake's controls. Nothing may be sent to the
+/// controls or the exposure either way.
+async fn refusal_of(plan: Plan, change: impl FnOnce(&mut Property)) -> Option<String> {
+    let (spy, root, server) = (Spy::default(), TempRoot::new(), fake());
+    let session = create_for(&root, &spy, &plan).await;
+    let devices = devices(&root, &server, &session).await.unwrap();
+    let mut controls = server.property(CAMERA, "CCD_CONTROLS").unwrap();
+    change(&mut controls);
+    let wanted: Vec<(f64, f64)> = controls
+        .members
+        .iter()
+        .map(|member| (member.range.0, member.range.1))
+        .collect();
+    server.define(controls);
+    until(&devices.client, |s| {
+        ["Gain", "Offset"]
+            .iter()
+            .zip(&wanted)
+            .all(|(name, &(min, max))| {
+                let range = s.range(CAMERA, "CCD_CONTROLS", name);
+                range.map_or(min == max, |r| (r.min, r.max) == (min, max))
+            })
+    })
+    .await;
+    let made = Sequence::new(
+        capture(session, devices),
+        plan,
+        session_id(),
+        TokioTimer,
+        COOLING_WAIT,
+    );
+    let sent = commanded(&server, CAMERA);
+    for name in ["CCD_CONTROLS", "CCD_EXPOSURE"] {
+        assert!(sent.iter().all(|sent| sent != name), "{sent:?}");
+    }
+    made.err().map(|error| error.to_string())
+}
+
+#[test]
+fn a_gain_or_offset_outside_the_cameras_range_is_refused_before_a_start() {
+    runtime(async {
+        // The fake camera reports a gain of 0 to 600 and an offset of 0 to
+        // 100: gain 139 and offset 21 typed the wrong way round is refused.
+        for (gain, offset, said) in [
+            (
+                21,
+                139,
+                "block 2 asks for offset 139; the camera reports a range of 0 to 100",
+            ),
+            (
+                601,
+                21,
+                "block 2 asks for gain 601; the camera reports a range of 0 to 600",
+            ),
+            (
+                -1,
+                21,
+                "block 2 asks for gain -1; the camera reports a range of 0 to 600",
+            ),
+            (
+                139,
+                101,
+                "block 2 asks for offset 101; the camera reports a range of 0 to 100",
+            ),
+        ] {
+            let plan = plan_of(vec![light_block(1), dark_with(gain, offset)]);
+            let refused = refusal_of(plan, |_| {}).await.unwrap();
+            assert!(refused.contains(said), "{refused}");
+        }
+        // The ends of each range are in it.
+        for (gain, offset) in [(0, 0), (600, 100)] {
+            let plan = plan_of(vec![light_block(1), dark_with(gain, offset)]);
+            assert_eq!(refusal_of(plan, |_| {}).await, None);
+        }
+    });
+}
+
+#[test]
+fn a_camera_that_reports_no_range_refuses_no_gain_or_offset() {
+    runtime(async {
+        let plan = plan_of(vec![dark_with(100_000, 100_000)]);
+        // A range whose ends are equal is no range (`indiapi.h`).
+        let refused = refusal_of(plan, |controls| {
+            for member in &mut controls.members {
+                member.range = (0.0, 0.0, 0.0);
+            }
+        });
+        assert_eq!(refused.await, None);
+    });
+}
+
+#[test]
+fn resuming_checks_the_range_only_for_blocks_with_frames_to_take() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1), dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        assert!(matches!(
+            paused(sequence.run(&mut events).await),
+            Pause::NeedsCover { .. }
+        ));
+        drop(sequence);
+        let Bench {
+            server, spy, root, ..
+        } = bench;
+
+        let session = reopen(&root, &spy).await.unwrap();
+        let report = session.report.clone().unwrap();
+        let devices = devices(&root, &server, &session).await.unwrap();
+        // A range that leaves out the gain of both blocks. The light is saved.
+        let mut controls = server.property(CAMERA, "CCD_CONTROLS").unwrap();
+        controls.members[0].range = (0.0, 100.0, 1.0);
+        server.define(controls);
+        until(&devices.client, |s| {
+            s.range(CAMERA, "CCD_CONTROLS", "Gain")
+                .is_some_and(|range| range.max == 100.0)
+        })
+        .await;
+        let refused = Sequence::resume(
+            capture(session, devices),
+            plan.clone(),
+            session_id(),
+            TokioTimer,
+            COOLING_WAIT,
+            &report,
+        );
+        let why = refused.err().unwrap().to_string();
+        assert!(why.contains("block 2 asks for gain 139"), "{why}");
+    });
+}
+
 #[test]
 fn no_serial_or_site_is_in_the_journal_or_a_pause() {
     runtime(async {
@@ -777,6 +919,8 @@ impl Camera for Stub {
             bayer: Reading::Unknown(never()),
             gain: Reading::Unknown(never()),
             offset: Reading::Unknown(never()),
+            gain_range: None,
+            offset_range: None,
             temperature_celsius: Reading::Unknown(never()),
             cooler: Reading::Unknown(never()),
             exposure_seconds: Reading::Unknown(never()),
