@@ -226,12 +226,14 @@ impl Plan {
     }
 
     /// The dark and bias blocks that match no light block, for the operator to
-    /// confirm: a gain and offset pair no light has, or, for a dark, an
-    /// exposure time no light has. `None` where every one matches, and for a
-    /// plan with no light block, which is not checked.
+    /// confirm. A dark matches a light block with its exposure time, gain and
+    /// offset, all three; a bias one with its gain and offset. `None` where
+    /// every one matches, and for a plan with no light block, which is not
+    /// checked.
     pub fn calibration_mismatch(&self) -> Option<String> {
         let mut pairs: Vec<(i32, i32)> = Vec::new();
         let mut exposures: Vec<f64> = Vec::new();
+        let mut settings: Vec<(f64, (i32, i32))> = Vec::new();
         for block in &self.blocks {
             if let Block::Light {
                 seconds,
@@ -246,13 +248,21 @@ impl Plan {
                 if !exposures.contains(seconds) {
                     exposures.push(*seconds);
                 }
+                if !settings.contains(&(*seconds, (*gain, *offset))) {
+                    settings.push((*seconds, (*gain, *offset)));
+                }
             }
         }
         if pairs.is_empty() {
             return None;
         }
         let pair = |(gain, offset): (i32, i32)| format!("gain {gain} and offset {offset}");
-        let (mut found, mut wrong_pair, mut wrong_exposure) = (Vec::new(), false, false);
+        let both =
+            |seconds: f64, values| format!("an exposure of {seconds} s with {}", pair(values));
+        let mut found = Vec::new();
+        // What the lights' values are given for: a pair, an exposure, or a
+        // dark whose two are each some light's but not the same light's.
+        let (mut wrong_pair, mut wrong_exposure, mut apart) = (false, false, false);
         for (index, block) in self.blocks.iter().enumerate() {
             let (kind, gain, offset, seconds) = match block {
                 Block::Light { .. } => continue,
@@ -265,28 +275,47 @@ impl Plan {
                 Block::Bias { gain, offset, .. } => ("bias", *gain, *offset, None),
             };
             let at = index + 1;
-            if !pairs.contains(&(gain, offset)) {
+            let known_pair = pairs.contains(&(gain, offset));
+            if !known_pair {
                 found.push(format!("block {at} ({kind}) has {}", pair((gain, offset))));
                 wrong_pair = true;
             }
-            if let Some(seconds) = seconds.filter(|seconds| !exposures.contains(seconds)) {
+            let Some(seconds) = seconds else {
+                continue;
+            };
+            if !exposures.contains(&seconds) {
                 found.push(format!(
                     "block {at} ({kind}) has an exposure of {seconds} s"
                 ));
                 wrong_exposure = true;
+            } else if known_pair && !settings.contains(&(seconds, (gain, offset))) {
+                found.push(format!(
+                    "block {at} ({kind}) has {}",
+                    both(seconds, (gain, offset))
+                ));
+                apart = true;
             }
         }
         if found.is_empty() {
             return None;
         }
         let mut lights = Vec::new();
-        if wrong_pair {
-            let pairs: Vec<String> = pairs.into_iter().map(pair).collect();
-            lights.push(pairs.join(", or "));
-        }
-        if wrong_exposure {
-            let exposures: Vec<String> = exposures.iter().map(|s| format!("{s} s")).collect();
-            lights.push(format!("an exposure of {}", exposures.join(" or ")));
+        if apart {
+            // Each light's three values together, which says the rest too.
+            let settings: Vec<String> = settings
+                .into_iter()
+                .map(|(seconds, values)| both(seconds, values))
+                .collect();
+            lights.push(settings.join(", or "));
+        } else {
+            if wrong_pair {
+                let pairs: Vec<String> = pairs.into_iter().map(pair).collect();
+                lights.push(pairs.join(", or "));
+            }
+            if wrong_exposure {
+                let exposures: Vec<String> = exposures.iter().map(|s| format!("{s} s")).collect();
+                lights.push(format!("an exposure of {}", exposures.join(" or ")));
+            }
         }
         Some(format!(
             "these calibration blocks match no light block of the plan: {}. The light blocks \
@@ -683,8 +712,29 @@ mod tests {
             plan(blocks).calibration_mismatch()
         };
         assert_eq!(full().calibration_mismatch(), None);
-        // Each value is looked for among all the lights.
-        assert_eq!(mismatch(vec![dark(30.0, 100, 10), bias(0, 20)]), None);
+        // A dark may match any one of the lights; a bias only on the pair.
+        assert_eq!(
+            mismatch(vec![dark(60.0, 100, 10), dark(30.0, 0, 20), bias(0, 20)]),
+            None
+        );
+        // The exposure of one light and the pair of another match neither.
+        assert_eq!(
+            mismatch(vec![dark(30.0, 100, 10)]).unwrap(),
+            "these calibration blocks match no light block of the plan: block 3 (dark) has \
+             an exposure of 30 s with gain 100 and offset 10. The light blocks have an \
+             exposure of 60 s with gain 100 and offset 10, or an exposure of 30 s with gain \
+             0 and offset 20."
+        );
+        // Beside such a block, the others are still told what is wrong with
+        // them, and the lights' values are given once, together.
+        assert_eq!(
+            mismatch(vec![dark(60.0, 0, 20), bias(100, 20), dark(5.0, 100, 10)]).unwrap(),
+            "these calibration blocks match no light block of the plan: block 3 (dark) has \
+             an exposure of 60 s with gain 0 and offset 20; block 4 (bias) has gain 100 and \
+             offset 20; block 5 (dark) has an exposure of 5 s. The light blocks have an \
+             exposure of 60 s with gain 100 and offset 10, or an exposure of 30 s with gain \
+             0 and offset 20."
+        );
         // A pair is compared whole: each half of this one is some light's.
         assert_eq!(
             mismatch(vec![bias(100, 20)]).unwrap(),
