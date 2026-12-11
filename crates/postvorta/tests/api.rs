@@ -75,7 +75,8 @@ fn dark_image() -> Vec<u8> {
 fn serve_for_a_walkthrough() {
     walkthrough().walkthrough(
         "a light: any target, filter slot 2, any exposure, gain and offset; \
-         a dark or bias: any exposure, gain and offset. The camera reports a gain of 0 to 600 and \
+         a dark or bias: any exposure, gain and offset, \
+         but one that matches no light is warned of first. The camera reports a gain of 0 to 600 and \
          an offset of 0 to 100: a block outside them is refused",
         None,
     );
@@ -143,7 +144,13 @@ fn the_walkthrough_takes_any_gain_and_offset_in_range() {
     let mut dark = darks(1);
     dark["gain"] = json!(600);
     dark["offset"] = json!(0);
-    let session = core.start_plan(json!([light, dark]));
+    // The dark matches no light, which is warned of and confirmed.
+    let plan = json!({"cooling": null, "blocks": [light, dark]});
+    let said = core.done(
+        "start",
+        json!({"plan": plan, "confirm_calibration_mismatch": true}),
+    );
+    let session = said["session"].as_str().unwrap().to_owned();
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "cover");
     core.done("confirm", json!({"prompt_id": prompt}));
@@ -611,6 +618,83 @@ fn a_plan_that_asks_for_pointing_or_dithering_is_refused() {
     }
     assert_eq!(core.sessions(), 0);
     assert_eq!(rig::commands(&core.server), 0);
+}
+
+/// A light and a dark with its gain and offset swapped, both values inside the
+/// ranges the camera reports (issue #480).
+fn swapped() -> Value {
+    let mut light = lights(1);
+    light["gain"] = json!(80);
+    let mut dark = darks(1);
+    dark["gain"] = json!(21);
+    dark["offset"] = json!(80);
+    json!({"cooling": null, "blocks": [light, dark]})
+}
+
+#[test]
+fn a_dark_with_gain_and_offset_swapped_holds_the_start_until_confirmed() {
+    let core = walkthrough();
+    let (status, said) = core.command("start", json!({"plan": swapped()}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(said["status"], "needs_confirmation", "{said}");
+    let reason = said["reason"].as_str().unwrap();
+    for part in [
+        "block 2 (dark)",
+        "gain 21 and offset 80",
+        "gain 80 and offset 21",
+    ] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert_eq!(core.sessions(), 0);
+    assert_eq!(rig::commands(&core.server), 0);
+    let state = core.state();
+    assert_eq!(state["status"], "idle");
+    assert_eq!(state["prompt"], Value::Null);
+
+    let said = core.done(
+        "start",
+        json!({"plan": swapped(), "confirm_calibration_mismatch": true}),
+    );
+    assert!(said["session"].is_string(), "{said}");
+    core.until_status("paused");
+    assert_eq!(core.sessions(), 1);
+}
+
+#[test]
+fn a_dark_with_an_exposure_no_light_has_holds_the_start() {
+    let core = start();
+    let mut dark = darks(1);
+    dark["seconds"] = json!(0.1);
+    let plan = json!({"cooling": null, "blocks": [lights(1), dark]});
+    let (status, said) = core.command("start", json!({"plan": plan}));
+    assert_eq!(said["status"], "needs_confirmation", "{status} {said}");
+    let reason = said["reason"].as_str().unwrap();
+    for part in ["block 2 (dark)", "0.1 s", "0.05 s"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert_eq!(core.sessions(), 0);
+}
+
+/// A bias is not compared on exposure, a plan of darks only is not checked,
+/// and the confirmation of a start that nothing held changes nothing.
+#[test]
+fn what_is_not_a_mismatch_starts() {
+    let bias = json!({"type": "bias", "seconds": 0.001, "count": 1, "gain": 139, "offset": 21});
+    let mut lone = darks(1);
+    lone["gain"] = json!(7);
+    for (blocks, confirmed) in [
+        (json!([lights(1), bias]), false),
+        (json!([lone]), false),
+        (json!([lights(1), darks(1)]), true),
+    ] {
+        let core = walkthrough();
+        let mut more = json!({"plan": {"cooling": null, "blocks": blocks}});
+        if confirmed {
+            more["confirm_calibration_mismatch"] = json!(true);
+        }
+        let said = core.done("start", more);
+        assert!(said["session"].is_string(), "{said}");
+    }
 }
 
 #[test]

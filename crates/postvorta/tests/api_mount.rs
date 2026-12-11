@@ -210,9 +210,12 @@ impl Rig {
 
     /// Starts `blocks` and approves the cutoff: the session's ID.
     fn open(&self, blocks: Value) -> String {
+        // The rig's darks are shorter than its lights, to keep the tests
+        // short: a start with both is confirmed as meant.
         let said = self.core.done(
             "start",
-            json!({"plan": {"cooling": null, "blocks": blocks}}),
+            json!({"plan": {"cooling": null, "blocks": blocks},
+                "confirm_calibration_mismatch": true}),
         );
         assert_eq!(said["outcome"], "needs_confirmation", "{said}");
         let text = self.prompt("cutoff_limit")["text"].clone();
@@ -290,14 +293,17 @@ fn serve_for_a_walkthrough() {
     } = Rig::walkthrough();
     core.walkthrough(
         "a light: target First, RA 6, Dec 20, filter slot 2, any exposure, gain and offset; \
-         a dark or bias: any exposure, gain and offset. The camera reports a gain of 0 to 600 and an \
+         a dark or bias: any exposure, gain and offset, \
+         but one that matches no light is warned of first. The camera reports a gain of 0 to 600 and an \
          offset of 0 to 100: a block with offset 139 is refused",
         Some(&mut phd2),
     );
 }
 
 /// Issue #452: a dark typed with gain 139 and offset 21 the wrong way round
-/// is refused when the session would start, and no exposure is sent. The fake
+/// matches no light, so the start is first held back with a warning, before
+/// anything is asked about the mount (issue #480). Confirmed, it is refused
+/// when the session would start, and no exposure is sent. The fake
 /// camera reports a gain of 0 to 600 and an offset of 0 to 100.
 #[test]
 fn the_walkthrough_refuses_a_gain_and_offset_typed_the_wrong_way_round() {
@@ -305,10 +311,16 @@ fn the_walkthrough_refuses_a_gain_and_offset_typed_the_wrong_way_round() {
     let mut swapped = darks(1);
     swapped["gain"] = json!(21);
     swapped["offset"] = json!(139);
-    let said = rig.core.done(
-        "start",
-        json!({"plan": {"cooling": null, "blocks": [lights(2), swapped.clone()]}}),
-    );
+    let plan = json!({"cooling": null, "blocks": [lights(2), swapped]});
+    let (status, said) = rig.core.command("start", json!({"plan": plan}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(said["status"], "needs_confirmation", "{said}");
+    assert_eq!(rig.core.state()["prompt"], serde_json::Value::Null);
+    assert_eq!(rig.core.sessions(), 0);
+    assert!(commanded(&rig.core.server, MOUNT).is_empty());
+
+    let confirmed = json!({"plan": plan, "confirm_calibration_mismatch": true});
+    let said = rig.core.done("start", confirmed.clone());
     assert_eq!(said["outcome"], "needs_confirmation", "{said}");
     let id = rig.prompt("cutoff_limit")["id"].clone();
     let body = rig.core.body("confirm", json!({"prompt_id": id}));
@@ -329,10 +341,7 @@ fn the_walkthrough_refuses_a_gain_and_offset_typed_the_wrong_way_round() {
         commands.count()
     };
     let sent = (device_commands(), rig.phd2.received().len());
-    rig.core.done(
-        "start",
-        json!({"plan": {"cooling": null, "blocks": [lights(2), swapped]}}),
-    );
+    rig.core.done("start", confirmed);
     let id = rig.prompt("cutoff_limit")["id"].clone();
     let body = rig.core.body("confirm", json!({"prompt_id": id}));
     assert_eq!(rig.core.send(&body), (409, said));

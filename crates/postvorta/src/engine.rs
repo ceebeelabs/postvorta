@@ -439,6 +439,8 @@ enum Reopened {
 enum Next {
     /// Answer, with these members.
     Answer(Value),
+    /// A start held back until the operator confirms what this warns of.
+    Held(String),
     /// Answer, and run the sequence.
     Run(Value),
 }
@@ -721,7 +723,14 @@ impl Engine {
     async fn carry_out(&mut self, job: Job) {
         let (id, command, stops, answer) = job.split();
         let done = match command {
-            Command::Start { plan, undithered } => self.start(plan, &undithered, stops).await,
+            Command::Start {
+                plan,
+                undithered,
+                confirmed_mismatch,
+            } => {
+                self.start(plan, &undithered, confirmed_mismatch, stops)
+                    .await
+            }
             Command::Mount => self.hold_mount(stops),
             Command::SkipLights { session } => self.skip_lights(&id, session),
             Command::Resume { session: None } => self.go_on(stops),
@@ -736,6 +745,7 @@ impl Engine {
         let (reply, run) = match done {
             Ok(Next::Answer(more)) => (Reply::done(more), false),
             Ok(Next::Run(more)) => (Reply::done(more), true),
+            Ok(Next::Held(warning)) => (Reply::needs_confirmation(warning), false),
             Err(why) => (Reply::refused(why), false),
         };
         if run {
@@ -826,6 +836,7 @@ impl Engine {
         &mut self,
         mut plan: Plan,
         undithered: &[usize],
+        confirmed_mismatch: bool,
         stops: u64,
     ) -> Result<Next, String> {
         self.may_begin(stops)?;
@@ -843,8 +854,14 @@ impl Engine {
         plan.check().map_err(|error| error.to_string())?;
         servable(&plan, self.config.mount.is_some())?;
         ready_to_start(&self.config)?;
+        let mounted = self.mount_settings()?;
+        // After every refusal that needs no device, and before anything is
+        // asked, closed or made.
+        if !confirmed_mismatch && let Some(warning) = plan.calibration_mismatch() {
+            return Ok(Next::Held(warning));
+        }
         let opening = Opening::Start(Box::new(plan));
-        match self.mount_settings()? {
+        match mounted {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
             None => self.open(opening, None, None).await,
         }
