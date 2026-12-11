@@ -1238,6 +1238,31 @@ fn a_running_sequence_says_that_its_claim_has_no_phd2_connection() {
     says_without_phd2(&rig, None);
 }
 
+/// A connection that PHD2 takes and does not answer on is not said to be one:
+/// the notice stays until a new connection has answered (issue #440).
+#[test]
+fn the_state_says_without_phd2_until_a_new_connection_has_answered() {
+    let (mut rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.phd2.go_away();
+    says_without_phd2(&rig, Some(EARLIER));
+    rig.phd2.stall_new_connections(true);
+    let accepted = rig.phd2.accepted();
+    rig.phd2.come_back().unwrap();
+    // Over one unanswered connection and into the one that replaces it.
+    let deadline = Instant::now() + LONG;
+    while rig.phd2.accepted() < accepted + 2 {
+        assert!(Instant::now() < deadline, "not connected anew");
+        let state = rig.core.state();
+        let said = state["mount"]["cutoff_without_phd2"].as_str();
+        assert!(said.is_some_and(|text| text.contains(EARLIER)), "{state:#}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    rig.phd2.stall_new_connections(false);
+    says_without_phd2(&rig, None);
+}
+
 /// A mount never confirmed gets nothing from a cutoff, and nothing keeps PHD2
 /// connected for it: its claim is not said to be without it.
 #[test]

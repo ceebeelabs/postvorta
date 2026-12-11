@@ -106,12 +106,13 @@ pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send +
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
-/// Said while an open session's confirmed claim has no PHD2 connection
-/// (ADR 0061).
+/// Said while an open session's confirmed claim has no PHD2 connection that
+/// has answered (ADR 0061).
 const SESSION_WITHOUT_PHD2: &str = "The tracking cutoff of this session's mount has no \
      connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop \
      PHD2, and a guide pulse may then start the RA motor again after tracking is turned off.";
-/// Said while a kept claim has no PHD2 connection (ADR 0055).
+/// Said while a kept claim has no PHD2 connection that has answered
+/// (ADR 0055).
 const KEPT_WITHOUT_PHD2: &str = "The tracking cutoff of the mount as confirmed earlier has no \
      connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop \
      PHD2, and a guide pulse may then start the RA motor again after tracking is turned off.";
@@ -2256,7 +2257,7 @@ impl Engine {
             (self.held.as_ref(), KEPT_WITHOUT_PHD2),
         ]
         .into_iter()
-        .find_map(|(mount, text)| (!mount?.guider_connected()).then_some(text));
+        .find_map(|(mount, text)| (!mount?.guider_answered()).then_some(text));
         let state = match shown.gate().state() {
             State::Known(phase) => phase.to_string(),
             State::Unknown(cause) => format!("unknown: {cause}"),
