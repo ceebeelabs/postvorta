@@ -4315,6 +4315,59 @@ fn a_mount_confirmed_tracking_after_a_finished_cutoff_has_a_limit_and_an_alert_a
 }
 
 #[test]
+fn a_new_cutoff_replaces_the_finished_report_that_was_held_and_the_refusals_hold() {
+    let rig = tracking_at(8.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    cut_off_after_a_go_to(&rig, &mut cutoff);
+
+    // First report: the finished cutoff, held while nothing stands it down.
+    let held = rig.gate.cutoff_report().unwrap();
+    assert_eq!(
+        (held.number, held.tracking_off),
+        (1, TrackingOff::Confirmed)
+    );
+
+    // The operator finds the mount tracking past its limit and confirms it.
+    // The cutoff is not ticked, so the first report is still the one held.
+    rig.gate.connection_lost();
+    rig.mount.with(|sim| sim.arrive(7.0, 20.0, PierSide::West));
+    at_hour_angle(&rig, 7.0, 1141.0);
+    rig.confirm();
+    assert_eq!(rig.gate.cutoff_report(), Some(held));
+    assert!(rig.gate.cutoff_underway());
+
+    // One tick: the cutoff begins again. Its report replaces the held one and
+    // its steps are not over.
+    rig.poll();
+    let _ = block_on(cutoff.tick());
+    let second = rig.gate.cutoff_report().unwrap();
+    assert_eq!(
+        (second.number, second.tracking_off),
+        (2, TrackingOff::Pending)
+    );
+    // Its tracking off is out, and not yet confirmed.
+    assert_eq!(tracking_offs(&rig), 2);
+    assert_eq!(
+        tracking(&rig, Tracking::On).unwrap_err(),
+        Refusal::CutoffUnderway
+    );
+
+    // Third report: the new cutoff has finished, and the refusals still hold.
+    let _ = run(&|| rig.poll(), &mut cutoff, 15);
+    let third = rig.gate.cutoff_report().unwrap();
+    assert_eq!(
+        (third.number, third.tracking_off),
+        (2, TrackingOff::Confirmed)
+    );
+    assert_eq!(tracking_offs(&rig), 2);
+    assert!(rig.gate.cutoff_underway());
+    assert_eq!(
+        tracking(&rig, Tracking::On).unwrap_err(),
+        Refusal::CutoffUnderway
+    );
+}
+
+#[test]
 fn an_unknown_mount_does_not_stand_a_cutoff_down_and_is_sent_nothing() {
     let rig = tracking_at(8.0, 40.0, PierSide::West);
     let mut cutoff = rig.gate.cutoff(plan(), None);
