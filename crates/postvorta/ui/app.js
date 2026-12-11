@@ -490,6 +490,19 @@ function render() {
       : `INSTRUME to be written into every frame: "${state.instrume}". This is the camera's INDI device name, as the driver is expected to send it; a nickname you gave the camera goes into your files.`;
   });
 
+  // What a start checks each block's gain and offset against.
+  const { camera_ranges: ranges, readings: { camera: { connection } } } = state;
+  draw("ranges", [ranges, connection], () => {
+    byId("ranges").textContent = ["gain", "offset"].map((name) => {
+      const range = ranges[name];
+      // "None reported" only of a camera that has been heard from.
+      let said = "none reported";
+      if (range) said = `${range.min} to ${range.max}`;
+      else if (connection.state === "unknown") said = reading(connection);
+      return `Camera's ${name} range: ${said}.`;
+    }).join(" ");
+  });
+
   draw("sessions", [state.sessions, state.session], () => {
     // null: the folder could not be listed, which is not that it is empty.
     byId("sessions-said").textContent = state.sessions === null
