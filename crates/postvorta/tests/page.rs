@@ -1,5 +1,5 @@
 //! Runs the page's script tests, `page.test.js`, so that `cargo test` covers
-//! them too (ADR 0072). Node must be installed.
+//! them too (ADR 0074). Node must be installed.
 
 use std::path::Path;
 use std::process::Command;
