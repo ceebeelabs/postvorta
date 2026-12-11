@@ -1579,12 +1579,24 @@ impl Engine {
         let seen = &self.seen;
         // As read to decide on an unknown step, or else the claim's.
         let guider = seen.read_guider.as_ref().or(seen.claimed_guider.as_ref());
-        record_of(
+        let mut readings = record_of(
             seen.mount.clone(),
             seen.camera.clone(),
             seen.wheel.clone(),
             guider.cloned(),
-        )
+        );
+        // As the state says of the claim's connection (ADR 0076). What was
+        // read to decide on an unknown step has been read.
+        if seen.read_guider.is_none()
+            && seen.claimed_guider_unread
+            && let Some(guider) = readings.guider.take()
+        {
+            readings.guider = Some(GuiderReadings {
+                state: guider.state.not_yet_read(),
+                equipment: guider.equipment.not_yet_read(),
+            });
+        }
+        readings
     }
 
     /// Appends the record of the operator's word to the open session's journal.
