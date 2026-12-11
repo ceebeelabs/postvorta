@@ -285,8 +285,8 @@ fn serve_for_a_walkthrough() {
         _solver,
     } = Rig::walkthrough();
     core.walkthrough(
-        "a light: target First, RA 6, Dec 20, filter slot 2, any exposure, gain 139, offset 21; \
-         a dark or bias: gain 139, offset 21. The camera reports a gain of 0 to 600 and an \
+        "a light: target First, RA 6, Dec 20, filter slot 2, any exposure, gain and offset; \
+         a dark or bias: any exposure, gain and offset. The camera reports a gain of 0 to 600 and an \
          offset of 0 to 100: a block with offset 139 is refused",
         Some(&mut phd2),
     );
