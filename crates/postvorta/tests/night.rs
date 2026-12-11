@@ -814,7 +814,9 @@ fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
         let sent_at_the_loss = phd2_commands(phd2);
         match loss {
             Loss::ConnectionDropped => phd2.drop_connections(),
-            Loss::GuidingStopped => phd2.stop_guiding(),
+            // Alone: no failed `SettleDone` comes first, so the pause can
+            // only come from the `GuidingStopped` event.
+            Loss::GuidingStopped => phd2.stop_guiding_alone(),
             Loss::SettleDoneNeverSent => {}
         }
         let state = core.until(&format!("{loss:?}: a question"), |state| {
@@ -833,6 +835,12 @@ fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
             "{loss:?}: {state:#}"
         );
         assert!(!state["prompt"].is_null(), "{loss:?}: {state:#}");
+        if matches!(loss, Loss::GuidingStopped) {
+            assert!(
+                state.to_string().contains("stopped guiding"),
+                "the pause names the stop: {state:#}"
+            );
+        }
         assert_eq!(exposures(&core.server), before, "{loss:?}");
         assert_eq!(saved(&state), 0, "{loss:?}");
         let sent = phd2_commands(phd2);
