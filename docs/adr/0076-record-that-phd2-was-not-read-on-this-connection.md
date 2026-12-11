@@ -1,6 +1,6 @@
 # 0076. Record that PHD2 was not read on this connection
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
