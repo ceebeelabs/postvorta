@@ -315,6 +315,31 @@ test("a test cannot say what the core's states do not have", () => {
   assert.throws(() => snapshot({ prompt: { id: 7 } }), /no number at state\.prompt\.id/);
 });
 
+// Issue #462: beside the plan, from the core's word and nothing filled in.
+const ranges = (page) => page.el("ranges").textContent;
+
+test("the page shows the camera's gain and offset ranges where the plan is typed", () => {
+  assert.match(ui("index.html"), /<form id="plan"[\s\S]*id="ranges"[\s\S]*id="blocks"/);
+  assert.equal(ranges(shown("asking").page),
+    "Camera's gain range: 0 to 600. Camera's offset range: 0 to 100.");
+  assert.equal(ranges(shown("bare").page),
+    "Camera's gain range: unknown (never reported). Camera's offset range: unknown (never reported).");
+});
+
+test("a range the camera does not report is not filled in", () => {
+  const page = load();
+  const connection = { state: "settled", property: "ok", value: "connected" };
+  const readings = { ...REAL.asking.readings, camera: { ...REAL.asking.readings.camera, connection } };
+  page.say({ readings, camera_ranges: { gain: { min: -25, max: 25.5 }, offset: null } });
+  assert.equal(ranges(page),
+    "Camera's gain range: -25 to 25.5. Camera's offset range: none reported.");
+  // A lost connection takes the ranges with it.
+  const lost = { ...readings, camera: { ...readings.camera, connection: { state: "unknown", why: "connection_lost" } } };
+  page.say({ readings: lost, camera_ranges: { gain: null, offset: null } });
+  assert.equal(ranges(page),
+    "Camera's gain range: unknown (connection lost). Camera's offset range: unknown (connection lost).");
+});
+
 test("nothing unattributed is said as none, and not claimed of an unknown camera", () => {
   const page = load();
   const readings = (connection, unattributed) => ({
