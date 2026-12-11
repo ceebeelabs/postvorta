@@ -27,15 +27,18 @@ use std::time::{Duration, SystemTime};
 
 use postvorta_core::plan::{Block, Plan};
 use postvorta_core::pointing::Pointing;
-use postvorta_core::sequence::{Ended, FrameState, Pause, Progress, Sequence, frame_states};
+use postvorta_core::sequence::{
+    Ended, FrameState, Pause, Progress, Sequence, check_new_session, frame_states,
+};
 use postvorta_core::stop::Presses;
 use postvorta_indi::{
     Client, DeviceWatch, IndiCamera, IndiCameraStatus, IndiFilterWheelStatus, IndiMountStatus,
+    reads_as_assigned,
 };
 use postvorta_model::{
     Availability, CameraReport, DeviceEvent, FilterWheelReport, FrameId, GuiderReport,
-    GuiderStatus, InWords, Link, MountReport, MountStatus, Outcome, PierSide, Reading, SessionId,
-    Solver, UtcSecond, Why, for_operator,
+    GuiderStatus, ImagingRole, InWords, Link, MountReport, MountStatus, Outcome, PierSide, Reading,
+    SessionId, Solver, UtcSecond, Why, for_operator,
 };
 use postvorta_motion::{
     CutReport, FlipPrompt, NoStandDown, Plan as Meridian, Proposal, SecondSide, StandDownPrompt,
@@ -2741,6 +2744,59 @@ fn record_of(
     }
 }
 
+/// Refuses a plan, in the words [`Sequence::new`] uses, if the camera and
+/// the wheel already report that they are connected and are the assigned
+/// ones. It sends no device command and has no session to record one in.
+/// Otherwise it refuses nothing: the session connects the devices and checks
+/// the plan then.
+async fn check_connected(
+    config: &Config,
+    deadlines: StepDeadlines,
+    plan: &Plan,
+    id: SessionId,
+) -> Result<(), String> {
+    let Some(camera) = &config.camera else {
+        return Ok(());
+    };
+    // Its handles are dropped: it can command nothing.
+    let (client, _) = Client::new(config.indi_address);
+    let within = deadlines.camera_connect;
+    if client.connect(within).await.is_err() {
+        return Ok(());
+    }
+    let serial = camera.serial.as_ref();
+    if !reads_as_assigned(&client, &camera.device, ImagingRole::Camera, serial, within).await {
+        return Ok(());
+    }
+    let wheel = if config.no_filter_wheel {
+        None
+    } else {
+        let (Some(wheel), Some(wheel_deadlines)) = (&config.filter_wheel, deadlines.wheel) else {
+            return Ok(());
+        };
+        let (serial, within) = (wheel.serial.as_ref(), wheel_deadlines.connect);
+        if wheel.device == camera.device
+            || !reads_as_assigned(
+                &client,
+                &wheel.device,
+                ImagingRole::FilterWheel,
+                serial,
+                within,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        let report = IndiFilterWheelStatus::new(client.clone(), &wheel.device).report();
+        if !plan.slots().is_empty() && report.slot_names.settled().is_none() {
+            return Ok(());
+        }
+        Some(report)
+    };
+    let camera = IndiCameraStatus::new(client.clone(), &camera.device).report();
+    check_new_session(plan, id, &camera, wheel.as_ref()).map_err(|error| error.to_string())
+}
+
 /// Connects the devices of the configuration, through their role checks, and
 /// waits for what a capture reads of them.
 async fn connect(
@@ -2905,6 +2961,9 @@ async fn open_new(
 ) -> Result<Opened, String> {
     unlocked(&config.data_root).await?;
     let id = new_id()?;
+    // Before the session folder is made, so that a plan refused here leaves
+    // none.
+    check_connected(&config, deadlines, &plan, id).await?;
     let start = SessionStart {
         plan: plan.to_json(),
         frames: plan.shots(id).iter().map(|(_, shot)| shot.frame).collect(),
