@@ -439,7 +439,14 @@ impl Core {
         let session = said["session"].as_str().or(state["session"].as_str());
         if let Some(session) = session {
             let record = self.recorded(session, &body["command_id"]);
-            assert_eq!(record["v"], 11, "{record:#}");
+            // Only the word for a PHD2 not yet read needs format version 13.
+            let readings = record["readings"].to_string();
+            let version = if readings.contains("not_read_on_this_connection") {
+                13
+            } else {
+                11
+            };
+            assert_eq!(record["v"], version, "{record:#}");
             assert_eq!(record["prompt"], kind, "{record:#}");
             assert_held(&record["readings"], &state);
         }

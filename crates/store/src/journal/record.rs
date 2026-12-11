@@ -1,10 +1,11 @@
-//! The records of format versions 1 to 12 (docs/06-session-journal.md,
+//! The records of format versions 1 to 13 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
 //! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
 //! the `guiding_interrupted` record and version 6 the `sequence_paused` and
 //! `cover_confirmed` records, version 9 the `target_centered` record and
 //! version 10 `pier_side` to the `exposure` step, version 11 the
-//! `operator_answered` record, and version 12 the `lights_skipped` record.
+//! `operator_answered` record, version 12 the `lights_skipped` record and
+//! version 13 the `not_read_on_this_connection` reason of an unknown reading.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -283,6 +284,55 @@ pub struct GuiderReadings {
     pub equipment: RecordedReading<RecordedLink>,
 }
 
+impl Readings {
+    /// Whether a reading is one its connection had not read, which a journal
+    /// holds since format version 13. Every member is named, so that a new one
+    /// cannot be left out here.
+    pub(super) fn has_not_read(&self) -> bool {
+        let Self {
+            mount,
+            camera,
+            filter_wheel,
+            guider,
+        } = self;
+        mount.as_ref().is_some_and(|mount| {
+            let MountReadings {
+                connection,
+                tracking,
+                park,
+                pier_side,
+                position,
+                sync_points,
+                sync_delta,
+            } = mount;
+            connection.is_not_read()
+                || tracking.is_not_read()
+                || park.is_not_read()
+                || pier_side.is_not_read()
+                || position.as_ref().is_some_and(RecordedReading::is_not_read)
+                || sync_points.is_not_read()
+                || sync_delta.is_not_read()
+        }) || {
+            let CameraReadings {
+                connection,
+                cooler,
+                temperature_celsius,
+                exposure_seconds,
+            } = camera;
+            connection.is_not_read()
+                || cooler.is_not_read()
+                || temperature_celsius.is_not_read()
+                || exposure_seconds.is_not_read()
+        } || filter_wheel.as_ref().is_some_and(|wheel| {
+            let WheelReadings { connection, slot } = wheel;
+            connection.is_not_read() || slot.is_not_read()
+        }) || guider.as_ref().is_some_and(|guider| {
+            let GuiderReadings { state, equipment } = guider;
+            state.is_not_read() || equipment.is_not_read()
+        })
+    }
+}
+
 impl fmt::Display for Readings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(mount) = &self.mount {
@@ -356,6 +406,29 @@ pub enum RecordedReading<T> {
 }
 
 impl<T> RecordedReading<T> {
+    /// This reading as one of a connection that has not read its device: what
+    /// would be never reported there is not read yet (ADR 0076).
+    #[must_use]
+    pub fn not_yet_read(self) -> Self {
+        match self {
+            Self::Unknown {
+                why: RecordedWhy::NeverReported,
+            } => Self::Unknown {
+                why: RecordedWhy::NotReadOnThisConnection,
+            },
+            other => other,
+        }
+    }
+
+    fn is_not_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Unknown {
+                why: RecordedWhy::NotReadOnThisConnection,
+            }
+        )
+    }
+
     /// `reading` as it is recorded, with `value` for a settled one.
     pub fn of<U: InWords>(reading: &Reading<U>, value: impl Fn(&U) -> T) -> Self {
         Self::with_last(reading, value, Shown::described)
@@ -433,6 +506,9 @@ pub enum RecordedWhy {
     Stale,
     Unreadable,
     ConnectionLost,
+    /// The connection to PHD2 had not read it yet (ADR 0076). Since format
+    /// version 13.
+    NotReadOnThisConnection,
 }
 
 impl From<Why> for RecordedWhy {
@@ -544,7 +620,7 @@ impl From<GuiderState> for RecordedGuiderState {
     }
 }
 
-/// Every `type` of versions 1 to 12.
+/// Every `type` of versions 1 to 13.
 pub(super) const TYPES: [&str; 17] = [
     "session_started",
     "run_started",

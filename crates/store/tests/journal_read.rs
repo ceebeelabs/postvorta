@@ -197,7 +197,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":13");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":14");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -452,7 +452,7 @@ fn a_cover_word_carries_its_command_id_from_version_8() {
         refused(&changed, 6, Damage::NotARecord);
     }
     let mut changed = FIXTURE.to_vec();
-    changed.extend(line(&eighth(13)));
+    changed.extend(line(&eighth(14)));
     refused(&changed, 6, Damage::UnknownVersion);
 }
 
@@ -762,7 +762,7 @@ fn an_operators_answer_is_a_version_11_record_that_decides_nothing() {
     // one of the record's.
     for (from, to, damage) in [
         ("\"v\":11", "\"v\":10", Damage::NotARecord),
-        ("\"v\":11", "\"v\":13", Damage::UnknownVersion),
+        ("\"v\":11", "\"v\":14", Damage::UnknownVersion),
         (
             "\"camera\":{",
             "\"camera\":{\"serial\":\"x\",",
@@ -815,13 +815,14 @@ fn a_recorded_position_is_shown() {
 #[test]
 fn the_writer_writes_an_answer_as_it_is_read() {
     for answered in [ANSWERED.to_owned(), answered_while_tracking()] {
-        written_as_read(&answered);
+        written_as_read(11, &answered);
     }
 }
 
-fn written_as_read(answered: &str) {
+/// A record of `version` is read, and written again under that version.
+fn written_as_read(version: u64, answered: &str) {
     let mut bytes = FIXTURE.to_vec();
-    bytes.extend(line(&of_version(11, 6, answered)));
+    bytes.extend(line(&of_version(version, 6, answered)));
     let root = TempRoot::new();
     root.put(&bytes);
     let entry = root.open(disk()).unwrap().records.pop().unwrap().entry;
@@ -833,12 +834,101 @@ fn written_as_read(answered: &str) {
     drop(opened);
     let written = String::from_utf8(root.bytes()).unwrap();
     assert!(
-        written.lines().last().unwrap().contains("{\"v\":11,"),
+        written
+            .lines()
+            .last()
+            .unwrap()
+            .contains(&format!("{{\"v\":{version},")),
         "{written}"
     );
     assert_eq!(
         root.open(disk()).unwrap().records.pop().unwrap().entry,
         entry
+    );
+}
+
+/// Every reading an answer's record can hold, as a member of `readings`.
+const EVERY_READING: [(&str, &[&str]); 4] = [
+    (
+        "mount",
+        &[
+            "connection",
+            "tracking",
+            "park",
+            "pier_side",
+            "position",
+            "sync_points",
+            "sync_delta",
+        ],
+    ),
+    (
+        "camera",
+        &[
+            "connection",
+            "cooler",
+            "temperature_celsius",
+            "exposure_seconds",
+        ],
+    ),
+    ("filter_wheel", &["connection", "slot"]),
+    ("guider", &["state", "equipment"]),
+];
+
+/// An `operator_answered` whose readings are never reported, but for the one
+/// that is not read on this connection.
+fn answered_not_read(device: &str, name: &str) -> String {
+    let readings: Vec<String> = EVERY_READING
+        .iter()
+        .map(|(of, names)| {
+            let members: Vec<String> = names
+                .iter()
+                .map(|member| {
+                    let why = if (*of, *member) == (device, name) {
+                        "not_read_on_this_connection"
+                    } else {
+                        "never_reported"
+                    };
+                    format!("\"{member}\":{{\"state\":\"unknown\",\"why\":\"{why}\"}}")
+                })
+                .collect();
+            format!("\"{of}\":{{{}}}", members.join(","))
+        })
+        .collect();
+    format!(
+        "\"type\":\"operator_answered\",\"prompt\":\"recalibration\",\
+         \"command_id\":\"c-1\",\"readings\":{{{}}}",
+        readings.join(",")
+    )
+}
+
+#[test]
+fn a_reading_not_read_on_this_connection_makes_the_record_version_13() {
+    for (device, names) in EVERY_READING {
+        for name in names {
+            let answered = answered_not_read(device, name);
+            written_as_read(13, &answered);
+
+            // An older reader's version cannot hold the word.
+            for older in [11, 12] {
+                let mut bytes = FIXTURE.to_vec();
+                bytes.extend(line(&of_version(older, 6, &answered)));
+                refused(&bytes, 6, Damage::NotARecord);
+            }
+        }
+    }
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend(line(&of_version(
+        13,
+        6,
+        &answered_not_read("guider", "equipment"),
+    )));
+    let root = TempRoot::new();
+    root.put(&bytes);
+    let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+    let shown = report.answers[0].to_string();
+    assert!(
+        shown.ends_with("equipment unknown (not read on this connection)"),
+        "{shown}"
     );
 }
 
