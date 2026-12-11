@@ -306,10 +306,12 @@ impl Mount {
         }
     }
 
-    /// Whether there is a connection to PHD2, without which its capture cannot
-    /// be stopped through this claim.
-    pub(crate) fn guider_connected(&self) -> bool {
-        self.phd2.standing().is_some()
+    /// Whether PHD2 has answered on the connection that is up. Until it has,
+    /// this claim is not known to be able to stop its capture. It says nothing
+    /// of whether a command is sent: the cutoff sends `stop_capture` over any
+    /// connection there is.
+    pub(crate) fn guider_answered(&self) -> bool {
+        self.phd2.has_answered()
     }
 
     /// From here until [`Self::leave_guider`] or the claim is dropped, PHD2
