@@ -1716,6 +1716,9 @@ fn a_recalibration_or_recovery_asked_on_a_lost_phd2_connection_is_asked_anew() {
         assert_eq!(status, 409, "{kind}: {said}");
         assert!(said.to_string().contains("changed since"), "{said}");
         assert_eq!(rig.phd2_sent("guide"), guides);
+        // So that the next answer does not race the read of the new
+        // connection. An answer given before it has its own test.
+        shows_phd2(&rig);
     };
     refused("recalibration");
     // Asked of the new connection, and taken: its other questions follow.
@@ -1732,6 +1735,46 @@ fn a_recalibration_or_recovery_asked_on_a_lost_phd2_connection_is_asked_anew() {
     for kind in ["guider_connect", "guider_recovery"] {
         rig.confirm(kind);
     }
+}
+
+/// Issue #468: an answer given while the connection made again has not read
+/// PHD2 is recorded with the word the page showed. The fake holds the first
+/// read, so the answer falls in that window.
+#[test]
+fn an_answer_given_before_phd2_is_read_again_is_recorded_as_the_page_showed_it() {
+    // The held read is answered within its deadline.
+    let rig = Rig::configured(&[], |text| {
+        let read = "read_seconds = 2\n";
+        assert!(text.contains(read), "{text}");
+        text.replace(read, "read_seconds = 10\n")
+    });
+    rig.core.server.ok_before_image(Duration::from_millis(500));
+    let session = rig.open(json!([lights(3)]));
+    rig.to_calibration();
+    let lost = rig.prompt("recalibration")["id"].clone();
+    rig.phd2
+        .before_reply("get_app_state", &[], Duration::from_secs(5));
+    rig.phd2.drop_connections();
+    rig.phd2_connected(1);
+    // The answer to the lost connection's question makes the core ask anew.
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": lost}));
+    assert_eq!(status, 409, "{said}");
+    let unread = json!({"state": "unknown", "why": "not_read_on_this_connection"});
+    rig.core
+        .until("the question of the new connection", |state| {
+            state["prompt"]["kind"] == "recalibration"
+                && state["prompt"]["id"] != lost
+                && state["mount"]["guider"]["equipment"] == unread
+        });
+    rig.confirm("recalibration");
+    let answers = rig.core.answers(&session);
+    let record = answers.iter().find(|r| r["prompt"] == "recalibration");
+    let record = record.unwrap();
+    assert_eq!(
+        record["readings"]["guider"]["equipment"], unread,
+        "{record:#}"
+    );
+    assert_eq!(record["v"], 13, "{record:#}");
 }
 
 #[test]
