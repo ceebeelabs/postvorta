@@ -151,6 +151,13 @@ pub struct ExposureRequest {
     pub offset: i32,
 }
 
+/// The least and greatest value a device reports for one of its numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NumberRange {
+    pub min: f64,
+    pub max: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CameraReport {
     pub connection: Reading<Link>,
@@ -160,6 +167,10 @@ pub struct CameraReport {
     pub bayer: Reading<Bayer>,
     pub gain: Reading<f64>,
     pub offset: Reading<f64>,
+    /// The values the camera says it takes for each; `None` where it reports
+    /// no range.
+    pub gain_range: Option<NumberRange>,
+    pub offset_range: Option<NumberRange>,
     pub temperature_celsius: Reading<f64>,
     pub cooler: Reading<CoolerState>,
     /// The seconds the device reports for the exposure; busy while one runs.

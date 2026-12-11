@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use postvorta_model::{IdleOrOk, Link as DeviceLink, Reading, Shown, Why};
+use postvorta_model::{IdleOrOk, Link as DeviceLink, NumberRange, Reading, Shown, Why};
 use tokio::time::Instant;
 
 use crate::element::{Child, Element};
@@ -126,6 +126,8 @@ pub(crate) struct Property {
     /// In the order of the definition. `None` is a value that was reported in
     /// a form that cannot be read.
     pub members: Vec<(String, Option<Value>)>,
+    /// The ranges of the number members that have one.
+    pub ranges: BTreeMap<String, NumberRange>,
     pub pending: Option<Pending>,
     /// Which definition of the snapshot this property's latest one was.
     pub defined: u64,
@@ -283,6 +285,13 @@ impl Snapshot {
         })
     }
 
+    /// The range a number member is reported to have, as its definition or a
+    /// later update says. `None` if there is none to go by.
+    pub fn range(&self, device: &str, property: &str, member: &str) -> Option<NumberRange> {
+        let found = self.property(device, property).ok()?;
+        found.ranges.get(member).copied()
+    }
+
     /// The names of a property's members, in the order they were defined.
     pub fn members(&self, device: &str, property: &str) -> Reading<Vec<String>> {
         match self.property(device, property) {
@@ -406,12 +415,18 @@ impl Snapshot {
     fn define(&mut self, device: String, name: String, kind: Kind, element: &Element) {
         let tag = format!("def{}", kind.tag());
         let mut members: Vec<(String, Option<Value>)> = Vec::new();
+        let mut ranges = BTreeMap::new();
         for child in element.children.iter().filter(|c| c.name == tag) {
             let Some(member) = child.attribute("name") else {
                 continue;
             };
             if members.iter().all(|(n, _)| n != member) {
                 members.push((member.to_string(), kind.value(&child.text)));
+                if kind == Kind::Number
+                    && let Some(found) = range(child)
+                {
+                    ranges.insert(member.to_string(), found);
+                }
             }
         }
         let key = (device, name);
@@ -429,6 +444,7 @@ impl Snapshot {
             writable: matches!(element.attribute("perm"), Some("rw" | "wo")),
             state: element.attribute("state").and_then(light),
             members,
+            ranges,
             pending,
         };
         self.properties.insert(key, property);
@@ -508,7 +524,28 @@ fn update(property: &mut Property, child: &Child) {
         && let Some((_, value)) = property.members.iter_mut().find(|(n, _)| n == name)
     {
         *value = kind.value(&child.text);
+        let ranged = ["min", "max"]
+            .iter()
+            .any(|end| child.attribute(end).is_some());
+        if kind == Kind::Number && ranged {
+            match range(child) {
+                Some(found) => property.ranges.insert(name.to_string(), found),
+                None => property.ranges.remove(name),
+            };
+        }
     }
+}
+
+/// A member's `min` and `max`. `indiapi.h` of INDI v2.2.6 says that both are
+/// ignored if they are equal; ends that are missing, unreadable or the wrong
+/// way round are no range either.
+fn range(child: &Child) -> Option<NumberRange> {
+    let end = |name| match Kind::Number.value(child.attribute(name)?)? {
+        Value::Number(number) => Some(number),
+        _ => None,
+    };
+    let (min, max) = (end("min")?, end("max")?);
+    (min < max).then_some(NumberRange { min, max })
 }
 
 /// The reading a property's state makes of one of its values.

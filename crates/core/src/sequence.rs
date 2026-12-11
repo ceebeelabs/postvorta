@@ -35,8 +35,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
-    Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId, PierSide,
-    Reading, SessionId, for_operator, live_only,
+    Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId,
+    NumberRange, PierSide, Reading, SessionId, for_operator, live_only,
 };
 use postvorta_motion::{CutReport, NoRoom, SyncData};
 use postvorta_store::journal::{CoverWord, Entry, Journal};
@@ -478,7 +478,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
 
     /// A new sequence. The plan is checked, with the store's check of the
     /// folder names, the filter names the wheel reports for its slots among
-    /// them, before anything is sent. On a rig with no wheel
+    /// them, and each block's gain and offset against the ranges the camera
+    /// reports, before anything is sent. On a rig with no wheel
     /// ([`Capture::wheel_absent`]), a plan that names a filter is refused.
     /// `capture` must have been made with the plan's frames as its planned
     /// frames. `cooling_wait` is how long the cooler command and the wait for
@@ -502,6 +503,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
         }
         let shots = plan.shots(session);
         names(&plan, &capture)?;
+        within_ranges(&shots, &capture)?;
         if capture.history().planned_count() != shots.len()
             || shots
                 .iter()
@@ -1276,6 +1278,37 @@ fn names<C: Camera + 'static, W: FilterWheel + 'static, A: Aside>(
     }
     let filters: Vec<&str> = filters.iter().map(String::as_str).collect();
     Ok(plan.check_names(&filters)?)
+}
+
+/// The check of each block's gain and offset against the ranges the camera
+/// reports. Where it reports none, nothing is refused. A block whose frames are
+/// all saved takes no more exposures and is not looked at.
+fn within_ranges<C: Camera + 'static, W: FilterWheel + 'static, A: Aside>(
+    shots: &[(usize, Shot)],
+    capture: &Capture<C, W, A>,
+) -> Result<(), StartError> {
+    let report = capture.camera_report();
+    for (index, shot) in shots {
+        if capture.history().is_saved(shot.frame) {
+            continue;
+        }
+        let controls = [
+            ("gain", shot.gain, report.gain_range),
+            ("offset", shot.offset, report.offset_range),
+        ];
+        for (name, value, range) in controls {
+            if let Some(NumberRange { min, max }) = range
+                && !(min..=max).contains(&f64::from(value))
+            {
+                return Err(StartError(format!(
+                    "block {} asks for {name} {value}; the camera reports a range \
+                     of {min} to {max}",
+                    index + 1
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the camera reports a settled temperature within the tolerance of
