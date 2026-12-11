@@ -1421,7 +1421,9 @@ impl Engine {
                 Some((Ask::Recalibration(on), text))
             }),
             // The guider's recovery is among the mount's questions.
-            // When the mount has nothing to ask, the flip, if it is offered.
+            // When the mount has nothing to ask (PHD2's connection is gone,
+            // so its questions cannot be read), the flip, if the gate offers
+            // it (ADR 0083).
             Pause::GuiderLost(_) => match self.mount_question().await.ok().flatten() {
                 Some(question) => Some(question),
                 None => self.flip_question_quietly(),
@@ -1429,9 +1431,6 @@ impl Engine {
             // Without room before the cutoff, or at the meridian with the
             // mount on the west side: the flip, once it can be offered.
             Pause::NoRoom(_) | Pause::FlipNeeded(_) => self.flip_question(),
-            // Offered when the gate allows it (ADR 0083); with nothing to
-            // offer, nothing is said, as it is the usual case on these.
-            Pause::NotCentered(_) => self.flip_question_quietly(),
             _ => match self.calibration_question() {
                 Some(question) => Some(question),
                 None => self.mount_question().await.ok().flatten(),
@@ -2729,10 +2728,7 @@ fn words(last: Option<String>) -> String {
 /// The pauses on which the flip is offered once no other question is open
 /// (ADR 0011, ADR 0083). The gate's preconditions decide whether it is.
 fn offers_flip(kind: &str) -> bool {
-    matches!(
-        kind,
-        "no_room" | "flip_needed" | "not_centered" | "guider_lost" | "recalibration_offered"
-    )
+    matches!(kind, "no_room" | "flip_needed" | "guider_lost")
 }
 
 fn pause_kind(pause: &Pause) -> &'static str {
@@ -3597,16 +3593,12 @@ mod flip_offer_tests {
 
     #[test]
     fn the_flip_is_offered_on_the_listed_pauses_and_no_others() {
-        for kind in [
-            "no_room",
-            "flip_needed",
-            "not_centered",
-            "guider_lost",
-            "recalibration_offered",
-        ] {
+        for kind in ["no_room", "flip_needed", "guider_lost"] {
             assert!(offers_flip(kind), "{kind}");
         }
         for kind in [
+            "not_centered",
+            "recalibration_offered",
             "refused",
             "not_tracking",
             "flip_failed",
