@@ -878,6 +878,18 @@ fn fault_guiding_stops_without_a_request() {
 }
 
 #[test]
+fn fault_guiding_stops_alone_during_a_settle_without_ending_it() {
+    let (server, mut client) = settling();
+    server.stop_guiding_alone();
+    client.event("GuidingStopped");
+    assert_eq!(client.result("get_app_state", ""), r#""Looping""#);
+    assert!(server.state().settling);
+    // Many frames' time: no `SettleDone` comes.
+    let seen = client.listen(QUIET);
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+#[test]
 fn camera_error_lock_loss_pause_and_alert() {
     let (server, mut client) = settling();
     server.fail_camera();
