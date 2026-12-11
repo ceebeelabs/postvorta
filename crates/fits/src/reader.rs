@@ -2,8 +2,9 @@
 //! 0019): its header is held in bounded memory, checked, and replaced by one
 //! built from the allow-list.
 //!
-//! Nothing here keeps or shows a delivered value in a message: errors name
-//! keywords only.
+//! No message shows delivered text: errors name keywords. A value that differs
+//! from the request or the camera is also given, with the expected one, as a
+//! number or as a name this crate knows ([`Compared`]).
 
 use std::fmt;
 
@@ -337,13 +338,7 @@ impl Delivered {
         let exposure_seconds = match expected {
             Some(expected) => {
                 let seconds = expected.exposure_seconds;
-                checks.passes(
-                    "EXPTIME",
-                    real,
-                    |&v| v == seconds,
-                    Problem::Mismatch,
-                    seconds,
-                )
+                checks.equals("EXPTIME", real, seconds, Reading::real)
             }
             None => checks.optional("EXPTIME", real),
         };
@@ -425,7 +420,8 @@ impl Delivered {
     }
 }
 
-/// One check that failed. It names the keyword, never the value.
+/// One check that failed. It names the keyword; only a
+/// [`Problem::Mismatch`] has values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault {
     pub keyword: &'static str,
@@ -441,12 +437,50 @@ pub enum Problem {
     Repeated,
     /// Not a kind of frame Postvorta stores.
     Unsupported,
-    /// Differs from the request or the camera.
-    Mismatch,
+    /// Differs from the request or the camera, with the two values. `None`
+    /// where there is no value to expect: a mono camera's Bayer cards.
+    Mismatch(Option<Compared>),
     /// A gain or offset with a fraction.
     NotIntegral,
     /// Does not fit in the new header.
     Unwritable,
+}
+
+/// The two values of a [`Problem::Mismatch`], for the operator to tell a wrong
+/// request from a wrong delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compared {
+    /// From the request or the camera.
+    pub expected: Reading,
+    /// `None` where the delivery holds text that is not a name known here,
+    /// which no message shows.
+    pub delivered: Option<Reading>,
+}
+
+/// A value a message may show. It cannot hold delivered text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Whole(i64),
+    /// The bits of an `f64`; see [`Reading::real`].
+    Real(u64),
+    /// A frame type or a Bayer pattern.
+    Name(&'static str),
+}
+
+impl Reading {
+    pub fn real(value: f64) -> Self {
+        Self::Real(value.to_bits())
+    }
+}
+
+impl fmt::Display for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Whole(value) => value.fmt(f),
+            Self::Real(bits) => f64::from_bits(bits).fmt(f),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
 }
 
 impl fmt::Display for Fault {
@@ -456,11 +490,23 @@ impl fmt::Display for Fault {
             Problem::Unreadable => "cannot be read",
             Problem::Repeated => "is given twice and the two differ",
             Problem::Unsupported => "is not supported",
-            Problem::Mismatch => "differs from the request or the camera",
+            Problem::Mismatch(_) => "differs from the request or the camera",
             Problem::NotIntegral => "is not a whole number",
             Problem::Unwritable => "does not fit in the new header",
         };
-        write!(f, "{} {problem}", self.keyword)
+        write!(f, "{} {problem}", self.keyword)?;
+        let Problem::Mismatch(Some(Compared {
+            expected,
+            delivered,
+        })) = self.problem
+        else {
+            return Ok(());
+        };
+        write!(f, " (expected {expected}")?;
+        if let Some(delivered) = delivered {
+            write!(f, ", delivered {delivered}")?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -726,13 +772,40 @@ impl Checks<'_> {
         None
     }
 
+    fn mismatch(&mut self, keyword: &'static str, expected: Reading, delivered: Option<Reading>) {
+        let compared = Compared {
+            expected,
+            delivered,
+        };
+        self.fault(keyword, Problem::Mismatch(Some(compared)));
+    }
+
+    /// A required value that must be `expected`, and is given back if it is.
+    fn equals<T: Copy + PartialEq>(
+        &mut self,
+        keyword: &'static str,
+        read: impl Fn(&Value) -> Option<T>,
+        expected: T,
+        show: fn(T) -> Reading,
+    ) -> Option<T> {
+        let value = self.required(keyword, read)?;
+        if value == expected {
+            return Some(expected);
+        }
+        self.mismatch(keyword, show(expected), Some(show(value)));
+        None
+    }
+
     /// `NAXIS1` or `NAXIS2`: the delivered size if it is a size at all, even
     /// where it is not the one asked for, which is a fault of its own.
     fn dimension(&mut self, keyword: &'static str, asked: Option<u32>) -> Option<u32> {
         let value = self.required(keyword, integer)?;
         let pixels = u32::try_from(value).ok().filter(|&pixels| pixels > 0);
         match asked {
-            Some(asked) if value != i64::from(asked) => self.fault(keyword, Problem::Mismatch),
+            Some(asked) if value != i64::from(asked) => {
+                let expected = Reading::Whole(asked.into());
+                self.mismatch(keyword, expected, Some(Reading::Whole(value)));
+            }
             Some(_) => {}
             None if pixels.is_none() => self.fault(keyword, Problem::Unsupported),
             None => {}
@@ -746,13 +819,17 @@ impl Checks<'_> {
         let found = [ImageType::Light, ImageType::Dark, ImageType::Bias]
             .into_iter()
             .find(|candidate| candidate.name() == value);
+        let asked = asked.map(|kind| match kind {
+            Kind::Light { .. } => ImageType::Light,
+            Kind::Dark => ImageType::Dark,
+            Kind::Bias => ImageType::Bias,
+        });
         match (asked, found) {
-            (Some(Kind::Light { .. }), Some(ImageType::Light))
-            | (Some(Kind::Dark), Some(ImageType::Dark))
-            | (Some(Kind::Bias), Some(ImageType::Bias))
-            | (None, Some(_)) => found,
-            (Some(_), _) => {
-                self.fault("IMAGETYP", Problem::Mismatch);
+            (Some(asked), Some(found)) if asked == found => Some(found),
+            (None, Some(_)) => found,
+            (Some(asked), _) => {
+                let delivered = found.map(|found| Reading::Name(found.name()));
+                self.mismatch("IMAGETYP", Reading::Name(asked.name()), delivered);
                 None
             }
             (None, None) => {
@@ -772,7 +849,8 @@ impl Checks<'_> {
             if value == f64::from(asked) {
                 return Some(asked);
             }
-            self.fault(keyword, Problem::Mismatch);
+            let expected = Reading::Whole(asked.into());
+            self.mismatch(keyword, expected, Some(Reading::real(value)));
         } else if let Ok(whole) = i32::try_from(value as i64)
             && value.abs() < 1e15
         {
@@ -793,7 +871,7 @@ impl Checks<'_> {
             Some(None) => {
                 for keyword in ["BAYERPAT", "XBAYROFF", "YBAYROFF"] {
                     if !matches!(self.find(keyword), Ok(None)) {
-                        self.fault(keyword, Problem::Mismatch);
+                        self.fault(keyword, Problem::Mismatch(None));
                     }
                 }
                 return None;
@@ -803,15 +881,17 @@ impl Checks<'_> {
                     match BayerPattern::from_name(&name) {
                         None => self.fault("BAYERPAT", Problem::Unsupported),
                         Some(pattern) if pattern != camera.pattern => {
-                            self.fault("BAYERPAT", Problem::Mismatch);
+                            let expected = Reading::Name(camera.pattern.name());
+                            let delivered = Some(Reading::Name(pattern.name()));
+                            self.mismatch("BAYERPAT", expected, delivered);
                         }
                         Some(_) => {}
                     }
                 }
                 let x = i64::from(camera.x_offset);
-                self.require("XBAYROFF", integer, |&v| v == x, Problem::Mismatch);
+                self.equals("XBAYROFF", integer, x, Reading::Whole);
                 let y = i64::from(camera.y_offset);
-                self.require("YBAYROFF", integer, |&v| v == y, Problem::Mismatch);
+                self.equals("YBAYROFF", integer, y, Reading::Whole);
                 Some(camera)
             }
             None => self.delivered_bayer(),

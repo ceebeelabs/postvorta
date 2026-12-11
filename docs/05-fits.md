@@ -211,7 +211,7 @@ Consequences for the INDI client: request upload to the client only (the driver 
 
 A transfer interrupted before step 3 leaves no file. One interrupted later leaves a partial file that holds only the new header.
 
-If a check on the delivered header fails, the frame is not reported as saved. Where the pixels can be read (a single 16-bit unsigned 2-D array), the core writes them under `quarantine/` with an allow-list header that omits every value that failed, and stops with a message naming what disagreed. Where they cannot, nothing is written. A transfer, length or read-back failure leaves the temporary file where it is. [Part G](06-session-journal.md#the-protocol) owns both states.
+If a check on the delivered header fails, the frame is not reported as saved. Where the pixels can be read (a single 16-bit unsigned 2-D array), the core writes them under `quarantine/` with an allow-list header that omits every value that failed, and stops with a message naming what disagreed, with the expected and the delivered value where a value differs from the request or the camera, so that the operator can tell a wrong request from a wrong delivery. Where they cannot, nothing is written. A transfer, length or read-back failure leaves the temporary file where it is. [Part G](06-session-journal.md#the-protocol) owns both states.
 
 ## 5. Never written without the operator choosing to
 
@@ -225,7 +225,7 @@ If a check on the delivered header fails, the frame is not reported as saved. Wh
 
 **`INSTRUME` caveat:** the ZWO device name is the saved nickname if there is one, otherwise the model name. A nickname is free text, so an operator could put a serial or a person's name in it. The interface should show the value that will be written.
 
-The allow-list enforces all of this. A test feeds an input containing every keyword above (with invented values) and asserts none appears in the output, header or file name. It also cuts the transfer inside the header and inside the data, and asserts that no file under the data root contains any of them. Log messages name rejected keywords, never their values.
+The allow-list enforces all of this. A test feeds an input containing every keyword above (with invented values) and asserts none appears in the output, header or file name. It also cuts the transfer inside the header and inside the data, and asserts that no file under the data root contains any of them. Log messages name rejected keywords, never their values. The one exception is a checked value that differs from the request or the camera (section 4): the alert, and the reason the journal records, give the expected and the delivered value as numbers, or as frame types and Bayer patterns Postvorta knows, never as delivered text.
 
 ## 6. File names and folders
 
