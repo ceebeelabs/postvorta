@@ -1,0 +1,573 @@
+{
+  "asking": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": null,
+        "detail": null,
+        "id": "s20261211T003346Z-eaf3f8-0001",
+        "state": "saved"
+      },
+      {
+        "attempts": 0,
+        "detail": null,
+        "id": "s20261211T003346Z-eaf3f8-0002",
+        "state": "not_taken"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "running"
+    },
+    "lights_to_skip": 0,
+    "messages": [
+      {
+        "number": 1,
+        "text": "approve the target First, at hour angle -1.027 h: the mount is on the west side and is expected on the west side"
+      },
+      {
+        "number": 2,
+        "text": "guiding was not started: Postvorta has no record of a calibration it made and the operator checked; the saved calibration's pier side is not established, so no guide was sent: recalibration can be offered to the operator for confirmation; nothing was sent"
+      },
+      {
+        "number": 3,
+        "text": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": null,
+      "cutoff_in_force": null,
+      "cutoff_running": true,
+      "cutoff_without_phd2": null,
+      "guider": {
+        "equipment": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "profile": {
+          "property": "ok",
+          "state": "settled",
+          "value": "Guide"
+        },
+        "state": {
+          "property": "ok",
+          "state": "settled",
+          "value": "guiding"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "A session holds the mount and its tracking cutoff is running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "west"
+        },
+        "position": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 20.00140307692659,
+            "ra_hours": 6.027247753299089,
+            "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
+          }
+        },
+        "tracking": {
+          "property": "ok",
+          "state": "settled",
+          "value": "on"
+        }
+      },
+      "second_side": {
+        "state": "not_there",
+        "text": "not tracking on the second side of the pier"
+      },
+      "state": "tracking"
+    },
+    "pause": {
+      "kind": "needs_cover",
+      "reason": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
+    },
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "dither_every": 1,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "position": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.0
+          },
+          "seconds": 0.8,
+          "target": "First",
+          "type": "light"
+        },
+        {
+          "count": 1,
+          "gain": 139,
+          "offset": 21,
+          "seconds": 0.05,
+          "type": "dark"
+        }
+      ],
+      "cooling": null
+    },
+    "preview": {
+      "color_frame": false,
+      "frame": "s20261211T003346Z-eaf3f8-0001",
+      "gray": true,
+      "state": "ready"
+    },
+    "prompt": {
+      "answer": "confirm",
+      "frames": [],
+      "id": "725b3e087e58613ef0b980fb4598db9c",
+      "kind": "cover",
+      "pier_side": null,
+      "text": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        },
+        "exposure_seconds": {
+          "property": "ok",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "ok",
+          "state": "settled",
+          "value": 139.0
+        },
+        "offset": {
+          "property": "ok",
+          "state": "settled",
+          "value": 21.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "idle",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "property": "ok",
+          "state": "settled",
+          "value": 2
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 43,
+    "run_id": "c91b739f80729d21de4082116d0ce8c7",
+    "session": "s20261211T003346Z-eaf3f8",
+    "sessions": [
+      "s20261211T003346Z-eaf3f8"
+    ],
+    "status": "paused",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "bare": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "off"
+    },
+    "lights_to_skip": null,
+    "messages": [],
+    "mount": {
+      "connected": false,
+      "note": "Postvorta is not connected to the mount here: it does not point, guide or stop it, sends it nothing and will not stop its tracking."
+    },
+    "pause": null,
+    "plan": null,
+    "preview": null,
+    "prompt": null,
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "cooler": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "exposure_seconds": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "gain": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "offset": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "pixel_size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "temperature_celsius": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "absent_by_configuration": true
+      }
+    },
+    "revision": 1,
+    "run_id": "711fbfa5daedb06ef3fccff5d70b0422",
+    "session": null,
+    "sessions": [],
+    "status": "idle",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "stopped": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": null,
+        "detail": null,
+        "id": "s20261211T003346Z-eaf3f8-0001",
+        "state": "saved"
+      },
+      {
+        "attempts": 0,
+        "detail": null,
+        "id": "s20261211T003346Z-eaf3f8-0002",
+        "state": "not_taken"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "running"
+    },
+    "lights_to_skip": 0,
+    "messages": [
+      {
+        "number": 1,
+        "text": "approve the target First, at hour angle -1.027 h: the mount is on the west side and is expected on the west side"
+      },
+      {
+        "number": 2,
+        "text": "guiding was not started: Postvorta has no record of a calibration it made and the operator checked; the saved calibration's pier side is not established, so no guide was sent: recalibration can be offered to the operator for confirmation; nothing was sent"
+      },
+      {
+        "number": 3,
+        "text": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
+      },
+      {
+        "number": 4,
+        "text": "Stop pressed: nothing more is started, and an exposure under way is finished and saved. The mount's abort and PHD2's stop_capture are being sent."
+      },
+      {
+        "number": 5,
+        "text": "Stop: the mount answered that it stopped. Stop: PHD2 answered that it stopped."
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": null,
+      "cutoff_in_force": null,
+      "cutoff_running": true,
+      "cutoff_without_phd2": null,
+      "guider": {
+        "equipment": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "profile": {
+          "property": "ok",
+          "state": "settled",
+          "value": "Guide"
+        },
+        "state": {
+          "property": "ok",
+          "state": "settled",
+          "value": "stopped"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "A session holds the mount and its tracking cutoff is running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "west"
+        },
+        "position": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 20.00140307692659,
+            "ra_hours": 6.027247753299089,
+            "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
+          }
+        },
+        "tracking": {
+          "property": "ok",
+          "state": "settled",
+          "value": "on"
+        }
+      },
+      "second_side": {
+        "state": "not_there",
+        "text": "not tracking on the second side of the pier"
+      },
+      "state": "stopping"
+    },
+    "pause": {
+      "kind": "needs_cover",
+      "reason": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
+    },
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "dither_every": 1,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "position": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.0
+          },
+          "seconds": 0.8,
+          "target": "First",
+          "type": "light"
+        },
+        {
+          "count": 1,
+          "gain": 139,
+          "offset": 21,
+          "seconds": 0.05,
+          "type": "dark"
+        }
+      ],
+      "cooling": null
+    },
+    "preview": {
+      "color_frame": false,
+      "frame": "s20261211T003346Z-eaf3f8-0001",
+      "gray": true,
+      "state": "ready"
+    },
+    "prompt": null,
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        },
+        "exposure_seconds": {
+          "property": "ok",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "ok",
+          "state": "settled",
+          "value": 139.0
+        },
+        "offset": {
+          "property": "ok",
+          "state": "settled",
+          "value": 21.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "idle",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "property": "ok",
+          "state": "settled",
+          "value": 2
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 45,
+    "run_id": "c91b739f80729d21de4082116d0ce8c7",
+    "session": "s20261211T003346Z-eaf3f8",
+    "sessions": [
+      "s20261211T003346Z-eaf3f8"
+    ],
+    "status": "stopped",
+    "stop": {
+      "guider": {
+        "state": "done",
+        "text": "Stop: PHD2 answered that it stopped"
+      },
+      "mount": {
+        "state": "done",
+        "text": "Stop: the mount answered that it stopped"
+      },
+      "press": 1
+    },
+    "unknown_steps": [],
+    "version": 1
+  }
+}

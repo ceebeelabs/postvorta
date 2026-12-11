@@ -112,8 +112,6 @@ pub(crate) struct Mount {
     pub(crate) meridian: Meridian,
     running: RunningMount<Guided<Phd2Control, Phd2Client>, Arc<Detachable>>,
     journal: Arc<Detachable>,
-    /// Claimed with the `mount` command, with no session (ADR 0053).
-    pub(crate) sessionless: bool,
     /// The operator has confirmed the mount at this claim's gate.
     confirmed: AtomicBool,
     pub(crate) phd2: Phd2Client,
@@ -201,7 +199,6 @@ pub(crate) async fn attach(
     // stalled disk would hold Stop.
     let (deadlines, settle, limits) = (setup.deadlines, setup.settle, setup.limits);
     let claimed = client.clone();
-    let sessionless = journal.is_none();
     let journal = Arc::new(journal.map_or_else(Detachable::none, Detachable::new));
     let recording = journal.clone();
     let started = BlockingThreads.run(move || {
@@ -226,7 +223,6 @@ pub(crate) async fn attach(
         meridian,
         running,
         journal,
-        sessionless,
         confirmed: AtomicBool::new(false),
         phd2,
         client,
@@ -297,10 +293,10 @@ impl Mount {
     /// can stop it (ADR 0055, ADR 0059, ADR 0061). A connection on which PHD2
     /// no longer answers is closed and made anew (ADR 0069). Neither asks
     /// PHD2 to change anything, and every confirmation lapses with the lost
-    /// connection. With `read`, as for an open session's claim, its state is
-    /// read after connecting (ADR 0015). While one task does this, a call
-    /// starts no other.
-    pub(crate) fn keep_guider_connected(&self, read: bool) {
+    /// connection. A connection that has not been read is read, for an open
+    /// session's claim (ADR 0015) and a kept one (ADR 0073). While one task
+    /// does this, a call starts no other.
+    pub(crate) fn keep_guider_connected(&self) {
         let mut task = self
             .reconnecting
             .lock()
@@ -310,7 +306,9 @@ impl Mount {
             tokio::spawn(async move {
                 loop {
                     // It fails while connected, and while PHD2 is away.
-                    if phd2.connect(within).await.is_ok() && read {
+                    let _ = phd2.connect(within).await;
+                    // Also one that was being read when its session closed.
+                    if phd2.unread() {
                         phd2.refresh().await;
                     }
                     sleep(WATCH_AGAIN).await;
