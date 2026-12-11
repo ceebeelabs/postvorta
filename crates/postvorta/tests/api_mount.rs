@@ -2340,6 +2340,42 @@ fn the_offer_with_no_session_lapses_when_the_mount_becomes_unknown() {
     assert_eq!(commanded(&rig.core.server, MOUNT), sent);
 }
 
+/// Issue #353: a finished cutoff is carried through a claim made with no
+/// session that is never confirmed. A Stop withdraws the unconfirmed
+/// replacement, and the next confirmed claim still
+/// takes the cutoff over.
+#[test]
+fn a_stop_withdrawing_an_unconfirmed_replacement_keeps_the_finished_cutoff() {
+    let rig = Rig::kept_after_a_cutoff();
+    rig.core.server.set_sidereal_time(LST);
+    rig.connect_mount_elsewhere(true);
+    rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+    });
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    rig.core.stop();
+    rig.core.until("the question withdrawn", |state| {
+        state["prompt"].is_null()
+            && state["stop"]["mount"]["state"] == "done"
+            && state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+
+    // The cutoff the withdrawn claim carried is taken over by the next claim.
+    rig.connect_mount_elsewhere(true);
+    rig.core.until("a tracking mount", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "on"
+    });
+    rig.claim_with_no_session();
+    rig.confirm("mount_state");
+    let state = rig.core.until("the earlier cutoff said", |state| {
+        state["mount"]["cutoff_in_force"].is_string()
+    });
+    let note = state["mount"]["cutoff_in_force"].as_str().unwrap();
+    assert!(note.contains("mount command"), "{note}");
+    assert_eq!(state["session"], Value::Null, "{state:#}");
+}
+
 /// The cutoff of the claim itself is offered too, once it has finished.
 #[test]
 fn a_cutoff_that_ran_with_no_session_is_offered_to_be_stood_down() {
