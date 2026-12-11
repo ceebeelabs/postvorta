@@ -855,6 +855,30 @@ fn a_session_with_a_mount_does_not_start_while_a_key_is_missing() {
     }
 }
 
+/// Issue #476: nor does a start with a mount the server does not list leave a
+/// session, or send any device a command.
+#[test]
+fn a_mount_the_server_does_not_list_leaves_no_session() {
+    let rig = Rig::configured(&[], |config| {
+        config.replace("\nconnect_seconds = 10\n", "\nconnect_seconds = 1\n")
+    });
+    rig.core.server.remove_device(MOUNT);
+    let plan = json!({"plan": {"cooling": null, "blocks": [darks(1)]}});
+    rig.core.done("start", plan);
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let (status, said) = rig.core.command("confirm", json!({"prompt_id": id}));
+    assert_eq!(status, 409, "{said}");
+    let why = "the INDI server does not list the configured mount";
+    assert!(said.to_string().contains(why), "{said}");
+    assert_eq!(rig.core.sessions(), 0);
+    let received = rig.core.server.received();
+    assert!(
+        received.iter().all(|r| !r.element.name.starts_with("new")),
+        "{received:#?}"
+    );
+    assert_eq!(rig.core.state()["status"], "idle");
+}
+
 #[test]
 fn a_light_with_no_position_is_refused_with_a_mount() {
     let rig = Rig::start();
