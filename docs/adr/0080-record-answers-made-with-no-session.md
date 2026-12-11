@@ -1,6 +1,6 @@
 # 0080. Record the operator's answers made with no session
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
