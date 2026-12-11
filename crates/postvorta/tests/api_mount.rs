@@ -13,6 +13,7 @@ mod rig;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -3554,8 +3555,30 @@ fn shape(value: &Value) -> Value {
 /// `RECORD_PAGE_SNAPSHOTS=1` records them again; then run the page's tests.
 #[test]
 fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
-    let mut pages = PageStates::new();
+    let pages = PageStates::new();
+    // Each group has cores and fakes of its own, and most of its time is
+    // waiting, so the groups run at once.
+    let groups: [fn(&PageStates); 8] = [
+        record_bare,
+        record_asking_and_stopped,
+        record_finding_and_retake,
+        record_path_stopped,
+        record_target_and_unresolved,
+        record_flip,
+        record_cut_off,
+        record_in_force,
+    ];
+    thread::scope(|scope| {
+        for group in groups {
+            let pages = &pages;
+            scope.spawn(move || group(pages));
+        }
+    });
+    pages.save();
+}
 
+/// The state of a core with no wheel and nothing started.
+fn record_bare(pages: &PageStates) {
     let bare = Core::start_with(fake(), |home, indi| {
         format!(
             "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
@@ -3565,7 +3588,10 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
         )
     });
     pages.take(&bare, "bare", |state| state["status"] == "idle");
+}
 
+/// A sequence at a question, and then stopped.
+fn record_asking_and_stopped(pages: &PageStates) {
     let rig = Rig::walkthrough();
     rig.open(json!([lights(1), darks(1)]));
     rig.to_calibration();
@@ -3579,10 +3605,12 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
             && state["stop"]["mount"]["state"] == "done"
             && state["stop"]["guider"]["state"] == "done"
     });
+}
 
-    // A frame removed from the disk is found, and then offered again. The
-    // plan has a cooling target, and the camera a property nothing is
-    // attributed to.
+/// A frame removed from the disk is found, and then offered again. The
+/// plan has a cooling target, and the camera a property nothing is
+/// attributed to.
+fn record_finding_and_retake(pages: &PageStates) {
     let core = Core::start_with(fake(), without_mount);
     core.server.define(Property::new(
         CAMERA,
@@ -3608,7 +3636,10 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
     pages.take(&core, "retake", |state| {
         state["status"] == "paused" && state["prompt"]["kind"] == "retake"
     });
+}
 
+/// A filter wheel that does not answer stops the path.
+fn record_path_stopped(pages: &PageStates) {
     let core = Core::start_with(fake(), |home, indi| {
         without_mount(home, indi).replace("filter_change_seconds = 5", "filter_change_seconds = 1")
     });
@@ -3617,9 +3648,11 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
     pages.take(&core, "path_stopped", |state| {
         state["pause"]["kind"] == "path_stopped"
     });
+}
 
-    // A target waits for approval on a Mac that cannot be kept awake. Then
-    // the go-to is left with no outcome by a kill.
+/// A target waits for approval on a Mac that cannot be kept awake. Then
+/// the go-to is left with no outcome by a kill.
+fn record_target_and_unresolved(pages: &PageStates) {
     let rig = Rig::configured(&[], |text| {
         format!("{text}[keep_awake]\npath = '/no-such-directory/caffeinate'\n")
     });
@@ -3637,13 +3670,18 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
     pages.take(&rig.core, "unresolved", |state| {
         state["prompt"]["kind"] == "unknown_step"
     });
+}
 
+/// A flip offered after a restart past the meridian.
+fn record_flip(pages: &PageStates) {
     let (rig, _) = Rig::start().restarted_past_the_meridian(600.0);
     rig.after_the_restart();
     rig.confirm("uncover");
     pages.take(&rig.core, "flip", |state| state["prompt"]["kind"] == "flip");
+}
 
-    // A mount left with no session and without PHD2 is cut off.
+/// A mount left with no session and without PHD2 is cut off.
+fn record_cut_off(pages: &PageStates) {
     let (mut rig, session) = Rig::tracking_darks();
     rig.confirm_mount();
     rig.lose_the_session(&session);
@@ -3657,14 +3695,15 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
             && state["mount"]["readings"]["tracking"]["value"] == "off"
             && !state["cutoff_alerts"].as_array().unwrap().is_empty()
     });
+}
 
+/// An earlier cutoff still in force after a sequence of darks.
+fn record_in_force(pages: &PageStates) {
     let (rig, _) = Rig::with_an_earlier_cutoff(json!([long_dark()]));
     rig.confirm("cover");
     pages.take(&rig.core, "in_force", |state| {
         state["status"] == "finished" && state["mount"]["cutoff_in_force"].is_string()
     });
-
-    pages.save();
 }
 
 /// A core's configuration with a camera and a wheel and no mount.
@@ -3692,7 +3731,7 @@ fn unpointed_light() -> Value {
 /// of this run send.
 struct PageStates {
     recorded: Option<Value>,
-    taken: serde_json::Map<String, Value>,
+    taken: Mutex<serde_json::Map<String, Value>>,
 }
 
 impl PageStates {
@@ -3702,14 +3741,14 @@ impl PageStates {
             .then(|| serde_json::from_str(&fs::read_to_string(PAGE_SNAPSHOTS).unwrap()).unwrap());
         Self {
             recorded,
-            taken: serde_json::Map::new(),
+            taken: Mutex::default(),
         }
     }
 
     /// Waits for the state of `stage`. A reading may come in after what the
     /// stage waits for, so it is waited for until it has the recorded shape,
     /// or, when recording, until its shape has held for a second.
-    fn take(&mut self, core: &Core, stage: &str, reached: impl Fn(&Value) -> bool) {
+    fn take(&self, core: &Core, stage: &str, reached: impl Fn(&Value) -> bool) {
         let want = self.recorded.as_ref().map(|all| shape(&all[stage]));
         let deadline = Instant::now() + LONG;
         let mut held: Option<(Value, Instant)> = None;
@@ -3742,21 +3781,22 @@ impl PageStates {
         // may name.
         let home = core.home.path().to_str().unwrap();
         let state = state.to_string().replace(home, "<home>");
-        self.taken
-            .insert(stage.to_owned(), serde_json::from_str(&state).unwrap());
+        let state = serde_json::from_str(&state).unwrap();
+        self.taken.lock().unwrap().insert(stage.to_owned(), state);
     }
 
     /// Writes the states taken, when recording. Otherwise every recorded one
     /// must have been taken.
     fn save(self) {
+        let taken = self.taken.into_inner().unwrap();
         match self.recorded {
             Some(recorded) => {
                 let names =
                     |all: &serde_json::Map<String, Value>| all.keys().cloned().collect::<Vec<_>>();
-                assert_eq!(names(recorded.as_object().unwrap()), names(&self.taken));
+                assert_eq!(names(recorded.as_object().unwrap()), names(&taken));
             }
             None => {
-                let text = serde_json::to_string_pretty(&self.taken).unwrap();
+                let text = serde_json::to_string_pretty(&taken).unwrap();
                 let temporary = std::env::temp_dir();
                 assert!(!text.contains(temporary.to_str().unwrap().trim_end_matches('/')));
                 fs::write(PAGE_SNAPSHOTS, text + "\n").unwrap();
