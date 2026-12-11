@@ -128,22 +128,102 @@ function load(sessionStorage = tabStorage()) {
   return page;
 }
 
-// Only what the page reads.
-function snapshot(more) {
-  return {
-    run_id: "run", status: "idle", session: null, pause: null, plan: null,
-    unknown_steps: [], lights_to_skip: null, preview: null, frames: [],
-    readings: { camera: {}, filter_wheel: { absent_by_configuration: true } },
-    mount: { note: "" }, keep_awake: { alert: null },
-    access: { reachable_from_network: false }, capture_path: null,
-    cutoff_alerts: [], stop: null, prompt: null, messages: [], instrume: null,
-    sessions: [], ...more,
-  };
+// States the core sent, one of each name: `bare` before any session with no
+// wheel and no mount, `asking` paused at the cover's question after a light,
+// and `stopped` after Stop there. api_mount.rs records them against the fakes
+// and fails when the core's state no longer has their shape.
+const REAL = JSON.parse(
+  readFileSync(join(__dirname, "fixtures", "page-snapshots.json"), "utf8"));
+
+const kind = (value) => (Array.isArray(value) ? "array" : typeof value);
+
+// Fails if `said` has a member, or a kind of value, that the core's states do
+// not have at that place. `real` is what they have there. Where they have
+// nothing but null, or an empty list, nothing is known to compare with.
+function likeTheCores(said, real, path) {
+  const examples = real.filter((one) => one !== null);
+  if (said === null || said === undefined || !examples.length) return;
+  assert.ok(examples.some((one) => kind(one) === kind(said)),
+    `the core's states have no ${kind(said)} at ${path}`);
+  if (Array.isArray(said)) {
+    const items = examples.filter(Array.isArray).flat();
+    said.forEach((one) => likeTheCores(one, items, `${path}[]`));
+  } else if (typeof said === "object") {
+    const objects = examples.filter((one) => kind(one) === "object");
+    // They need not have a reading in each of its states: the other forms'
+    // members are pinned by the tests in snapshot.rs.
+    const reading = objects.some((one) => "why" in one || "property" in one);
+    for (const [name, value] of Object.entries(said)) {
+      if (reading && (name === "why" || name === "last")) continue;
+      const having = objects.filter((one) => Object.hasOwn(one, name));
+      assert.ok(having.length, `the core's states have no ${path}.${name}`);
+      likeTheCores(value, having.map((one) => one[name]), `${path}.${name}`);
+    }
+  }
+}
+
+// The core's first state, with what a test says in place of its members.
+function snapshot(more = {}) {
+  likeTheCores(more, Object.values(REAL), "state");
+  return { ...REAL.bare, run_id: "run", ...more };
 }
 
 // The cells of the readings table, by row name.
 const readingCells = (page) => Object.fromEntries(
   page.el("readings").children[0].children.map((row) => row.children.map((c) => c.textContent)));
+
+// ---- The core's own states ----
+
+const texts = (element) => [element.textContent, ...element.children.flatMap(texts)];
+
+function shown(name) {
+  const page = load();
+  page.stream().onmessage({ data: JSON.stringify(REAL[name]) });
+  return { page, said: (id) => texts(page.el(id)).filter(Boolean), core: REAL[name] };
+}
+
+test("the page shows the core's state from before any session", () => {
+  const { page, said, core } = shown("bare");
+  assert.ok(said("session").includes("No session is open."));
+  assert.ok(said("readings").includes("none, by the configuration"));
+  assert.ok(said("readings").includes("unknown (never reported)"));
+  assert.ok(said("mount").includes(core.mount.note));
+  assert.equal(page.el("prompt").hidden, true);
+  assert.equal(page.el("stop-result").hidden, true);
+});
+
+test("the page shows the core's state at a question", () => {
+  const { page, said, core } = shown("asking");
+  assert.ok(said("session").includes(`Session ${core.session}`));
+  assert.ok(said("session").includes(`Paused: ${core.pause.reason}`));
+  assert.ok(said("frames").includes("1 of 2 saved."));
+  assert.ok(said("preview").includes(`Preview of ${core.preview.frame}, gray.`));
+  assert.ok(said("readings").includes("Red, Green, Blue"));
+  assert.ok(said("mount").includes(core.mount.readings.position.value.text));
+  assert.ok(said("mount").includes(core.mount.guider.state.value));
+  assert.ok(said("messages").includes(core.messages.at(-1).text));
+  assert.equal(page.el("prompt-text").textContent, core.prompt.text);
+  assert.equal(page.el("resume").hidden, false);
+  assert.equal(page.el("skip-lights").hidden, true);
+  page.advance(1000);
+  answerButton(page).click();
+  const { type, run_id, prompt_id } = sent(page);
+  assert.deepEqual([type, run_id, prompt_id],
+    [core.prompt.answer, core.run_id, core.prompt.id]);
+});
+
+test("the page shows the core's result of a Stop", () => {
+  const { page, said, core } = shown("stopped");
+  assert.deepEqual(said("stop-result"), [core.stop.mount.text, core.stop.guider.text]);
+  assert.equal(page.el("prompt").hidden, true);
+});
+
+test("a test cannot say what the core's states do not have", () => {
+  assert.throws(() => snapshot({ sesion: "s1" }), /no state\.sesion/);
+  assert.throws(() => snapshot({ mount: { note: "", cutoff: null, tracking: "on" } }),
+    /no state\.mount\.tracking/);
+  assert.throws(() => snapshot({ prompt: { id: 7 } }), /no number at state\.prompt\.id/);
+});
 
 test("nothing unattributed is said as none, and not claimed of an unknown camera", () => {
   const page = load();
@@ -174,7 +254,7 @@ test("the mount's settled position is shown in the core's words", () => {
   assert.equal(position({ state: "unknown", why: "connection_lost" }), "unknown (connection lost)");
 });
 
-const FLIP = { id: 7, kind: "flip", answer: "confirm", text: "Flip?" };
+const FLIP = { id: "p7", kind: "flip", answer: "confirm", text: "Flip?" };
 const answerButton = (page) => page.el("prompt-answer").children.at(-1);
 
 // ---- The command buttons ----
@@ -242,7 +322,7 @@ test("a new prompt's button is held back for a second", () => {
   assert.equal(button.disabled, false);
   button.click();
   const sent = JSON.parse(page.requests[0].body);
-  assert.deepEqual([sent.type, sent.run_id, sent.prompt_id], ["confirm", "run", 7]);
+  assert.deepEqual([sent.type, sent.run_id, sent.prompt_id], ["confirm", "run", "p7"]);
 });
 
 test("a prompt's button stays off after its second while the view is lost", () => {
