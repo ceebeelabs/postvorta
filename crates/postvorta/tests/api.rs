@@ -827,6 +827,15 @@ fn every_frame_is_saved_with_one_client_never_reading_and_one_flooding() {
     let finished = AtomicBool::new(false);
     let run_id = core.state()["run_id"].clone();
     thread::scope(|scope| {
+        // A failed wait below must still end the flood, or the scope waits for
+        // it for ever.
+        struct EndsTheFlood<'a>(&'a AtomicBool);
+        impl Drop for EndsTheFlood<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _ends = EndsTheFlood(&finished);
         let session = core.start_plan(json!([lights(20)]));
         let flood = scope.spawn(|| {
             let mut sent = 0_u32;
