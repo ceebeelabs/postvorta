@@ -2772,6 +2772,110 @@ fn tracking_off_is_sent_by_h_max_when_phd2_and_the_pulses_hang() {
 }
 
 #[test]
+fn a_phd2_that_comes_back_inside_the_window_is_stopped_before_tracking_off() {
+    let rig = GRig::tracking();
+    // No connection: the stop is refused, nothing having been sent.
+    rig.guider.with(|g| {
+        g.stop_answer = Outcome::Refused("not connected to PHD2; nothing was sent".into());
+    });
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    // The window begins at the 57th poll; PHD2 is away for ten seconds of it.
+    let alerts = run(&|| rig.poll(), &mut cutoff, 67);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    // It was tried again, about once a second, and the cutoff waits there.
+    let tries = rig.guider.received().len();
+    assert!((2..=11).contains(&tries), "{tries}");
+    assert!(rig.mount.received().is_empty());
+    assert!(!cutoff.cut_off());
+    // The background reconnect has made the connection: the next try stops it.
+    rig.guider.with(|g| g.stop_answer = Outcome::Done);
+    let alerts = run(&|| rig.poll(), &mut cutoff, 5);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert_eq!(rig.guider.received().len(), tries + 1);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert_eq!(
+        rig.guider.with(|g| g.report.state.settled().copied()),
+        Some(GuiderState::Stopped)
+    );
+    assert!(!rig.gate.cutoff_report().unwrap().guider_unconfirmed);
+}
+
+#[test]
+fn a_phd2_away_to_the_limit_is_an_alert_and_tracking_off_goes_at_the_limit() {
+    let rig = GRig::tracking();
+    rig.guider.with(|g| {
+        g.stop_answer = Outcome::Refused("not connected to PHD2; nothing was sent".into());
+    });
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    // H_max is at the 117th poll: nothing is said or sent before it.
+    let alerts = run(&|| rig.poll(), &mut cutoff, 110);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert!(rig.mount.received().is_empty());
+    let alerts = run(&|| rig.poll(), &mut cutoff, 10);
+    let said: Vec<_> = alerts
+        .iter()
+        .filter_map(|a| match a {
+            Alert::GuiderNotStopped(why) => Some(why.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said.len(), 1, "{alerts:?}");
+    assert!(said[0].contains("not connected"), "{said:?}");
+    // Tracking off is sent as it is today, by the limit and not after it.
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+    assert!(rig.gate.cutoff_report().unwrap().guider_unconfirmed);
+    // Every try of the stop has its own step, ended as refused.
+    let tries = rig.guider.received().len();
+    assert!(tries >= 2, "{tries}");
+}
+
+#[test]
+fn a_stop_that_is_not_refused_is_not_tried_again() {
+    for answer in [
+        Outcome::Failed("PHD2 refused stop_capture".into()),
+        Outcome::Unknown("no answer".into()),
+    ] {
+        let rig = GRig::tracking();
+        rig.guider.with(|g| g.stop_answer = answer.clone());
+        let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+        let alerts = run(&|| rig.poll(), &mut cutoff, 80);
+        assert!(
+            alerts
+                .iter()
+                .any(|a| matches!(a, Alert::GuiderNotStopped(_))),
+            "{answer:?}: {alerts:?}"
+        );
+        // One stop was sent, and tracking off followed at once.
+        assert_eq!(rig.guider.received(), ["stop"], "{answer:?}");
+        assert_eq!(rig.mount.received(), ["tracking off"], "{answer:?}");
+    }
+}
+
+#[test]
+fn a_mount_that_turns_unknown_while_phd2_is_away_is_sent_no_stop() {
+    let rig = GRig::tracking();
+    rig.guider.with(|g| {
+        g.stop_answer = Outcome::Refused("not connected to PHD2; nothing was sent".into());
+    });
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 62);
+    let before = rig.guider.received().len();
+    assert!(before >= 1);
+    rig.gate.connection_lost();
+    rig.guider.with(|g| g.stop_answer = Outcome::Done);
+    let alerts = run(&|| rig.poll(), &mut cutoff, 70);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| matches!(a, Alert::MountUnknown { .. })),
+        "{alerts:?}"
+    );
+    // Neither the stop nor tracking off was sent to or for an unknown mount.
+    assert_eq!(rig.guider.received().len(), before);
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
 fn a_motor_that_starts_again_before_the_hold_ends_is_an_alert_and_unknown() {
     let rig = GRig::tracking();
     let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
