@@ -128,10 +128,17 @@ function load(sessionStorage = tabStorage()) {
   return page;
 }
 
-// States the core sent, one of each name: `bare` before any session with no
-// wheel and no mount, `asking` paused at the cover's question after a light,
-// and `stopped` after Stop there. api_mount.rs records them against the fakes
-// and fails when the core's state no longer has their shape.
+// States the core sent, one of each name. api_mount.rs records them against
+// the fakes, says there how each is reached, and fails when the core's state no
+// longer has their shape:
+// bare: before any session, with no wheel and no mount
+// asking, stopped: at the cover's question after a light, and after Stop there
+// finding, retake: a saved frame removed from the disk, with no mount
+// path_stopped: a filter move that was never answered
+// target, unresolved: a target to approve, and its go-to left with no outcome
+// flip: past the meridian on the first side of the pier
+// cut_off: cut off with no session and no PHD2
+// in_force: a finished sequence with an earlier cutoff in force
 const REAL = JSON.parse(
   readFileSync(join(__dirname, "fixtures", "page-snapshots.json"), "utf8"));
 
@@ -216,6 +223,89 @@ test("the page shows the core's result of a Stop", () => {
   const { page, said, core } = shown("stopped");
   assert.deepEqual(said("stop-result"), [core.stop.mount.text, core.stop.guider.text]);
   assert.equal(page.el("prompt").hidden, true);
+});
+
+// The alerts the page shows, in order.
+const alertTexts = (page) => page.el("alerts").children.map((child) => child.textContent);
+
+// Presses the prompt's button once it is on, and gives what was sent.
+function answer(page) {
+  page.advance(1000);
+  answerButton(page).click();
+  return sent(page);
+}
+
+// What an answer to `core`'s prompt says, whatever else it carries.
+const answerTo = (core) => ({
+  type: core.prompt.answer, run_id: core.run_id, prompt_id: core.prompt.id,
+});
+const answered = ({ command_id, ...rest }) => rest;
+
+test("the page shows the core's finding, with the frame's detail", () => {
+  const { page, said, core } = shown("finding");
+  assert.equal(page.el("prompt-text").textContent, core.prompt.text);
+  assert.equal(page.el("finding-note").hidden, false);
+  assert.ok(said("frames").includes(core.frames[0].detail));
+  assert.ok(said("session").includes("cooling"));
+  assert.equal(answerButton(page).textContent, "Record this decision");
+  assert.deepEqual(answered(answer(page)), answerTo(core));
+});
+
+test("the page offers the frames of the core's retake, and sends the one chosen", () => {
+  const { page, core } = shown("retake");
+  assert.equal(readingCells(page)["Camera unattributed"], core.readings.camera.unattributed[0]);
+  const choice = page.el("prompt-answer").children[0].children[0];
+  assert.deepEqual(choice.children.map((one) => one.value), ["", ...core.prompt.frames]);
+  assert.equal(page.el("finding-note").hidden, true);
+  page.advance(1000);
+  answerButton(page).click();
+  assert.equal(page.requests.length, 0);
+  choice.value = core.prompt.frames[0];
+  assert.deepEqual(answered(answer(page)), { ...answerTo(core), frame: core.prompt.frames[0] });
+});
+
+test("the page says why the core's capture path has stopped", () => {
+  const { page, core } = shown("path_stopped");
+  assert.ok(alertTexts(page)[0].includes(core.capture_path.why));
+  assert.equal(page.el("resume").disabled, true);
+  assert.equal(page.el("start").disabled, true);
+});
+
+test("the page shows the core's target, and that the Mac is not kept awake", () => {
+  const { page, said, core } = shown("target");
+  assert.ok(said("prompt-answer").includes(`Expected pier side: ${core.prompt.pier_side}`));
+  assert.ok(alertTexts(page).includes(core.keep_awake.alert));
+  assert.deepEqual(answered(answer(page)), answerTo(core));
+});
+
+test("the page lists the core's step with an unknown outcome", () => {
+  const { page, said, core } = shown("unresolved");
+  assert.ok(said("session").includes(core.unknown_steps[0].command));
+  assert.ok(alertTexts(page).includes(core.mount.alert));
+  assert.equal(page.el("resume").hidden, true);
+  assert.equal(answerButton(page).textContent, "Treat the step as not done");
+  assert.deepEqual(answered(answer(page)), answerTo(core));
+});
+
+test("the page offers the core's flip", () => {
+  const { page, core } = shown("flip");
+  assert.equal(page.el("prompt-text").textContent, core.prompt.text);
+  assert.equal(answerButton(page).textContent, "Flip the mount");
+  assert.deepEqual(answered(answer(page)), answerTo(core));
+});
+
+test("the page shows the core's cutoff, its alerts and the missing PHD2", () => {
+  const { page, core } = shown("cut_off");
+  assert.deepEqual(alertTexts(page), [
+    `Tracking cutoff: ${core.mount.cutoff}`,
+    core.mount.cutoff_without_phd2,
+    ...[...core.cutoff_alerts].reverse().map((one) => `Tracking cutoff alert ${one.number}: ${one.text}`),
+  ]);
+});
+
+test("the page says that an earlier cutoff of the core's is in force", () => {
+  const { page, core } = shown("in_force");
+  assert.ok(alertTexts(page).includes(core.mount.cutoff_in_force));
 });
 
 test("a test cannot say what the core's states do not have", () => {
