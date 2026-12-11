@@ -19,6 +19,8 @@
 
 mod check;
 mod ini;
+#[cfg(test)]
+mod overlap;
 mod run;
 
 use std::fs;
