@@ -12,7 +12,7 @@ use common::{LONG, runtime, until};
 use journal::Journal;
 use postvorta_indi::{
     Aftermath, Assignment, Claims, Client, Command, DeviceHandle, Problem, RoleStop, Verified,
-    verify,
+    reads_as_assigned, verify,
 };
 use postvorta_model::{
     DeviceEvent, DeviceEvents, ImagingRole, Outcome, Serial, StepKind, StepResult,
@@ -352,6 +352,35 @@ fn a_wheel_assigned_as_the_camera_and_a_device_not_listed_get_nothing() {
             .unwrap_err();
         assert_eq!(stop.problem, Problem::NotListed);
         assert_eq!(rig.commands(), []);
+    });
+}
+
+/// Issue #471: the early read says that a device is not listed in the words
+/// the role check would, and says so only of a wait that ran its course.
+#[test]
+fn the_early_read_tells_a_device_not_listed_from_one_it_cannot_read() {
+    runtime(async {
+        let rig = rig().await;
+        let read = |device: &'static str, within| {
+            let client = rig.client.clone();
+            async move { reads_as_assigned(&client, device, ImagingRole::Camera, None, within).await }
+        };
+        let short = Duration::from_millis(200);
+        let stop = read("No Such Device", short).await.unwrap_err();
+        assert_eq!(
+            stop.to_string(),
+            "the camera is not listed by the INDI server"
+        );
+        assert_eq!(stop.aftermath, Aftermath::NotDisconnected);
+        // Listed, and not connected.
+        assert_eq!(read(CAMERA, short).await, Ok(false));
+        assert_eq!(rig.commands(), []);
+
+        // The connection is lost while it waits.
+        let waiting = tokio::spawn(read("No Such Device", LONG));
+        sleep(short).await;
+        rig.server.drop_connections();
+        assert_eq!(waiting.await.unwrap(), Ok(false));
     });
 }
 
