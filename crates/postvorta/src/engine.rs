@@ -2388,6 +2388,7 @@ impl Engine {
                 "camera": snapshot::camera(seen.camera.clone()),
                 "filter_wheel": wheel,
             },
+            "camera_ranges": snapshot::camera_ranges(seen.camera.as_ref()),
             "mount": mount,
             "keep_awake": keep_awake,
             "capture_path": json!({

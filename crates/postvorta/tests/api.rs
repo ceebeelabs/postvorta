@@ -610,6 +610,25 @@ fn a_stop_while_the_session_opens_leaves_no_exposure() {
     assert_eq!(exposures(&core.server), 0, "{state:#}");
 }
 
+/// The ranges the page shows where the plan is typed (issue #462): what the
+/// camera reports, and nothing before it has or once it has withdrawn it.
+#[test]
+fn the_state_has_the_cameras_gain_and_offset_ranges() {
+    let core = start();
+    let none = json!({"gain": null, "offset": null});
+    assert_eq!(core.state()["camera_ranges"], none);
+
+    core.server.set_image(dark_image());
+    core.start_plan(json!([darks(1)]));
+    core.until_status("paused");
+    assert_eq!(
+        core.state()["camera_ranges"],
+        json!({"gain": {"min": 0.0, "max": 600.0}, "offset": {"min": 0.0, "max": 100.0}})
+    );
+    core.server.delete(CAMERA, Some("CCD_CONTROLS"));
+    core.until("the ranges to go", |state| state["camera_ranges"] == none);
+}
+
 #[test]
 fn the_first_event_after_reconnect_is_the_whole_state_with_unknown_and_busy() {
     let core = start();
