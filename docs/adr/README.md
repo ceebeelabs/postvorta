@@ -109,3 +109,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0074](0074-run-the-page-tests-from-cargo-test.md) | Run the page's script tests from cargo test | Accepted |
 | [0075](0075-list-every-recorded-answer-of-the-open-session.md) | List every recorded answer of the open session | Accepted |
 | [0076](0076-record-that-phd2-was-not-read-on-this-connection.md) | Record that PHD2 was not read on this connection | Accepted |
+| [0077](0077-offer-the-stand-down-after-every-finished-sequence.md) | Offer the cutoff stand-down after every finished sequence | Proposed |
