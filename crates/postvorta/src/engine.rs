@@ -226,9 +226,9 @@ enum Ask {
     Recalibration(Option<u64>),
     CalibrationSide(PierSide),
     /// The stand-down offered after a finished sequence (issue #367, ADR 0062,
-    /// ADR 0077), while one of darks and bias alone is paused or stopped
-    /// (ADR 0066), or with no session (ADR 0063). Nothing waits for it, and
-    /// answering it runs nothing.
+    /// ADR 0077), while one with no light that is not saved is paused or
+    /// stopped (ADR 0066, ADR 0077), or with no session (ADR 0063). Nothing
+    /// waits for it, and answering it runs nothing.
     StandDown(StandDownPrompt),
     /// The meridian flip, which only the gate can offer (ADR 0011).
     Flip(FlipPrompt),
@@ -1429,7 +1429,7 @@ impl Engine {
     /// with no session, the kept one, whether the `mount` command made it or a
     /// session did (ADR 0063, ADR 0072); in a session, that of a finished
     /// sequence (ADR 0062, ADR 0077), or of a paused or stopped one whose
-    /// plan has no lights (ADR 0066).
+    /// lights, if its plan has any, are all saved (ADR 0066, ADR 0077).
     fn offered_to(&self) -> Option<&Arc<Mount>> {
         if self.no_session_open().is_ok() {
             return self.held.as_ref();
@@ -1440,7 +1440,7 @@ impl Engine {
             .is_some_and(|live| match self.view.status {
                 "finished" => true,
                 // Skipped lights come back when the session is opened again.
-                "paused" | "stopped" => !live.lights,
+                "paused" | "stopped" => live.sequence.lights_all_saved(),
                 _ => false,
             });
         self.mount.as_ref().filter(|_| nothing_waits)
