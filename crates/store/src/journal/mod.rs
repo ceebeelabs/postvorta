@@ -5,6 +5,7 @@
 //! records were submitted. After an append or a sync fails it writes nothing
 //! more: the session has stopped.
 
+pub mod answers;
 mod attempts;
 mod format;
 mod record;
@@ -157,6 +158,13 @@ impl Writers {
             .unwrap_or_else(PoisonError::into_inner);
         all.retain(|one| one.strong_count() > 0);
         all.push(Arc::downgrade(steps));
+    }
+
+    /// Counts the records of an answer log, which a shutdown waits for.
+    pub(crate) fn add_count(&self, log: Arc<AtomicUsize>) {
+        let mut journals = self.journals.lock().unwrap_or_else(PoisonError::into_inner);
+        journals.retain(|one| Arc::strong_count(one) > 1);
+        journals.push(log);
     }
 
     fn unwritten(&self) -> usize {

@@ -143,7 +143,17 @@ No name, profile or other text of a device is kept, and neither is the mount's p
 
 The mount's position is not recorded. With the record's time and a known pose, a right ascension can give the site's longitude and a declination its latitude, and journals are attached to public bug reports ([ADR 0068](adr/0068-record-no-mount-position-with-an-operators-answer.md)). A record written before that decision can hold `position` (`ra_hours`, `dec_degrees`, of date): it is still read and shown, and stays in its journal.
 
-Every prompt's answer has the record where there is a session's journal. A claim made with no session has none. The record is written only for an answer that is taken: one refused as stale writes nothing. It is submitted before a flip, and for the other prompts once the answer has been taken, and nothing waits for the write. So a stop of the core right after an answer can lose it. A failed append is told to the operator, and like any failed append it ends the journal's writing; the frame commit is not changed by it, and no committed frame is.
+Every prompt's answer has the record where there is a session's journal. An answer made with no session (a claim's `cutoff_limit`, `mount_state` and `cutoff_stand_down`) goes to the run's answer log instead ([ADR 0080](adr/0080-record-answers-made-with-no-session.md), below). The record is written only for an answer that is taken: one refused as stale writes nothing. It is submitted before a flip, and for the other prompts once the answer has been taken, and nothing waits for the write. So a stop of the core right after an answer can lose it. A failed append is told to the operator, and like any failed append it ends the journal's writing; the frame commit is not changed by it, and no committed frame is.
+
+### Answers made with no session
+
+A claim made with no session ([ADR 0053](adr/0053-confirm-the-mount-with-no-session.md)) has no journal, so its answers go to a log of the core run: `<data root>/answers/<time>-<run>.jsonl`. `<time>` is that of the first answer, as `YYYYMMDDTHHMMSSmmmZ`, and `<run>` the core's run ID. The file is made with the first such answer, so a run with none leaves no file. It is outside the session folders, and the list of sessions ignores the folder.
+
+- **Lines.** The journal's own (checksum, `v`, `seq` from 1, `at`, `run`, the record), all of version 15, and the only record is `operator_answered`, with the readings and `choice` as above. A session's journal refuses version 15, and the log refuses every other version and record. An older core cannot read the files.
+- **For bug reports only.** Reconcile, a session opened again, the interface's list and the page do not read them, and nothing is decided from them.
+- **No wait.** The write is submitted and not awaited. A failure is told to the operator, ends the log's writing and delays neither the answer, the cutoff nor Stop.
+- **Retention.** At start the core keeps the files of the 30 most recent runs, by the time in their names, and removes the older ones. It removes nothing but regular files of that form, and never one of its own run.
+- **Before sharing.** Read a file before attaching it to a report. It holds the readings the core had (the mount's pier side, its tracking and park state, counts, the camera's temperature) and the time of each answer. It holds no serial number, name, coordinate or mount position, but nothing checks the file against your own concern.
 
 ### Text from outside the journal
 

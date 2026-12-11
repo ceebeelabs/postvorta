@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use postvorta_core::plan::{Block, Plan};
@@ -48,6 +48,7 @@ use postvorta_phd2::Client as Phd2Client;
 use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
 use postvorta_store::fs::Disk;
+use postvorta_store::journal::answers::{self, AnswerLog, KEEP_RUNS};
 use postvorta_store::journal::{
     CameraReadings, Choice, Disconnectable, Entry, Environment, Finding, FindingDecision,
     GuiderReadings, Journal, MountReadings, Readings, RecordedReading, RecordedStep, Role,
@@ -472,6 +473,9 @@ pub(crate) struct Engine {
     run_id: String,
     /// The journals' writers, which a shutdown waits for.
     writers: Writers,
+    /// Where an answer made with no session is recorded (ADR 0080). Made with
+    /// the first such answer, so that a run with none leaves no file.
+    answer_log: OnceLock<Option<AnswerLog>>,
     commands: Arc<Commands>,
     jobs: tokio::sync::mpsc::Receiver<Job>,
     pressed: watch::Receiver<()>,
@@ -524,6 +528,7 @@ impl Engine {
             heard,
             run_id,
             writers,
+            answer_log: OnceLock::new(),
             commands,
             jobs: inbox.jobs,
             pressed: inbox.pressed,
@@ -574,6 +579,7 @@ impl Engine {
     pub(crate) async fn run(mut self) {
         let device = self.config.mount.as_ref();
         self.watched = device.map(|role| mounted::watch(&self.config, &role.device));
+        self.prune_answer_logs();
         // Waited for here: a command that comes meanwhile waits its turn. A
         // Stop does not wait: it is sent, however long the disk takes.
         let mut listing = pin!(sessions(&self.lister, &self.config));
@@ -605,6 +611,26 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Removes the answer logs of the runs before the 30 most recent, off the
+    /// core's task and not waited for (ADR 0080).
+    fn prune_answer_logs(&self) {
+        let (root, run) = (self.config.data_root.clone(), self.run_id.clone());
+        let news = self.news.clone();
+        tokio::spawn(async move {
+            let pruned =
+                tokio::task::spawn_blocking(move || answers::prune(&Disk, &root, KEEP_RUNS, &run))
+                    .await;
+            let why = match pruned {
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => error.to_string(),
+            };
+            let _ = news.send(News::Said(format!(
+                "the answer logs of earlier runs were not removed: {why}"
+            )));
+        });
     }
 
     /// Waits for `work`, and meanwhile publishes, takes note of Stop and
@@ -700,6 +726,7 @@ impl Engine {
             News::NotRecorded(what, why) => {
                 self.view.say(format!("{what} not recorded: {why}"));
             }
+            News::Said(text) => self.view.say(text),
             News::Answered(session, record) => {
                 self.view.answers.insert((session, record.seq), *record);
             }
@@ -929,7 +956,11 @@ impl Engine {
 
     /// The limits were approved: claims the mount with no journal and asks
     /// about it. Nothing is sent to the mount.
-    async fn claim_without_session(&mut self, stops: u64) -> Result<Next, String> {
+    async fn claim_without_session(
+        &mut self,
+        stops: u64,
+        mut answered: Entry,
+    ) -> Result<Next, String> {
         if self.presses.count() != stops {
             return Err("Stop was pressed after this command was sent".to_owned());
         }
@@ -938,6 +969,15 @@ impl Engine {
         let meridian = proposal
             .approve(proposal.h_max(), proposal.h_end())
             .map_err(|refusal| refusal.to_string())?;
+        // Taken once the limits are accepted, as a session's is once it opens.
+        chose(
+            &mut answered,
+            Choice::CutoffLimits {
+                h_max_seconds: meridian.h_max().as_secs_f64(),
+                h_end_seconds: meridian.h_end().as_secs_f64(),
+            },
+        );
+        self.record(answered);
         self.claiming = None;
         self.openings += 1;
         let config = self.config.clone();
@@ -1599,14 +1639,47 @@ impl Engine {
         readings
     }
 
-    /// Appends the record of the operator's word to the open session's journal.
-    /// Without one (a mount claimed with no session) there is nowhere to
-    /// record it.
+    /// Appends the record of the operator's word to the open session's journal,
+    /// or, with no session, to the run's log of such answers (ADR 0080).
     fn record(&self, answered: Entry) {
         if let Some(live) = &self.live {
             let journal = live.sequence.capture().journal();
             self.noting(Some(answered))(&journal);
+        } else {
+            self.record_without_session(answered);
         }
+    }
+
+    /// Submits `answered` to the run's log. Nothing waits for the write: a
+    /// failure is told to the operator and changes nothing else.
+    fn record_without_session(&self, answered: Entry) {
+        const WHAT: &str = "the readings your answer was given with were";
+        let log = self.answer_log.get_or_init(|| {
+            let environment = recording(self.writers.clone());
+            let root = self.config.data_root.clone();
+            let made = AnswerLog::new(root, self.run_id.clone(), environment);
+            made.map(|mut log| {
+                // As a session's journal: the thread ends by itself.
+                log.drop_without_waiting();
+                log
+            })
+            .map_err(|error| {
+                let _ = self.news.send(News::NotRecorded(WHAT, error.to_string()));
+            })
+            .ok()
+        });
+        let Some(log) = log else {
+            let why = "the run's log of answers could not be started".to_owned();
+            let _ = self.news.send(News::NotRecorded(WHAT, why));
+            return;
+        };
+        let written = log.append(answered);
+        let news = self.news.clone();
+        tokio::spawn(async move {
+            if let Err(error) = written.await {
+                let _ = news.send(News::NotRecorded(WHAT, error.to_string()));
+            }
+        });
     }
 
     /// Appends `answered`, if there is one, to a journal. Nothing waits for
@@ -1669,7 +1742,7 @@ impl Engine {
             choice: None,
         };
         match ask {
-            Ask::HoldLimit => self.claim_without_session(stops).await,
+            Ask::HoldLimit => self.claim_without_session(stops, answered).await,
             Ask::CutoffLimit(opening) => {
                 let (setup, proposal) = self.mount_settings()?.ok_or(ANSWERED)?;
                 let meridian = proposal
@@ -1824,9 +1897,9 @@ impl Engine {
         stops: u64,
         answered: Entry,
     ) -> Result<(), String> {
-        // With no session there is no journal to record it in.
+        // With no session the record goes to the run's log (ADR 0080).
         if self.mount.is_none() && self.claiming.is_some() {
-            return self.answer_without_session(question).await;
+            return self.answer_without_session(question, answered).await;
         }
         let mount = self.mount.clone().ok_or(ANSWERED)?;
         match question {
@@ -1900,7 +1973,11 @@ impl Engine {
 
     /// The answer to a question about the mount claimed with no session. Only
     /// the state is asked.
-    async fn answer_without_session(&mut self, question: Question) -> Result<(), String> {
+    async fn answer_without_session(
+        &mut self,
+        question: Question,
+        answered: Entry,
+    ) -> Result<(), String> {
         let mount = self.claiming.clone().ok_or(ANSWERED)?;
         let Question::State(prompt) = question else {
             return Err(ANSWERED.to_owned());
@@ -1914,6 +1991,7 @@ impl Engine {
             .and_then(|held| held.gate().cutoff_report())
             .or(self.earlier_cutoff);
         mount.confirm_state(prompt, &sync, earlier)?;
+        self.record(answered);
         // This claim's cutoff watches from here on, in place of the earlier.
         let claim = self.claiming.take();
         self.keep(claim);

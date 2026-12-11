@@ -2,6 +2,7 @@
 //! (docs/06-session-journal.md, "Torn and damaged records").
 
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -37,6 +38,9 @@ const SKIPPED_VERSION: u64 = 12;
 const NOT_READ_VERSION: u64 = 13;
 /// Adds `choice` to `operator_answered`.
 const CHOICE_VERSION: u64 = 14;
+/// The version of every line of an answer log, which holds `operator_answered`
+/// records only (ADR 0080). A session's journal refuses it.
+pub(super) const ANSWER_LOG_VERSION: u64 = 15;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -107,6 +111,11 @@ impl fmt::Display for Damage {
 /// The record as a line, newline included. `None` if the reader would not
 /// give back the same record: a number that is not finite, for one.
 pub(super) fn encode(record: &Record) -> Option<Vec<u8>> {
+    encode_at(record, version(&record.entry))
+}
+
+/// As [`encode`], with the line's version given.
+pub(super) fn encode_at(record: &Record, v: u64) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     struct Line<'a> {
         v: u64,
@@ -117,7 +126,7 @@ pub(super) fn encode(record: &Record) -> Option<Vec<u8>> {
         entry: &'a Entry,
     }
     let json = serde_json::to_vec(&Line {
-        v: version(&record.entry),
+        v,
         seq: record.seq,
         at: &record.at,
         run: &record.run,
@@ -126,7 +135,7 @@ pub(super) fn encode(record: &Record) -> Option<Vec<u8>> {
     .ok()?;
     let mut line = format!("{:08x} ", crc32fast::hash(&json)).into_bytes();
     line.extend_from_slice(&json);
-    if decode(&line).as_ref() != Ok(record) {
+    if decode_in(&line, v..=v).as_ref() != Ok(record) {
         return None;
     }
     line.push(b'\n');
@@ -145,13 +154,13 @@ fn checked(line: &[u8]) -> Option<&[u8]> {
     (!json.is_empty() && crc32fast::hash(json) == crc).then_some(json)
 }
 
-fn decode(line: &[u8]) -> Result<Record, Damage> {
+fn decode_in(line: &[u8], versions: RangeInclusive<u64>) -> Result<Record, Damage> {
     let json = checked(line).ok_or(Damage::BadChecksum)?;
     let Ok(Value::Object(mut fields)) = serde_json::from_slice(json) else {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=CHOICE_VERSION) => v,
+        Some(v) if versions.contains(&v) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };
@@ -189,6 +198,14 @@ pub(super) struct Parsed {
 
 /// The line number, from 1, and what is wrong with it.
 pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, (usize, Damage)> {
+    parse_in(bytes, FIRST_VERSION..=CHOICE_VERSION)
+}
+
+/// As [`parse`], for lines of these versions only.
+pub(super) fn parse_in(
+    bytes: &[u8],
+    versions: RangeInclusive<u64>,
+) -> Result<Parsed, (usize, Damage)> {
     let mut records = Vec::new();
     let mut valid_length = 0;
     for line in bytes.split_inclusive(|&byte| byte == b'\n') {
@@ -203,7 +220,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, (usize, Damage)> {
             }
             break;
         };
-        let record = decode(line).map_err(|damage| (number, damage))?;
+        let record = decode_in(line, versions.clone()).map_err(|damage| (number, damage))?;
         if record.seq != number as u64 {
             return Err((number, Damage::SequenceGap));
         }

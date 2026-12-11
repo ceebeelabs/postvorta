@@ -98,6 +98,8 @@ pub(crate) enum News {
     /// A record of the operator's word could not be written: what was lost,
     /// and why.
     NotRecorded(&'static str, String),
+    /// Something for the operator to read.
+    Said(String),
     /// The record of an answer is written, in this session's journal.
     Answered(SessionId, Box<AnsweredRecord>),
     /// What became of the Stop of this press.
