@@ -14,13 +14,13 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T003346Z-eaf3f8-0001",
+        "id": "s20261211T020900Z-210ffb-0001",
         "state": "saved"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T003346Z-eaf3f8-0002",
+        "id": "s20261211T020900Z-210ffb-0002",
         "state": "not_taken"
       }
     ],
@@ -33,7 +33,7 @@
     "messages": [
       {
         "number": 1,
-        "text": "approve the target First, at hour angle -1.027 h: the mount is on the west side and is expected on the west side"
+        "text": "approve the target First, at hour angle -1.026 h: the mount is on the west side and is expected on the west side"
       },
       {
         "number": 2,
@@ -91,8 +91,8 @@
           "property": "ok",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.00140307692659,
-            "ra_hours": 6.027247753299089,
+            "dec_degrees": 20.001402826658197,
+            "ra_hours": 6.027275895107437,
             "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
           }
         },
@@ -140,14 +140,14 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T003346Z-eaf3f8-0001",
+      "frame": "s20261211T020900Z-210ffb-0001",
       "gray": true,
       "state": "ready"
     },
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "725b3e087e58613ef0b980fb4598db9c",
+      "id": "433056d10b98c53bf67f14681bbe6157",
       "kind": "cover",
       "pier_side": null,
       "text": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
@@ -228,11 +228,11 @@
         }
       }
     },
-    "revision": 43,
-    "run_id": "c91b739f80729d21de4082116d0ce8c7",
-    "session": "s20261211T003346Z-eaf3f8",
+    "revision": 41,
+    "run_id": "8ab90060e65062ef15130d727d20d5ec",
+    "session": "s20261211T020900Z-210ffb",
     "sessions": [
-      "s20261211T003346Z-eaf3f8"
+      "s20261211T020900Z-210ffb"
     ],
     "status": "paused",
     "stop": null,
@@ -311,10 +311,1135 @@
       }
     },
     "revision": 1,
-    "run_id": "711fbfa5daedb06ef3fccff5d70b0422",
+    "run_id": "f9e1f4c99e21e7f244406846f92951a5",
     "session": null,
     "sessions": [],
     "status": "idle",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "cut_off": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [
+      {
+        "number": 1,
+        "text": "the guide_stop command of the cutoff was sent with no synced record of it"
+      },
+      {
+        "number": 2,
+        "text": "PHD2 did not stop in time for the cutoff: not connected to PHD2; nothing was sent, and PHD2 may still be guiding"
+      },
+      {
+        "number": 3,
+        "text": "the tracking_off command of the cutoff was sent with no synced record of it"
+      }
+    ],
+    "frames": [],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "off"
+    },
+    "lights_to_skip": null,
+    "messages": [
+      {
+        "number": 1,
+        "text": "block 1 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
+      },
+      {
+        "number": 2,
+        "text": "the session was not opened: <home>/data/s20261211T020935Z-5b0440/journal.jsonl: No such file or directory (os error 2)"
+      },
+      {
+        "number": 3,
+        "text": "tracking cutoff: the guide_stop command of the cutoff was sent with no synced record of it"
+      },
+      {
+        "number": 4,
+        "text": "tracking cutoff: PHD2 did not stop in time for the cutoff: not connected to PHD2; nothing was sent, and PHD2 may still be guiding"
+      },
+      {
+        "number": 5,
+        "text": "tracking cutoff: the tracking_off command of the cutoff was sent with no synced record of it"
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": "the tracking limit on the first side of the pier was reached: tracking was confirmed off; PHD2 did not confirm that it stopped; a command of the cutoff could not be recorded",
+      "cutoff_in_force": null,
+      "cutoff_running": true,
+      "cutoff_without_phd2": "The tracking cutoff of the mount as confirmed earlier has no connection to PHD2; Postvorta keeps trying to connect. While there is none it cannot stop PHD2, and a guide pulse may then start the RA motor again after tracking is turned off.",
+      "guider": {
+        "equipment": {
+          "state": "unknown",
+          "why": "connection_lost"
+        },
+        "profile": {
+          "state": "unknown",
+          "why": "connection_lost"
+        },
+        "state": {
+          "state": "unknown",
+          "why": "connection_lost"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "No session is open. The tracking cutoff of the mount as confirmed earlier is still running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "west"
+        },
+        "position": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 90.0,
+            "ra_hours": 11.002113152519735,
+            "text": "RA 11h 00m 08s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "tracking": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        }
+      },
+      "second_side": {
+        "state": "not_there",
+        "text": "not tracking on the second side of the pier"
+      },
+      "state": "stopped"
+    },
+    "pause": null,
+    "plan": null,
+    "preview": null,
+    "prompt": {
+      "answer": "confirm",
+      "frames": [],
+      "id": "2e05dc4a2b8cd5b40b7e098085b969e8",
+      "kind": "cutoff_stand_down",
+      "pier_side": null,
+      "text": "the tracking limit on the first side of the pier was reached: tracking was confirmed off; PHD2 did not confirm that it stopped; a command of the cutoff could not be recorded. The mount reports that it is stopped. Look at it: confirming lets it be moved again, and a new tracking cutoff is timed for what it does next."
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "cooler": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "exposure_seconds": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "gain": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "offset": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "pixel_size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "temperature_celsius": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot_names": {
+          "state": "unknown",
+          "why": "never_reported"
+        }
+      }
+    },
+    "revision": 52,
+    "run_id": "7eb486412adfce211a5af5d2b921a5d4",
+    "session": null,
+    "sessions": [
+      "s20261211T020935Z-5b0448"
+    ],
+    "status": "idle",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "finding": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": null,
+        "detail": "A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits)",
+        "id": "s20261211T020910Z-a1e44e-0001",
+        "state": "needs_attention"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "running"
+    },
+    "lights_to_skip": null,
+    "messages": [],
+    "mount": {
+      "connected": false,
+      "note": "Postvorta is not connected to the mount here: it does not point, guide or stop it, sends it nothing and will not stop its tracking."
+    },
+    "pause": null,
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "dither_every": 0,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "seconds": 0.05,
+          "target": "First",
+          "type": "light"
+        }
+      ],
+      "cooling": {
+        "target_celsius": 20.0,
+        "tolerance_celsius": 1.0
+      }
+    },
+    "preview": null,
+    "prompt": {
+      "answer": "resolve",
+      "frames": [
+        "s20261211T020910Z-a1e44e-0001"
+      ],
+      "id": "06de13f46069eabd3f4651f0d6cf6b91",
+      "kind": "finding",
+      "pier_side": null,
+      "text": "A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Resolving it says that this frame is gone. No file is changed."
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "cooler": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "exposure_seconds": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "gain": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "offset": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "pixel_size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "temperature_celsius": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot_names": {
+          "state": "unknown",
+          "why": "never_reported"
+        }
+      }
+    },
+    "revision": 3,
+    "run_id": "54c9985d550d2e8b35d89b76122cd0df",
+    "session": "s20261211T020910Z-a1e44e",
+    "sessions": [
+      "s20261211T020910Z-a1e44e"
+    ],
+    "status": "needs_resolution",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "flip": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": 0,
+        "detail": null,
+        "id": "s20261211T020924Z-3c9052-0001",
+        "state": "not_taken"
+      },
+      {
+        "attempts": 0,
+        "detail": null,
+        "id": "s20261211T020924Z-3c9052-0002",
+        "state": "not_taken"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "running"
+    },
+    "lights_to_skip": 2,
+    "messages": [
+      {
+        "number": 1,
+        "text": "1 file under unclaimed/ is kept; it does not count as a saved frame."
+      },
+      {
+        "number": 2,
+        "text": "The sequence last paused at 2026-12-11T02:09:29.694Z: guiding was not started: Postvorta has no record of a calibration it made and the operator checked; the saved calibration's pier side is not established, so no guide was sent: recalibration can be offered to the operator for confirmation; nothing was sent"
+      },
+      {
+        "number": 3,
+        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T02:09:27.578Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
+      },
+      {
+        "number": 4,
+        "text": "block 1 (2 lights of First, filter slot 2, 0.8 s): whether the telescope or camera is covered is not known, so the operator has to confirm that the cover is off"
+      },
+      {
+        "number": 5,
+        "text": "a meridian flip is needed: First is at or past the meridian with the mount on the west side: only the meridian flip step moves to it"
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": null,
+      "cutoff_in_force": null,
+      "cutoff_running": true,
+      "cutoff_without_phd2": null,
+      "guider": {
+        "equipment": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "profile": {
+          "property": "ok",
+          "state": "settled",
+          "value": "Guide"
+        },
+        "state": {
+          "property": "ok",
+          "state": "settled",
+          "value": "stopped"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "A session holds the mount and its tracking cutoff is running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "west"
+        },
+        "position": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 20.00140282567552,
+            "ra_hours": 6.027297563494846,
+            "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
+          }
+        },
+        "tracking": {
+          "property": "ok",
+          "state": "settled",
+          "value": "on"
+        }
+      },
+      "second_side": {
+        "state": "not_there",
+        "text": "not tracking on the second side of the pier"
+      },
+      "state": "tracking"
+    },
+    "pause": {
+      "kind": "flip_needed",
+      "reason": "a meridian flip is needed: First is at or past the meridian with the mount on the west side: only the meridian flip step moves to it"
+    },
+    "plan": {
+      "blocks": [
+        {
+          "count": 2,
+          "dither_every": 1,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "position": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.0
+          },
+          "seconds": 0.8,
+          "target": "First",
+          "type": "light"
+        }
+      ],
+      "cooling": null
+    },
+    "preview": null,
+    "prompt": {
+      "answer": "confirm",
+      "frames": [],
+      "id": "644b8a7a7357bc32a70f65a0ec4b7a8a",
+      "kind": "flip",
+      "pier_side": null,
+      "text": "the target is past the meridian with the mount on the west side. Confirming flips the mount to the east side: PHD2 stops, the mount slews to the same target, and centering starts again from a zero offset. Look at the mount first"
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        },
+        "exposure_seconds": {
+          "property": "ok",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "ok",
+          "state": "settled",
+          "value": 139.0
+        },
+        "offset": {
+          "property": "ok",
+          "state": "settled",
+          "value": 21.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "idle",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "property": "ok",
+          "state": "settled",
+          "value": 1
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 19,
+    "run_id": "1c56e92246cdff757a5ea4045b3eb0ea",
+    "session": "s20261211T020924Z-3c9052",
+    "sessions": [
+      "s20261211T020924Z-3c9052"
+    ],
+    "status": "paused",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "in_force": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [
+      {
+        "number": 1,
+        "text": "the guide_stop command of the cutoff was sent with no synced record of it"
+      },
+      {
+        "number": 2,
+        "text": "the tracking_off command of the cutoff was sent with no synced record of it"
+      }
+    ],
+    "frames": [
+      {
+        "attempts": null,
+        "detail": null,
+        "id": "s20261211T020953Z-4fbab2-0001",
+        "state": "saved"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "off"
+    },
+    "lights_to_skip": 0,
+    "messages": [
+      {
+        "number": 1,
+        "text": "block 1 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
+      },
+      {
+        "number": 2,
+        "text": "the session was not opened: <home>/data/s20261211T020945Z-6d6ee0/journal.jsonl: No such file or directory (os error 2)"
+      },
+      {
+        "number": 3,
+        "text": "tracking cutoff: the guide_stop command of the cutoff was sent with no synced record of it"
+      },
+      {
+        "number": 4,
+        "text": "tracking cutoff: the tracking_off command of the cutoff was sent with no synced record of it"
+      },
+      {
+        "number": 5,
+        "text": "Stop pressed: nothing more is started, and an exposure under way is finished and saved. The mount's abort and PHD2's stop_capture are being sent."
+      },
+      {
+        "number": 6,
+        "text": "Stop: the mount answered that it stopped. Stop: PHD2 answered that it stopped."
+      },
+      {
+        "number": 7,
+        "text": "the operator's answer to the cutoff limit prompt was accepted at 2026-12-11T02:09:53.263Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported); PHD2: state stopped, equipment connected"
+      },
+      {
+        "number": 8,
+        "text": "block 1 (1 darks of 0.8 s) needs the operator to confirm that the telescope or camera is covered"
+      },
+      {
+        "number": 9,
+        "text": "every planned frame is saved"
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": "the tracking limit on the first side of the pier was reached: tracking was confirmed off",
+      "cutoff_in_force": "The tracking cutoff of an earlier confirmation has not been stood down: the mount was confirmed while it tracked, so go-to and tracking on are refused. To stand it down, stop the mount if it still tracks and confirm the stopped mount when asked, or let a confirmed flip do so.",
+      "cutoff_running": true,
+      "cutoff_without_phd2": null,
+      "guider": {
+        "equipment": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "profile": {
+          "property": "ok",
+          "state": "settled",
+          "value": "Guide"
+        },
+        "state": {
+          "property": "ok",
+          "state": "settled",
+          "value": "stopped"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "A session holds the mount and its tracking cutoff is running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "west"
+        },
+        "position": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 90.0,
+            "ra_hours": 4.766341742423322,
+            "text": "RA 04h 45m 59s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "tracking": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        }
+      },
+      "second_side": {
+        "state": "not_there",
+        "text": "not tracking on the second side of the pier"
+      },
+      "state": "stopped"
+    },
+    "pause": null,
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "gain": 139,
+          "offset": 21,
+          "seconds": 0.8,
+          "type": "dark"
+        }
+      ],
+      "cooling": null
+    },
+    "preview": {
+      "color_frame": false,
+      "frame": "s20261211T020953Z-4fbab2-0001",
+      "gray": true,
+      "state": "ready"
+    },
+    "prompt": {
+      "answer": "confirm",
+      "frames": [],
+      "id": "34ede9996aea4baf047e04b22062f22c",
+      "kind": "cutoff_stand_down",
+      "pier_side": null,
+      "text": "the tracking limit on the first side of the pier was reached: tracking was confirmed off. The mount reports that it is stopped. Look at it: confirming lets it be moved again, and a new tracking cutoff is timed for what it does next."
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        },
+        "exposure_seconds": {
+          "property": "ok",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "ok",
+          "state": "settled",
+          "value": 139.0
+        },
+        "offset": {
+          "property": "ok",
+          "state": "settled",
+          "value": 21.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "idle",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "property": "ok",
+          "state": "settled",
+          "value": 1
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 111,
+    "run_id": "1bc9d91a53c740f024099e8710bfe007",
+    "session": "s20261211T020953Z-4fbab2",
+    "sessions": [
+      "s20261211T020945Z-6d6ee1",
+      "s20261211T020953Z-4fbab2"
+    ],
+    "status": "finished",
+    "stop": {
+      "guider": {
+        "state": "done",
+        "text": "Stop: PHD2 answered that it stopped"
+      },
+      "mount": {
+        "state": "done",
+        "text": "Stop: the mount answered that it stopped"
+      },
+      "press": 1
+    },
+    "unknown_steps": [],
+    "version": 1
+  },
+  "path_stopped": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": true,
+      "stopped": true,
+      "why": "selecting filter slot 2: no answer before the deadline"
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": 0,
+        "detail": null,
+        "id": "s20261211T020914Z-2f0a6b-0001",
+        "state": "not_taken"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "running"
+    },
+    "lights_to_skip": 1,
+    "messages": [
+      {
+        "number": 1,
+        "text": "selecting filter slot 2: no answer before the deadline. Nothing more is captured until Postvorta is restarted."
+      },
+      {
+        "number": 2,
+        "text": "capture stopped: the alert \"The capture path has stopped\" says why"
+      }
+    ],
+    "mount": {
+      "connected": false,
+      "note": "Postvorta is not connected to the mount here: it does not point, guide or stop it, sends it nothing and will not stop its tracking."
+    },
+    "pause": {
+      "kind": "path_stopped",
+      "reason": "capture stopped: the alert \"The capture path has stopped\" says why"
+    },
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "dither_every": 0,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "seconds": 0.05,
+          "target": "First",
+          "type": "light"
+        }
+      ],
+      "cooling": null
+    },
+    "preview": null,
+    "prompt": null,
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        },
+        "exposure_seconds": {
+          "property": "idle",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "idle",
+          "state": "settled",
+          "value": 0.0
+        },
+        "offset": {
+          "property": "idle",
+          "state": "settled",
+          "value": 8.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "idle",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "state": "unknown",
+          "why": "stale"
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 7,
+    "run_id": "b5ee95ff89ee76af5fc97879332a5b03",
+    "session": "s20261211T020914Z-2f0a6b",
+    "sessions": [
+      "s20261211T020914Z-2f0a6b"
+    ],
+    "status": "paused",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "retake": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": null,
+        "detail": "A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it",
+        "id": "s20261211T020910Z-a1e44e-0001",
+        "state": "needs_attention"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "running"
+    },
+    "lights_to_skip": 0,
+    "messages": [
+      {
+        "number": 1,
+        "text": "nothing more waits for a decision: resume the session"
+      },
+      {
+        "number": 2,
+        "text": "the operator's answer to the finding prompt was accepted at 2026-12-11T02:09:13.140Z with these readings: camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
+      },
+      {
+        "number": 3,
+        "text": "frames need the operator: s20261211T020910Z-a1e44e-0001: A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+      }
+    ],
+    "mount": {
+      "connected": false,
+      "note": "Postvorta is not connected to the mount here: it does not point, guide or stop it, sends it nothing and will not stop its tracking."
+    },
+    "pause": {
+      "kind": "needs_attention",
+      "reason": "frames need the operator: s20261211T020910Z-a1e44e-0001: A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+    },
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "dither_every": 0,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "seconds": 0.05,
+          "target": "First",
+          "type": "light"
+        }
+      ],
+      "cooling": {
+        "target_celsius": 20.0,
+        "tolerance_celsius": 1.0
+      }
+    },
+    "preview": null,
+    "prompt": {
+      "answer": "resolve",
+      "frames": [
+        "s20261211T020910Z-a1e44e-0001"
+      ],
+      "id": "80c2e89228893b5293058af18ed7a8f7",
+      "kind": "retake",
+      "pier_side": null,
+      "text": "frames need the operator: s20261211T020910Z-a1e44e-0001: A saved frame is missing or changed. (s20261211T020910Z-a1e44e-0001, First/Green/lights/s20261211T020910Z-a1e44e-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "ok",
+          "state": "settled",
+          "value": "on"
+        },
+        "exposure_seconds": {
+          "property": "ok",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "ok",
+          "state": "settled",
+          "value": 139.0
+        },
+        "offset": {
+          "property": "ok",
+          "state": "settled",
+          "value": 21.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "ok",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": [
+          "DRIVER_ADDED"
+        ]
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "property": "ok",
+          "state": "settled",
+          "value": 2
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 8,
+    "run_id": "54c9985d550d2e8b35d89b76122cd0df",
+    "session": "s20261211T020910Z-a1e44e",
+    "sessions": [
+      "s20261211T020910Z-a1e44e"
+    ],
+    "status": "paused",
     "stop": null,
     "unknown_steps": [],
     "version": 1
@@ -334,13 +1459,13 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T003346Z-eaf3f8-0001",
+        "id": "s20261211T020900Z-210ffb-0001",
         "state": "saved"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T003346Z-eaf3f8-0002",
+        "id": "s20261211T020900Z-210ffb-0002",
         "state": "not_taken"
       }
     ],
@@ -353,7 +1478,7 @@
     "messages": [
       {
         "number": 1,
-        "text": "approve the target First, at hour angle -1.027 h: the mount is on the west side and is expected on the west side"
+        "text": "approve the target First, at hour angle -1.026 h: the mount is on the west side and is expected on the west side"
       },
       {
         "number": 2,
@@ -416,25 +1541,25 @@
           "value": "west"
         },
         "position": {
-          "property": "ok",
+          "property": "idle",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.00140307692659,
-            "ra_hours": 6.027247753299089,
-            "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
+            "dec_degrees": 20.001402826658197,
+            "ra_hours": 6.027556127706183,
+            "text": "RA 06h 01m 39s, Dec +20° 00′ 05″ of date"
           }
         },
         "tracking": {
-          "property": "ok",
+          "property": "idle",
           "state": "settled",
-          "value": "on"
+          "value": "off"
         }
       },
       "second_side": {
         "state": "not_there",
         "text": "not tracking on the second side of the pier"
       },
-      "state": "stopping"
+      "state": "stopped"
     },
     "pause": {
       "kind": "needs_cover",
@@ -468,7 +1593,7 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T003346Z-eaf3f8-0001",
+      "frame": "s20261211T020900Z-210ffb-0001",
       "gray": true,
       "state": "ready"
     },
@@ -549,11 +1674,11 @@
         }
       }
     },
-    "revision": 45,
-    "run_id": "c91b739f80729d21de4082116d0ce8c7",
-    "session": "s20261211T003346Z-eaf3f8",
+    "revision": 48,
+    "run_id": "8ab90060e65062ef15130d727d20d5ec",
+    "session": "s20261211T020900Z-210ffb",
     "sessions": [
-      "s20261211T003346Z-eaf3f8"
+      "s20261211T020900Z-210ffb"
     ],
     "status": "stopped",
     "stop": {
@@ -568,6 +1693,413 @@
       "press": 1
     },
     "unknown_steps": [],
+    "version": 1
+  },
+  "target": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": 0,
+        "detail": null,
+        "id": "s20261211T020917Z-d1dc65-0001",
+        "state": "not_taken"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": "This Mac is not being kept awake: caffeinate could not be started: No such file or directory (os error 2)",
+      "state": "not_kept"
+    },
+    "lights_to_skip": 1,
+    "messages": [
+      {
+        "number": 1,
+        "text": "approve the target First, at hour angle -1.026 h: the mount is on the west side and is expected on the west side"
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": null,
+      "cutoff_in_force": null,
+      "cutoff_running": true,
+      "cutoff_without_phd2": null,
+      "guider": {
+        "equipment": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "profile": {
+          "property": "ok",
+          "state": "settled",
+          "value": "Guide"
+        },
+        "state": {
+          "property": "ok",
+          "state": "settled",
+          "value": "stopped"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "A session holds the mount and its tracking cutoff is running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "west"
+        },
+        "position": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 90.0,
+            "ra_hours": 11.001318666666311,
+            "text": "RA 11h 00m 05s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "tracking": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        }
+      },
+      "second_side": {
+        "state": "not_there",
+        "text": "not tracking on the second side of the pier"
+      },
+      "state": "stopped"
+    },
+    "pause": {
+      "kind": "needs_approval",
+      "reason": "approve the target First, at hour angle -1.026 h: the mount is on the west side and is expected on the west side"
+    },
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "dither_every": 1,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "position": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.0
+          },
+          "seconds": 0.8,
+          "target": "First",
+          "type": "light"
+        }
+      ],
+      "cooling": null
+    },
+    "preview": null,
+    "prompt": {
+      "answer": "confirm",
+      "frames": [],
+      "id": "9caa01557c1e597515ff2a88adab9203",
+      "kind": "target",
+      "pier_side": "west",
+      "text": "approve the target First, at hour angle -1.026 h: the mount is on the west side and is expected on the west side"
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        },
+        "exposure_seconds": {
+          "property": "idle",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "idle",
+          "state": "settled",
+          "value": 0.0
+        },
+        "offset": {
+          "property": "idle",
+          "state": "settled",
+          "value": 8.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "idle",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "property": "ok",
+          "state": "settled",
+          "value": 1
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 32,
+    "run_id": "78518b477d73447b5d9d8e969fddb440",
+    "session": "s20261211T020917Z-d1dc65",
+    "sessions": [
+      "s20261211T020917Z-d1dc65"
+    ],
+    "status": "paused",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "unresolved": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [
+      {
+        "attempts": 0,
+        "detail": null,
+        "id": "s20261211T020917Z-d1dc65-0001",
+        "state": "not_taken"
+      }
+    ],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": "This Mac is not being kept awake: caffeinate could not be started: No such file or directory (os error 2)",
+      "state": "not_kept"
+    },
+    "lights_to_skip": null,
+    "messages": [
+      {
+        "number": 1,
+        "text": "The sequence last paused at 2026-12-11T02:09:20.248Z: approve the target First: the mount is on the west side and is expected on the west side"
+      },
+      {
+        "number": 2,
+        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T02:09:21.795Z with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
+      }
+    ],
+    "mount": {
+      "alert": "Postvorta will not stop tracking, so check the mount: no tracking cutoff is running",
+      "connected": true,
+      "cutoff_running": false,
+      "note": "No tracking cutoff is running and Postvorta will not stop the mount's tracking. Start or resume a session and confirm the mount to have one. Stop is still sent to the mount and PHD2.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "west"
+        },
+        "position": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 90.0,
+            "ra_hours": 11.001926837583882,
+            "text": "RA 11h 00m 07s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "tracking": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        }
+      }
+    },
+    "pause": null,
+    "plan": {
+      "blocks": [
+        {
+          "count": 1,
+          "dither_every": 1,
+          "filter_slot": 2,
+          "gain": 139,
+          "offset": 21,
+          "position": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.0
+          },
+          "seconds": 0.8,
+          "target": "First",
+          "type": "light"
+        }
+      ],
+      "cooling": null
+    },
+    "preview": null,
+    "prompt": {
+      "answer": "resolve",
+      "frames": [],
+      "id": "c5a2b55fe17f33f5220de97955d5eec5",
+      "kind": "unknown_step",
+      "pier_side": null,
+      "text": "the outcome of step 6 (go to RA 06h 01m 38s, Dec +20° 00′ 05″ of date) is unknown. Now: mount connected, tracking off, park unparked, pier side west. Position: RA 11h 00m 06s, Dec +90° 00′ 00″ of date. Resolving it treats the step as not done; nothing is sent."
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "cooler": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        },
+        "exposure_seconds": {
+          "property": "idle",
+          "state": "settled",
+          "value": 0.0
+        },
+        "gain": {
+          "property": "idle",
+          "state": "settled",
+          "value": 0.0
+        },
+        "offset": {
+          "property": "idle",
+          "state": "settled",
+          "value": 8.0
+        },
+        "pixel_size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "x_um": 3.8,
+            "y_um": 3.8
+          }
+        },
+        "size": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "height": 4,
+            "width": 4
+          }
+        },
+        "temperature_celsius": {
+          "property": "idle",
+          "state": "settled",
+          "value": 20.0
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "slot": {
+          "property": "ok",
+          "state": "settled",
+          "value": 1
+        },
+        "slot_names": {
+          "property": "idle",
+          "state": "settled",
+          "value": [
+            "Red",
+            "Green",
+            "Blue"
+          ]
+        }
+      }
+    },
+    "revision": 12,
+    "run_id": "5b371040f5d31208658f9a5cb1df5212",
+    "session": "s20261211T020917Z-d1dc65",
+    "sessions": [
+      "s20261211T020917Z-d1dc65"
+    ],
+    "status": "needs_resolution",
+    "stop": null,
+    "unknown_steps": [
+      {
+        "command": "go to RA 06h 01m 38s, Dec +20° 00′ 05″ of date",
+        "step": 6
+      }
+    ],
     "version": 1
   }
 }
