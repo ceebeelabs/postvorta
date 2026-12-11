@@ -1,7 +1,7 @@
 # 0072. Stand a tracking cutoff down on a claim kept after its session
 
-- Status: Proposed
-- Date: 2026-12-10
+- Status: Accepted
+- Date: 2026-12-11
 
 ## Context
 
