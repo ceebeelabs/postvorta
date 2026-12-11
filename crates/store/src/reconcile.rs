@@ -25,7 +25,7 @@ use crate::folders::{self, Unprepared};
 use crate::fs::{FileSystem, Listed};
 use crate::journal::{
     CoverWord, Decision, Durations, Entry, Finding, FindingDecision, FrameKind, Journal, Opened,
-    Readings, RecordedResult, RecordedStep,
+    Readings, Record, RecordedResult, RecordedStep,
 };
 
 const QUARANTINE: &str = "quarantine";
@@ -93,12 +93,35 @@ pub struct Report {
 /// the operator's answer to a prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnsweredRecord {
+    /// The record's place in the journal.
+    pub seq: u64,
     /// When it was written, UTC.
     pub at: String,
     /// The prompt's kind.
     pub prompt: String,
     pub command_id: String,
     pub readings: Readings,
+}
+
+impl AnsweredRecord {
+    /// What `record` says, if it is an `operator_answered`.
+    pub(crate) fn of(record: &Record) -> Option<Self> {
+        let Entry::OperatorAnswered {
+            prompt,
+            command_id,
+            readings,
+        } = &record.entry
+        else {
+            return None;
+        };
+        Some(Self {
+            seq: record.seq,
+            at: record.at.clone(),
+            prompt: prompt.clone(),
+            command_id: command_id.clone(),
+            readings: (**readings).clone(),
+        })
+    }
 }
 
 impl fmt::Display for AnsweredRecord {
@@ -804,16 +827,9 @@ impl History {
                 Entry::LightsSkipped { frames, .. } => {
                     history.skipped_lights.extend(frames);
                 }
-                Entry::OperatorAnswered {
-                    prompt,
-                    command_id,
-                    readings,
-                } => history.answers.push(AnsweredRecord {
-                    at: record.at.clone(),
-                    prompt: prompt.clone(),
-                    command_id: command_id.clone(),
-                    readings: (**readings).clone(),
-                }),
+                Entry::OperatorAnswered { .. } => {
+                    history.answers.extend(AnsweredRecord::of(record));
+                }
                 Entry::CoverConfirmed { cover, .. } => {
                     history.cover = match cover {
                         CoverWord::On => Cover::On,

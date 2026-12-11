@@ -29,6 +29,7 @@ use crate::DataLock;
 use crate::crash::{self, CrashPoint};
 use crate::fs::{Disk, FileSystem, StoreFile};
 use crate::probe::{ProbeError, probe};
+use crate::reconcile::AnsweredRecord;
 use attempts::Attempts;
 
 pub use format::Damage;
@@ -37,6 +38,30 @@ pub use reply::{Pending, Written};
 pub use time::utc;
 
 const FILE_NAME: &str = "journal.jsonl";
+
+/// The `operator_answered` records a [`Journal`] has written and synced, as
+/// reconcile would list them.
+#[derive(Clone, Default)]
+pub struct WrittenAnswers(Arc<Mutex<Vec<AnsweredRecord>>>);
+
+impl WrittenAnswers {
+    /// The record of the answer the command `command_id` gave, once it is
+    /// written.
+    pub fn of(&self, command_id: &str) -> Option<AnsweredRecord> {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut newest_first = all.iter().rev();
+        newest_first
+            .find(|one| one.command_id == command_id)
+            .cloned()
+    }
+
+    fn note(&self, record: &Record) {
+        if let Some(answered) = AnsweredRecord::of(record) {
+            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            all.push(answered);
+        }
+    }
+}
 
 /// What the journal takes from outside.
 pub struct Environment {
@@ -349,6 +374,8 @@ fn written() -> (reply::Reply<Result<(), JournalError>>, Written) {
 
 /// The journal of one session, held under the data lock.
 pub struct Journal {
+    /// The `operator_answered` records this journal has written and synced.
+    answers: WrittenAnswers,
     requests: Option<mpsc::Sender<Request>>,
     writer: Option<JoinHandle<()>>,
     /// Set by [`Journal::drop_without_waiting`].
@@ -405,6 +432,7 @@ impl Journal {
             clock,
             failed: None,
             attempts: Arc::default(),
+            answers: WrittenAnswers::default(),
             _lock: lock,
         };
         writer
@@ -481,6 +509,7 @@ impl Journal {
             clock,
             failed: None,
             attempts: Arc::default(),
+            answers: WrittenAnswers::default(),
             _lock: lock,
         };
         let next_step = last_step.map_or(1, |step| step.saturating_add(1));
@@ -502,6 +531,7 @@ impl Journal {
     ) -> io::Result<Self> {
         let (requests, received) = mpsc::channel::<Request>();
         let attempts = writer.attempts.clone();
+        let answers = writer.answers.clone();
         let unwritten = Arc::new(AtomicUsize::new(0));
         let left = unwritten.clone();
         let thread = thread::Builder::new()
@@ -520,6 +550,7 @@ impl Journal {
         });
         writers.add(unwritten.clone(), &steps);
         Ok(Self {
+            answers,
             requests: Some(requests),
             writer: Some(thread),
             left_to_writer: AtomicBool::new(false),
@@ -543,6 +574,12 @@ impl Journal {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .last(frame)
+    }
+
+    /// A handle to the answers this journal writes, for one who waits for a
+    /// record's write and may outlive the journal.
+    pub fn written_answers(&self) -> WrittenAnswers {
+        self.answers.clone()
     }
 
     /// Submits a record. It is written whether or not the result is awaited.
@@ -856,6 +893,7 @@ struct Writer {
     clock: Box<dyn Fn() -> SystemTime + Send>,
     failed: Option<String>,
     attempts: Arc<Mutex<Attempts>>,
+    answers: WrittenAnswers,
     _lock: DataLock,
 }
 
@@ -939,6 +977,7 @@ impl Writer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .note(&record.entry);
+        self.answers.note(&record);
         Ok(())
     }
 }
