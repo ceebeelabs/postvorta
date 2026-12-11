@@ -35,6 +35,11 @@ let stops = 0; // Presses of Stop on this page.
 const PRESS_KEY = "postvorta-last-stop";
 let lastPress = recall();
 let unanswered = null; // A command that may be sent again, as it was.
+// A start the core held back with a warning, {plan, runId}, offered to be sent
+// again with the operator's confirmation; null if there is none.
+let offer = null;
+let offerIsNew = false; // Its button is not active at once.
+let edits = 0; // Changes of the plan's form.
 const drawn = new Map(); // What each part of the page was last made from.
 
 // Rebuilds a part only when what it shows changed, so that a snapshot does not
@@ -79,6 +84,7 @@ function enable() {
   }
   // Stop is not among them. Start and Resume would be refused by the core.
   for (const id of ["resume", "start"]) byId(id).disabled = off || pathStopped;
+  byId("start-anyway").disabled = off || pathStopped || offerIsNew;
   for (const button of answerButtons) button.disabled = off || button.isNew;
 }
 
@@ -88,7 +94,7 @@ const PROMPT_DELAY_MS = 1000;
 
 function command(type, runId, more) {
   const body = JSON.stringify({ command_id: newId(), run_id: runId, type, ...more });
-  deliver({ body, type, stops });
+  deliver({ body, type, stops, edits });
 }
 
 // There is no retry without the operator: a command that arrived late, after a
@@ -97,6 +103,7 @@ async function deliver(one) {
   if (sending) return;
   sending = true;
   unanswered = null;
+  withdrawOffer();
   byId("again").hidden = true;
   byId("stop-said").hidden = true;
   byId("command-said").textContent = `Sending ${one.type}…`;
@@ -110,6 +117,11 @@ async function deliver(one) {
     try { reply = JSON.parse(text); } catch { reply = { reason: text }; }
     if (answer.status === 200) {
       said = `${one.type}: done.`;
+    } else if (reply.status === "needs_confirmation") {
+      said = `${one.type}: nothing was started.`;
+      // Not after a Stop, nor for a plan that is no longer the one typed.
+      if (one.stops === stops && one.edits === edits) makeOffer(one, reply.reason);
+      else said += " Press Start again to see the warning.";
     } else {
       said = `${one.type}: ${reply.status ?? answer.status}: ${reply.reason ?? "no reason given"}`;
       again = reply.status === "busy" || reply.status === "in_progress" || answer.status === 401;
@@ -135,6 +147,7 @@ async function stop() {
   remember();
   drawStopResult();
   unanswered = null;
+  withdrawOffer();
   byId("again").hidden = true;
   const said = byId("stop-said");
   said.hidden = false;
@@ -167,6 +180,32 @@ async function stop() {
     say("Stop did NOT reach Postvorta. Check the equipment and stop it by hand.");
   }
   clearTimeout(late);
+}
+
+// The confirmation is offered only beside the warning it confirms, and sends the
+// plan that was warned of.
+function makeOffer(one, warning) {
+  const { plan: warned, run_id: runId } = JSON.parse(one.body);
+  const made = { plan: warned, runId };
+  offer = made;
+  offerIsNew = true;
+  setTimeout(() => {
+    if (offer !== made) return;
+    offerIsNew = false;
+    enable();
+  }, PROMPT_DELAY_MS);
+  byId("mismatch-text").textContent = warning;
+  byId("mismatch").hidden = false;
+}
+
+function withdrawOffer() {
+  offer = null;
+  byId("mismatch").hidden = true;
+}
+
+function planEdited() {
+  edits += 1;
+  withdrawOffer();
 }
 
 // ---- The state ----
@@ -348,6 +387,7 @@ function unresolved(snapshot) {
 }
 
 function render() {
+  if (offer && offer.runId !== state.run_id) withdrawOffer();
   draw("session", [state.status, state.session, state.pause, state.plan, state.unknown_steps], () => {
     const parts = [el("p", `Status: ${state.status.replaceAll("_", " ")}`, "warn")];
     parts.push(el("p", state.session ? `Session ${state.session}` : "No session is open."));
@@ -607,6 +647,7 @@ function addBlock() {
   remove.addEventListener("click", () => {
     blocks.splice(blocks.indexOf(block), 1);
     byId("blocks").replaceChildren(...blocks.map((b) => b.box));
+    planEdited();
   });
   type.addEventListener("change", () => {
     for (const label of lightOnly) label.hidden = type.value !== "light";
@@ -725,7 +766,16 @@ byId("login").addEventListener("submit", logIn);
 // Only the button starts a session: Enter in a field must not.
 byId("plan").addEventListener("submit", (event) => event.preventDefault());
 byId("start").addEventListener("click", start);
-byId("add-block").addEventListener("click", addBlock);
+byId("add-block").addEventListener("click", () => {
+  addBlock();
+  planEdited();
+});
+for (const kind of ["input", "change"]) byId("plan").addEventListener(kind, planEdited);
+byId("start-anyway").addEventListener("click", () => {
+  if (offer) {
+    command("start", offer.runId, { plan: offer.plan, confirm_calibration_mismatch: true });
+  }
+});
 byId("again").addEventListener("click", () => {
   if (unanswered) deliver(unanswered);
 });
