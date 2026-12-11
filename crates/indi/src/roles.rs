@@ -234,45 +234,57 @@ fn mismatch(
 
 /// Whether `device` already reports itself connected and passes the checks of
 /// [`verify`] for the role. It only asks the server for properties: nothing is
-/// connected, disconnected or journaled. `false` also where that cannot be
-/// established within `within`. After `true`, the client's snapshot holds
+/// connected, disconnected or journaled. `Ok(false)` also where that cannot be
+/// established within `within`. After `Ok(true)`, the client's snapshot holds
 /// every property the device had defined when it was last asked.
+///
+/// The error is the stop [`verify`] would end in, where the server has not
+/// listed the device within `within`, so that the caller need not wait that
+/// long for it again.
 pub async fn reads_as_assigned(
     client: &Client,
     device: &str,
     role: ImagingRole,
     assigned: Option<&Serial>,
     within: Duration,
-) -> bool {
+) -> Result<bool, RoleStop> {
     let deadline = || Instant::now() + within;
     let connected = |s: &Snapshot| s.device_link(device).settled() == Some(&Link::Connected);
     let listed = |s: &Snapshot| {
         s.property(device, CONNECTION).is_ok() && s.property(device, DRIVER_INFO.0).is_ok()
     };
     let Some(snapshot) = wait_on(client, deadline(), listed).await else {
-        return false;
+        // A lost connection ends the wait early and says nothing of the list.
+        if !client.snapshot().is_connected() {
+            return Ok(false);
+        }
+        return Err(RoleStop {
+            role,
+            problem: Problem::NotListed,
+            aftermath: Aftermath::NotDisconnected,
+        });
     };
     let by_name = role == ImagingRole::Camera || assigned.is_none();
     if !connected(&snapshot) || !is_kind(&snapshot, device, role) {
-        return false;
+        return Ok(false);
     }
     // As in `verify`: once the later request is answered, a property that is
     // not there was not published.
     let before = client.snapshot().definitions;
     if !client.ask_again(device, within) {
-        return false;
+        return Ok(false);
     }
     let again = |s: &Snapshot| {
         s.property(device, CONNECTION)
             .is_ok_and(|p| p.defined > before)
     };
     let Some(snapshot) = wait_on(client, deadline(), again).await else {
-        return false;
+        return Ok(false);
     };
-    connected(&snapshot)
+    Ok(connected(&snapshot)
         && published(&snapshot, device).is_ok_and(|published| {
             mismatch(&snapshot, device, assigned, published.as_ref(), by_name).is_none()
-        })
+        }))
 }
 
 /// Checks that the device behind `handle` is the one assigned to the role,
