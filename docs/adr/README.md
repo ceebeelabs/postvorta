@@ -107,4 +107,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0072](0072-stand-a-cutoff-down-on-a-claim-kept-after-its-session.md) | Stand a tracking cutoff down on a claim kept after its session | Accepted |
 | [0073](0073-read-phd2-after-a-kept-claim-connects.md) | Read PHD2 after a claim with no session connects | Accepted |
 | [0074](0074-run-the-page-tests-from-cargo-test.md) | Run the page's script tests from cargo test | Accepted |
-| [0075](0075-list-every-recorded-answer-of-the-open-session.md) | List every recorded answer of the open session | Proposed |
+| [0075](0075-list-every-recorded-answer-of-the-open-session.md) | List every recorded answer of the open session | Accepted |

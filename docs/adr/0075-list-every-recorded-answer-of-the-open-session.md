@@ -1,6 +1,6 @@
 # 0075. List every recorded answer of the open session
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
