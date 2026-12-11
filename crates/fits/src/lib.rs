@@ -18,7 +18,7 @@ pub use header::{
 };
 pub use preview::{BACKGROUND, BLOCK_SIDE, Preview, PreviewError, SHADOW_SIGMAS, preview};
 pub use reader::{
-    Data, Delivered, Expected, Fault, HeaderReader, LengthError, Problem, Progress, ReadError,
-    Rejected, Salvage, Source,
+    Compared, Data, Delivered, Expected, Fault, HeaderReader, LengthError, Problem, Progress,
+    ReadError, Reading, Rejected, Salvage, Source,
 };
 pub use writer::{WriteError, Writer};

@@ -8,8 +8,8 @@
 use std::io::Cursor;
 
 use postvorta_fits::{
-    Bayer, BayerPattern, Data, DateObs, Delivered, Expected, Fault, Header, HeaderReader, Kind,
-    LengthError, Problem, Progress, ReadError, RowOrder, Text, Writer,
+    Bayer, BayerPattern, Compared, Data, DateObs, Delivered, Expected, Fault, Header, HeaderReader,
+    Kind, LengthError, Problem, Progress, ReadError, Reading, Rejected, RowOrder, Text, Writer,
 };
 
 const BLOCK: usize = 2880;
@@ -46,6 +46,13 @@ const GOOD: &[&str] = &[
     "XBAYROFF=                    0",
     "YBAYROFF=                    1",
 ];
+
+fn mismatch(expected: Reading, delivered: Reading) -> Problem {
+    Problem::Mismatch(Some(Compared {
+        expected,
+        delivered: Some(delivered),
+    }))
+}
 
 fn text(value: &str) -> Text {
     Text::new(value).unwrap()
@@ -215,10 +222,13 @@ fn a_row_order_other_than_top_down_stops() {
 
 #[test]
 fn a_bayer_contradiction_stops() {
-    stops("BAYERPAT", Some("BAYERPAT= 'BGGR'"), Problem::Mismatch);
+    let patterns = mismatch(Reading::Name("RGGB"), Reading::Name("BGGR"));
+    stops("BAYERPAT", Some("BAYERPAT= 'BGGR'"), patterns);
     stops("BAYERPAT", Some("BAYERPAT= 'RGBG'"), Problem::Unsupported);
-    stops("XBAYROFF", Some("XBAYROFF= 1"), Problem::Mismatch);
-    stops("YBAYROFF", Some("YBAYROFF= 0"), Problem::Mismatch);
+    let x = mismatch(Reading::Whole(0), Reading::Whole(1));
+    stops("XBAYROFF", Some("XBAYROFF= 1"), x);
+    let y = mismatch(Reading::Whole(1), Reading::Whole(0));
+    stops("YBAYROFF", Some("YBAYROFF= 0"), y);
     stops("XBAYROFF", Some("XBAYROFF= '0'"), Problem::Unreadable);
     stops("YBAYROFF", Some("YBAYROFF= 1.0"), Problem::Unreadable);
 
@@ -229,7 +239,7 @@ fn a_bayer_contradiction_stops() {
     };
     let contradiction = |keyword| Fault {
         keyword,
-        problem: Problem::Mismatch,
+        problem: Problem::Mismatch(None),
     };
     assert_eq!(
         faults(GOOD, &mono),
@@ -316,16 +326,88 @@ fn zero_gain_and_offset_are_kept() {
 
 #[test]
 fn a_mismatch_with_the_request_or_the_full_frame_stops() {
-    stops(
-        "IMAGETYP",
-        Some("IMAGETYP= 'Dark Frame'"),
-        Problem::Mismatch,
+    for (keyword, card, expected, delivered) in [
+        (
+            "IMAGETYP",
+            "IMAGETYP= 'Dark Frame'",
+            Reading::Name("Light Frame"),
+            Reading::Name("Dark Frame"),
+        ),
+        (
+            "EXPTIME",
+            "EXPTIME = 299.999",
+            Reading::real(300.0),
+            Reading::real(299.999),
+        ),
+        (
+            "GAIN",
+            "GAIN    = 140.000",
+            Reading::Whole(139),
+            Reading::real(140.0),
+        ),
+        (
+            "OFFSET",
+            "OFFSET  = 20.000",
+            Reading::Whole(21),
+            Reading::real(20.0),
+        ),
+        (
+            "NAXIS1",
+            "NAXIS1  = 2",
+            Reading::Whole(4),
+            Reading::Whole(2),
+        ),
+        (
+            "NAXIS2",
+            "NAXIS2  = 4",
+            Reading::Whole(2),
+            Reading::Whole(4),
+        ),
+    ] {
+        stops(keyword, Some(card), mismatch(expected, delivered));
+    }
+}
+
+/// The message a mismatch gives, and no delivered text in it.
+#[test]
+fn a_mismatch_is_said_with_both_values_and_never_delivered_text() {
+    let said = |keyword: &str, card: &str| {
+        let cards = with(keyword, Some(card));
+        Rejected::from(faults(&cards, &expected())).to_string()
+    };
+    for (keyword, card, message) in [
+        (
+            "GAIN",
+            "GAIN    = 1390.000",
+            "GAIN differs from the request or the camera (expected 139, delivered 1390)",
+        ),
+        (
+            "EXPTIME",
+            "EXPTIME =         3.000000E+01",
+            "EXPTIME differs from the request or the camera (expected 300, delivered 30)",
+        ),
+        (
+            "IMAGETYP",
+            "IMAGETYP= 'Bias Frame'",
+            "IMAGETYP differs from the request or the camera \
+             (expected Light Frame, delivered Bias Frame)",
+        ),
+        (
+            "IMAGETYP",
+            "IMAGETYP= 'zz-invented'",
+            "IMAGETYP differs from the request or the camera (expected Light Frame)",
+        ),
+    ] {
+        assert_eq!(said(keyword, card), message);
+    }
+    let mono = Expected {
+        bayer: None,
+        ..expected()
+    };
+    assert_eq!(
+        faults(GOOD, &mono)[0].to_string(),
+        "BAYERPAT differs from the request or the camera"
     );
-    stops("EXPTIME", Some("EXPTIME = 299.999"), Problem::Mismatch);
-    stops("GAIN", Some("GAIN    = 140.000"), Problem::Mismatch);
-    stops("OFFSET", Some("OFFSET  = 20.000"), Problem::Mismatch);
-    stops("NAXIS1", Some("NAXIS1  = 2"), Problem::Mismatch);
-    stops("NAXIS2", Some("NAXIS2  = 4"), Problem::Mismatch);
 }
 
 #[test]
@@ -341,7 +423,7 @@ fn each_frame_type_is_matched_to_its_own_spelling() {
             faults(GOOD, &wanted),
             [Fault {
                 keyword: "IMAGETYP",
-                problem: Problem::Mismatch
+                problem: mismatch(Reading::Name(name), Reading::Name("Light Frame"))
             }]
         );
     }
@@ -500,7 +582,7 @@ fn nothing_private_reaches_the_output() {
 }
 
 #[test]
-fn messages_name_keywords_and_never_values() {
+fn messages_name_keywords_and_never_delivered_text() {
     let mut cards = private_cards();
     for (at, card) in [
         (7, "ROWORDER= 'zz-row'"),
@@ -514,12 +596,17 @@ fn messages_name_keywords_and_never_values() {
     let (delivered, _) = header_of(&bytes, bytes.len() as u64);
     let held = format!("{delivered:?}");
     let rejected = delivered.check(&expected()).unwrap_err();
-    for shown in [held, format!("{rejected:?}"), rejected.to_string()] {
-        for value in ["zz", "987654", "555", "Test Camera"] {
+    for shown in [held.clone(), format!("{rejected:?}"), rejected.to_string()] {
+        // `555.5` is not a mismatch, so its value is in no message either.
+        for value in ["zz", "555", "Test Camera"] {
             assert!(!shown.contains(value), "{shown}");
         }
     }
+    // The delivery's header is never shown whole; the one number that differs
+    // from the request is.
+    assert!(!held.contains("987654"));
     let message = rejected.to_string();
+    assert!(message.contains("delivered 987654"), "{message}");
     for keyword in ["ROWORDER", "EXPTIME", "GAIN", "DATE-OBS"] {
         assert!(message.contains(keyword), "{message}");
     }

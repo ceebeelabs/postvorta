@@ -8,8 +8,8 @@
 use std::io::Cursor;
 
 use postvorta_fits::{
-    Bayer, BayerPattern, Delivered, Expected, Fault, HeaderReader, Kind, Problem, Progress,
-    Salvage, Source, Text, Writer,
+    Bayer, BayerPattern, Compared, Delivered, Expected, Fault, HeaderReader, Kind, Problem,
+    Progress, Reading, Salvage, Source, Text, Writer,
 };
 
 const BLOCK: usize = 2880;
@@ -194,7 +194,10 @@ fn a_value_that_failed_is_left_out_and_the_rest_is_kept() {
             },
             Fault {
                 keyword: "GAIN",
-                problem: Problem::Mismatch
+                problem: Problem::Mismatch(Some(Compared {
+                    expected: Reading::Whole(139),
+                    delivered: Some(Reading::real(140.0)),
+                })),
             },
         ]
     );
@@ -222,7 +225,10 @@ fn a_kind_of_frame_that_failed_takes_the_requests_filter_and_target_with_it() {
         faults,
         [Fault {
             keyword: "IMAGETYP",
-            problem: Problem::Mismatch
+            problem: Problem::Mismatch(Some(Compared {
+                expected: Reading::Name("Light Frame"),
+                delivered: Some(Reading::Name("Dark Frame")),
+            })),
         }]
     );
     let written = cards(&file);
@@ -243,7 +249,10 @@ fn a_size_that_differs_from_the_request_is_written_as_delivered() {
         faults,
         [Fault {
             keyword: "NAXIS1",
-            problem: Problem::Mismatch
+            problem: Problem::Mismatch(Some(Compared {
+                expected: Reading::Whole(5),
+                delivered: Some(Reading::Whole(4)),
+            })),
         }]
     );
     let written = cards(&file);
