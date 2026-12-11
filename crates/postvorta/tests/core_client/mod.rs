@@ -67,6 +67,13 @@ impl Core {
         self.restart(|home| home.serve_with_file_limit(blocks))
     }
 
+    /// As [`Self::restart_after_kill`], listening where it did, so that a page
+    /// left open reaches it (issue #409). The walkthrough restarts this way.
+    fn restart_at_the_same_address(self) -> Self {
+        let address = self.served.address.to_string();
+        self.restart(|home| home.serve(&["--listen", &address]))
+    }
+
     fn restart(self, serve: impl FnOnce(&TempHome) -> Served) -> Self {
         let Self {
             served,
@@ -117,7 +124,7 @@ impl Core {
                 None => println!("there is no saved frame to remove"),
             },
             ("restart", _) => {
-                let core = self.restart_after_kill();
+                let core = self.restart_at_the_same_address();
                 println!("the core was killed and started again on the same data");
                 core.say_where();
                 return core;
@@ -199,7 +206,7 @@ impl Core {
             );
             return self;
         }
-        let core = self.restart_after_kill();
+        let core = self.restart_at_the_same_address();
         println!("the core was killed in the filter move and started again");
         core.say_where();
         core
@@ -262,11 +269,16 @@ impl Core {
     }
 
     pub fn events(&self) -> Events {
+        self.events_with(&self.bearer())
+    }
+
+    /// As [`Self::events`], with `credential` as the header that lets it in.
+    pub fn events_with(&self, credential: &str) -> Events {
         let mut stream = TcpStream::connect(self.served.address).unwrap();
         stream.set_read_timeout(Some(LONG)).unwrap();
         let request = format!(
             "GET /api/events HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
-            self.bearer()
+            credential
         );
         stream.write_all(request.as_bytes()).unwrap();
         Events(BufReader::new(stream))

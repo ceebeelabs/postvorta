@@ -241,6 +241,28 @@ fn many_unclaimed_files_are_one_message_and_the_pause_reason_stays() {
     );
 }
 
+/// Issue #409: after `restart` a page left open reaches the new run where it
+/// was, with the cookie it already has.
+#[test]
+fn the_walkthrough_restart_keeps_the_address_and_the_login() {
+    let core = walkthrough();
+    let token = format!("\"{}\"", core.token);
+    let login = ["POST /api/login HTTP/1.1", "Host: localhost"];
+    let answer = core.served.send(&login, &token);
+    assert_eq!(answer.status(), 204, "{answer:?}");
+    let cookie = answer.header("set-cookie").unwrap();
+    let cookie = format!("Cookie: {}", cookie.split(';').next().unwrap());
+    // Open over the restart, as the page's stream is.
+    let mut open = core.events_with(&cookie);
+    let before = open.next().expect("a first event");
+    let address = core.served.address;
+
+    let core = core.typed("restart", None);
+    assert_eq!(core.served.address, address);
+    let after = core.events_with(&cookie).next().expect("a first event");
+    assert_ne!(after["run_id"], before["run_id"]);
+}
+
 /// Issue #391: the restart that `unknown` makes leaves a step to decide on.
 #[test]
 fn the_walkthrough_brings_up_an_unknown_step() {
@@ -253,8 +275,10 @@ fn the_walkthrough_brings_up_an_unknown_step() {
     let core = core.restart_at_the_filter_move(sent, Duration::from_millis(200));
     assert_eq!(core.state()["run_id"], run);
     let session = core.start_plan(json!([lights(1)]));
+    let address = core.served.address;
     let core = core.restart_at_the_filter_move(sent, LONG);
     assert_ne!(core.state()["run_id"], run);
+    assert_eq!(core.served.address, address);
     core.done("resume", json!({"session": session}));
     let state = core.state();
     assert_eq!(state["status"], "needs_resolution", "{state:#}");
