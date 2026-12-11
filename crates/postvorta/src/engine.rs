@@ -1421,10 +1421,17 @@ impl Engine {
                 Some((Ask::Recalibration(on), text))
             }),
             // The guider's recovery is among the mount's questions.
-            Pause::GuiderLost(_) => self.mount_question().await.ok().flatten(),
+            // When the mount has nothing to ask, the flip, if it is offered.
+            Pause::GuiderLost(_) => match self.mount_question().await.ok().flatten() {
+                Some(question) => Some(question),
+                None => self.flip_question_quietly(),
+            },
             // Without room before the cutoff, or at the meridian with the
             // mount on the west side: the flip, once it can be offered.
             Pause::NoRoom(_) | Pause::FlipNeeded(_) => self.flip_question(),
+            // Offered when the gate allows it (ADR 0083); with nothing to
+            // offer, nothing is said, as it is the usual case on these.
+            Pause::NotCentered(_) => self.flip_question_quietly(),
             _ => match self.calibration_question() {
                 Some(question) => Some(question),
                 None => self.mount_question().await.ok().flatten(),
@@ -1459,6 +1466,16 @@ impl Engine {
         }
     }
 
+    /// [`Engine::flip_question`] for a pause where no offer is the usual case:
+    /// the reason it is not offered is not said.
+    fn flip_question_quietly(&mut self) -> Option<(Ask, String)> {
+        let live = self.live.as_ref()?;
+        if live.sequence.offer_flip().is_err() {
+            return None;
+        }
+        self.flip_question()
+    }
+
     /// While the sequence waits for the flip, asks for it once it can be
     /// offered, and withdraws the question when something it depends on has
     /// changed. A confirmation is never kept for later.
@@ -1477,7 +1494,11 @@ impl Engine {
             }
             return;
         }
-        let waiting = matches!(self.view.pause, Some(("no_room" | "flip_needed", _)));
+        let waiting = self
+            .view
+            .pause
+            .as_ref()
+            .is_some_and(|(kind, _)| offers_flip(kind));
         if !waiting || self.view.prompt.is_some() || self.view.status != "paused" {
             return;
         }
@@ -2705,6 +2726,15 @@ fn words(last: Option<String>) -> String {
     last.unwrap_or_else(|| "nothing reported".to_owned())
 }
 
+/// The pauses on which the flip is offered once no other question is open
+/// (ADR 0011, ADR 0083). The gate's preconditions decide whether it is.
+fn offers_flip(kind: &str) -> bool {
+    matches!(
+        kind,
+        "no_room" | "flip_needed" | "not_centered" | "guider_lost" | "recalibration_offered"
+    )
+}
+
 fn pause_kind(pause: &Pause) -> &'static str {
     match pause {
         Pause::Stopped => "stopped",
@@ -3558,5 +3588,35 @@ mod tests {
             assert!(!again.live.sequence.capture().journal().waits_on_drop());
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod flip_offer_tests {
+    use super::offers_flip;
+
+    #[test]
+    fn the_flip_is_offered_on_the_listed_pauses_and_no_others() {
+        for kind in [
+            "no_room",
+            "flip_needed",
+            "not_centered",
+            "guider_lost",
+            "recalibration_offered",
+        ] {
+            assert!(offers_flip(kind), "{kind}");
+        }
+        for kind in [
+            "refused",
+            "not_tracking",
+            "flip_failed",
+            "needs_attention",
+            "sync_data",
+            "path_stopped",
+            "stopped",
+            "needs_approval",
+        ] {
+            assert!(!offers_flip(kind), "{kind}");
+        }
     }
 }

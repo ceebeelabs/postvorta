@@ -115,3 +115,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0080](0080-record-answers-made-with-no-session.md) | Record the operator's answers made with no session | Accepted |
 | [0081](0081-wait-for-phd2-inside-the-cutoff-window.md) | Wait for PHD2 inside the cutoff window | Accepted |
 | [0082](0082-fix-the-readings-wording-and-prune-regular-files-only.md) | Say "no mount position" in the answers log, and prune regular files only | Accepted |
+| [0083](0083-offer-the-flip-on-more-pauses.md) | Offer the flip on more pauses | Proposed |
