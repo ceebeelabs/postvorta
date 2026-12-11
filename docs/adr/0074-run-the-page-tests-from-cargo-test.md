@@ -1,7 +1,7 @@
 # 0074. Run the page's script tests from cargo test
 
-- Status: Proposed
-- Date: 2026-12-10
+- Status: Accepted
+- Date: 2026-12-11
 
 ## Context
 
