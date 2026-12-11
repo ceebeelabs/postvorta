@@ -439,9 +439,15 @@ impl Core {
         let session = said["session"].as_str().or(state["session"].as_str());
         if let Some(session) = session {
             let record = self.recorded(session, &body["command_id"]);
-            // Only the word for a PHD2 not yet read needs format version 13.
+            // These answers carry a choice, which needs format version 14
+            // (issue #416). Of the rest, only the word for a PHD2 not yet read
+            // needs more than 11.
+            let chose = ["cutoff_limit", "target", "retake"].contains(&kind);
+            assert_eq!(record.get("choice").is_some(), chose, "{record:#}");
             let readings = record["readings"].to_string();
-            let version = if readings.contains("not_read_on_this_connection") {
+            let version = if chose {
+                14
+            } else if readings.contains("not_read_on_this_connection") {
                 13
             } else {
                 11

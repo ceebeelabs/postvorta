@@ -1,11 +1,12 @@
-//! The records of format versions 1 to 13 (docs/06-session-journal.md,
+//! The records of format versions 1 to 14 (docs/06-session-journal.md,
 //! "Form"). Version 2 adds the `disconnect` step, version 3 the
 //! `finding_accepted` record, version 4 the `image_not_kept` record, version 5
 //! the `guiding_interrupted` record and version 6 the `sequence_paused` and
 //! `cover_confirmed` records, version 9 the `target_centered` record and
 //! version 10 `pier_side` to the `exposure` step, version 11 the
-//! `operator_answered` record, version 12 the `lights_skipped` record and
-//! version 13 the `not_read_on_this_connection` reason of an unknown reading.
+//! `operator_answered` record, version 12 the `lights_skipped` record,
+//! version 13 the `not_read_on_this_connection` reason of an unknown reading
+//! and version 14 `choice` to the `operator_answered` record.
 //!
 //! A change to a name or a shape here changes the format and needs a new
 //! version number. A field the reader does not know is refused.
@@ -176,6 +177,10 @@ pub enum Entry {
         /// The ID of the operator's command that answered it.
         command_id: String,
         readings: Box<Readings>,
+        /// What the operator chose with the answer, for a prompt that takes
+        /// one (ADR 0079). Since format version 14.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<Choice>,
     },
     /// The operator skipped these lights (ADR 0067): the sequence then open
     /// does not take them. It says why they were not taken and nothing is
@@ -222,6 +227,40 @@ impl Entry {
 pub enum CoverWord {
     On,
     Off,
+}
+
+/// What the operator chose with an answer. Nothing is decided from it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Choice {
+    /// The side of the pier approved for a target: the one shown, or, where
+    /// none could be predicted, the one the operator named.
+    ExpectedPierSide(RecordedPierSide),
+    /// The frame to be taken again.
+    RetakeFrame(#[serde(with = "frame_id")] FrameId),
+    /// The approved limits of the tracking cutoff, as time past the meridian.
+    /// Both are settings of the configuration, not a reading.
+    CutoffLimits {
+        h_max_seconds: f64,
+        h_end_seconds: f64,
+    },
+}
+
+impl fmt::Display for Choice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExpectedPierSide(side) => write!(f, "expected pier side {}", words(side)),
+            Self::RetakeFrame(frame) => write!(f, "frame to take again {frame}"),
+            Self::CutoffLimits {
+                h_max_seconds,
+                h_end_seconds,
+            } => write!(
+                f,
+                "tracking cutoff at {h_max_seconds} s past the meridian on the first side of \
+                 the pier and {h_end_seconds} s on the second"
+            ),
+        }
+    }
 }
 
 /// The devices' readings as the core held them. Only the members named here
@@ -620,7 +659,7 @@ impl From<GuiderState> for RecordedGuiderState {
     }
 }
 
-/// Every `type` of versions 1 to 13.
+/// Every `type` of versions 1 to 14.
 pub(super) const TYPES: [&str; 17] = [
     "session_started",
     "run_started",

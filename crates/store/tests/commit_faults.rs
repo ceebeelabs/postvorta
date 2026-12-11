@@ -191,6 +191,7 @@ fn answered() -> Entry {
     Entry::OperatorAnswered {
         prompt: "cover".into(),
         command_id: "command-1".into(),
+        choice: None,
         readings: Box::new(Readings {
             mount: None,
             camera: CameraReadings {

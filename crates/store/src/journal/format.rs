@@ -35,6 +35,8 @@ const ANSWERED_VERSION: u64 = 11;
 const SKIPPED_VERSION: u64 = 12;
 /// Adds `not_read_on_this_connection` as why a reading is unknown.
 const NOT_READ_VERSION: u64 = 13;
+/// Adds `choice` to `operator_answered`.
+const CHOICE_VERSION: u64 = 14;
 
 fn version(entry: &Entry) -> u64 {
     match entry {
@@ -49,6 +51,9 @@ fn version(entry: &Entry) -> u64 {
             ..
         } => PIER_SIDE_VERSION,
         Entry::TargetCentered { .. } => CENTERED_VERSION,
+        Entry::OperatorAnswered {
+            choice: Some(_), ..
+        } => CHOICE_VERSION,
         Entry::OperatorAnswered { readings, .. } if readings.has_not_read() => NOT_READ_VERSION,
         Entry::OperatorAnswered { .. } => ANSWERED_VERSION,
         Entry::LightsSkipped { .. } => SKIPPED_VERSION,
@@ -146,7 +151,7 @@ fn decode(line: &[u8]) -> Result<Record, Damage> {
         return Err(Damage::NotARecord);
     };
     let v = match fields.remove("v").and_then(|v| v.as_u64()) {
-        Some(v @ FIRST_VERSION..=NOT_READ_VERSION) => v,
+        Some(v @ FIRST_VERSION..=CHOICE_VERSION) => v,
         Some(_) => return Err(Damage::UnknownVersion),
         None => return Err(Damage::NotARecord),
     };
