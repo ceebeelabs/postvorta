@@ -5,7 +5,7 @@ use std::time::Duration;
 use postvorta_model::{Link, Outcome};
 use tokio::time::{Instant, timeout_at};
 
-use crate::{Command, DeviceHandle, Snapshot};
+use crate::{Client, Command, DeviceHandle, Snapshot};
 
 /// The property and members of the INDI base driver.
 pub(crate) const CONNECTION: &str = "CONNECTION";
@@ -17,10 +17,19 @@ pub(crate) async fn wait_for(
     deadline: Instant,
     done: impl Fn(&Snapshot) -> bool,
 ) -> Option<Snapshot> {
-    let mut changes = handle.client().changes();
+    wait_on(handle.client(), deadline, done).await
+}
+
+/// [`wait_for`] for a reader, which holds no handle.
+pub(crate) async fn wait_on(
+    client: &Client,
+    deadline: Instant,
+    done: impl Fn(&Snapshot) -> bool,
+) -> Option<Snapshot> {
+    let mut changes = client.changes();
     loop {
         changes.borrow_and_update();
-        let snapshot = handle.client().snapshot();
+        let snapshot = client.snapshot();
         if !snapshot.is_connected() {
             return None;
         }
