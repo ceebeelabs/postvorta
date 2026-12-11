@@ -138,7 +138,7 @@ Notes:
 
 **CI, every change (no Siril, offline):** generate a small synthetic mosaic in the test, send it through the fake INDI server, and assert that the written data unit equals the input bytes and that the header matches a golden header.
 
-**CI, separate job with real Siril:** the job runs outside `cargo test`, which stays offline and dependency-free, and pins Siril 1.4.5. If no allowed package source provides it, run the same script by hand before each release.
+**CI, separate job with real Siril:** the job runs outside `cargo test`, which stays offline and needs neither Siril nor astropy, and pins Siril 1.4.5. If no allowed package source provides it, run the same script by hand before each release.
 
 1. Generate a mosaic of a uniform colored scene (say R 60000, G 30000, B 10000) with even dimensions, for each of the four patterns. A uniform scene makes the result independent of orientation.
 2. Run `siril-cli -d <dir> -s <script>` ([headless docs](https://siril.readthedocs.io/en/stable/Headless.html)) with `requires`, then `convert` with `-debayer`.
