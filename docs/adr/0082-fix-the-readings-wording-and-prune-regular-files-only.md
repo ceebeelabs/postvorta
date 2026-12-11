@@ -1,6 +1,6 @@
 # 0082. Say "no mount position" in the answers log, and prune regular files only
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
