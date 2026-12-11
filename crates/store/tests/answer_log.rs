@@ -196,3 +196,17 @@ fn no_folder_is_nothing_to_remove() {
     let root = TempRoot::new();
     assert_eq!(answers::prune(&Disk, root.path(), 30, "r").unwrap(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_link_named_like_a_log_is_not_removed() {
+    let root = TempRoot::new();
+    put_old(&root, &["20260101T010000000Z-r1.jsonl"]);
+    let folder = root.path().join(FOLDER);
+    let link = folder.join("20260101T000000000Z-link.jsonl");
+    std::os::unix::fs::symlink("20260101T010000000Z-r1.jsonl", &link).unwrap();
+    let removed = answers::prune(&Disk, root.path(), 0, "other").unwrap();
+    assert_eq!(removed, 1);
+    assert!(link.symlink_metadata().is_ok());
+    assert!(!folder.join("20260101T010000000Z-r1.jsonl").exists());
+}
