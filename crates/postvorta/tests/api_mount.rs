@@ -303,7 +303,7 @@ fn the_walkthrough_refuses_a_gain_and_offset_typed_the_wrong_way_round() {
     swapped["offset"] = json!(139);
     let said = rig.core.done(
         "start",
-        json!({"plan": {"cooling": null, "blocks": [lights(2), swapped]}}),
+        json!({"plan": {"cooling": null, "blocks": [lights(2), swapped.clone()]}}),
     );
     assert_eq!(said["outcome"], "needs_confirmation", "{said}");
     let id = rig.prompt("cutoff_limit")["id"].clone();
@@ -313,6 +313,27 @@ fn the_walkthrough_refuses_a_gain_and_offset_typed_the_wrong_way_round() {
     let why = "block 2 asks for offset 139; the camera reports a range of 0 to 100";
     assert!(said.to_string().contains(why), "{said}");
     assert_eq!(rig::exposures(&rig.core.server), 0);
+
+    // Issue #461: the camera and the wheel are now connected, so the same
+    // plan is refused before a session folder is made or the mount claimed.
+    let sessions = rig.core.sessions();
+    let device_commands = || {
+        let received = rig.core.server.received();
+        let commands = received
+            .iter()
+            .filter(|r| r.element.name.starts_with("new"));
+        commands.count()
+    };
+    let sent = (device_commands(), rig.phd2.received().len());
+    rig.core.done(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": [lights(2), swapped]}}),
+    );
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    assert_eq!(rig.core.send(&body), (409, said));
+    assert_eq!(rig.core.sessions(), sessions);
+    assert_eq!((device_commands(), rig.phd2.received().len()), sent);
 }
 
 /// Issue #391: one light and one dark finish, and after `restart` the claim of

@@ -35,6 +35,6 @@ pub use events::DeviceWatch;
 pub use image::{Delivery, ImageStream, Unarmed};
 pub use mount::IndiMountStatus;
 pub use mount_control::{IndiMountControl, MountDeadlines};
-pub use roles::{Aftermath, Assignment, Problem, RoleStop, Verified, verify};
+pub use roles::{Aftermath, Assignment, Problem, RoleStop, Verified, reads_as_assigned, verify};
 pub use state::{LightState, Snapshot};
 pub use wheel::{IndiFilterWheel, IndiFilterWheelStatus, WheelDeadlines};

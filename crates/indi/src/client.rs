@@ -305,7 +305,7 @@ impl Client {
     }
 
     /// Asks the server to define one device's properties again.
-    fn ask_again(&self, device: &str, within: Duration) -> bool {
+    pub(crate) fn ask_again(&self, device: &str, within: Duration) -> bool {
         let message = format!(
             "<getProperties version='1.7' device='{}'/>\n",
             escape(device)
