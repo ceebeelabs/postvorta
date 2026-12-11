@@ -249,10 +249,10 @@ Static `index.html`, one stylesheet and one plain JavaScript file in `crates/pos
   | --- | --- | --- |
   | A finding | `remove`, after a frame is saved (it removes the last one of the latest session that has any) | open that session under "Sessions on disk" |
   | A retake | (follows the finding) | record the finding's decision, press "Resume the sequence" and answer what it asks |
-  | An unknown step | `unknown`, then run a plan with a light: the core is killed and started again at its filter move (it waits up to 10 minutes and reads no other command meanwhile) | at the new address, open the session |
+  | An unknown step | `unknown`, then run a plan with a light: the core is killed and started again at its filter move (it waits up to 10 minutes and reads no other command meanwhile) | open the session |
   | A kept claim without PHD2 (mount walkthrough) | run a plan with a light to its end, `restart`, confirm the mount with no session on the page, then `phd2 away` (`phd2 back` ends it) | read the notice |
 
-  A restart takes a new port: open the address printed then and log in with the same token. With a mount, opening a session first asks for the cutoff limits.
+  A restart keeps the address and the token, so a page left open needs neither a new address nor a new login. With a mount, opening a session first asks for the cutoff limits.
 
 ## 8. The fakes and the tests
 
