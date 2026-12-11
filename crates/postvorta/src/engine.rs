@@ -2504,7 +2504,7 @@ impl Engine {
             "answers": view.open_answers().map(|one| json!({
                 "at": one.at,
                 "prompt": one.prompt,
-                // `null` for a prompt that takes no choice (ADR 0078).
+                // `null` for a prompt that takes no choice (ADR 0079).
                 "choice": one.choice.map(|choice| choice.to_string()),
                 "readings": one.readings.to_string(),
             })).collect::<Vec<_>>(),

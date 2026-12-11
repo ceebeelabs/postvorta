@@ -178,7 +178,7 @@ pub enum Entry {
         command_id: String,
         readings: Box<Readings>,
         /// What the operator chose with the answer, for a prompt that takes
-        /// one (ADR 0078). Since format version 14.
+        /// one (ADR 0079). Since format version 14.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<Choice>,
     },

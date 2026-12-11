@@ -1,4 +1,4 @@
-# 0078. Record the choice made with an operator's answer
+# 0079. Record the choice made with an operator's answer
 
 - Status: Proposed
 - Date: 2026-12-11
