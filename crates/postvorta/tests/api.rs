@@ -73,8 +73,9 @@ fn dark_image() -> Vec<u8> {
 #[ignore = "serves the page against the fakes until Enter is pressed"]
 fn serve_for_a_walkthrough() {
     walkthrough().walkthrough(
-        "a light: any target, filter slot 2, any exposure, gain 139, offset 21; \
-         a dark or bias: gain 139, offset 21",
+        "a light: any target, filter slot 2, any exposure, gain and offset; \
+         a dark or bias: any exposure, gain and offset. The camera reports a gain of 0 to 600 and \
+         an offset of 0 to 100: a block outside them is refused",
         None,
     );
 }
@@ -128,6 +129,26 @@ fn the_walkthrough_brings_up_a_finding_and_a_retake() {
         "{text}"
     );
     prompt_of(&state, "retake");
+}
+
+/// Issue #463: a plan with a gain and an offset other than the delivery's,
+/// inside the camera's ranges, is saved too, each block with its own.
+#[test]
+fn the_walkthrough_takes_any_gain_and_offset_in_range() {
+    let core = walkthrough();
+    let mut light = lights(1);
+    light["gain"] = json!(0);
+    light["offset"] = json!(100);
+    let mut dark = darks(1);
+    dark["gain"] = json!(600);
+    dark["offset"] = json!(0);
+    let session = core.start_plan(json!([light, dark]));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "cover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved", "saved"]);
+    assert_eq!(core.files(&session).len(), 2);
 }
 
 /// Issue #410: a file the operator has to move away is not a decision, but it

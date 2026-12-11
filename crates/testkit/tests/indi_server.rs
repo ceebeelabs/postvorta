@@ -234,23 +234,26 @@ fn a_test_can_choose_the_image() {
     }
 }
 
-/// For the walkthrough of the page (issue #391): the image says the type and
-/// the exposure of the request, and keeps every other byte.
+/// For the walkthrough of the page (issues #391 and #463): the image says the
+/// type, the exposure, the gain and the offset of the request, and keeps every
+/// other byte.
 #[test]
 fn the_image_follows_the_request_only_when_asked() {
     let card = |text: &str| format!("{text:<80}");
-    let header = |kind: &str, seconds: &str| {
+    let header = |kind: &str, seconds: &str, gain: &str, offset: &str| {
         let cards = [
             card("SIMPLE  =                    T"),
             card(&format!("EXPTIME = {seconds:>20}")),
             card(&format!("IMAGETYP= '{kind}'")),
+            card(&format!("GAIN    = {gain:>20}")),
+            card(&format!("OFFSET  = {offset:>20}")),
             card("END"),
         ];
         format!("{:<2880}", cards.concat()).into_bytes()
     };
     let server = FakeIndiServer::start().unwrap();
     let (mut control, mut image) = session(&server);
-    let set = header("Light Frame", "0.05");
+    let set = header("Light Frame", "0.05", "139", "21");
     server.set_image(set.clone());
     let mut taken = |member: &str, seconds: &str| {
         control.send(&format!(
@@ -261,9 +264,20 @@ fn the_image_follows_the_request_only_when_asked() {
     };
     assert_eq!(taken("FRAME_DARK", "0.02"), set);
     server.image_follows_the_request();
-    assert_eq!(taken("FRAME_DARK", "0.02"), header("Dark Frame", "0.02"));
-    assert_eq!(taken("FRAME_BIAS", "0.01"), header("Bias Frame", "0.01"));
-    assert_eq!(taken("FRAME_LIGHT", "0.8"), header("Light Frame", "0.8"));
+    control.send(&format!(
+        r#"<newNumberVector device="{CAMERA}" name="CCD_CONTROLS"><oneNumber name="Gain">100</oneNumber><oneNumber name="Offset">50</oneNumber></newNumberVector>"#
+    ));
+    let mut taken = |member: &str, seconds: &str| {
+        control.send(&format!(
+            r#"<newSwitchVector device="{CAMERA}" name="CCD_FRAME_TYPE"><oneSwitch name="{member}">On</oneSwitch></newSwitchVector>"#
+        ));
+        control.expose(seconds);
+        blob_content(&image.expect("setBLOBVector"))
+    };
+    let asked = |kind: &str, seconds: &str| header(kind, seconds, "100", "50");
+    assert_eq!(taken("FRAME_DARK", "0.02"), asked("Dark Frame", "0.02"));
+    assert_eq!(taken("FRAME_BIAS", "0.01"), asked("Bias Frame", "0.01"));
+    assert_eq!(taken("FRAME_LIGHT", "0.8"), asked("Light Frame", "0.8"));
 }
 
 #[test]
