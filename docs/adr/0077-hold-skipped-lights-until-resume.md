@@ -1,6 +1,6 @@
 # 0077. Hold a reopened session that would take skipped lights at once
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
