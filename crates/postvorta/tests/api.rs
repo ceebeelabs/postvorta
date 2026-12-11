@@ -1333,3 +1333,111 @@ fn after_a_restart_the_operator_is_told_of_skipped_lights_until_they_are_saved()
     let state = core.until_status("finished");
     assert_eq!(said_times(&state, PLANNED_AGAIN), 0, "{state:#}");
 }
+
+/// The session folders on disk.
+fn folders(core: &Core) -> usize {
+    fs::read_dir(core.home.path().join("data"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+        .count()
+}
+
+/// The commands the fake has received: INDI's elements named `new...`.
+fn device_commands(core: &Core) -> usize {
+    let received = core.server.received();
+    let commands = received
+        .iter()
+        .filter(|r| r.element.name.starts_with("new"));
+    commands.count()
+}
+
+/// What a start of one block is refused for.
+fn refused(core: &Core, block: Value) -> String {
+    let plan = json!({"plan": {"cooling": null, "blocks": [block]}});
+    let (status, said) = core.command("start", plan);
+    assert_eq!(status, 409, "{said}");
+    said.to_string()
+}
+
+fn block_with(member: &str, value: u32) -> Value {
+    let mut block = lights(1);
+    block[member] = json!(value);
+    block
+}
+
+/// Issue #461: a first start with the devices not yet connected is refused as
+/// before, with a session left on disk. The devices stay connected, and from
+/// then on a refused start leaves no folder and sends no command, in the same
+/// words.
+#[test]
+fn a_start_refused_by_connected_devices_makes_no_session() {
+    // Offset 139 is outside the fake camera's range, and it has no slot 99.
+    for (member, value, why) in [
+        ("offset", 139, "block 1 asks for offset 139"),
+        ("filter_slot", 99, "the filter wheel has no named slot 99"),
+    ] {
+        let core = walkthrough();
+        let first = refused(&core, block_with(member, value));
+        assert!(first.contains(why), "{first}");
+        assert_eq!(folders(&core), 1);
+        let sent = device_commands(&core);
+        assert_eq!(refused(&core, block_with(member, value)), first);
+        assert_eq!(folders(&core), 1);
+        assert_eq!(core.sessions(), 1);
+        assert_eq!(device_commands(&core), sent);
+        let state = core.state();
+        assert_eq!(state["status"], "idle", "{state:#}");
+        assert!(state["session"].is_null(), "{state:#}");
+        // A plan the devices accept starts as ever.
+        a_light_and_a_dark(&core);
+        assert_eq!(folders(&core), 2);
+    }
+}
+
+/// Issue #461: so does a rig with no filter wheel, from its camera alone.
+#[test]
+fn a_start_refused_by_a_connected_camera_with_no_wheel_makes_no_session() {
+    let core = Core::start_with(fake(), |home, server| {
+        let with_wheel = configuration(home, server);
+        let wheel = format!("device = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n");
+        with_wheel.replace(&wheel, "none = true\n")
+    });
+    let mut block = block_with("offset", 139);
+    block.as_object_mut().unwrap().remove("filter_slot");
+    let first = refused(&core, block.clone());
+    assert!(first.contains("asks for offset 139"), "{first}");
+    assert_eq!(folders(&core), 1);
+    assert_eq!(refused(&core, block), first);
+    assert_eq!(folders(&core), 1);
+}
+
+/// Issue #461: where a device does not report itself connected, the start goes
+/// on as before and is refused once the session has connected it.
+#[test]
+fn a_plan_is_not_checked_early_against_a_device_that_is_not_connected() {
+    for device in [CAMERA, FILTER_WHEEL] {
+        let core = start();
+        let first = refused(&core, block_with("offset", 139));
+        let off = [("CONNECT", "Off"), ("DISCONNECT", "On")];
+        core.server.update(device, "CONNECTION", State::Idle, &off);
+        assert_eq!(refused(&core, block_with("offset", 139)), first);
+        assert_eq!(folders(&core), 2, "{device}");
+    }
+}
+
+/// Issue #461: nor against one that publishes another serial than the assigned
+/// one: the session's role check says so, as before.
+#[test]
+fn a_plan_is_not_checked_early_against_a_device_with_another_serial() {
+    for (device, role) in [(CAMERA, "camera"), (FILTER_WHEEL, "filter wheel")] {
+        let core = start();
+        refused(&core, block_with("offset", 139));
+        let mut serial = core.server.property(device, "Serial Number").unwrap();
+        serial.members[0].value = "EXAMPLE-OTHER-0002".to_owned();
+        core.server.define(serial);
+        let said = refused(&core, block_with("offset", 139));
+        let why = format!("the {role}'s serial does not match the assigned one");
+        assert!(said.contains(&why), "{said}");
+        assert_eq!(folders(&core), 2);
+    }
+}

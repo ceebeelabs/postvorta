@@ -35,8 +35,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use postvorta_model::{
-    Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FrameId,
-    NumberRange, PierSide, Reading, SessionId, for_operator, live_only,
+    Camera, CameraReport, CoolerState, DeviceEvent, DeviceEvents, FilterWheel, FilterWheelReport,
+    FrameId, NumberRange, PierSide, Reading, SessionId, for_operator, live_only,
 };
 use postvorta_motion::{CutReport, NoRoom, SyncData};
 use postvorta_store::journal::{CoverWord, Entry, Journal};
@@ -502,8 +502,15 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             plan.check_without_wheel()?;
         }
         let shots = plan.shots(session);
-        names(&plan, &capture)?;
-        within_ranges(&shots, &capture)?;
+        names(
+            &plan,
+            (!capture.wheel_absent())
+                .then(|| capture.wheel_report())
+                .as_ref(),
+        )?;
+        within_ranges(&shots, &capture.camera_report(), |frame| {
+            capture.history().is_saved(frame)
+        })?;
         if capture.history().planned_count() != shots.len()
             || shots
                 .iter()
@@ -1250,16 +1257,28 @@ async fn first<T>(first: impl Future<Output = T>, second: impl Future<Output = (
     .await
 }
 
-/// The check of the folder names against what the wheel reports.
-fn names<C: Camera + 'static, W: FilterWheel + 'static, A: Aside>(
+/// The checks [`Sequence::new`] makes of a plan against the devices, from
+/// their reports alone, so that they can be made before there is a session.
+/// `wheel` is `None` for a rig with no wheel. The refusals read the same.
+pub fn check_new_session(
     plan: &Plan,
-    capture: &Capture<C, W, A>,
+    session: SessionId,
+    camera: &CameraReport,
+    wheel: Option<&FilterWheelReport>,
 ) -> Result<(), StartError> {
+    if wheel.is_none() {
+        plan.check_without_wheel()?;
+    }
+    names(plan, wheel)?;
+    within_ranges(&plan.shots(session), camera, |_| false)
+}
+
+/// The check of the folder names against what the wheel reports.
+fn names(plan: &Plan, wheel: Option<&FilterWheelReport>) -> Result<(), StartError> {
     let slots = plan.slots();
     let mut filters: Vec<String> = Vec::new();
     if !slots.is_empty() {
-        let report = capture.wheel_report();
-        let Some(names) = report.slot_names.settled() else {
+        let Some(names) = wheel.and_then(|report| report.slot_names.settled()) else {
             return Err(StartError(
                 "the filter wheel's slots are unknown, so the folder names cannot be checked"
                     .to_owned(),
@@ -1283,13 +1302,13 @@ fn names<C: Camera + 'static, W: FilterWheel + 'static, A: Aside>(
 /// The check of each block's gain and offset against the ranges the camera
 /// reports. Where it reports none, nothing is refused. A block whose frames are
 /// all saved takes no more exposures and is not looked at.
-fn within_ranges<C: Camera + 'static, W: FilterWheel + 'static, A: Aside>(
+fn within_ranges(
     shots: &[(usize, Shot)],
-    capture: &Capture<C, W, A>,
+    report: &CameraReport,
+    saved: impl Fn(FrameId) -> bool,
 ) -> Result<(), StartError> {
-    let report = capture.camera_report();
     for (index, shot) in shots {
-        if capture.history().is_saved(shot.frame) {
+        if saved(shot.frame) {
             continue;
         }
         let controls = [
