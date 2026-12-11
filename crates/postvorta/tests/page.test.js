@@ -329,6 +329,9 @@ test("a position is read with h, m and s or with degree marks", () => {
   reads(false, [
     ["-5°23′28.5″", DEC], [`-5° 23' 28.5"`, DEC], ["-0°30′", -0.5],
     ["+22°", 22], ["-5.4°", -5.4], ["90°00′00″", 90],
+    // The curly quotes ’ and ”, alone or mixed with the other marks.
+    ["-5°23’28.5”", DEC], [" -5° 23’ 28.5” ", DEC], [`-5° 23’ 28.5"`, DEC],
+    ["-5° 23′ 28.5”", DEC], ["-0°30’", -0.5],
   ]);
 });
 
@@ -337,7 +340,7 @@ test("what is not clearly a position is refused", () => {
   refuses(true, [
     ...both, "-5:00", "24:00",
     // Degree marks on hours would be off by a factor of 15.
-    "5°", "5°34′32″", "5h34′32″",
+    "5°", "5°34′32″", "5h34′32″", "5°34’32”", "5h34’32”",
     "-5h", "24h", "5h60m", "5h30m60s", "5.5h30m", "5h34m32", "5h32s", "34m32s",
     "5h34:32", "5hm", "h",
   ]);
@@ -345,6 +348,8 @@ test("what is not clearly a position is refused", () => {
     ...both, "91:00",
     "5h", "5h23m28s", "5°23m28s", "91°", "90°00′01″", "-5°60′", "5.5°30′",
     "5°23′28", "5°28″", "23′28″", "5° -23′", "- 5°", "5″", "°",
+    // A curly mark in the wrong place, and the opening quotes ‘ and “.
+    "5°28”", "23’28”", "5”", "5°23’28’", "5°60’", "5°23‘", "5°23’28“",
   ]);
 });
 

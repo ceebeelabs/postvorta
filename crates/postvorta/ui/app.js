@@ -615,11 +615,12 @@ function number(text, what, whole) {
 }
 
 // The parts of a position written with marks, each part followed by its own:
-// h, m and s for hours; degree, minute and second marks (typed or typographic)
-// for degrees. null if the text is not written that way. Hours never take
+// h, m and s for hours; degree, minute and second marks for degrees (' and ",
+// the prime signs, or the closing curly quotes ’ and ” that a keyboard may put
+// for ' and "). null if the text is not written that way. Hours never take
 // degree marks, which would be wrong by a factor of 15.
 function marked(text, hours) {
-  const [first, second, third] = hours ? ["h", "m", "s"] : ["°", "['′]", '["″]'];
+  const [first, second, third] = hours ? ["h", "m", "s"] : ["°", "['′’]", '["″”]'];
   const part = "(\\d+(?:\\.\\d*)?|\\.\\d+)\\s*";
   const form = new RegExp(`^${part}${first}(?:\\s*${part}${second}(?:\\s*${part}${third})?)?$`);
   const found = form.exec(text);
