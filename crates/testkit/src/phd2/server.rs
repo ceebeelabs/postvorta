@@ -844,6 +844,17 @@ impl FakePhd2Server {
         inner.emit("GuidingStopped", &[]);
     }
 
+    /// Fault: guiding stops with no request, and nothing else is sent: a
+    /// settle under way is not ended, so no `SettleDone` follows, failed or
+    /// not. Whether a real PHD2 does this is not known.
+    pub fn stop_guiding_alone(&self) {
+        let mut inner = self.shared.lock();
+        inner.steps.clear();
+        inner.state.paused = false;
+        inner.state.app_state = app_state::LOOPING.to_string();
+        inner.emit("GuidingStopped", &[]);
+    }
+
     /// Fault: capture ends with no request, as after a camera error.
     pub fn fail_camera(&self) {
         let mut inner = self.shared.lock();
