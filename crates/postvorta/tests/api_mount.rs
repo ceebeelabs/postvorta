@@ -3425,3 +3425,96 @@ fn an_answer_refused_as_stale_records_nothing() {
     let of_the_state = answers.iter().filter(|r| r["prompt"] == "mount_state");
     assert_eq!(of_the_state.count(), 1, "{answers:#?}");
 }
+
+/// The states the page's tests are built from (`page.test.js`), as the core
+/// sent them to this file's cores, against the fakes: nothing in them is from
+/// real equipment.
+const PAGE_SNAPSHOTS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/page-snapshots.json"
+);
+
+/// What a value is made of, without what it says: the names of its members,
+/// the kinds of their values, and the different kinds of element of a list.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::Null => json!("null"),
+        Value::Bool(_) => json!("boolean"),
+        Value::Number(_) => json!("number"),
+        Value::String(_) => json!("string"),
+        Value::Array(values) => {
+            let mut kinds: Vec<Value> = values.iter().map(shape).collect();
+            kinds.sort_by_key(Value::to_string);
+            kinds.dedup();
+            Value::Array(kinds)
+        }
+        Value::Object(members) => members
+            .iter()
+            .map(|(name, value)| (name.clone(), shape(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+    }
+}
+
+/// Issue #395: the page's tests are built from states the core sent. This
+/// fails when the core's state no longer has the shape of the recorded ones.
+/// `RECORD_PAGE_SNAPSHOTS=1` records them again; then run the page's tests.
+#[test]
+fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
+    let recorded: Option<Value> = std::env::var_os("RECORD_PAGE_SNAPSHOTS")
+        .is_none()
+        .then(|| serde_json::from_str(&fs::read_to_string(PAGE_SNAPSHOTS).unwrap()).unwrap());
+    // A state is waited for until it has the recorded shape: a reading may
+    // come in after what the stage waits for.
+    let take = |core: &Core, stage: &str, reached: &dyn Fn(&Value) -> bool| {
+        let want = recorded.as_ref().map(|all| shape(&all[stage]));
+        let deadline = Instant::now() + LONG;
+        loop {
+            let state = core.state();
+            let ready = reached(&state);
+            if ready && want.as_ref().is_none_or(|want| shape(&state) == *want) {
+                return state;
+            }
+            if Instant::now() >= deadline {
+                assert!(ready, "{stage} was not reached: {state:#}");
+                assert_eq!(
+                    Some(shape(&state)),
+                    want,
+                    "the shape of the state changed at {stage:?}: record the states again with \
+                     RECORD_PAGE_SNAPSHOTS=1 and run the page's tests. The state: {state:#}"
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let bare = Core::start_with(fake(), |home, indi| {
+        format!(
+            "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
+             [filter_wheel]\nnone = true\n[indi]\naddress = '{}'\n",
+            home.serving_lines(),
+            indi.address()
+        )
+    });
+    let bare_state = take(&bare, "bare", &|state| state["status"] == "idle");
+
+    let rig = Rig::walkthrough();
+    rig.open(json!([lights(1), darks(1)]));
+    rig.to_calibration();
+    rig.confirm("recalibration");
+    let asking = take(&rig.core, "asking", &|state| {
+        state["prompt"]["kind"] == "cover" && state["preview"]["state"] == "ready"
+    });
+    rig.core.stop();
+    let stopped = take(&rig.core, "stopped", &|state| {
+        state["status"] == "stopped"
+            && state["stop"]["mount"]["state"] == "done"
+            && state["stop"]["guider"]["state"] == "done"
+    });
+
+    if recorded.is_none() {
+        let all = json!({ "bare": bare_state, "asking": asking, "stopped": stopped });
+        let text = serde_json::to_string_pretty(&all).unwrap();
+        fs::write(PAGE_SNAPSHOTS, text + "\n").unwrap();
+    }
+}
