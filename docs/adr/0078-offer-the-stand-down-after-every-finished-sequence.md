@@ -1,6 +1,6 @@
 # 0078. Offer the cutoff stand-down after every finished sequence
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
