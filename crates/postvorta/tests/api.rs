@@ -75,7 +75,8 @@ fn dark_image() -> Vec<u8> {
 fn serve_for_a_walkthrough() {
     walkthrough().walkthrough(
         "a light: any target, filter slot 2, any exposure, gain and offset; \
-         a dark or bias: any exposure, gain and offset. The camera reports a gain of 0 to 600 and \
+         a dark or bias: any exposure, gain and offset, \
+         but one that matches no light is warned of first. The camera reports a gain of 0 to 600 and \
          an offset of 0 to 100: a block outside them is refused",
         None,
     );
@@ -143,7 +144,13 @@ fn the_walkthrough_takes_any_gain_and_offset_in_range() {
     let mut dark = darks(1);
     dark["gain"] = json!(600);
     dark["offset"] = json!(0);
-    let session = core.start_plan(json!([light, dark]));
+    // The dark matches no light, which is warned of and confirmed.
+    let plan = json!({"cooling": null, "blocks": [light, dark]});
+    let said = core.done(
+        "start",
+        json!({"plan": plan, "confirm_calibration_mismatch": true}),
+    );
+    let session = said["session"].as_str().unwrap().to_owned();
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "cover");
     core.done("confirm", json!({"prompt_id": prompt}));
@@ -611,6 +618,83 @@ fn a_plan_that_asks_for_pointing_or_dithering_is_refused() {
     }
     assert_eq!(core.sessions(), 0);
     assert_eq!(rig::commands(&core.server), 0);
+}
+
+/// A light and a dark with its gain and offset swapped, both values inside the
+/// ranges the camera reports (issue #480).
+fn swapped() -> Value {
+    let mut light = lights(1);
+    light["gain"] = json!(80);
+    let mut dark = darks(1);
+    dark["gain"] = json!(21);
+    dark["offset"] = json!(80);
+    json!({"cooling": null, "blocks": [light, dark]})
+}
+
+#[test]
+fn a_dark_with_gain_and_offset_swapped_holds_the_start_until_confirmed() {
+    let core = walkthrough();
+    let (status, said) = core.command("start", json!({"plan": swapped()}));
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(said["status"], "needs_confirmation", "{said}");
+    let reason = said["reason"].as_str().unwrap();
+    for part in [
+        "block 2 (dark)",
+        "gain 21 and offset 80",
+        "gain 80 and offset 21",
+    ] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert_eq!(core.sessions(), 0);
+    assert_eq!(rig::commands(&core.server), 0);
+    let state = core.state();
+    assert_eq!(state["status"], "idle");
+    assert_eq!(state["prompt"], Value::Null);
+
+    let said = core.done(
+        "start",
+        json!({"plan": swapped(), "confirm_calibration_mismatch": true}),
+    );
+    assert!(said["session"].is_string(), "{said}");
+    core.until_status("paused");
+    assert_eq!(core.sessions(), 1);
+}
+
+#[test]
+fn a_dark_with_an_exposure_no_light_has_holds_the_start() {
+    let core = start();
+    let mut dark = darks(1);
+    dark["seconds"] = json!(0.1);
+    let plan = json!({"cooling": null, "blocks": [lights(1), dark]});
+    let (status, said) = core.command("start", json!({"plan": plan}));
+    assert_eq!(said["status"], "needs_confirmation", "{status} {said}");
+    let reason = said["reason"].as_str().unwrap();
+    for part in ["block 2 (dark)", "0.1 s", "0.05 s"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert_eq!(core.sessions(), 0);
+}
+
+/// A bias is not compared on exposure, a plan of darks only is not checked,
+/// and the confirmation of a start that nothing held changes nothing.
+#[test]
+fn what_is_not_a_mismatch_starts() {
+    let bias = json!({"type": "bias", "seconds": 0.001, "count": 1, "gain": 139, "offset": 21});
+    let mut lone = darks(1);
+    lone["gain"] = json!(7);
+    for (blocks, confirmed) in [
+        (json!([lights(1), bias]), false),
+        (json!([lone]), false),
+        (json!([lights(1), darks(1)]), true),
+    ] {
+        let core = walkthrough();
+        let mut more = json!({"plan": {"cooling": null, "blocks": blocks}});
+        if confirmed {
+            more["confirm_calibration_mismatch"] = json!(true);
+        }
+        let said = core.done("start", more);
+        assert!(said["session"].is_string(), "{said}");
+    }
 }
 
 #[test]
@@ -1554,4 +1638,88 @@ fn a_device_the_server_does_not_list_leaves_no_session() {
             assert!(state["session"].is_null(), "{state:#}");
         }
     }
+}
+
+/// The state's `answers` once they are the journal's `operator_answered`
+/// records of `session`, in the journal's order (issue #417).
+fn listed(core: &Core, session: &str) -> Value {
+    let records = core.answers(session);
+    let state = core.until("every recorded answer", |state| {
+        state["answers"].as_array().map(Vec::len) == Some(records.len())
+    });
+    let shown = state["answers"].as_array().unwrap();
+    for (shown, record) in shown.iter().zip(&records) {
+        assert_eq!(shown["at"], record["at"], "{state:#}");
+        assert_eq!(shown["prompt"], record["prompt"], "{state:#}");
+        let readings = shown["readings"].as_str().unwrap();
+        assert!(readings.contains("camera: connection"), "{readings}");
+    }
+    state
+}
+
+#[test]
+fn the_state_lists_every_recorded_answer_of_the_open_session_also_when_reopened() {
+    let core = start();
+    assert_eq!(core.state()["answers"], json!([]));
+    core.server.set_image(dark_image());
+    let session = core.start_plan(json!([darks(1)]));
+    core.until("the first question", |state| {
+        state["prompt"]["kind"] == "cover"
+    });
+    core.server.add_filter_wheel("Another Wheel");
+    // The event is looked at when the sequence next runs.
+    thread::sleep(Duration::from_millis(200));
+    core.answer("confirm", "cover", json!({}));
+    core.until("the second question", |state| {
+        state["prompt"]["kind"] == "devices_changed"
+    });
+    listed(&core, &session);
+
+    // A refused answer is not in the list, as it is not in the journal.
+    let refused = core.body("confirm", json!({"prompt_id": "answered"}));
+    let (status, said) = core.send(&refused);
+    assert_eq!(status, 409, "{said}");
+
+    core.answer("confirm", "devices_changed", json!({}));
+    core.until_status("finished");
+    let state = listed(&core, &session);
+    assert_eq!(state["answers"].as_array().unwrap().len(), 2);
+    let before = state["answers"].clone();
+
+    let core = core.restart_after_kill();
+    assert_eq!(core.state()["answers"], json!([]));
+    core.done("resume", json!({"session": session}));
+    let state = core.until("the whole list", |state| state["answers"] == before);
+    assert_eq!(state["session"], session.as_str());
+
+    // Another session lists its own alone.
+    core.server.set_image(dark_image());
+    let other = core.start_plan(json!([darks(1)]));
+    core.answer("confirm", "cover", json!({}));
+    core.until_status("finished");
+    let state = listed(&core, &other);
+    assert_eq!(state["answers"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_session_that_waits_for_a_decision_lists_the_answers_with_it() {
+    let core = start();
+    let session = core.start_plan(json!([lights(2)]));
+    core.until_status("finished");
+    let names = core.files(&session);
+    let core = core.restart_after_kill();
+    for name in &names {
+        fs::remove_file(frame_file(&core, &session, name)).unwrap();
+    }
+
+    core.done("resume", json!({"session": session}));
+    prompt_of(&core.state(), "finding");
+    core.answer("resolve", "finding", json!({}));
+    // The second finding still stops the session.
+    assert_eq!(core.state()["status"], "needs_resolution");
+    listed(&core, &session);
+    let core = core.restart_after_kill();
+    core.done("resume", json!({"session": session}));
+    assert_eq!(core.state()["status"], "needs_resolution");
+    listed(&core, &session);
 }

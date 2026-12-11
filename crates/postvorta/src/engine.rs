@@ -18,7 +18,7 @@
 //! While a session is active or paused, or a tracking cutoff may still act,
 //! the Mac is kept awake ([`crate::keep_awake`]).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -53,7 +53,7 @@ use postvorta_store::journal::{
     Journal, MountReadings, Readings, RecordedReading, RecordedStep, Role, SessionStart,
     WheelReadings, Writers, utc,
 };
-use postvorta_store::reconcile::{Acceptance, InJournal, Report, Resolution};
+use postvorta_store::reconcile::{Acceptance, AnsweredRecord, InJournal, Report, Resolution};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -339,6 +339,9 @@ struct View {
     stop: Option<Stopping>,
     messages: VecDeque<(u64, String)>,
     said: u64,
+    /// The answers the journals hold, by session and place in its journal.
+    /// The state lists the open session's.
+    answers: BTreeMap<(SessionId, u64), AnsweredRecord>,
     /// The latest alerts of a tracking cutoff in this run.
     alerts: VecDeque<(u64, String)>,
     alerted: u64,
@@ -360,6 +363,20 @@ impl View {
         if self.messages.len() > MESSAGES {
             self.messages.pop_front();
         }
+    }
+
+    /// Takes in what reconcile read of a session's answers as it was opened.
+    /// One written since may be here already.
+    fn read_answers(&mut self, session: SessionId, read: Vec<AnsweredRecord>) {
+        self.answers.retain(|(one, _), _| *one == session);
+        let read = read.into_iter().map(|one| ((session, one.seq), one));
+        self.answers.extend(read);
+    }
+
+    /// The answers of the open session, in its journal's order.
+    fn open_answers(&self) -> impl Iterator<Item = &AnsweredRecord> {
+        let of = |id| self.answers.range((id, 0)..=(id, u64::MAX));
+        self.session.into_iter().flat_map(of).map(|(_, one)| one)
     }
 
     fn alert(&mut self, text: String) {
@@ -391,6 +408,8 @@ struct Opened {
     unclaimed: Unclaimed,
     frames: watch::Receiver<Progress>,
     notes: Vec<String>,
+    /// The answers its journal held when it was reconciled.
+    answers: Vec<AnsweredRecord>,
     mount: Option<Arc<Mount>>,
 }
 
@@ -420,6 +439,8 @@ enum Reopened {
 enum Next {
     /// Answer, with these members.
     Answer(Value),
+    /// A start held back until the operator confirms what this warns of.
+    Held(String),
     /// Answer, and run the sequence.
     Run(Value),
 }
@@ -523,6 +544,7 @@ impl Engine {
                 stop: None,
                 messages: VecDeque::new(),
                 said: 0,
+                answers: BTreeMap::new(),
                 alerts: VecDeque::new(),
                 alerted: 0,
             },
@@ -676,6 +698,9 @@ impl Engine {
             News::NotRecorded(what, why) => {
                 self.view.say(format!("{what} not recorded: {why}"));
             }
+            News::Answered(session, record) => {
+                self.view.answers.insert((session, record.seq), *record);
+            }
             News::Stopped {
                 press,
                 mount,
@@ -698,7 +723,14 @@ impl Engine {
     async fn carry_out(&mut self, job: Job) {
         let (id, command, stops, answer) = job.split();
         let done = match command {
-            Command::Start { plan, undithered } => self.start(plan, &undithered, stops).await,
+            Command::Start {
+                plan,
+                undithered,
+                confirmed_mismatch,
+            } => {
+                self.start(plan, &undithered, confirmed_mismatch, stops)
+                    .await
+            }
             Command::Mount => self.hold_mount(stops),
             Command::SkipLights { session } => self.skip_lights(&id, session),
             Command::Resume { session: None } => self.go_on(stops),
@@ -713,6 +745,7 @@ impl Engine {
         let (reply, run) = match done {
             Ok(Next::Answer(more)) => (Reply::done(more), false),
             Ok(Next::Run(more)) => (Reply::done(more), true),
+            Ok(Next::Held(warning)) => (Reply::needs_confirmation(warning), false),
             Err(why) => (Reply::refused(why), false),
         };
         if run {
@@ -803,6 +836,7 @@ impl Engine {
         &mut self,
         mut plan: Plan,
         undithered: &[usize],
+        confirmed_mismatch: bool,
         stops: u64,
     ) -> Result<Next, String> {
         self.may_begin(stops)?;
@@ -820,8 +854,14 @@ impl Engine {
         plan.check().map_err(|error| error.to_string())?;
         servable(&plan, self.config.mount.is_some())?;
         ready_to_start(&self.config)?;
+        let mounted = self.mount_settings()?;
+        // After every refusal that needs no device, and before anything is
+        // asked, closed or made.
+        if !confirmed_mismatch && let Some(warning) = plan.calibration_mismatch() {
+            return Ok(Next::Held(warning));
+        }
         let opening = Opening::Start(Box::new(plan));
-        match self.mount_settings()? {
+        match mounted {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
             None => self.open(opening, None, None).await,
         }
@@ -1033,6 +1073,7 @@ impl Engine {
                             current: None,
                         };
                         self.view.frames = watch::channel(states).1;
+                        self.view.read_answers(session, report.answers.clone());
                         for note in notes {
                             self.view.say(note);
                         }
@@ -1074,6 +1115,7 @@ impl Engine {
     fn adopt(&mut self, opened: Opened) -> Value {
         let session = opened.session.to_string();
         self.view.session = Some(opened.session);
+        self.view.read_answers(opened.session, opened.answers);
         self.view.plan = opened.plan;
         self.view.frames = opened.frames;
         self.view.sources = Some(opened.sources);
@@ -2418,6 +2460,12 @@ impl Engine {
             "messages": view.messages.iter().map(|(number, text)| {
                 json!({ "number": number, "text": text })
             }).collect::<Vec<_>>(),
+            // Every one the journal holds, not the latest alone (ADR 0075).
+            "answers": view.open_answers().map(|one| json!({
+                "at": one.at,
+                "prompt": one.prompt,
+                "readings": one.readings.to_string(),
+            })).collect::<Vec<_>>(),
         });
         snapshot::plain(&mut state);
         // Kept though nothing is sent: the state then shows the same, and the
@@ -2684,10 +2732,18 @@ fn noting(
             Entry::LightsSkipped { .. } => "the skip of the lights was",
             _ => "the readings your answer was given with were",
         };
+        let command_id = match &answered {
+            Entry::OperatorAnswered { command_id, .. } => Some(command_id.clone()),
+            _ => None,
+        };
+        let session = journal.session();
+        let answers = journal.written_answers();
         let written = journal.append(answered);
         tokio::spawn(async move {
             if let Err(error) = written.await {
                 let _ = news.send(News::NotRecorded(what, error.to_string()));
+            } else if let Some(record) = command_id.and_then(|id| answers.of(&id)) {
+                let _ = news.send(News::Answered(session, Box::new(record)));
             }
         });
     }
@@ -2989,6 +3045,9 @@ async fn assemble(
         unclaimed,
         frames,
         notes,
+        answers: report
+            .map(|report| report.answers.clone())
+            .unwrap_or_default(),
         mount,
     })
 }
