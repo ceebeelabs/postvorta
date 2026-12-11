@@ -486,6 +486,52 @@ impl Core {
     }
 
     /// Checks that no record of an answer by the command `id` was written.
+    /// The data root's folder of answer logs (ADR 0080).
+    pub fn answer_folder(&self) -> std::path::PathBuf {
+        self.home.path().join("data").join("answers")
+    }
+
+    /// The records of every answer log, each file's name with its lines. The
+    /// line's own text is as written, with its version.
+    pub fn answer_logs(&self) -> Vec<(String, Vec<Value>)> {
+        let Ok(folder) = fs::read_dir(self.answer_folder()) else {
+            return Vec::new();
+        };
+        let mut logs: Vec<_> = folder
+            .map(|file| {
+                let path = file.unwrap().path();
+                let text = fs::read_to_string(&path).unwrap();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                let lines = text
+                    .split_inclusive('\n')
+                    .filter(|line| line.ends_with('\n'))
+                    .map(|line| serde_json::from_str::<Value>(&line[9..]).unwrap())
+                    .collect();
+                (name, lines)
+            })
+            .collect();
+        logs.sort_by(|a, b| a.0.cmp(&b.0));
+        logs
+    }
+
+    /// Waits until the answer logs hold `count` records in all, and returns
+    /// them in order.
+    pub fn logged(&self, count: usize) -> Vec<Value> {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let all: Vec<Value> = self
+                .answer_logs()
+                .into_iter()
+                .flat_map(|(_, lines)| lines)
+                .collect();
+            if all.len() >= count || std::time::Instant::now() > until {
+                assert_eq!(all.len(), count, "{all:#?}");
+                return all;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn not_recorded(&self, session: &str, id: &Value) {
         // A write that had been begun would be done by now.
         thread::sleep(Duration::from_millis(300));
