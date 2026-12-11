@@ -49,7 +49,9 @@ cargo install --locked cargo-deny --version 0.22.3
 
 The tests of the page's script also need [Node](https://nodejs.org/), with
 nothing installed through it
-([ADR 0060](docs/adr/0060-run-the-page-script-with-node.md)).
+([ADR 0060](docs/adr/0060-run-the-page-script-with-node.md)). `cargo test`
+runs them too, and fails without Node
+([ADR 0072](docs/adr/0072-run-the-page-tests-from-cargo-test.md)).
 
 Then run what the `rust` job in CI runs (it also checks that a release build
 refuses the store's test-only `crash-points` feature):
