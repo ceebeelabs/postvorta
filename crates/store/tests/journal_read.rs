@@ -197,7 +197,7 @@ fn a_sequence_gap_is_refused() {
 #[test]
 fn an_unknown_version_or_type_is_refused() {
     for number in [1, 5] {
-        let bytes = rewritten(number, "\"v\":1", "\"v\":14");
+        let bytes = rewritten(number, "\"v\":1", "\"v\":15");
         refused(&bytes, number, Damage::UnknownVersion);
     }
     let bytes = rewritten(5, "step_intent", "step_wish");
@@ -452,7 +452,7 @@ fn a_cover_word_carries_its_command_id_from_version_8() {
         refused(&changed, 6, Damage::NotARecord);
     }
     let mut changed = FIXTURE.to_vec();
-    changed.extend(line(&eighth(14)));
+    changed.extend(line(&eighth(15)));
     refused(&changed, 6, Damage::UnknownVersion);
 }
 
@@ -762,7 +762,7 @@ fn an_operators_answer_is_a_version_11_record_that_decides_nothing() {
     // one of the record's.
     for (from, to, damage) in [
         ("\"v\":11", "\"v\":10", Damage::NotARecord),
-        ("\"v\":11", "\"v\":14", Damage::UnknownVersion),
+        ("\"v\":11", "\"v\":15", Damage::UnknownVersion),
         (
             "\"camera\":{",
             "\"camera\":{\"serial\":\"x\",",
@@ -930,6 +930,43 @@ fn a_reading_not_read_on_this_connection_makes_the_record_version_13() {
         shown.ends_with("equipment unknown (not read on this connection)"),
         "{shown}"
     );
+}
+
+/// Every choice an answer's record can hold (issue #416).
+const CHOICES: [&str; 4] = [
+    "{\"expected_pier_side\":\"east\"}",
+    "{\"expected_pier_side\":\"west\"}",
+    "{\"retake_frame\":\"s20260102T030405Z-0a0b0c-0001\"}",
+    "{\"cutoff_limits\":{\"h_max_seconds\":600.1,\"h_end_seconds\":3600.0}}",
+];
+
+#[test]
+fn a_choice_makes_the_record_version_14() {
+    let with = |choice: &str| format!("{ANSWERED},\"choice\":{choice}");
+    for choice in CHOICES {
+        let answered = with(choice);
+        written_as_read(14, &answered);
+        // An older reader's version cannot hold it.
+        for older in [11, 12, 13] {
+            let mut bytes = FIXTURE.to_vec();
+            bytes.extend(line(&of_version(older, 6, &answered)));
+            refused(&bytes, 6, Damage::NotARecord);
+        }
+    }
+    // A choice nobody has defined, one with a member too many or too few, a
+    // side that is neither, and two choices in one.
+    for choice in [
+        "{\"expected_pier_side\":\"north\"}",
+        "{\"retake_frame\":\"x\"}",
+        "{\"other\":1}",
+        "{\"cutoff_limits\":{\"h_max_seconds\":600.0}}",
+        "{\"cutoff_limits\":{\"h_max_seconds\":600.0,\"h_end_seconds\":3600.0,\"x\":1}}",
+        "{\"expected_pier_side\":\"east\",\"retake_frame\":\"s20260102T030405Z-0a0b0c-0001\"}",
+    ] {
+        let mut bytes = FIXTURE.to_vec();
+        bytes.extend(line(&of_version(14, 6, &with(choice))));
+        refused(&bytes, 6, Damage::NotARecord);
+    }
 }
 
 const SKIPPED: &str = "\"type\":\"lights_skipped\",\

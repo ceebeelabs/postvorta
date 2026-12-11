@@ -110,6 +110,7 @@ impl AnsweredRecord {
             prompt,
             command_id,
             readings,
+            ..
         } = &record.entry
         else {
             return None;
