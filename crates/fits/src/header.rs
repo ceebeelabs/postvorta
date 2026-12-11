@@ -128,7 +128,7 @@ impl BayerPattern {
             .find(|pattern| pattern.name() == name)
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Rggb => "RGGB",
             Self::Bggr => "BGGR",
