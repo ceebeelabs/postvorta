@@ -13,8 +13,8 @@ The cutoff's Guider stage starts at the window's start, before the limit, and se
 
 We will keep the Guider stage waiting when the stop is refused with nothing sent, which is how PHD2 not being connected ends. This amends the first consequence of ADR 0055.
 
-- The stage sends the stop again one second after each such refusal, while the limit has not come. The background reconnect makes the connection; the cutoff makes none of its own.
-- Each try has its own step in the journal, ended by its outcome.
+- The first refused stop is journaled as before. After it the stage waits and sends nothing, so it journals nothing, while PHD2's app state is not read: a lost connection makes the guider's readings unknown, and the background reconnect reads the state again once it has connected. The gate has a read-only reading of this (`reads_state`), which sends nothing.
+- When the state is read again, at least one second after the refusal, the stage sends the stop again, with a step of its own. The cutoff makes no connection of its own.
 - A stop that ended any other way (failed, no answer, did not read `Stopped`) is not sent again, as before.
 - At the limit the stage gives up with the existing `GuiderNotStopped` alert, carrying the last refusal. Tracking off goes at the limit exactly as before, never later.
 - An unknown mount is sent nothing, as before: the stage sends no try while the mount's state is unknown.
@@ -29,7 +29,8 @@ We will keep the Guider stage waiting when the stop is refused with nothing sent
 ## Consequences
 
 - A PHD2 that is back before the limit is stopped; one that is away to the limit is alerted, with tracking off unchanged.
-- A refused stop is one journal step a second until the limit, for the length of the window.
+- While PHD2 is away the window adds no journal steps beyond the first refusal, however long it lasts.
+- A connection that is back but whose state cannot be read is waited for to the limit, and is then alerted.
 - How real PHD2 behaves with a client that connects again, and whether `stop_capture` is accepted right after, is not checked on hardware.
 
 ## References

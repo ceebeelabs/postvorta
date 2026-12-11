@@ -27,8 +27,8 @@ use crate::{Cause, Clock, Contradiction, Phase, State};
 /// command is sent without it (ADR 0024). A design choice, not a measurement.
 pub const JOURNAL_WAIT: Duration = Duration::from_secs(2);
 
-/// How long after a refused `stop_capture` the cutoff sends it again, inside
-/// the window (ADR 0081). The background reconnect beats once a second.
+/// The least time between a refused `stop_capture` and the next one, which
+/// is sent only once PHD2's state is read again (ADR 0081).
 const GUIDER_AGAIN: Duration = Duration::from_secs(1);
 
 /// Seconds of clock time for each hour of hour angle: about 3590 (a sidereal
@@ -632,7 +632,8 @@ enum Stage<'g> {
         intent: Option<Intended<'g>>,
         sending: Option<(StepId, Boxed<'g, Option<Outcome>>)>,
         /// After a stop that was refused, with nothing sent (PHD2 is away):
-        /// when to try again, and what the refusal said (ADR 0081).
+        /// the earliest time to try again, and what the refusal said. It is
+        /// tried again only once PHD2's state is read again (ADR 0081).
         again: Option<(Instant, String)>,
     },
     /// Waiting for neither guide pulse to be busy.
@@ -1001,9 +1002,9 @@ where
 
     /// Stops PHD2's capture. It is skipped without a guider and when PHD2
     /// already reads `Stopped`. A stop that is refused, nothing having been
-    /// sent because PHD2 is not connected, is tried again every
-    /// [`GUIDER_AGAIN`] while the window lasts, for the background reconnect
-    /// to have made the connection (ADR 0081). The cutoff makes no connection
+    /// sent because PHD2 is not connected, waits while the window lasts
+    /// without sending anything, and is sent again only once PHD2's state is
+    /// read again, which the background reconnect brings about (ADR 0081). The cutoff makes no connection
     /// of its own. By the limit it is given up on, with an alert.
     async fn guider(&mut self, state: &State, past: bool, now: Instant, new: &mut Vec<Alert>) {
         let gate = self.gate;
@@ -1029,7 +1030,8 @@ where
                 self.stage = Stage::Drain;
                 return;
             }
-            if now < *at {
+            // Nothing is sent, or journaled, while the connection is not back.
+            if now < *at || !gate.guider_reads_state() {
                 return;
             }
             *again = None;

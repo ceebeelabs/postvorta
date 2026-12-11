@@ -2777,18 +2777,23 @@ fn a_phd2_that_comes_back_inside_the_window_is_stopped_before_tracking_off() {
     // No connection: the stop is refused, nothing having been sent.
     rig.guider.with(|g| {
         g.stop_answer = Outcome::Refused("not connected to PHD2; nothing was sent".into());
+        g.report.state = Reading::Unknown(Why::ConnectionLost);
     });
     let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
     // The window begins at the 57th poll; PHD2 is away for ten seconds of it.
     let alerts = run(&|| rig.poll(), &mut cutoff, 67);
     assert!(alerts.is_empty(), "{alerts:?}");
-    // It was tried again, about once a second, and the cutoff waits there.
-    let tries = rig.guider.received().len();
-    assert!((2..=11).contains(&tries), "{tries}");
+    // One try was sent and journaled; none follows while PHD2 is away.
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(rig.log.steps(), [Step::GuideStop]);
+    let tries = 1;
     assert!(rig.mount.received().is_empty());
     assert!(!cutoff.cut_off());
     // The background reconnect has made the connection: the next try stops it.
-    rig.guider.with(|g| g.stop_answer = Outcome::Done);
+    rig.guider.with(|g| {
+        g.stop_answer = Outcome::Done;
+        g.report.state = ok(GuiderState::Guiding);
+    });
     let alerts = run(&|| rig.poll(), &mut cutoff, 5);
     assert!(alerts.is_empty(), "{alerts:?}");
     assert_eq!(rig.guider.received().len(), tries + 1);
@@ -2805,6 +2810,7 @@ fn a_phd2_away_to_the_limit_is_an_alert_and_tracking_off_goes_at_the_limit() {
     let rig = GRig::tracking();
     rig.guider.with(|g| {
         g.stop_answer = Outcome::Refused("not connected to PHD2; nothing was sent".into());
+        g.report.state = Reading::Unknown(Why::ConnectionLost);
     });
     let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
     // H_max is at the 117th poll: nothing is said or sent before it.
@@ -2824,9 +2830,9 @@ fn a_phd2_away_to_the_limit_is_an_alert_and_tracking_off_goes_at_the_limit() {
     // Tracking off is sent as it is today, by the limit and not after it.
     assert_eq!(rig.mount.received(), ["tracking off"]);
     assert!(rig.gate.cutoff_report().unwrap().guider_unconfirmed);
-    // Every try of the stop has its own step, ended as refused.
-    let tries = rig.guider.received().len();
-    assert!(tries >= 2, "{tries}");
+    // Only the first refusal was sent and journaled.
+    assert_eq!(rig.guider.received(), ["stop"]);
+    assert_eq!(rig.log.steps(), [Step::GuideStop, Step::TrackingOff]);
 }
 
 #[test]
@@ -2856,13 +2862,18 @@ fn a_mount_that_turns_unknown_while_phd2_is_away_is_sent_no_stop() {
     let rig = GRig::tracking();
     rig.guider.with(|g| {
         g.stop_answer = Outcome::Refused("not connected to PHD2; nothing was sent".into());
+        g.report.state = Reading::Unknown(Why::ConnectionLost);
     });
     let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
     let _ = run(&|| rig.poll(), &mut cutoff, 62);
     let before = rig.guider.received().len();
     assert!(before >= 1);
     rig.gate.connection_lost();
-    rig.guider.with(|g| g.stop_answer = Outcome::Done);
+    // PHD2's state reads again, but the mount is unknown.
+    rig.guider.with(|g| {
+        g.stop_answer = Outcome::Done;
+        g.report.state = ok(GuiderState::Guiding);
+    });
     let alerts = run(&|| rig.poll(), &mut cutoff, 70);
     assert!(
         alerts
