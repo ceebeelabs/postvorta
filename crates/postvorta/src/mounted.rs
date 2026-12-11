@@ -26,7 +26,7 @@ use postvorta_core::pointing::{Pointed, Settings};
 use postvorta_indi::{Client, IndiMountControl, IndiMountStatus};
 use postvorta_model::{
     Intent, IntentJournal, JournalError, Link, MountControl, MountReport, MountStatus, OfDate,
-    Outcome, Reading, StepId, StepResult, Tracking,
+    Outcome, Reading, SessionId, StepId, StepResult, Tracking,
 };
 use postvorta_motion::{
     Alert, ConnectPrompt, CutReport, Guided, MotionGate, Phase, Plan as Meridian, StandDownPrompt,
@@ -36,6 +36,7 @@ use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
 };
 use postvorta_store::journal::{Detachable, Journal};
+use postvorta_store::reconcile::AnsweredRecord;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -97,6 +98,8 @@ pub(crate) enum News {
     /// A record of the operator's word could not be written: what was lost,
     /// and why.
     NotRecorded(&'static str, String),
+    /// The record of an answer is written, in this session's journal.
+    Answered(SessionId, Box<AnsweredRecord>),
     /// What became of the Stop of this press.
     Stopped {
         press: u64,

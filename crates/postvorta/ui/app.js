@@ -524,6 +524,20 @@ function render() {
     byId("messages").replaceChildren(wrap);
   });
 
+  // Every one the session's journal holds, as the core gives them (ADR 0075).
+  draw("answers", [state.session, state.answers], () => {
+    if (!state.answers.length) {
+      byId("answers").replaceChildren(el("p", state.session
+        ? "No answer is recorded in this session's journal."
+        : "No session is open."));
+      return;
+    }
+    const wrap = el("div", undefined, "scrolls");
+    wrap.append(table(["Accepted (UTC)", "Prompt", "Readings then"],
+      [...state.answers].reverse().map((a) => [a.at, a.prompt.replaceAll("_", " "), a.readings])));
+    byId("answers").replaceChildren(wrap);
+  });
+
   draw("instrume", state.instrume, () => {
     byId("instrume").textContent = state.instrume === null
       ? "INSTRUME: no camera is configured."

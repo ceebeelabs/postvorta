@@ -1639,3 +1639,87 @@ fn a_device_the_server_does_not_list_leaves_no_session() {
         }
     }
 }
+
+/// The state's `answers` once they are the journal's `operator_answered`
+/// records of `session`, in the journal's order (issue #417).
+fn listed(core: &Core, session: &str) -> Value {
+    let records = core.answers(session);
+    let state = core.until("every recorded answer", |state| {
+        state["answers"].as_array().map(Vec::len) == Some(records.len())
+    });
+    let shown = state["answers"].as_array().unwrap();
+    for (shown, record) in shown.iter().zip(&records) {
+        assert_eq!(shown["at"], record["at"], "{state:#}");
+        assert_eq!(shown["prompt"], record["prompt"], "{state:#}");
+        let readings = shown["readings"].as_str().unwrap();
+        assert!(readings.contains("camera: connection"), "{readings}");
+    }
+    state
+}
+
+#[test]
+fn the_state_lists_every_recorded_answer_of_the_open_session_also_when_reopened() {
+    let core = start();
+    assert_eq!(core.state()["answers"], json!([]));
+    core.server.set_image(dark_image());
+    let session = core.start_plan(json!([darks(1)]));
+    core.until("the first question", |state| {
+        state["prompt"]["kind"] == "cover"
+    });
+    core.server.add_filter_wheel("Another Wheel");
+    // The event is looked at when the sequence next runs.
+    thread::sleep(Duration::from_millis(200));
+    core.answer("confirm", "cover", json!({}));
+    core.until("the second question", |state| {
+        state["prompt"]["kind"] == "devices_changed"
+    });
+    listed(&core, &session);
+
+    // A refused answer is not in the list, as it is not in the journal.
+    let refused = core.body("confirm", json!({"prompt_id": "answered"}));
+    let (status, said) = core.send(&refused);
+    assert_eq!(status, 409, "{said}");
+
+    core.answer("confirm", "devices_changed", json!({}));
+    core.until_status("finished");
+    let state = listed(&core, &session);
+    assert_eq!(state["answers"].as_array().unwrap().len(), 2);
+    let before = state["answers"].clone();
+
+    let core = core.restart_after_kill();
+    assert_eq!(core.state()["answers"], json!([]));
+    core.done("resume", json!({"session": session}));
+    let state = core.until("the whole list", |state| state["answers"] == before);
+    assert_eq!(state["session"], session.as_str());
+
+    // Another session lists its own alone.
+    core.server.set_image(dark_image());
+    let other = core.start_plan(json!([darks(1)]));
+    core.answer("confirm", "cover", json!({}));
+    core.until_status("finished");
+    let state = listed(&core, &other);
+    assert_eq!(state["answers"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_session_that_waits_for_a_decision_lists_the_answers_with_it() {
+    let core = start();
+    let session = core.start_plan(json!([lights(2)]));
+    core.until_status("finished");
+    let names = core.files(&session);
+    let core = core.restart_after_kill();
+    for name in &names {
+        fs::remove_file(frame_file(&core, &session, name)).unwrap();
+    }
+
+    core.done("resume", json!({"session": session}));
+    prompt_of(&core.state(), "finding");
+    core.answer("resolve", "finding", json!({}));
+    // The second finding still stops the session.
+    assert_eq!(core.state()["status"], "needs_resolution");
+    listed(&core, &session);
+    let core = core.restart_after_kill();
+    core.done("resume", json!({"session": session}));
+    assert_eq!(core.state()["status"], "needs_resolution");
+    listed(&core, &session);
+}

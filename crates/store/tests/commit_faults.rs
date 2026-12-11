@@ -143,8 +143,11 @@ fn a_failed_append_of_an_operators_answer_leaves_every_frame_as_it_was() {
         let bytes = std::fs::read(&path).unwrap();
 
         faults.fail(op, 0);
+        let written = journal.written_answers();
         wait(journal.append(answered())).unwrap_err();
         assert_eq!(faults.unused_faults(), 0, "{op:?}");
+        // Nor is it listed as written (ADR 0075).
+        assert_eq!(written.of("command-1"), None, "{op:?}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "{op:?}");
         commit(&frames, 2, 1).unwrap_err();
         drop((frames, journal));
@@ -160,6 +163,23 @@ fn a_failed_append_of_an_operators_answer_leaves_every_frame_as_it_was() {
             "{op:?}: {one:?}"
         );
     }
+}
+
+/// What the journal gives as written is what reconcile lists after it.
+#[test]
+fn a_written_answer_is_given_as_reconcile_lists_it() {
+    let root = TempRoot::new();
+    let journal = root.create(disk()).unwrap();
+    let written = journal.written_answers();
+    assert_eq!(written.of("command-1"), None);
+    wait(journal.append(answered())).unwrap();
+    let one = written.of("command-1").unwrap();
+    assert_eq!(written.of("command-2"), None);
+    drop(journal);
+    // The handle outlives the journal.
+    assert_eq!(written.of("command-1").as_ref(), Some(&one));
+    let (_, report) = reconcile(root.open(disk()).unwrap(), &Disk).unwrap();
+    assert_eq!(report.answers, [one]);
 }
 
 fn answered() -> Entry {
