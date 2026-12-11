@@ -92,6 +92,8 @@ struct Waiter {
 
 struct Connection {
     generation: u64,
+    /// PHD2 has replied to a request on it.
+    answered: bool,
     queue: mpsc::UnboundedSender<Outgoing>,
     tasks: Vec<AbortHandle>,
 }
@@ -289,6 +291,9 @@ impl Inner {
     fn take(&mut self, line: Message) {
         match line {
             Message::Reply { id, outcome } => {
+                if let Some(connection) = &mut self.connection {
+                    connection.answered = true;
+                }
                 // A reply nobody waits for any more is dropped.
                 if let Some(waiter) = self.pending.remove(&id) {
                     let _ = waiter.reply.send(match outcome {
@@ -597,6 +602,17 @@ impl Client {
         })
     }
 
+    /// Whether there is a connection on which PHD2 has replied to a request,
+    /// with a result or an error. A connection that was only taken, or only
+    /// told events, has not answered.
+    pub fn has_answered(&self) -> bool {
+        self.shared
+            .lock()
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.answered)
+    }
+
     /// What the operator is to be told if the stored calibration record could
     /// not be read: there is no record then.
     pub fn record_warning(&self) -> Option<String> {
@@ -648,6 +664,7 @@ impl Client {
         let writer = tokio::spawn(write(writing, queued, weak, generation));
         inner.connection = Some(Connection {
             generation,
+            answered: false,
             queue,
             tasks: vec![reader.abort_handle(), writer.abort_handle()],
         });
