@@ -1143,6 +1143,17 @@ fn a_finding_is_resolved_and_the_frame_taken_again_only_on_request() {
     assert_eq!(prompts(&answers), ["finding", "retake", "uncover"]);
     // The frame the operator chose to take again (issue #416).
     assert_eq!(answers[1]["choice"], json!({ "retake_frame": frame }));
+    // Listed with it, and nothing for an answer with no choice.
+    let state = listed(&core, &session);
+    let chosen = format!("frame to take again {}", frame.as_str().unwrap());
+    assert_eq!(state["answers"][1]["choice"], chosen.as_str(), "{state:#}");
+    assert_eq!(state["answers"][2]["choice"], Value::Null, "{state:#}");
+    // Opening the session again says the latest, with its choice.
+    let before = state["answers"].clone();
+    let core = core.restart_after_kill();
+    core.done("resume", json!({ "session": session }));
+    let state = core.until("the whole list", |state| state["answers"] == before);
+    assert_eq!(state["answers"][1]["choice"], chosen.as_str(), "{state:#}");
     for record in answers {
         let temperature = &record["readings"]["camera"]["temperature_celsius"];
         assert_eq!(temperature["state"], "unknown", "{record:#}");
@@ -1470,6 +1481,128 @@ fn after_a_restart_the_operator_is_told_of_skipped_lights_until_they_are_saved()
     core.done("resume", json!({"session": session}));
     let state = core.until_status("finished");
     assert_eq!(said_times(&state, PLANNED_AGAIN), 0, "{state:#}");
+}
+
+/// A session of lights alone with `lights` left to take, whose operator has
+/// confirmed once that the cover is off, and so is not asked again.
+fn stopped_lights_with_the_cover_off(core: &Core) -> String {
+    // The image comes late enough for a Stop to find its exposure under way.
+    core.server.ok_before_image(Duration::from_millis(500));
+    let session = core.start_plan(json!([lights(4)]));
+    core.stop();
+    core.until_status("stopped");
+    core.done("resume", json!({"session": session}));
+    let uncover = prompt_of(&core.until_status("paused"), "uncover").to_owned();
+    core.done("confirm", json!({"prompt_id": uncover}));
+    core.stop();
+    core.until_status("stopped");
+    session
+}
+
+/// Opens `session`, whose skipped lights are then held for Resume, and
+/// gives the state and how many they are.
+fn held(core: &Core, session: &str) -> (Value, usize) {
+    let (taken, skips) = (
+        exposures(&core.server),
+        core.records(session, "lights_skipped"),
+    );
+    let said = core.done("resume", json!({"session": session}));
+    assert_eq!(said["session"], session, "{said}");
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert_eq!(state["pause"]["kind"], "skipped_lights", "{state:#}");
+    let count = state["lights_to_skip"].as_u64().unwrap() as usize;
+    assert!(count > 0, "{state:#}");
+    let reason = state["pause"]["reason"].as_str().unwrap();
+    assert!(reason.contains("waiting for Resume"), "{reason}");
+    assert!(
+        reason.contains(&format!("{PLANNED_AGAIN}: {count}")),
+        "{reason}"
+    );
+    // Nothing is sent while it is held.
+    let sent = device_commands(core);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(device_commands(core), sent);
+    assert_eq!(exposures(&core.server), taken);
+    assert_eq!(core.records(session, "lights_skipped"), skips);
+    (state, count)
+}
+
+/// Issue #445, ADR 0077: where the sequence would start at once with lights
+/// skipped earlier, it opens paused, and Resume takes them. A Stop and a
+/// restart meanwhile change nothing of that.
+#[test]
+fn skipped_lights_are_held_until_resume() {
+    let core = start();
+    let session = stopped_lights_with_the_cover_off(&core);
+    core.done("skip_lights", json!({"session": session}));
+    let (_, count) = held(&core, &session);
+
+    core.stop();
+    let state = core.until_status("stopped");
+    assert_eq!(state["pause"]["kind"], "skipped_lights", "{state:#}");
+    let pauses = core.records(&session, "sequence_paused").len();
+
+    let core = core.restart_after_kill();
+    core.server.set_image(delivery());
+    let (_, again) = held(&core, &session);
+    assert_eq!(again, count);
+    // The sequence did not run: it has not paused.
+    assert_eq!(core.records(&session, "sequence_paused").len(), pauses);
+    let taken = exposures(&core.server);
+    core.done("resume", json!({}));
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved"; 4]);
+    assert_eq!(exposures(&core.server), taken + count);
+}
+
+/// Issue #445: Skip leaves the held lights out.
+#[test]
+fn held_lights_can_be_skipped_before_anything_is_taken() {
+    let core = start();
+    let session = stopped_lights_with_the_cover_off(&core);
+    core.done("skip_lights", json!({"session": session}));
+    let (_, count) = held(&core, &session);
+    let taken = exposures(&core.server);
+
+    let said = core.done("skip_lights", json!({"session": session}));
+    assert_eq!(said["skipped"], count, "{said}");
+    let state = core.state();
+    assert_eq!(state["pause"], Value::Null, "{state:#}");
+    core.done("resume", json!({}));
+    core.until_status("finished");
+    assert_eq!(exposures(&core.server), taken);
+}
+
+/// Issue #445: a session with no light skipped starts at once, as before.
+#[test]
+fn a_session_with_no_skipped_light_is_not_held() {
+    let core = start();
+    let session = stopped_lights_with_the_cover_off(&core);
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved"; 4]);
+}
+
+/// Issue #445: where the cover is asked about, that question holds the
+/// sequence, and its answer is not followed by another hold.
+#[test]
+fn skipped_lights_behind_a_question_of_the_cover_are_not_held_again() {
+    let core = start();
+    core.server.ok_before_image(Duration::from_millis(500));
+    let session = core.start_plan(json!([lights(2)]));
+    core.stop();
+    core.until_status("stopped");
+    core.done("skip_lights", json!({"session": session}));
+
+    core.done("resume", json!({"session": session}));
+    let state = core.until_status("paused");
+    let uncover = prompt_of(&state, "uncover").to_owned();
+    assert_ne!(state["pause"]["kind"], "skipped_lights", "{state:#}");
+    assert_eq!(said_times(&state, &format!("{PLANNED_AGAIN}: ")), 1);
+    core.done("confirm", json!({"prompt_id": uncover}));
+    core.until_status("finished");
 }
 
 /// The session folders on disk.

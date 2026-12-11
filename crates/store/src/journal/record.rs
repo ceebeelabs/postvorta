@@ -178,7 +178,7 @@ pub enum Entry {
         command_id: String,
         readings: Box<Readings>,
         /// What the operator chose with the answer, for a prompt that takes
-        /// one (ADR 0077). Since format version 14.
+        /// one (ADR 0078). Since format version 14.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<Choice>,
     },
@@ -244,6 +244,23 @@ pub enum Choice {
         h_max_seconds: f64,
         h_end_seconds: f64,
     },
+}
+
+impl fmt::Display for Choice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExpectedPierSide(side) => write!(f, "expected pier side {}", words(side)),
+            Self::RetakeFrame(frame) => write!(f, "frame to take again {frame}"),
+            Self::CutoffLimits {
+                h_max_seconds,
+                h_end_seconds,
+            } => write!(
+                f,
+                "tracking cutoff at {h_max_seconds} s past the meridian on the first side of \
+                 the pier and {h_end_seconds} s on the second"
+            ),
+        }
+    }
 }
 
 /// The devices' readings as the core held them. Only the members named here

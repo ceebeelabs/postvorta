@@ -932,6 +932,27 @@ fn a_reading_not_read_on_this_connection_makes_the_record_version_13() {
     );
 }
 
+#[test]
+fn a_choice_is_shown_with_the_answer() {
+    for (choice, said) in CHOICES.iter().zip([
+        "expected pier side east",
+        "expected pier side west",
+        "frame to take again s20260102T030405Z-0a0b0c-0001",
+        "tracking cutoff at 600.1 s past the meridian on the first side of the pier and 3600 s \
+         on the second",
+    ]) {
+        let mut bytes = FIXTURE.to_vec();
+        let answered = format!("{ANSWERED},\"choice\":{choice}");
+        bytes.extend(line(&of_version(14, 6, &answered)));
+        let root = TempRoot::new();
+        root.put(&bytes);
+        let report = reconcile(root.open(disk()).unwrap(), &Disk).unwrap().1;
+        let shown = report.answers[0].to_string();
+        let said = format!("accepted at 2026-01-02T03:04:06.000Z, choosing {said}, with these ");
+        assert!(shown.contains(&said), "{shown}");
+    }
+}
+
 /// Every choice an answer's record can hold (issue #416).
 const CHOICES: [&str; 4] = [
     "{\"expected_pier_side\":\"east\"}",

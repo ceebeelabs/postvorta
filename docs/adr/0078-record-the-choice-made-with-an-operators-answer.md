@@ -1,4 +1,4 @@
-# 0077. Record the choice made with an operator's answer
+# 0078. Record the choice made with an operator's answer
 
 - Status: Proposed
 - Date: 2026-12-11
@@ -17,7 +17,7 @@ We will add `choice` to `operator_answered`, only for those three prompts. This 
 
 It is journal format version 14. Only an `operator_answered` line with a choice carries 14; every other line keeps the version it had. A reader refuses `choice` under an older version. Nothing is decided from it, and it is written with the rest of the record, as ADR 0064 says.
 
-The interface's list ([ADR 0075](0075-list-every-recorded-answer-of-the-open-session.md)) and the message on opening a session again are not changed.
+The interface's list ([ADR 0075](0075-list-every-recorded-answer-of-the-open-session.md)) and the message on opening a session again show the choice in words. This adds `choice` to each of `answers` in the snapshot, `null` where there is none.
 
 ## Considered options
 
@@ -31,7 +31,6 @@ The interface's list ([ADR 0075](0075-list-every-recorded-answer-of-the-open-ses
 - The journal says what was approved, also after the configuration has changed.
 - An older core refuses a journal that holds such a line, as `the format version is unknown`. Journals without one read as before.
 - A claim made with no session has no journal, so its approval of the limits is still not recorded ([ADR 0053](0053-confirm-the-mount-with-no-session.md)).
-- A choice can be read in the journal file, not in the interface.
 - ADR 0064's other terms stand. The frame commit is unchanged, and nothing new is sent to a device.
 
 ## References

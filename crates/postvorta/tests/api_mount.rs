@@ -3596,6 +3596,41 @@ fn skipping_the_lights_of_an_unconfirmed_mount_sends_it_nothing() {
     assert_eq!(now(), sent);
 }
 
+/// Issue #445, ADR 0077: with a mount, a reopened session asks about the mount
+/// before anything runs, with the lights to skip offered there. It is not held
+/// besides, and the mount, unknown until confirmed, is sent nothing.
+#[test]
+fn a_reopened_session_with_a_mount_asks_its_questions_and_is_not_held_besides() {
+    let rig = Rig::start();
+    let session = rig.open(json!([lights(1)]));
+    rig.confirm("mount_connect");
+    rig.confirm("mount_state");
+    rig.prompt("guider_connect");
+    rig.core.done("skip_lights", json!({"session": session}));
+    let sent = || {
+        (
+            rig.mount_sent(GOTO),
+            rig.mount_sent(TRACK),
+            rig.mount_sent(ABORT),
+        )
+    };
+    let before = sent();
+
+    rig.core.done("resume", json!({"session": session}));
+    rig.confirm("cutoff_limit");
+    rig.prompt("mount_state");
+    let state = rig.core.state();
+    assert_eq!(state["pause"], Value::Null, "{state:#}");
+    assert_eq!(state["lights_to_skip"], 1, "{state:#}");
+    assert!(
+        state["messages"]
+            .to_string()
+            .contains("lights skipped earlier are planned again: 1"),
+        "{state:#}"
+    );
+    assert_eq!(sent(), before);
+}
+
 /// A lost guider pauses darks too, so the question of its recovery stays after
 /// the lights are skipped.
 #[test]

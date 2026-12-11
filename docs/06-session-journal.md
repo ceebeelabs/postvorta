@@ -118,7 +118,7 @@ What a running sequence says of a frame that is not saved comes from the records
 
 When the core accepts the operator's answer to a prompt, it appends `operator_answered` with the readings it held then: those its last published state was written from, not read anew, and not what a browser rendered, which the core cannot know. Nothing is decided from the record. Reconcile lists these records, and opening a session again says the latest in a message ([ADR 0064](adr/0064-record-the-readings-with-each-operator-answer.md)). The interface lists every one of the open session ([ADR 0075](adr/0075-list-every-recorded-answer-of-the-open-session.md)).
 
-Where the operator chose something with the answer, the record has it in `choice` ([ADR 0077](adr/0077-record-the-choice-made-with-an-operators-answer.md)), since format version 14. It is one of these, and absent for every other prompt:
+Where the operator chose something with the answer, the record has it in `choice` ([ADR 0078](adr/0078-record-the-choice-made-with-an-operators-answer.md)), since format version 14. It is one of these, and absent for every other prompt:
 
 | Prompt | `choice` |
 | --- | --- |
@@ -126,7 +126,7 @@ Where the operator chose something with the answer, the record has it in `choice
 | `retake` | `retake_frame`: the ID of the frame to be taken again |
 | `cutoff_limit` | `cutoff_limits`: `h_max_seconds` and `h_end_seconds`, the approved times past the meridian, as configured |
 
-The interface's list and the message on opening a session again do not show `choice`.
+The interface's list and the message on opening a session again show it in words.
 
 Each reading keeps its state: `settled` with `property` (`idle` or `ok`) and `value`, `busy` or `alert` with `last` where there is one, or `unknown` with `why`. `sync_delta` never has `last`, which would hold the names the driver gives its numbers.
 
