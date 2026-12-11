@@ -157,6 +157,10 @@ pub trait Attachment: Send + Sync {
     /// `None` without a guider. Otherwise whether the guider's report shows
     /// `Stopped`: an unknown state is not.
     fn stopped(&self) -> Option<bool>;
+    /// `None` without a guider. Otherwise whether the guider's app state is
+    /// read, which it is not while the connection is lost and until it has
+    /// been made again and read. It sends nothing.
+    fn reads_state(&self) -> Option<bool>;
 }
 
 /// No guider is attached: a go-to does not involve one.
@@ -173,6 +177,10 @@ impl Attachment for NoGuider {
     }
 
     fn stopped(&self) -> Option<bool> {
+        None
+    }
+
+    fn reads_state(&self) -> Option<bool> {
         None
     }
 }
@@ -195,6 +203,10 @@ impl<GC: GuiderControl, GS: GuiderStatus> Attachment for Guided<GC, GS> {
 
     fn stopped(&self) -> Option<bool> {
         Some(self.status.report().state.settled() == Some(&GuiderState::Stopped))
+    }
+
+    fn reads_state(&self) -> Option<bool> {
+        Some(self.status.report().state.settled().is_some())
     }
 }
 
@@ -1348,6 +1360,10 @@ where
 
     pub(crate) fn guider_stopped(&self) -> Option<bool> {
         self.guider.stopped()
+    }
+
+    pub(crate) fn guider_reads_state(&self) -> bool {
+        self.guider.reads_state() == Some(true)
     }
 
     pub(crate) fn stop_guider(&self) -> impl Future<Output = Option<Outcome>> + Send + '_ {

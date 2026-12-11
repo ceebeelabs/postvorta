@@ -1148,6 +1148,21 @@ impl Rig {
             .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
     }
 
+    /// Puts the mount 910 s past the meridian: past `h_max_seconds`, where a
+    /// cutoff that is waiting for PHD2 gives up on it (ADR 0081).
+    fn past_h_max(&self) {
+        let state = self.core.until("a tracking mount", |state| {
+            state["mount"]["readings"]["tracking"]["value"] == "on"
+                && state["mount"]["readings"]["position"]["state"] == "settled"
+        });
+        let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+            .as_f64()
+            .unwrap();
+        self.core
+            .server
+            .set_sidereal_time((ra + 910.0 / 3600.0).rem_euclid(24.0));
+    }
+
     /// The state says that tracking will not be stopped.
     fn alerted(&self, cutoff_running: bool) {
         let state = self.core.until("the alert", |state| {
@@ -1523,6 +1538,34 @@ impl Rig {
         assert_eq!(self.phd2_sent("stop_capture"), stops + 1);
         assert_eq!(self.phd2.state().app_state, app_state::STOPPED);
     }
+}
+
+/// A cutoff that is due while PHD2 is away waits for the background reconnect
+/// until `h_max_seconds`: PHD2 that is back before is stopped, and tracking
+/// goes off after it (ADR 0081, issue #401).
+#[test]
+fn a_cutoff_due_while_phd2_is_away_stops_it_when_it_is_back() {
+    let (mut rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    rig.phd2.go_away();
+    says_without_phd2(&rig, Some(EARLIER));
+    rig.phd2.change(|phd2| {
+        phd2.app_state = app_state::GUIDING.to_string();
+    });
+    let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+    // Inside the window, before `h_max_seconds`: the cutoff waits.
+    rig.past_the_limit();
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(rig.mount_sent(TRACK), tracking);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops);
+    rig.phd2.come_back().unwrap();
+    rig.core.until("a mount that does not track", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    assert_eq!(rig.mount_sent(TRACK), tracking + 1);
+    assert_eq!(rig.phd2.state().app_state, app_state::STOPPED);
 }
 
 /// An open session whose sequence does not run connects PHD2 again, so that
@@ -4005,7 +4048,8 @@ fn record_cut_off(pages: &PageStates) {
     rig.lose_the_session(&session);
     rig.phd2.go_away();
     says_without_phd2(&rig, Some(EARLIER));
-    rig.past_the_limit();
+    // The cutoff waits for PHD2 until `h_max_seconds`.
+    rig.past_h_max();
     pages.take(&rig.core, "cut_off", |state| {
         state["mount"]["cutoff"]
             .as_str()

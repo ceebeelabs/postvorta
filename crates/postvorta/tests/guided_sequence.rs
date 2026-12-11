@@ -2571,8 +2571,10 @@ fn a_guide_that_fails_after_the_flip_pauses_sends_nothing_more_and_a_later_limit
                 "{fault:?}"
             );
             assert_eq!(bench.saved(), 1, "{fault:?}");
-            // The limit of the second side still turns tracking off.
-            bench.at_hour_angle(first_target(), 3545.0);
+            // The limit of the second side still turns tracking off. A lost
+            // PHD2 is waited for until the limit (ADR 0081), so the time is
+            // past it.
+            bench.at_hour_angle(first_target(), 3605.0);
             let deadline = Instant::now() + LONG;
             while bench.tracking_offs() == 0 {
                 assert!(Instant::now() < deadline, "{fault:?}: {:?}", bench.alerts);
