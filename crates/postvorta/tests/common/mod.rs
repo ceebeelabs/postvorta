@@ -117,8 +117,23 @@ impl TempHome {
             .spawn()
             .unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut said = String::new();
-        stdout.read_line(&mut said).unwrap();
+        // Read apart, so that a core that says nothing fails the test in
+        // seconds, naming what was waited for, and not at the job's limit.
+        let (line, first) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = String::new();
+            let read = stdout.read_line(&mut said);
+            let _ = line.send((stdout, said, read));
+        });
+        let Ok((stdout, said, read)) = first.recv_timeout(START_WAIT) else {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the core did not say where it listens within {START_WAIT:?}: {}",
+                stderr(&output)
+            );
+        };
+        read.expect("the first line of the core's output");
         let address = said
             .split_once("listening on http://")
             .and_then(|(_, rest)| rest.split(';').next())
@@ -155,6 +170,9 @@ impl Drop for TempHome {
 pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
+
+/// How long a started core is waited for to say where it listens.
+const START_WAIT: Duration = Duration::from_secs(30);
 
 /// The binary while it serves. Dropping it kills it.
 pub struct Served {

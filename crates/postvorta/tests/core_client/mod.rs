@@ -360,7 +360,9 @@ impl Core {
     }
 
     pub fn until_status(&self, status: &str) -> Value {
-        self.until(status, |state| state["status"] == status)
+        self.until(&format!("the status {status}"), |state| {
+            state["status"] == status
+        })
     }
 
     /// The frame files of a session, by name.
@@ -618,9 +620,18 @@ impl Events {
     /// The next snapshot, `None` once the stream has ended.
     pub fn next(&mut self) -> Option<Value> {
         let mut heartbeat = false;
+        let deadline = Instant::now() + LONG;
         loop {
+            assert!(
+                Instant::now() < deadline,
+                "no snapshot on the stream within {LONG:?}, only heartbeats"
+            );
             let mut line = String::new();
-            if self.0.read_line(&mut line).unwrap() == 0 || line == "0\r\n" {
+            let read = self
+                .0
+                .read_line(&mut line)
+                .unwrap_or_else(|error| panic!("nothing on the stream within {LONG:?}: {error}"));
+            if read == 0 || line == "0\r\n" {
                 return None;
             }
             if line.starts_with("event: alive") {
