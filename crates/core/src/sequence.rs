@@ -765,6 +765,19 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         self.lights_left().count()
     }
 
+    /// Whether a run would take a light first, with no question of the cover
+    /// before it (ADR 0077).
+    pub fn starts_with_a_light_unasked(&self) -> bool {
+        let history = self.capture.history();
+        let first = self.shots.iter().find(|(_, shot)| {
+            !history.is_saved(shot.frame)
+                && !self.skipped.contains(&shot.frame)
+                && !self.attention.contains_key(&shot.frame)
+        });
+        self.cover == Cover::Off
+            && first.is_some_and(|(block, _)| !self.plan.blocks[*block].needs_cover())
+    }
+
     /// The operator's word that the lights not yet saved are not to be taken,
     /// and which those are. Nothing is sent to a device, and no file is
     /// touched. A frame that waits for the operator is left waiting. The
