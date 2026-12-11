@@ -2126,6 +2126,24 @@ fn a_dark_is_held_to_the_limit_again_if_tracking_starts_before_it_is_sent() {
             "{pause}"
         );
         assert_eq!(exposures(&bench.indi), taken);
+        // The operator is told the time left; the journal is not, because
+        // beside the record's time it gives the site's longitude.
+        assert!(pause.to_string().contains("s are left"), "{pause}");
+        bench
+            .written_saying("sequence_paused", "before the tracking cutoff")
+            .await;
+        bench.written_saying("step_outcome", "not sent: ").await;
+        let journal = bench.journal().join("\n");
+        assert!(
+            journal.contains("(left out of the journal) s are left"),
+            "{journal}"
+        );
+        for line in journal.lines().filter(|line| line.contains("s are left")) {
+            assert!(
+                line.contains("(left out of the journal) s are left"),
+                "{line}"
+            );
+        }
     });
 }
 
