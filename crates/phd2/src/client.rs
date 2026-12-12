@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 use postvorta_model::{
@@ -419,13 +419,20 @@ struct Shared {
     /// Where the calibration record is kept across restarts, if anywhere.
     store: Option<Arc<dyn CalibrationStore>>,
     /// Held while the store is changed together with the record in memory,
-    /// never while `inner` is locked.
+    /// never while `inner` is locked. Taken only if it is free: a save that
+    /// has not returned keeps it, and nothing waits behind one (ADR 0094).
     storing: Mutex<()>,
 }
 
 impl Shared {
-    fn storing(&self) -> MutexGuard<'_, ()> {
-        self.storing.lock().unwrap_or_else(PoisonError::into_inner)
+    fn storing(&self) -> Result<MutexGuard<'_, ()>, String> {
+        match self.storing.try_lock() {
+            Ok(held) => Ok(held),
+            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                Err("an earlier save of the calibration record has not returned".to_owned())
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -1644,7 +1651,7 @@ impl Control {
             return Ok(());
         }
         let removed = tokio::task::spawn_blocking(move || {
-            let _storing = shared.storing();
+            let _storing = shared.storing()?;
             if let Some(store) = &shared.store {
                 store.remove()?;
             }
@@ -1784,7 +1791,7 @@ impl GuiderControl for Control {
     /// confirmed again.
     fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
         let shared = &self.client.shared;
-        let _storing = shared.storing();
+        let _storing = shared.storing()?;
         let record = {
             let mut inner = shared.lock();
             let current = inner.connection.as_ref().map(|c| c.generation);

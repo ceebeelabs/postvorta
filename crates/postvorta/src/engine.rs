@@ -75,7 +75,6 @@ use crate::wiring::{
     centering, connect_camera, connect_devices, cutoff_proposal, new_session, on_own_thread,
     open_session, resolve_step, start_solver,
 };
-use postvorta_core::Aside;
 
 /// How often the readings are looked at and a changed state is published. A
 /// choice, not a measurement.
@@ -115,6 +114,46 @@ pub(crate) const LIST_LIMIT: Duration = Duration::from_secs(10);
 /// opened, or a decision on it recorded, before that is given up (ADR 0093). A
 /// choice, not a measurement.
 pub(crate) const DISK_LIMIT: Duration = Duration::from_secs(10);
+
+/// Runs the calibration record's save and waits for it, but no longer than
+/// `limit` (ADR 0094). The save has a thread of its own, not one of the
+/// runtime's, which would wait for it at its end, on a hung disk for ever.
+/// What becomes of a save that was given up goes to `late`.
+async fn save_within(
+    limit: Duration,
+    save: impl FnOnce() -> Result<(), String> + Send + 'static,
+    late: impl FnOnce(Result<(), String>) + Send + 'static,
+) -> Result<(), String> {
+    let (done, mut saved) = oneshot::channel();
+    thread::Builder::new()
+        .name("calibration".into())
+        .spawn(move || {
+            if let Err(result) = done.send(save()) {
+                late(result);
+            }
+        })
+        .map_err(|error| format!("recording it failed: {error}"))?;
+    let ended = match timeout(limit, &mut saved).await {
+        Ok(ended) => ended.ok(),
+        Err(_) => {
+            // Closed first: one that ends from here on goes to `late`, and
+            // one that ended just before is taken here.
+            saved.close();
+            match saved.try_recv() {
+                Ok(ended) => Some(ended),
+                Err(_) => {
+                    return Err(format!(
+                        "the calibration record's save did not return within {} s; whether it \
+                         was saved is not known. You are told if it returns, and until then the \
+                         check cannot be recorded and no recalibration is sent",
+                        limit.as_secs()
+                    ));
+                }
+            }
+        }
+    };
+    ended.unwrap_or_else(|| Err("recording it failed".to_owned()))
+}
 
 /// The file system a session is opened through. A test puts another in its
 /// place.
@@ -395,6 +434,27 @@ fn no_frames() -> watch::Receiver<Progress> {
 }
 
 impl View {
+    /// Before the first listing of the sessions, with nothing open.
+    fn empty() -> Self {
+        Self {
+            status: STARTING_UP,
+            session: None,
+            sessions: None,
+            plan: Value::Null,
+            frames: no_frames(),
+            sources: None,
+            unclaimed: None,
+            pause: None,
+            prompt: None,
+            stop: None,
+            messages: VecDeque::new(),
+            said: 0,
+            answers: BTreeMap::new(),
+            alerts: VecDeque::new(),
+            alerted: 0,
+        }
+    }
+
     fn say(&mut self, text: impl Into<String>) {
         self.said += 1;
         let text = for_operator(&text.into());
@@ -425,6 +485,15 @@ impl View {
             self.alerts.pop_front();
         }
         self.say(format!("tracking cutoff: {text}"));
+    }
+
+    /// The open question about a calibration's check, if it is that one, has
+    /// nothing left to record.
+    fn withdraw_calibration_check(&mut self) {
+        let open = self.prompt.as_ref();
+        if open.is_some_and(|prompt| matches!(prompt.ask, Ask::CalibrationSide(_))) {
+            self.prompt = None;
+        }
     }
 
     fn ask(&mut self, ask: Ask, text: impl Into<String>) {
@@ -596,23 +665,7 @@ impl Engine {
             list_limit: LIST_LIMIT,
             disk: Arc::new(|| Box::new(Disk)),
             disk_limit: DISK_LIMIT,
-            view: View {
-                status: STARTING_UP,
-                session: None,
-                sessions: None,
-                plan: Value::Null,
-                frames: no_frames(),
-                sources: None,
-                unclaimed: None,
-                pause: None,
-                prompt: None,
-                stop: None,
-                messages: VecDeque::new(),
-                said: 0,
-                answers: BTreeMap::new(),
-                alerts: VecDeque::new(),
-                alerted: 0,
-            },
+            view: View::empty(),
             live: None,
             resolving: None,
             awake,
@@ -840,6 +893,18 @@ impl Engine {
                 self.view.say(format!("{what} not recorded: {why}"));
             }
             News::Said(text) => self.view.say(text),
+            News::CalibrationSaved(Ok(())) => {
+                if self.calibration_recorded() {
+                    self.view.withdraw_calibration_check();
+                }
+                self.view.say(
+                    "the calibration record's save, given up earlier, has returned: the \
+                     calibration is saved",
+                );
+            }
+            News::CalibrationSaved(Err(why)) => self.view.say(format!(
+                "the calibration record's save, given up earlier, has returned: {why}"
+            )),
             News::Answered(session, record) => {
                 self.view.answers.insert((session, record.seq), *record);
             }
@@ -1458,6 +1523,13 @@ impl Engine {
         false
     }
 
+    /// Whether the claim holds a record of a calibration, which it does not
+    /// while one waits for the operator's check.
+    fn calibration_recorded(&self) -> bool {
+        let mount = self.mount.as_ref();
+        mount.is_some_and(|mount| mount.phd2.recorded_pier_side().is_some())
+    }
+
     /// The question about a calibration that the operator has not yet checked
     /// in PHD2.
     fn calibration_question(&self) -> Option<(Ask, String)> {
@@ -1964,12 +2036,22 @@ impl Engine {
             Ask::CalibrationSide(side) => {
                 let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate().clone();
                 // The record is synced to disk: not on the runtime's thread,
-                // where a stalled disk would hold Stop and the cutoff.
-                let saving = BlockingThreads.run(move || gate.confirm_calibration_side(side));
-                let saved = self.during(saving).await;
-                let saved = saved.unwrap_or_else(|| Err("recording it failed".to_owned()));
-                if let Err(why) = saved {
-                    self.view.ask(Ask::CalibrationSide(side), text);
+                // where a stalled disk would hold Stop and the cutoff, and not
+                // waited for without end.
+                let news = self.news.clone();
+                let saving = save_within(
+                    self.disk_limit,
+                    move || gate.confirm_calibration_side(side),
+                    move |result| {
+                        let _ = news.send(News::CalibrationSaved(result));
+                    },
+                );
+                if let Err(why) = self.during(saving).await {
+                    // Not asked again if a save given up earlier has recorded
+                    // it meanwhile.
+                    if !self.calibration_recorded() {
+                        self.view.ask(Ask::CalibrationSide(side), text);
+                    }
                     return Err(why);
                 }
                 self.record(answered);
@@ -3641,6 +3723,55 @@ mod tests {
 
     use super::*;
     use crate::data_root::{Around, Wrapped};
+
+    /// Issue #559: a save that returns within the limit is the answer; one
+    /// given up is reported to `late` when it does return.
+    #[test]
+    fn a_calibration_save_given_up_is_reported_when_it_returns() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (late, told) = std::sync::mpsc::channel();
+            let unasked = late.clone();
+            let saved = save_within(
+                DISK_LIMIT,
+                || Err("disk full".to_owned()),
+                move |result| unasked.send(result).unwrap(),
+            );
+            assert_eq!(saved.await, Err("disk full".to_owned()));
+
+            for ends in [Ok(()), Err("disk full".to_owned())] {
+                let (release, held) = std::sync::mpsc::channel();
+                let late = late.clone();
+                let why = save_within(
+                    Duration::from_millis(50),
+                    move || held.recv().unwrap(),
+                    move |result| late.send(result).unwrap(),
+                )
+                .await
+                .unwrap_err();
+                assert!(why.contains("whether it was saved is not known"), "{why}");
+                assert!(told.try_recv().is_err());
+                release.send(ends.clone()).unwrap();
+                assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(ends));
+            }
+        });
+    }
+
+    /// Issue #559: the question left open by a save given up is withdrawn once
+    /// that save has recorded the calibration; no other question is.
+    #[test]
+    fn only_the_question_about_the_calibration_is_withdrawn() {
+        let mut view = View::empty();
+        view.ask(Ask::DevicesChanged, "devices");
+        view.withdraw_calibration_check();
+        assert!(view.prompt.is_some());
+        view.ask(Ask::CalibrationSide(PierSide::West), "check");
+        view.withdraw_calibration_check();
+        assert!(view.prompt.is_none());
+    }
 
     /// Issue #300: an entry the listing cannot read fails it, so a partial
     /// list is not taken for the whole.
