@@ -8,7 +8,14 @@ use std::path::Path;
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 
+use crate::{DataLock, LockError};
+
 pub trait FileSystem: Send + Sync {
+    /// Takes the data lock of `root` ([`DataLock::acquire`]). It is here so
+    /// that a caller that watches the file operations sees this one too.
+    fn lock(&self, root: &Path) -> Result<DataLock, LockError> {
+        DataLock::acquire(root)
+    }
     /// Creates one level. The error is `AlreadyExists` if it is there.
     fn create_dir(&self, path: &Path) -> io::Result<()>;
     /// Creates a file for reading and appending; never replaces one.
