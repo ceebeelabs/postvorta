@@ -5075,6 +5075,59 @@ fn a_stop_that_completes_while_the_flip_outcome_is_written_ends_the_wait() {
 }
 
 #[test]
+fn a_stop_that_completes_while_the_flip_outcome_writer_is_stalled_ends_the_wait() {
+    let rig = flip_rig();
+    let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+    let mount = rig.mount.clone();
+    let writes = Arc::new(AtomicBool::new(false));
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let mut flipping =
+        Box::pin(
+            rig.gate
+                .flip_while(prompt, flip_target(), Some("f1"), &|| true, |_| {
+                    let step = count.fetch_add(1, Ordering::SeqCst);
+                    mount.with(|sim| {
+                        match step {
+                            0 => sim.slew(),
+                            1 => sim.arrive(FLIP_RA, FLIP_DEC, PierSide::East),
+                            _ => {}
+                        }
+                        sim.poll();
+                    });
+                    if step == 1 {
+                        // The mount has arrived; the writer of the outcomes stalls.
+                        rig.log.with(|w| w.hold_outcomes = Some(writes.clone()));
+                    }
+                    std::future::ready(())
+                }),
+        );
+    let mut cx = Context::from_waker(Waker::noop());
+    // The wait stops at the write of the outcome, with the arrival reported.
+    assert!(flipping.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    // The operator's Stop completes while the outcome is not yet written.
+    let _ = block_on(rig.gate.stop(None));
+    mount.with(|sim| sim.poll());
+    writes.store(true, Ordering::SeqCst);
+    let flipped = match flipping.as_mut().poll(&mut cx) {
+        Poll::Ready(done) => done.unwrap(),
+        Poll::Pending => panic!("the wait did not end"),
+    };
+    assert_eq!(
+        flipped.ended,
+        Err(Cause::Command(Motion::Flip, Ending::Aborted))
+    );
+    // The Stop leaves the mount known, and nothing but the abort follows the go-to.
+    assert!(matches!(
+        rig.gate.state(),
+        State::Known(Phase::Stopping | Phase::Stopped)
+    ));
+    let sent = rig.mount.received();
+    assert_eq!(sent.first().copied(), Some("goto"));
+    assert_eq!(sent.iter().filter(|c| **c == "goto").count(), 1, "{sent:?}");
+}
+
+#[test]
 fn the_second_side_limit_still_turns_tracking_off_after_the_flip() {
     let rig = flip_rig();
     let mut cutoff = rig.gate.cutoff(plan(), flip_target());
