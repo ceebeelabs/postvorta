@@ -43,6 +43,9 @@ struct Rig {
     _solver: FakeSolver,
 }
 
+// `tracking_seconds` is the one deadline left short on purpose: the fake never
+// answers tracking on with Ok, so every tracking on waits it out, on a loaded
+// runner or not.
 /// The configuration without the lines whose key is in `without`.
 fn configuration(
     home: &common::TempHome,
@@ -61,7 +64,7 @@ fn configuration(
          [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
          [indi]\naddress = '{}'\n\
          [mount]\ndevice = '{MOUNT}'\nconnect_seconds = 10\ngoto_seconds = 10\n\
-         slew_seconds = 20\ntracking_seconds = 5\nabort_seconds = 10\nsettle_seconds = 5\n\
+         slew_seconds = 20\ntracking_seconds = 1\nabort_seconds = 10\nsettle_seconds = 5\n\
          status_timeout_seconds = 6\nposition_jump_degrees = 0.5\narrival_degrees = 0.05\n\
          meridian_margin_hours = 0.1\n\
          [phd2]\naddress = '{}'\nprofile = 'Guide'\nframe_width = 1280\nframe_height = 960\n\

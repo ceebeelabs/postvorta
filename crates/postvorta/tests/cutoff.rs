@@ -293,9 +293,8 @@ impl Cut {
 #[test]
 fn the_cutoff_waits_for_a_pulse_then_turns_tracking_off_and_the_axes_stay_stopped() {
     runtime(async {
-        // 10 s before the window opens at 8 s, of which tracking on takes
-        // the wait for its answer (`TRACKING`).
-        let cut = tracking_cutoff(-2.0).await;
+        // 6 s before the window opens at 8 s.
+        let cut = tracking_cutoff(2.0).await;
         cut.track().await;
         // A pulse the guider sent, which is over before H_max.
         cut.pulse(2500.0).await;
@@ -323,6 +322,11 @@ fn a_pulse_still_pending_at_h_max_restarts_the_motor_and_tracking_off_is_not_rep
         // the status timeout and the command deadline are long: no step has to
         // be quick.
         let secs = Duration::from_secs;
+        // A command not written within its deadline is never sent.
+        let deadlines = MountDeadlines {
+            tracking: secs(5),
+            ..DEADLINES
+        };
         let limits = Limits {
             status_timeout: secs(60),
             ..limits()
@@ -338,7 +342,7 @@ fn a_pulse_still_pending_at_h_max_restarts_the_motor_and_tracking_off_is_not_rep
         let plan = proposal
             .approve(proposal.h_max(), proposal.h_end())
             .unwrap();
-        let cut = tracking_cutoff_with(-3000.0, DEADLINES, limits, plan).await;
+        let cut = tracking_cutoff_with(-3000.0, deadlines, limits, plan).await;
         cut.track().await;
         // A pulse property that stays Busy, as with guiding that goes on: the
         // cutoff waits for it to end, and does not send tracking off yet.
@@ -377,7 +381,7 @@ fn a_pulse_still_pending_at_h_max_restarts_the_motor_and_tracking_off_is_not_rep
 #[test]
 fn a_reconnect_reads_tracking_off_with_the_motor_running_and_the_cutoff_sends_nothing() {
     runtime(async {
-        let cut = tracking_cutoff(-2.0).await;
+        let cut = tracking_cutoff(2.0).await;
         cut.track().await;
         // The link drops and the driver reconnects by itself after two
         // seconds, with tracking off while the RA motor still runs.
@@ -593,15 +597,14 @@ fn a_budget_that_runs_out_during_camera_setup_sends_no_exposure() {
 #[test]
 fn a_stalled_outcome_write_does_not_hold_up_the_cutoff() {
     runtime(async {
-        // Tracking on returns after `TRACKING`, as the window opens at 8 s.
-        let cut = tracking_cutoff(3.0).await;
+        let cut = tracking_cutoff(7.0).await;
         cut.confirm().await;
         // The outcome of tracking on, written when the reports show it, stalls.
         let held = cut._spy.stall_record("step_outcome");
         let _ = cut.gate().set_tracking(Tracking::On, None).await.unwrap();
         held.reached().await;
-        // The window has just opened, or is about to, and H_max is 12 s away.
-        // The stall lasts 10 s. Tracking off has to go out before it ends.
+        // The window opens a second later and H_max is 13 s away; the stall
+        // lasts 10 s. Tracking off has to go out before it ends.
         let deadline = Instant::now() + Duration::from_secs(8);
         while cut.tracking_off() == 0 {
             assert!(

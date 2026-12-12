@@ -37,10 +37,11 @@ pub const LONG: Duration = Duration::from_secs(10);
 /// A deadline for a step a test does not mean to cut short: a loaded runner
 /// does not take this long to answer.
 pub const ROOMY: Duration = Duration::from_secs(60);
-/// The deadline of a tracking command. The fake, like the EQMod driver, never
-/// answers tracking on with Ok, so every tracking on waits this out: it is
-/// only long enough that a loaded runner writes the command within it.
-pub const TRACKING: Duration = Duration::from_secs(5);
+/// The deadline of a tracking command, the one deadline left short on purpose.
+/// The fake, like the EQMod driver, never answers tracking on with Ok, so
+/// every tracking on waits this out: a loaded runner cannot change that
+/// outcome, and a longer value only makes each test wait longer.
+pub const TRACKING: Duration = Duration::from_secs(1);
 /// The same for the mount's status. It is shorter because it is also the
 /// cutoff's hold, which a cutoff lead of 60 s has to exceed.
 pub const STATUS_ROOM: Duration = Duration::from_secs(30);
