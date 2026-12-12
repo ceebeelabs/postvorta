@@ -11,7 +11,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const ui = (name) => readFileSync(join(__dirname, "..", "ui", name), "utf8");
-const BUTTONS = ["resume", "skip-lights", "hold-mount", "start", "open", "again", "start-anyway"];
+const BUTTONS = ["resume", "skip-lights", "hold-mount", "start", "open", "list-sessions", "again", "start-anyway"];
 
 class Element {
   constructor(tag) {
@@ -145,6 +145,8 @@ function load(sessionStorage = tabStorage()) {
 // flip: past the meridian on the first side of the pier
 // cut_off: cut off with no session and no PHD2
 // in_force: a finished sequence with an earlier cutoff in force
+// limits, second_side, second_side_cut_off: with no session, the limits to
+// approve, then tracking on the second side of the pier, then cut off there
 const REAL = JSON.parse(
   readFileSync(join(__dirname, "fixtures", "page-snapshots.json"), "utf8"));
 
@@ -314,6 +316,35 @@ test("the page says that an earlier cutoff of the core's is in force", () => {
   assert.ok(alertTexts(page).includes(core.mount.cutoff_in_force));
 });
 
+// Issue #283.
+test("the page asks to approve the core's cutoff limits", () => {
+  const { page, core } = shown("limits");
+  assert.equal(page.el("prompt").hidden, false);
+  assert.equal(page.el("prompt-text").textContent, core.prompt.text);
+  assert.match(core.prompt.text, /900 s .*meridian\.h_max_seconds.*3600 s .*meridian\.h_end_seconds/);
+  assert.equal(answerButton(page).textContent, "Confirm");
+  assert.deepEqual(answered(answer(page)), answerTo(core));
+});
+
+test("the page shows the core's second-side status", () => {
+  const { page, core } = shown("second_side");
+  const line = page.el("alerts").children
+    .find((child) => child.textContent === core.mount.second_side.text);
+  assert.equal(line.className, "warn");
+  assert.match(line.textContent, /hour angle .* limit at .* begins in \d+ s/);
+});
+
+test("the page shows the core's second-side cutoff with no sequence running", () => {
+  const { page, core } = shown("second_side_cut_off");
+  assert.equal(core.session, null);
+  const alerts = alertTexts(page);
+  assert.ok(alerts.includes(`Tracking cutoff: ${core.mount.cutoff}`));
+  assert.ok(alerts.includes(core.mount.second_side.text));
+  for (const one of core.cutoff_alerts) {
+    assert.ok(alerts.includes(`Tracking cutoff alert ${one.number}: ${one.text}`));
+  }
+});
+
 test("a test cannot say what the core's states do not have", () => {
   assert.throws(() => snapshot({ sesion: "s1" }), /no state\.sesion/);
   assert.throws(() => snapshot({ mount: { note: "", cutoff: null, tracking: "on" } }),
@@ -336,6 +367,24 @@ test("the page says the core is starting up, and sends no command then", () => {
   page.say({ status: "idle", sessions: null });
   assert.match(page.el("sessions-said").textContent, /could not be listed/);
   assert.deepEqual(page.off(), []);
+});
+
+// Issue #523: after a listing that failed, the page can ask for another.
+test("the page offers to list the sessions again only after a listing failed", () => {
+  const page = load();
+  const button = page.el("list-sessions");
+  assert.equal(button.hidden, true);
+  page.say({ status: "starting_up", sessions: null });
+  assert.equal(button.hidden, true);
+  page.say({ status: "idle", sessions: null });
+  assert.equal(button.hidden, false);
+  button.click();
+  const sent = JSON.parse(page.requests[0].body);
+  assert.deepEqual([sent.type, sent.run_id], ["list_sessions", "run"]);
+  assert.deepEqual(Object.keys(sent).sort(), ["command_id", "run_id", "type"]);
+  // None is a list, and so is one with sessions.
+  page.say({ status: "idle", sessions: [] });
+  assert.equal(button.hidden, true);
 });
 
 // Issue #462: beside the plan, from the core's word and nothing filled in.

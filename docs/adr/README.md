@@ -122,3 +122,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0087](0087-refuse-a-target-named-like-a-calibration-folder.md) | Refuse a target named like a calibration folder | Accepted |
 | [0088](0088-say-the-core-is-starting-up-during-the-first-listing.md) | Say that the core is starting up during the first listing | Accepted |
 | [0089](0089-identify-the-mount-by-its-device-name-only.md) | Identify the mount by its device name only | Accepted |
+| [0090](0090-list-the-sessions-again-when-the-operator-asks.md) | List the sessions again when the operator asks | Accepted |

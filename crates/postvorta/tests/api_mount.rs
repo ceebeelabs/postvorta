@@ -4100,7 +4100,7 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
     let pages = PageStates::new();
     // Each group has cores and fakes of its own, and most of its time is
     // waiting, so the groups run at once.
-    let groups: [fn(&PageStates); 8] = [
+    let groups: [fn(&PageStates); 9] = [
         record_bare,
         record_asking_and_stopped,
         record_finding_and_retake,
@@ -4109,6 +4109,7 @@ fn the_states_the_page_is_tested_with_have_the_shape_of_the_cores() {
         record_flip,
         record_cut_off,
         record_in_force,
+        record_second_side,
     ];
     thread::scope(|scope| {
         for group in groups {
@@ -4247,6 +4248,30 @@ fn record_in_force(pages: &PageStates) {
     rig.confirm("cover");
     pages.take(&rig.core, "in_force", |state| {
         state["status"] == "finished" && state["mount"]["cutoff_in_force"].is_string()
+    });
+}
+
+/// The limits to approve, then the watched second side, and its cutoff with no
+/// session.
+fn record_second_side(pages: &PageStates) {
+    let (rig, ra) = Rig::tracking_on_the_second_side();
+    rig.core.done("mount", json!({}));
+    pages.take(&rig.core, "limits", |state| {
+        state["prompt"]["kind"] == "cutoff_limit"
+    });
+    rig.confirm("cutoff_limit");
+    rig.confirm("mount_state");
+    pages.take(&rig.core, "second_side", |state| {
+        state["mount"]["second_side"]["state"] == "watched"
+    });
+    rig.set_sidereal_time(ra + 3550.0 / 3600.0);
+    pages.take(&rig.core, "second_side_cut_off", |state| {
+        state["mount"]["second_side"]["state"] == "cut_off"
+            && state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+            && state["mount"]["readings"]["tracking"]["value"] == "off"
+            && !state["cutoff_alerts"].as_array().unwrap().is_empty()
     });
 }
 
@@ -4390,7 +4415,14 @@ fn the_recorded_states_fill_what_the_page_shows() {
         .iter()
         .filter_map(|state| state["prompt"]["kind"].as_str())
         .collect();
-    for kind in ["finding", "retake", "flip", "target", "unknown_step"] {
+    for kind in [
+        "finding",
+        "retake",
+        "flip",
+        "target",
+        "unknown_step",
+        "cutoff_limit",
+    ] {
         assert!(kinds.contains(&kind), "no {kind} in {kinds:?}");
     }
     let mut found = Vec::new();
@@ -4579,4 +4611,99 @@ fn a_guider_lost_pause_with_phd2_gone_offers_the_flip_and_sends_nothing_before_t
     let said = state["messages"].to_string();
     assert!(said.contains("not connected to PHD2"), "{said}");
     assert_eq!(rig.mount_sent(GOTO), sent.0);
+}
+
+impl Rig {
+    /// A mount that tracks on the second side of the pier, half an hour past
+    /// the meridian, as after a restart of the core, with PHD2 guiding. The
+    /// configured `h_end_seconds` is 3600 and the lead 60. Gives its right
+    /// ascension, in hours.
+    fn tracking_on_the_second_side() -> (Self, f64) {
+        let rig = Self::tracking_with_no_session();
+        let ra = 6.0;
+        rig.set_sidereal_time(ra + 0.5);
+        rig.slewed_elsewhere(ra, 20.0, "east");
+        (rig, ra)
+    }
+}
+
+/// Issue #283: the state says of the second side the hour angle, the limit and
+/// the time left, and then the cutoff that happens with no sequence running.
+#[test]
+fn the_second_side_is_shown_and_its_cutoff_with_no_session() {
+    let (rig, ra) = Rig::tracking_on_the_second_side();
+    rig.claim_with_no_session();
+    rig.confirm("mount_state");
+    let state = rig.core.until("the watched side", |state| {
+        state["mount"]["second_side"]["state"] == "watched"
+    });
+    let text = state["mount"]["second_side"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("on the second side at hour angle 0.5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("with the limit at 1.0000 h: the cutoff begins in "),
+        "{text}"
+    );
+    assert_eq!(state["mount"]["alert"], Value::Null, "{state:#}");
+    let (tracking, stops) = (rig.mount_sent(TRACK), rig.phd2_sent("stop_capture"));
+
+    // 3550 s past the meridian: due, 50 s before `h_end_seconds`.
+    rig.set_sidereal_time(ra + 3550.0 / 3600.0);
+    let state = rig.core.until("the second side's cutoff", |state| {
+        state["mount"]["second_side"]["state"] == "cut_off"
+            && state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+    });
+    for said in [
+        &state["mount"]["cutoff"],
+        &state["mount"]["second_side"]["text"],
+    ] {
+        let said = said.as_str().unwrap();
+        assert!(
+            said.contains("second side of the pier was reached"),
+            "{said}"
+        );
+    }
+    assert_eq!(rig.mount_sent(TRACK), tracking + 1);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    assert_eq!(rig.core.sessions(), 0);
+}
+
+/// Issue #283: a mount on the second side that is not confirmed has the
+/// persistent alert, and is sent nothing at the limit.
+#[test]
+fn an_unconfirmed_mount_on_the_second_side_is_alerted_and_sent_nothing() {
+    let (rig, ra) = Rig::tracking_on_the_second_side();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    // No cutoff runs for a claim that is not confirmed.
+    rig.alerted(false);
+    let sent = (rig.mount_commands(), rig.phd2_sent("stop_capture"));
+    rig.set_sidereal_time(ra + 3550.0 / 3600.0);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!((rig.mount_commands(), rig.phd2_sent("stop_capture")), sent);
+    let state = rig.core.state();
+    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+}
+
+/// Issue #283: limits that cannot be used are refused at the start, with the
+/// reason, before anything is asked, made or sent.
+#[test]
+fn a_start_with_an_h_end_too_early_for_h_max_says_why() {
+    let rig = Rig::configured(&[], |config| {
+        config.replace("h_end_seconds = 3600", "h_end_seconds = 960")
+    });
+    let plan = json!({"plan": {"cooling": null, "blocks": [darks(1)]}});
+    for (kind, more) in [("start", plan), ("mount", json!({}))] {
+        let (status, said) = rig.core.command(kind, more);
+        assert_eq!(status, 409, "{said}");
+        let why = "H_end (960 s) minus the lead (60 s) is not later than H_max (900 s)";
+        assert!(said["reason"].as_str().unwrap().contains(why), "{said}");
+    }
+    assert_eq!(rig.core.state()["prompt"], Value::Null);
+    assert_eq!(rig.core.sessions(), 0);
+    assert!(commanded(&rig.core.server, MOUNT).is_empty());
 }
