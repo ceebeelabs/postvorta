@@ -30,7 +30,7 @@ const DEADLINES: MountDeadlines = MountDeadlines {
     connect: LONG,
     goto: LONG,
     slew: Duration::from_secs(20),
-    tracking: Duration::from_secs(1),
+    tracking: TRACKING,
     abort: LONG,
 };
 

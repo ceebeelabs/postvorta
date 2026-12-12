@@ -28,7 +28,7 @@ const SETTLE: Settle = Settle {
 
 fn limits() -> Limits {
     Limits {
-        status_timeout: Duration::from_secs(3),
+        status_timeout: STATUS_ROOM,
         position_jump: Degrees::new(0.5).unwrap(),
         arrival: Degrees::new(0.05).unwrap(),
         meridian_margin: Hours::new(0.1).unwrap(),
@@ -48,11 +48,11 @@ fn setup(phd2: &FakePhd2Server, support: &TempRoot) -> GuiderSetup {
             mount: "INDI Mount [EQMod Mount]".to_string(),
         },
         deadlines: Deadlines {
-            read: Duration::from_secs(2),
-            connect: Duration::from_secs(5),
-            stop: Duration::from_secs(5),
+            read: ROOMY,
+            connect: ROOMY,
+            stop: ROOMY,
             poll: Duration::from_millis(10),
-            settle_margin: Duration::from_secs(2),
+            settle_margin: ROOMY,
             calibration: Duration::from_secs(20),
         },
         support: support.path().to_owned(),
@@ -88,7 +88,7 @@ async fn start(indi: &FakeIndiServer, phd2: &FakePhd2Server, support: &TempRoot)
         connect: LONG,
         goto: LONG,
         slew: Duration::from_secs(20),
-        tracking: Duration::from_secs(1),
+        tracking: TRACKING,
         abort: LONG,
     };
     let (gate, guider) = guided_mount_gate(
