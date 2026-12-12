@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -330,6 +332,8 @@ struct Prompt {
     id: String,
     ask: Ask,
     text: String,
+    /// The earlier cutoff that `text` says the answer takes over.
+    takes_over: Option<CutReport>,
 }
 
 /// A session on disk that waits for the operator's decisions.
@@ -407,7 +411,12 @@ impl View {
         match token::random() {
             Ok(id) => {
                 let text = for_operator(&text.into());
-                self.prompt = Some(Prompt { id, ask, text });
+                self.prompt = Some(Prompt {
+                    id,
+                    ask,
+                    text,
+                    takes_over: None,
+                });
             }
             Err(error) => self.say(format!("no prompt could be made: {error}")),
         }
@@ -479,6 +488,10 @@ pub(crate) struct Engine {
     /// unconfirmed one. It is said, and handed to the next claim, until a
     /// mount is confirmed (ADR 0052).
     earlier_cutoff: Option<CutReport>,
+    /// While a test sets this, open questions are not looked at, as between
+    /// two looks.
+    #[cfg(test)]
+    takeover_unlooked: Arc<AtomicBool>,
     /// The mount as read from startup. It cannot command it.
     watched: Option<IndiMountStatus>,
     /// What the state was last published from.
@@ -537,6 +550,8 @@ impl Engine {
             held: None,
             claiming: None,
             earlier_cutoff: None,
+            #[cfg(test)]
+            takeover_unlooked: Arc::default(),
             watched: None,
             seen: Seen::default(),
             news,
@@ -579,6 +594,12 @@ impl Engine {
             previews: Previews::new(),
         };
         (engine, snapshots)
+    }
+
+    /// While the flag is set, open questions are not looked at.
+    #[cfg(test)]
+    pub(crate) fn leave_takeover_unlooked(&mut self, flag: Arc<AtomicBool>) {
+        self.takeover_unlooked = flag;
     }
 
     #[cfg(test)]
@@ -1809,7 +1830,12 @@ impl Engine {
         }
         // Held before the answer changes anything.
         let readings = Box::new(self.readings());
-        let Prompt { ask, text, .. } = self.take_prompt(id, "confirm")?;
+        let Prompt {
+            ask,
+            text,
+            takes_over,
+            ..
+        } = self.take_prompt(id, "confirm")?;
         // Written only where the answer is taken.
         let mut answered = Entry::OperatorAnswered {
             prompt: ask.kind().to_owned(),
@@ -1836,7 +1862,10 @@ impl Engine {
             }
             Ask::Mount(question) if self.mount.is_none() && self.claiming.is_some() => {
                 // With no session nothing runs on: the answer is all.
-                if let Err(why) = self.answer(question, command_id, stops, answered).await {
+                if let Err(why) = self
+                    .answer(question, takes_over, command_id, stops, answered)
+                    .await
+                {
                     // Asked anew, from what holds now.
                     let _ = self.claim_question(stops).await;
                     return Err(why);
@@ -1844,7 +1873,9 @@ impl Engine {
                 Ok(Next::Answer(json!({})))
             }
             Ask::Mount(question) => {
-                let taken = self.answer(question, command_id, stops, answered).await;
+                let taken = self
+                    .answer(question, takes_over, command_id, stops, answered)
+                    .await;
                 if let Err(why) = taken {
                     // Asked anew, from what holds now.
                     if let Ok(Some((ask, text))) = self.mount_question().await {
@@ -1969,13 +2000,16 @@ impl Engine {
     async fn answer(
         &mut self,
         question: Question,
+        takes_over: Option<CutReport>,
         command_id: &str,
         stops: u64,
         answered: Entry,
     ) -> Result<(), String> {
         // With no session the record goes to the run's log (ADR 0080).
         if self.mount.is_none() && self.claiming.is_some() {
-            return self.answer_without_session(question, answered).await;
+            return self
+                .answer_without_session(question, takes_over, answered)
+                .await;
         }
         let mount = self.mount.clone().ok_or(ANSWERED)?;
         match question {
@@ -1989,12 +2023,7 @@ impl Engine {
             Question::State(prompt) => {
                 // Exactly what was shown is acknowledged.
                 let sync = prompt.sync().clone();
-                // A cutoff that ran for the kept claim is not forgotten with it.
-                let earlier = self
-                    .held
-                    .as_ref()
-                    .and_then(|held| held.cutoff_to_hand_on())
-                    .or(self.earlier_cutoff);
+                let earlier = self.named_takeover(&mount, takes_over)?;
                 mount.confirm_state(prompt, &sync, earlier)?;
                 self.record(answered);
                 // This claim's cutoff watches from here on.
@@ -2047,11 +2076,89 @@ impl Engine {
         }
     }
 
+    /// The cutoff of an earlier claim that a confirmation of `mount` takes
+    /// over (ADR 0052): a finished one, or one a Stop cut into (ADR 0092), where
+    /// `mount` has none of its own. One that ran for the kept claim is not
+    /// forgotten with it.
+    fn takeover(&self, mount: &Mount) -> Option<CutReport> {
+        self.held
+            .as_ref()
+            .and_then(|held| held.cutoff_to_hand_on())
+            .or(self.earlier_cutoff)
+            .filter(|cut| {
+                cut.tracking_off != TrackingOff::Pending && mount.gate().cutoff_report().is_none()
+            })
+    }
+
+    /// The takeover to confirm `mount` with: the one `named` in the question
+    /// that is answered. A cutoff can finish at any time, so this is read once,
+    /// for the answer, and what is read is what is handed on.
+    fn named_takeover(
+        &self,
+        mount: &Mount,
+        named: Option<CutReport>,
+    ) -> Result<Option<CutReport>, String> {
+        let takeover = self.takeover(mount);
+        if takeover == named {
+            Ok(takeover)
+        } else {
+            Err(
+                "an earlier cutoff changed after the question was asked: nothing was confirmed \
+                 or sent"
+                    .to_owned(),
+            )
+        }
+    }
+
+    /// Keeps an open question about the mount's state saying which earlier
+    /// cutoff its answer takes over. One can finish while the question is open:
+    /// the question is then asked anew, of the mount as it reports now. Nothing
+    /// is sent.
+    fn name_the_takeover(&mut self) {
+        #[cfg(test)]
+        if self.takeover_unlooked.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(prompt) = &self.view.prompt else {
+            return;
+        };
+        let Ask::Mount(Question::State(_)) = prompt.ask else {
+            return;
+        };
+        let Some(mount) = self.mount.as_ref().or(self.claiming.as_ref()) else {
+            return;
+        };
+        let cut = self.takeover(mount);
+        if cut == prompt.takes_over {
+            return;
+        }
+        // A mount that cannot be asked about now is asked at the next look.
+        let Ok(asked) = mount.gate().ask_state() else {
+            return;
+        };
+        let question = Question::State(asked);
+        let mut text = question_text(&question, mount, None);
+        if let Some(cut) = cut {
+            text.push_str(&format!(
+                " This confirmation takes over the cutoff of an earlier confirmation: {cut}. \
+                 Confirming a mount that does not track lets it be moved again; confirming one \
+                 that tracks does not."
+            ));
+        }
+        // The old question goes even if no new one could be made.
+        self.view.prompt = None;
+        self.view.ask(Ask::Mount(question), text);
+        if let Some(prompt) = &mut self.view.prompt {
+            prompt.takes_over = cut;
+        }
+    }
+
     /// The answer to a question about the mount claimed with no session. Only
     /// the state is asked.
     async fn answer_without_session(
         &mut self,
         question: Question,
+        takes_over: Option<CutReport>,
         answered: Entry,
     ) -> Result<(), String> {
         let mount = self.claiming.clone().ok_or(ANSWERED)?;
@@ -2060,12 +2167,7 @@ impl Engine {
         };
         // Exactly what was shown is acknowledged.
         let sync = prompt.sync().clone();
-        // A cutoff that ran for the kept claim is not forgotten with it.
-        let earlier = self
-            .held
-            .as_ref()
-            .and_then(|held| held.cutoff_to_hand_on())
-            .or(self.earlier_cutoff);
+        let earlier = self.named_takeover(&mount, takes_over)?;
         mount.confirm_state(prompt, &sync, earlier)?;
         self.record(answered);
         // This claim's cutoff watches from here on, in place of the earlier.
@@ -2568,6 +2670,7 @@ impl Engine {
     /// waits for no one.
     fn publish(&mut self) {
         self.keep_guider();
+        self.name_the_takeover();
         let keep_awake = self.awake_state();
         let notices = self
             .view

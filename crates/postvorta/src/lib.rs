@@ -1067,6 +1067,99 @@ mod tests {
         );
     }
 
+    // Issue #547. A cutoff that finishes after the last look at an open
+    // question is not named in it: an answer to it is refused, and sends
+    // nothing, and the question asked anew names the cutoff.
+    #[test]
+    fn an_answer_is_refused_when_an_unnamed_cutoff_finished_after_the_question_was_looked_at() {
+        for (name, kind) in [("unlooked-mount", "mount"), ("unlooked-start", "start")] {
+            let folder = Folder::new(name);
+            let indi = FakeIndiServer::start().unwrap();
+            indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+            let phd2 = FakePhd2Server::start().unwrap();
+            let text = mounted_config(&folder, indi.address(), phd2.address());
+            let config = Arc::new(Config::parse(&text).unwrap());
+            let unlooked = Arc::new(AtomicBool::new(false));
+            let flag = unlooked.clone();
+            serving_with(
+                &folder,
+                config,
+                |core| core.leave_takeover_unlooked(flag),
+                Writers::default(),
+                async |address, token, _| {
+                    connect_mount(indi.address()).await;
+                    track(indi.address()).await;
+                    let mut stream = events(address, &token).await;
+                    state_where(&mut stream, |s| s["status"] == "idle").await;
+                    // A claim confirmed with no session, which is then kept.
+                    command(address, &token, "a", "mount", json!({})).await;
+                    for (id, asked) in [("b", "cutoff_limit"), ("c", "mount_state")] {
+                        let state =
+                            state_where(&mut stream, |s| s["prompt"]["kind"] == asked).await;
+                        let prompt = json!({ "prompt_id": state["prompt"]["id"] });
+                        let answer = command(address, &token, id, "confirm", prompt).await;
+                        assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                    }
+                    let tracking = state_where(&mut stream, |s| {
+                        s["mount"]["cutoff_running"] == true
+                            && s["mount"]["readings"]["position"]["state"] == "settled"
+                    })
+                    .await;
+                    let ra = &tracking["mount"]["readings"]["position"]["value"]["ra_hours"];
+                    let ra = ra.as_f64().unwrap();
+
+                    // A second claim, beside the kept one.
+                    let dark = json!({
+                        "type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21,
+                    });
+                    let body = match kind {
+                        "start" => json!({ "plan": { "cooling": null, "blocks": [dark] } }),
+                        _ => json!({}),
+                    };
+                    command(address, &token, "d", kind, body).await;
+                    let limit =
+                        state_where(&mut stream, |s| s["prompt"]["kind"] == "cutoff_limit").await;
+                    let prompt = json!({ "prompt_id": limit["prompt"]["id"] });
+                    command(address, &token, "e", "confirm", prompt).await;
+                    let asked =
+                        state_where(&mut stream, |s| s["prompt"]["kind"] == "mount_state").await;
+
+                    unlooked.store(true, Ordering::SeqCst);
+                    // Past `h_max_seconds` less the lead.
+                    indi.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+                    let cut = state_where(&mut stream, |s| {
+                        s["mount"]["cutoff"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("tracking was confirmed off"))
+                            && s["mount"]["readings"]["tracking"]["value"] == "off"
+                    })
+                    .await;
+                    assert_eq!(cut["prompt"], asked["prompt"], "{cut:#}");
+                    let sent = mount_had(&indi);
+                    let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                    let answer = command(address, &token, "f", "confirm", prompt).await;
+                    assert!(
+                        answer.contains("an earlier cutoff changed"),
+                        "{kind}: {answer}"
+                    );
+                    assert_eq!(mount_had(&indi), sent, "{kind}");
+
+                    unlooked.store(false, Ordering::SeqCst);
+                    let renewed = state_where(&mut stream, |s| {
+                        s["prompt"]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("takes over the cutoff"))
+                    })
+                    .await;
+                    let prompt = json!({ "prompt_id": renewed["prompt"]["id"] });
+                    let answer = command(address, &token, "g", "confirm", prompt).await;
+                    assert!(answer.contains("\"status\":\"done\""), "{kind}: {answer}");
+                    assert_eq!(mount_had(&indi), sent, "{kind}");
+                },
+            );
+        }
+    }
+
     /// Starts tracking as another client would.
     async fn track(indi: SocketAddr) {
         let (client, mut claims) = Client::new(indi);
