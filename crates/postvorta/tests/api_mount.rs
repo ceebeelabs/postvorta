@@ -3435,29 +3435,204 @@ fn a_finished_cutoff_let_go_beside_an_unconfirmed_mount_command_stays_said() {
     assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
 }
 
-/// Only a finished cutoff is said for a claim that Stop let go: one under way
-/// goes with its claim, which no longer follows it.
+impl Rig {
+    /// A kept claim whose cutoff has stopped PHD2 and sent tracking off, which
+    /// the driver has not acted on, beside a new session's unconfirmed claim:
+    /// the rig and the new session.
+    fn awaiting_tracking_off() -> (Self, String) {
+        let rig = Self::configured(&[], |text| {
+            let tracking = "tracking_seconds = 1\n";
+            assert!(text.contains(tracking));
+            text.replace(tracking, "tracking_seconds = 60\n")
+        });
+        let (rig, session) = Self::darks_on(rig);
+        rig.confirm_mount();
+        rig.lose_the_session(&session);
+        let tracking = rig.mount_sent(TRACK);
+        rig.core.server.ignore_next(MOUNT, TRACK);
+        rig.past_the_limit();
+        rig.core
+            .until("tracking off", |_| rig.mount_sent(TRACK) > tracking);
+        let second = rig.open(json!([darks(1)]));
+        rig.prompt("mount_state");
+        (rig, second)
+    }
+}
+
+/// Issue #546: Stop beside a new claim keeps the claim whose cutoff is under
+/// way, which sees it to its end and sends the mount nothing more (ADR 0092).
 #[test]
-fn a_cutoff_under_way_is_not_said_once_stop_has_let_its_claim_go() {
-    let (rig, session) = Rig::tracking_darks();
-    rig.confirm_mount();
-    rig.lose_the_session(&session);
-    // The cutoff waits for PHD2, so it stays under way.
-    rig.phd2.ignore_stop_capture();
-    rig.past_the_limit();
-    rig.core.until("the cutoff under way", |state| {
+fn a_stop_keeps_a_cutoff_under_way_until_its_tracking_off_is_seen() {
+    let (rig, second) = Rig::awaiting_tracking_off();
+    let sent = commanded(&rig.core.server, MOUNT);
+    let stops = rig.phd2_sent("stop_capture");
+    rig.core.stop();
+    let state = rig.core.until("the cutoff seen to its end", |state| {
+        state["stop"]["mount"]["state"] == "done"
+            && state["stop"]["guider"]["state"] == "done"
+            && state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+    });
+    // The Stop's abort and stop_capture, and nothing else.
+    assert_eq!(commanded(&rig.core.server, MOUNT)[sent.len()..], [ABORT]);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    // The journal gains nothing: the Stop's two steps and none of the cutoff.
+    let kinds: Vec<Value> = rig
+        .core
+        .records(&second, "step_intent")
+        .iter()
+        .map(|step| step["command"]["kind"].clone())
+        .collect();
+    assert_eq!(kinds, ["stop", "guide_stop"]);
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+
+    // The mount is confirmed stopped, which stands the cutoff down.
+    rig.core.done("resume", json!({}));
+    rig.confirm("mount_state");
+    rig.prompt("cover");
+    let state = rig.core.state();
+    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+    assert_eq!(state["mount"]["cutoff_in_force"], Value::Null, "{state:#}");
+}
+
+impl Rig {
+    /// A kept claim whose cutoff waits for PHD2, tracking off not yet sent,
+    /// beside a new session's unconfirmed claim.
+    fn awaiting_phd2(change: impl Fn(&str) -> String) -> Self {
+        let (rig, session) = Self::darks_on(Self::configured(&[], change));
+        rig.confirm_mount();
+        rig.lose_the_session(&session);
+        rig.phd2.ignore_stop_capture();
+        rig.past_the_limit();
+        rig.core.until("the cutoff under way", |state| {
+            state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("not confirmed off yet"))
+        });
+        rig.open(json!([darks(1)]));
+        rig.prompt("mount_state");
+        rig
+    }
+
+    /// The new session's claim asks again, and its mount is confirmed.
+    fn resume_and_confirm(&self) {
+        self.core.done("resume", json!({}));
+        self.confirm("mount_state");
+        self.prompt("cover");
+    }
+}
+
+/// Issue #546: the abort stops tracking while the kept claim's cutoff still
+/// waits for PHD2. The claim knows of the Stop, so it takes the stopped mount
+/// for the expected end, and confirms the cutoff with no tracking off sent.
+#[test]
+fn a_cutoff_waiting_for_phd2_is_confirmed_by_what_the_stop_did() {
+    let rig = Rig::awaiting_phd2(|text| {
+        let stop = "stop_seconds = 60\n";
+        assert!(text.contains(stop));
+        text.replace(stop, "stop_seconds = 3\n")
+    });
+    let sent = commanded(&rig.core.server, MOUNT);
+    rig.core.stop();
+    let state = rig.core.until("the cutoff seen to its end", |state| {
         state["mount"]["cutoff"]
             .as_str()
-            .is_some_and(|text| text.contains("not confirmed off yet"))
+            .is_some_and(|text| text.contains("tracking was confirmed off"))
     });
-    rig.open(json!([darks(1)]));
-    rig.prompt("mount_state");
+    let cutoff = state["mount"]["cutoff"].as_str().unwrap();
+    assert!(cutoff.contains("PHD2 did not confirm"), "{state:#}");
+    let since = commanded(&rig.core.server, MOUNT).split_off(sent.len());
+    assert!(since.iter().all(|name| name == ABORT), "{since:?}");
+}
+
+/// Issue #546: the abort leaves the mount tracking, so the kept claim's mount
+/// is unknown after the abort's deadline. It is sent no tracking off, also past
+/// the limit, the report goes on saying that the end is not seen, and the next
+/// claim takes the cutoff over as not confirmed.
+#[test]
+fn a_cutoff_whose_stop_leaves_the_mount_tracking_is_sent_nothing_and_stays_said() {
+    let rig = Rig::awaiting_phd2(|text| {
+        let abort = "abort_seconds = 10\n";
+        assert!(text.contains(abort));
+        text.replace(abort, "abort_seconds = 2\n")
+    });
+    let sent = commanded(&rig.core.server, MOUNT);
+    // The Stop's abort, and the one sent again when that gets no answer.
+    rig.core.server.ignore_next(MOUNT, ABORT);
+    rig.core.server.ignore_next(MOUNT, ABORT);
     rig.core.stop();
-    // Its result waits for PHD2, which goes on guiding.
-    let state = rig
-        .core
-        .until("the press", |state| state["stop"]["press"].is_number());
-    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+    rig.core.until("the stop", |state| {
+        state["stop"]["mount"]["state"].is_string()
+    });
+    // Past `h_max_seconds`, where the cutoff stops waiting for PHD2.
+    rig.past_h_max();
+    let state = rig.core.until("the alert of an unknown mount", |state| {
+        state["cutoff_alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|one| {
+                let text = one["text"].as_str().unwrap();
+                text.contains("tracking cutoff is due") && text.contains("unknown")
+            })
+    });
+    thread::sleep(Duration::from_secs(1));
+    let since = commanded(&rig.core.server, MOUNT).split_off(sent.len());
+    assert!(since.iter().all(|name| name == ABORT), "{since:?}");
+    let cutoff = state["mount"]["cutoff"].as_str().unwrap();
+    assert!(cutoff.contains("not confirmed off yet"), "{state:#}");
+
+    // The mount still tracks: the new claim refuses what the cutoff refused.
+    // Its own cutoff is not due, so that only the earlier one counts.
+    rig.set_sidereal_time(LST);
+    rig.resume_and_confirm();
+    let state = rig.core.until("the earlier cutoff said", |state| {
+        state["mount"]["cutoff_in_force"].is_string()
+    });
+    let cutoff = state["mount"]["cutoff"].as_str().unwrap();
+    assert!(
+        cutoff.contains("tracking was not confirmed off"),
+        "{state:#}"
+    );
+}
+
+/// Issue #546: the same claim is kept beside a claim of the `mount` command,
+/// which the Stop withdraws.
+#[test]
+fn a_stop_beside_an_unconfirmed_mount_command_keeps_a_cutoff_under_way() {
+    let rig = Rig::kept_and_awaiting_phd2();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    let sent = commanded(&rig.core.server, MOUNT);
+    rig.core.stop();
+    // PHD2 does not answer the cutoff's stop, so tracking is stopped by the
+    // Stop alone, and the cutoff is not yet at its end.
+    let state = rig.core.until("tracking off", |state| {
+        state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    let cutoff = state["mount"]["cutoff"].as_str().unwrap_or_default();
+    assert!(cutoff.contains("not confirmed off yet"), "{state:#}");
+    assert_eq!(state["mount"]["cutoff_running"], true, "{state:#}");
+    let since = commanded(&rig.core.server, MOUNT).split_off(sent.len());
+    assert!(since.iter().all(|name| name == ABORT), "{since:?}");
+}
+
+impl Rig {
+    /// A kept claim whose cutoff waits for PHD2, with no session.
+    fn kept_and_awaiting_phd2() -> Self {
+        let (rig, session) = Self::tracking_darks();
+        rig.confirm_mount();
+        rig.lose_the_session(&session);
+        rig.phd2.ignore_stop_capture();
+        rig.past_the_limit();
+        rig.core.until("the cutoff under way", |state| {
+            state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("not confirmed off yet"))
+        });
+        rig
+    }
 }
 
 /// Issue #450: while a session is being resolved a kept claim is offered
