@@ -1941,7 +1941,7 @@
       },
       "second_side": {
         "state": "watched",
-        "text": "on the second side at hour angle 0.5009 h, with the limit at 1.0000 h: the cutoff begins in 1731 s"
+        "text": "on the second side at hour angle 0 h 30 min, with the limit at 1 h 00 min: the cutoff begins in 0 h 28 min"
       },
       "state": "tracking"
     },

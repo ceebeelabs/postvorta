@@ -331,7 +331,7 @@ test("the page shows the core's second-side status", () => {
   const line = page.el("alerts").children
     .find((child) => child.textContent === core.mount.second_side.text);
   assert.equal(line.className, "warn");
-  assert.match(line.textContent, /hour angle .* limit at .* begins in \d+ s/);
+  assert.match(line.textContent, /hour angle \d+ h \d\d min, .* limit at \d+ h \d\d min: .* begins in \d+ h \d\d min$/);
 });
 
 test("the page shows the core's second-side cutoff with no sequence running", () => {
