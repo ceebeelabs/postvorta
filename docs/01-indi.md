@@ -20,7 +20,7 @@ All projects and pages were checked on **2026-12-05**. This is research from doc
 
 - **Protocol.** INDI is an asynchronous XML stream with no request and response pairing. A property's `timeout` is not a usable deadline: `CCD_EXPOSURE` declares 60 s but accepts up to 3600 s. Postvorta needs its own deadlines, and treats everything as unknown after any connection loss.
 - **Image data.** Over TCP a frame arrives as base64. A 4656×3520 16-bit FITS frame is about **44.3 MB on the wire** and 32.8 MB decoded. It can be decoded into the temporary file with bounded buffers, the header rebuilt on the way ([ADR 0019](adr/0019-core-builds-fits-files.md)). By default `indiserver` shuts down a client that falls more than 128 MiB behind, about three unread frames.
-- **Identity.** Names come from the model, plus ` 1`, ` 2` for duplicates, so they are not identity. The ZWO driver exposes `Serial Number.SN` when the SDK returns one, and only while the device is connected. Assign roles by device name and verify by serial. Stop on any mismatch.
+- **Identity.** Names come from the model, plus ` 1`, ` 2` for duplicates, so they are not identity. The ZWO driver exposes `Serial Number.SN` when the SDK returns one, and only while the device is connected. Assign the camera and filter wheel roles by device name and verify by serial. Stop on any mismatch. The mount is identified by its device name only ([ADR 0089](adr/0089-identify-the-mount-by-its-device-name-only.md)).
 - **Sharing.** I found no lock between PHD2 and INDI in the files I read. The INDI ZWO driver **briefly opens every new camera it finds** to read its serial, including the guide camera. For the alpha: PHD2 uses its own ZWO support, Postvorta never connects the guide camera in INDI, and the INDI server starts first. This rests on a bench check that has not run ([B10](#bench-checks)).
 
 ### Good / Better / Best
@@ -307,11 +307,11 @@ The driver can rename a device by nickname, keyed by serial, stored in `~/.indi/
 
 ### Roles
 
-The operator assigns each role to a device name plus its serial. See [ADR 0004](adr/0004-device-identity-and-roles.md). The serial is private: it stays in local configuration and never appears in logs, FITS headers or fixtures. The mount's identity depends on its serial port, which this document does not settle and is not verified.
+The operator assigns the camera and filter wheel roles to a device name plus its serial, where one is published. See [ADR 0004](adr/0004-device-identity-and-roles.md). The serial is private: it stays in local configuration and never appears in logs, FITS headers or fixtures. The mount role is assigned a device name only, and a configuration with `mount.serial` is refused ([ADR 0089](adr/0089-identify-the-mount-by-its-device-name-only.md)). What identifies the mount itself is not settled here and is not verified.
 
 ### How Postvorta checks a role
 
-From source reading at v2.2.6, not run against a driver:
+For the camera and filter wheel roles, from source reading at v2.2.6, not run against a driver:
 
 - **Kind.** `DRIVER_INFO.DRIVER_INTERFACE` must carry the camera or filter bit and not the telescope bit ([`basedevice.h`](https://github.com/indilib/indi/blob/v2.2.6/libs/indidevice/basedevice.h)), so that a mount named by mistake is never connected or disconnected.
 - **When the serial has arrived.** The driver answers `CONNECTION` with `Ok` first and defines the connected device's properties after it ([`defaultdevice.cpp`](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/defaultdevice.cpp)). It handles one message at a time ([`indidrivermain.c`](https://github.com/indilib/indi/blob/v2.2.6/libs/indibase/indidrivermain.c)), so the client then sends `getProperties` for the device, and once `CONNECTION` is defined again, a `Serial Number` that is not there was not published.
