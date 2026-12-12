@@ -117,3 +117,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0082](0082-fix-the-readings-wording-and-prune-regular-files-only.md) | Say "no mount position" in the answers log, and prune regular files only | Accepted |
 | [0083](0083-offer-the-flip-on-a-lost-guider.md) | Offer the flip on a lost guider | Accepted |
 | [0084](0084-retry-caffeinate-while-it-is-wanted.md) | Start caffeinate again while it is wanted | Accepted |
+| [0086](0086-settle-before-a-retried-caffeinate-is-said-to-run.md) | Say a retried caffeinate runs only after it has settled | Proposed |
