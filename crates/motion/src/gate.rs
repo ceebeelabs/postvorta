@@ -37,7 +37,7 @@ use postvorta_model::{
 use crate::pose::between;
 use crate::{
     Clock, CutReport, Item, Limits, Motion, MountState, NoRoom, NotConfirmable, Phase, Plan,
-    Prompt, Refused, SecondSide, State, TrackingOff, Unlimited,
+    Prompt, Refused, SecondSide, Sent, State, TrackingOff, Unlimited,
 };
 
 /// How long each command may take before the mount is unknown. No figure is
@@ -502,6 +502,22 @@ struct Inner<C> {
 }
 
 impl<C: Clock> Inner<C> {
+    /// A Stop is on its way to the mount: the state machine is told, and the
+    /// steps of the tracking commands still waiting are returned.
+    fn begin_stop(&mut self, within: Duration) -> (Sent, Vec<StepId>) {
+        self.epoch += 1;
+        self.lapses += 1;
+        // Whatever the reports have shown is latched already. A tracking
+        // command still waiting is interrupted: the Stop replaces its
+        // deadline, so nothing else would end it. Marked queued, so that
+        // the adapter's later answer adds no second outcome.
+        let interrupted: Vec<StepId> = self.waiting.drain(..).map(|w| w.step).collect();
+        self.queued.extend(interrupted.iter().copied());
+        let sent = self.state.begin(Motion::Stop, within);
+        let sent = sent.unwrap_or_else(|_| unreachable!("a stop is never refused"));
+        (sent, interrupted)
+    }
+
     /// The reports show the latest go-to ended: the mount is on its target,
     /// and on no earlier one.
     fn go_to_ended(&mut self) {
@@ -1761,20 +1777,7 @@ where
         let mut mount_ended = Some(mount_ended);
         let mut guider_ended = Some(guider_ended);
         self.observe();
-        let (sent, interrupted) = {
-            let mut inner = self.lock();
-            inner.epoch += 1;
-            inner.lapses += 1;
-            // Whatever the reports have shown is latched already. A tracking
-            // command still waiting is interrupted: the Stop replaces its
-            // deadline, so nothing else would end it. Marked queued, so that
-            // the adapter's later answer adds no second outcome.
-            let interrupted: Vec<StepId> = inner.waiting.drain(..).map(|w| w.step).collect();
-            inner.queued.extend(interrupted.iter().copied());
-            let sent = inner.state.begin(Motion::Stop, self.deadlines.stop);
-            let sent = sent.unwrap_or_else(|_| unreachable!("a stop is never refused"));
-            (sent, interrupted)
-        };
+        let (sent, interrupted) = self.lock().begin_stop(self.deadlines.stop);
         let intent = Intent {
             step: Step::Stop,
             command_id: command_id.map(str::to_owned),
@@ -1864,13 +1867,7 @@ where
             }
             // What the mount did after the Stop is for the reports; the step
             // itself did not reach its end.
-            for step in interrupted {
-                drop(self.journal.step_outcome(
-                    step,
-                    StepResult::Unknown,
-                    "interrupted by Stop before the reports showed its end",
-                ));
-            }
+            self.record_interrupted(interrupted);
         }
         Executed {
             outcome,
@@ -1878,6 +1875,36 @@ where
             recorded,
             guider,
             offer: None,
+        }
+    }
+
+    /// Takes note of a Stop that was sent to this mount through another gate,
+    /// and sends nothing (ADR 0092). A command not yet sent is withdrawn, and
+    /// a tracking command still waiting is interrupted. A known mount is from
+    /// here expected to stop within the Stop's deadline, as after a Stop of
+    /// this gate, and is unknown if it does not; an unknown one stays so.
+    /// Call it before that Stop is sent, so that what the Stop does is not
+    /// taken for a change that nothing explains.
+    pub fn note_stop_sent_elsewhere(&self) {
+        self.observe();
+        let interrupted = {
+            let mut inner = self.lock();
+            // What the Stop did is for the reports: there is no answer of it
+            // here.
+            let (_, interrupted) = inner.begin_stop(self.deadlines.stop);
+            interrupted
+        };
+        self.record_interrupted(interrupted);
+    }
+
+    /// The steps that a Stop cut off before the reports showed their end.
+    fn record_interrupted(&self, steps: Vec<StepId>) {
+        for step in steps {
+            drop(self.journal.step_outcome(
+                step,
+                StepResult::Unknown,
+                "interrupted by Stop before the reports showed its end",
+            ));
         }
     }
 

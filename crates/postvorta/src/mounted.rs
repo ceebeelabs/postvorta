@@ -119,6 +119,8 @@ pub(crate) struct Mount {
     journal: Arc<Detachable>,
     /// The operator has confirmed the mount at this claim's gate.
     confirmed: AtomicBool,
+    /// A Stop that did not go through this claim's gate was noted there.
+    stopped_elsewhere: AtomicBool,
     pub(crate) phd2: Phd2Client,
     client: Client,
     /// The PHD2 connection whose equipment was connected and checked; 0 for
@@ -250,6 +252,7 @@ pub(crate) async fn attach(
         running,
         journal,
         confirmed: AtomicBool::new(false),
+        stopped_elsewhere: AtomicBool::new(false),
         phd2,
         client,
         checked: AtomicU64::new(0),
@@ -280,6 +283,26 @@ impl Mount {
             .map_err(|why| format!("the mount's state was not confirmed: {why}"))?;
         self.confirmed.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// A Stop is about to be sent through another claim's gate: this one's is
+    /// told, and sends nothing for it (ADR 0092).
+    pub(crate) fn note_stop_sent_elsewhere(&self) {
+        self.stopped_elsewhere.store(true, Ordering::SeqCst);
+        self.gate().note_stop_sent_elsewhere();
+    }
+
+    /// The report of this claim's cutoff for the claim that takes its place.
+    /// One still under way is not taken over, since the new claim times its
+    /// own, unless a Stop cut into it: its end was then not seen, and it is
+    /// handed on as not confirmed (ADR 0092).
+    pub(crate) fn cutoff_to_hand_on(&self) -> Option<CutReport> {
+        let mut cut = self.gate().cutoff_report()?;
+        if cut.tracking_off == TrackingOff::Pending && self.stopped_elsewhere.load(Ordering::SeqCst)
+        {
+            cut.tracking_off = TrackingOff::NotConfirmed;
+        }
+        Some(cut)
     }
 
     /// Whether a cutoff of an earlier claim that this one took over has still
