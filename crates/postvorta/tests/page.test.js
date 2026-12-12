@@ -89,8 +89,12 @@ function load(sessionStorage = tabStorage()) {
     });
   });
 
+  let visibility = "visible";
+  const documentListeners = {};
   const context = vm.createContext({
     document: {
+      get visibilityState() { return visibility; },
+      addEventListener: (name, listener) => { documentListeners[name] = listener; },
       getElementById: (id) => {
         assert.ok(byId.has(id), `index.html has no id ${id}`);
         return byId.get(id);
@@ -113,6 +117,8 @@ function load(sessionStorage = tabStorage()) {
 
   const page = {
     advance,
+    // The tab is hidden or shown again.
+    visibility: (state) => { visibility = state; documentListeners.visibilitychange(); },
     streams,
     requests,
     el: (id) => byId.get(id),
@@ -470,6 +476,35 @@ test("a quiet stream is shown as stale after 15 s, and nothing is sent from it",
   assert.equal(first.readyState, 2);
   page.advance(60000);
   assert.equal(page.streams.length, 2);
+});
+
+test("a hidden tab is not checked, and is checked at once when shown", () => {
+  const page = load();
+  page.say();
+  page.visibility("hidden");
+  page.advance(60000);
+  assert.equal(page.el("link").className, "");
+  assert.deepEqual(page.off(), []);
+  assert.equal(page.streams.length, 1);
+  page.visibility("visible");
+  assert.match(page.el("link").textContent, /^The view is STALE: .* for 60 s,/);
+  assert.deepEqual(page.off(), BUTTONS);
+  assert.equal(page.streams.length, 2);
+});
+
+test("a message heard while the tab is hidden keeps the view clear on showing it", () => {
+  const page = load();
+  page.say();
+  page.visibility("hidden");
+  page.advance(40000);
+  page.alive();
+  page.visibility("visible");
+  assert.equal(page.el("link").className, "");
+  assert.deepEqual(page.off(), []);
+  page.advance(15000);
+  assert.equal(page.el("link").className, "");
+  page.advance(1000);
+  assert.equal(page.el("link").className, "alert");
 });
 
 test("a heartbeat keeps the view current, and one ends the warning", () => {
