@@ -177,6 +177,8 @@ pub(super) struct Mount {
     reconnect: Option<Instant>,
     /// Pulse timers do not end until the test ends them.
     hold_pulses: bool,
+    /// The driver reads the controller no more.
+    hold_polls: bool,
     /// What the driver saved on disk, so that it outlives the driver.
     parked: bool,
     /// What the driver holds and has not saved.
@@ -201,6 +203,7 @@ impl Mount {
             sidereal: (0.0, Instant::now()),
             reconnect: None,
             hold_pulses: false,
+            hold_polls: false,
             parked: false,
             sync: SyncData::default(),
             goto_limit: None,
@@ -233,7 +236,7 @@ impl Mount {
         let pulses = self.driver.pulses.iter().map(|(due, _)| *due);
         pulses
             .filter(|_| !self.hold_pulses)
-            .chain(self.driver.next_poll)
+            .chain(self.driver.next_poll.filter(|_| !self.hold_polls))
             .chain(self.reconnect)
             .min()
     }
@@ -547,7 +550,7 @@ impl Inner {
             let (_, axis) = self.mount.driver.pulses.remove(at);
             self.end_pulse(axis, now);
         }
-        if self.mount.driver.next_poll.is_some_and(|due| due <= now) {
+        if !self.mount.hold_polls && self.mount.driver.next_poll.is_some_and(|due| due <= now) {
             self.mount.driver.next_poll = Some(now + MOUNT_POLL);
             self.poll(now);
         }
@@ -645,6 +648,13 @@ impl FakeIndiServer {
     /// The mount's local sidereal time now, in hours.
     pub fn sidereal_time(&self) -> f64 {
         self.shared.lock().mount.lst(Instant::now())
+    }
+
+    /// From now on the driver does not read the controller, so it reports no
+    /// position, status or sidereal time of its own. It still answers
+    /// commands, and a test's updates are sent as usual.
+    pub fn hold_mount_polls(&self) {
+        self.shared.lock().mount.hold_polls = true;
     }
 
     /// From now on a timed guide pulse stays pending, whatever its length,
