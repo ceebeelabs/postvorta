@@ -274,6 +274,9 @@ fn limits() -> Limits {
 
 struct Options {
     star_loss: Duration,
+    /// PHD2's settle deadline is short, for a test that waits for it to
+    /// expire. Otherwise no settle is cut short.
+    settle_expires: bool,
     sync_data: bool,
     /// The mount is started with the tracking cutoff.
     cutoff: bool,
@@ -294,7 +297,8 @@ fn short_star_loss() -> Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            star_loss: Duration::from_secs(5),
+            star_loss: ROOMY,
+            settle_expires: false,
             sync_data: false,
             cutoff: false,
             solves: None,
@@ -391,12 +395,16 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
             mount: "INDI Mount [EQMod Mount]".to_string(),
         },
         deadlines: Phd2Deadlines {
-            read: Duration::from_secs(2),
-            connect: Duration::from_secs(5),
-            stop: Duration::from_secs(5),
+            read: ROOMY,
+            connect: ROOMY,
+            stop: ROOMY,
             poll: Duration::from_millis(10),
-            settle_margin: Duration::from_millis(500),
-            calibration: Duration::from_secs(10),
+            settle_margin: if options.settle_expires {
+                Duration::from_millis(500)
+            } else {
+                ROOMY
+            },
+            calibration: ROOMY,
         },
     };
     let meridian = Meridian {
@@ -414,7 +422,7 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
         connect: LONG,
         goto: LONG,
         slew: Duration::from_secs(20),
-        tracking: Duration::from_secs(1),
+        tracking: TRACKING,
         abort: LONG,
     };
     let alerts: Arc<Mutex<Vec<Alert>>> = Arc::default();
@@ -498,7 +506,11 @@ async fn bench(plan: &Plan, options: Options) -> (Seq, Bench) {
     let settle = Settle {
         pixels: 1.5,
         time_seconds: 0.0,
-        timeout_seconds: 2.0,
+        timeout_seconds: if options.settle_expires {
+            2.0
+        } else {
+            ROOMY.as_secs_f64()
+        },
     };
     let made = gate.guide(settle, true, None).await.unwrap();
     assert_eq!(made.outcome, Outcome::Done, "{made:?}");
@@ -873,9 +885,10 @@ impl Trigger {
 
     fn options(self) -> Options {
         Options {
+            // Short only where the limit's expiry is the trigger.
             star_loss: match self {
                 Self::NoLockedStar => Duration::from_millis(400),
-                _ => Duration::from_secs(5),
+                _ => ROOMY,
             },
             ..Options::default()
         }
@@ -933,6 +946,8 @@ fn a_loss_during_settling_starts_no_exposure_sends_nothing_and_asks() {
     for trigger in TRIGGERS {
         runtime(async {
             let mut options = trigger.options();
+            // Some losses end the settle only by its deadline.
+            options.settle_expires = true;
             if matches!(trigger, Trigger::NoLockedStar) {
                 options.star_loss = Duration::from_millis(900);
             }
@@ -971,7 +986,14 @@ fn a_loss_during_settling_starts_no_exposure_sends_nothing_and_asks() {
 fn a_failed_settle_or_none_at_all_asks_and_nothing_is_sent_again() {
     for withheld in [false, true] {
         runtime(async {
-            let (mut seq, bench) = bench(&one_target(3, 1), Options::default()).await;
+            let (mut seq, bench) = bench(
+                &one_target(3, 1),
+                Options {
+                    settle_expires: withheld,
+                    ..Options::default()
+                },
+            )
+            .await;
             let (_send, mut events) = events();
             approve(&mut seq, &mut events).await;
             let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
@@ -1768,14 +1790,15 @@ fn a_device_change_while_a_command_is_being_prepared_withdraws_it() {
             let (send, mut events) = events();
             approve(&mut seq, &mut events).await;
             let held = bench.spy.stall_record(kind);
-            let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
-                held.reached().await;
-                send.send(DeviceEvent::Appeared {
-                    device: "another".into(),
+            let ended = held
+                .during(run(&mut seq, &mut events), async {
+                    send.send(DeviceEvent::Appeared {
+                        device: "another".into(),
+                    })
+                    .unwrap();
+                    held.release.send(()).unwrap();
                 })
-                .unwrap();
-                held.release.send(()).unwrap();
-            });
+                .await;
             let pause = paused(ended);
             assert!(matches!(pause, Pause::DevicesChanged(_)), "{kind}: {pause}");
             assert_eq!((bench.go_tos(), bench.phd2_commands()), before, "{kind}");
@@ -2288,16 +2311,17 @@ fn a_cutoff_while_the_last_frame_is_committed_still_pauses_the_sequence() {
         bench.indi.set_image(dark_image());
         // The dark is the last frame of the plan.
         let held = bench.spy.stall_record("\"type\":\"frame_saved\"");
-        let (ended, ()) = tokio::join!(run(&mut seq, &mut events), async {
-            held.reached().await;
-            bench.at_hour_angle(east_target(), 3545.0);
-            let deadline = Instant::now() + LONG;
-            while !bench.gate.cutoff_underway() {
-                assert!(Instant::now() < deadline, "no cutoff");
-                sleep(Duration::from_millis(10)).await;
-            }
-            held.release.send(()).unwrap();
-        });
+        let ended = held
+            .during(run(&mut seq, &mut events), async {
+                bench.at_hour_angle(east_target(), 3545.0);
+                let deadline = Instant::now() + LONG;
+                while !bench.gate.cutoff_underway() {
+                    assert!(Instant::now() < deadline, "no cutoff");
+                    sleep(Duration::from_millis(10)).await;
+                }
+                held.release.send(()).unwrap();
+            })
+            .await;
         let pause = paused(ended);
         let Pause::SecondSideLimit(cut) = &pause else {
             panic!("{pause}");
@@ -2551,7 +2575,11 @@ fn a_guide_that_fails_after_the_flip_pauses_sends_nothing_more_and_a_later_limit
         GuideFault::DroppedConnection,
     ] {
         runtime(async {
-            let (mut seq, bench, _send, mut events) = before_the_flip(with_cutoff()).await;
+            let (mut seq, bench, _send, mut events) = before_the_flip(Options {
+                settle_expires: matches!(fault, GuideFault::NoSettleDone),
+                ..with_cutoff()
+            })
+            .await;
             let prompt = offered(&seq).await;
             seq.flip(prompt, &mut events).await.unwrap();
             match fault {
