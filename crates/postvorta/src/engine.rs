@@ -466,8 +466,9 @@ pub(crate) struct Engine {
     /// and which they have not yet confirmed. It replaces `held` only once
     /// confirmed; until then it sends nothing (ADR 0053).
     claiming: Option<Arc<Mount>>,
-    /// The report of a finished cutoff of a claim that Stop let go beside a
-    /// new session, until that session's mount is confirmed (ADR 0052).
+    /// The report of a finished cutoff of a claim that Stop let go beside an
+    /// unconfirmed one. It is said, and handed to the next claim, until a
+    /// mount is confirmed (ADR 0052).
     earlier_cutoff: Option<CutReport>,
     /// The mount as read from startup. It cannot command it.
     watched: Option<IndiMountStatus>,
@@ -694,9 +695,15 @@ impl Engine {
                 // same: the Stop goes through it, and it is let go after.
                 let unconfirmed = self.claiming.take();
                 if self.mount.is_some() || unconfirmed.is_some() {
-                    // What its cutoff finished is not forgotten with it.
-                    if let Some(report) = self.held.take().and_then(|h| h.gate().cutoff_report()) {
-                        self.earlier_cutoff = Some(report);
+                    // What its cutoff finished is not forgotten with it. One
+                    // still under way ends with the claim and is not kept.
+                    let finished = self
+                        .held
+                        .take()
+                        .and_then(|held| held.gate().cutoff_report())
+                        .filter(|cut| cut.tracking_off != TrackingOff::Pending);
+                    if finished.is_some() {
+                        self.earlier_cutoff = finished;
                     }
                 }
                 mounted::stop(
@@ -2411,13 +2418,17 @@ impl Engine {
         let report = seen.mount.as_ref();
         let linked = report.is_some_and(|r| r.connection.settled() == Some(&Link::Connected));
         let Some(shown) = self.mount.as_ref().or(self.held.as_ref()) else {
-            return json!({
+            let mut unclaimed = json!({
                 "connected": linked,
                 "cutoff_running": false,
                 "alert": NO_CUTOFF,
                 "note": UNCLAIMED_NOTE,
                 "readings": report.map(snapshot::mount),
             });
+            if let Some(cut) = self.earlier_cutoff {
+                unclaimed["cutoff"] = json!(cut.to_string());
+            }
+            return unclaimed;
         };
         // The cutoff that can act, if either can.
         let acting = [&self.mount, &self.held]
@@ -2436,11 +2447,13 @@ impl Engine {
             _ => None,
         };
         // A cutoff that has begun on either claim, whether or not its gate
-        // can still act. The report says whether tracking off is awaited.
+        // can still act, or else one that finished on a claim Stop let go. The
+        // report says whether tracking off is awaited.
         let cutoff = [&self.mount, &self.held]
             .into_iter()
             .flatten()
-            .find_map(|mount| mount.gate().cutoff_report());
+            .find_map(|mount| mount.gate().cutoff_report())
+            .or(self.earlier_cutoff);
         let note = match (&self.mount, &self.held) {
             (None, _) => HELD_NOTE,
             (Some(mount), Some(_)) if !mount.confirmed() => EARLIER_NOTE,
