@@ -128,6 +128,9 @@ fn tend(
                     Ok(started) => {
                         child = Some(started);
                         report.send_replace((session, Awake::Running));
+                        if std::mem::replace(&mut failed, false) {
+                            write_log(logs, Event::AwakeRecovered);
+                        }
                     }
                     Err(error) => {
                         retry_at = Some(Instant::now() + retry);
@@ -407,5 +410,24 @@ mod tests {
         thread::sleep(Duration::from_millis(800));
         assert_eq!(runs(&folder), tries);
         assert_eq!(awake.state(), Awake::Off);
+    }
+
+    #[test]
+    fn a_new_opening_that_starts_after_a_failure_logs_the_recovery() {
+        let (folder, program) = stand_in("opening");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake =
+            KeepAwake::retrying(program, folder.clone(), Duration::from_secs(60)).unwrap();
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        std::fs::remove_file(folder.join("exit-now")).unwrap();
+        awake.want(Some(2));
+        until("running", || awake.state() == Awake::Running);
+        let log = log_text(&folder);
+        assert_eq!(log.matches("ended early").count(), 1, "{log}");
+        assert_eq!(log.matches("kept awake again").count(), 1, "{log}");
+        // A later failure is a new run.
+        awake.want(None);
+        until("off", || awake.state() == Awake::Off);
     }
 }
