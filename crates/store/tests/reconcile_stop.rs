@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use common::delivery::*;
 use common::stop::*;
 use common::*;
-use postvorta_store::DataLock;
 use postvorta_store::crash::CrashPoint;
 use postvorta_store::fs::{Disk, FileSystem, FrameFile, Listed, StoreFile};
 use postvorta_store::journal::{Entry, Finding, FindingDecision, Journal};
@@ -139,7 +138,7 @@ fn reconcile_child() {
         return;
     };
     let files = Aborting(Arc::new(AtomicI64::new(after.parse().unwrap())));
-    let lock = DataLock::acquire(&PathBuf::from(root)).unwrap();
+    let lock = lock_when_free(&PathBuf::from(root));
     let opened =
         Journal::open(lock, environment(files.clone()), session(), "run-3".into()).unwrap();
     reconcile(opened, &files).unwrap();

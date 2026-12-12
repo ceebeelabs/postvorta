@@ -15,7 +15,6 @@ use std::sync::Arc;
 use common::delivery::*;
 use common::stop::*;
 use common::*;
-use postvorta_store::DataLock;
 use postvorta_store::commit::Frames;
 use postvorta_store::crash::{self, CrashPoint};
 use postvorta_store::fs::Disk;
@@ -415,7 +414,7 @@ fn accept_child() {
         return;
     };
     let (finding, decision) = Damaged::Lost.answer();
-    let lock = DataLock::acquire(&PathBuf::from(root)).unwrap();
+    let lock = lock_when_free(&PathBuf::from(root));
     let opened = Journal::open(lock, disk(), session(), "run-3".into()).unwrap();
     let (journal, mut report) = reconcile(opened, &Disk).unwrap();
     crash::arm(match point.as_str() {

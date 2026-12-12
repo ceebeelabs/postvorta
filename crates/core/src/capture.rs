@@ -1,9 +1,10 @@
 //! One light frame: from the camera's reports to a committed file.
 //!
 //! Before anything is sent, the camera and the wheel must report what the file
-//! needs, and the volume must have room. Then the filter is selected, the
-//! exposure's `step_intent` is synced, the exposure is sent with the frame's
-//! sink, and the commit says whether the frame is saved.
+//! needs, and the volume must have room. Then the filter is selected, unless
+//! the wheel reports the slot already, the exposure's `step_intent` is
+//! synced, the exposure is sent with the frame's sink, and the commit says
+//! whether the frame is saved.
 //!
 //! Once a command may have been sent, anything but a saved frame from a camera
 //! that reports success stops the path: it sends nothing more. The reason is
@@ -602,8 +603,12 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
             Subject::Dark | Subject::Bias => None,
         };
         if let Some(slot) = slot {
-            self.select(slot).await?;
-            // The wheel's move took time: everything is looked at again.
+            // The wheel is moved only if it does not report the slot already:
+            // a busy, unknown or other reading moves it.
+            if self.parts.wheel.report().slot.settled() != Some(&slot) {
+                self.select(slot).await?;
+            }
+            // Whether the wheel moved or not, everything is looked at again.
             match self.expected(shot) {
                 Ok(now) if now == expected => {}
                 Ok(_) => return Err(self.stop("what the camera or the wheel reports changed")),

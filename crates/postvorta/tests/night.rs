@@ -220,6 +220,9 @@ impl Operator<'_> {
                 let delivered = if self.covers == 0 {
                     dark_of(image)
                 } else {
+                    // A bias is taken at the camera's shortest time, which
+                    // the delivered header carries.
+                    self.indi.image_follows_the_request();
                     bias_of(image)
                 };
                 self.indi.set_image(delivered);
@@ -654,8 +657,9 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
         wheel,
         ["CONNECTION", "FILTER_SLOT"].map(String::from).into()
     );
-    // The slots asked for, in the order asked: one request for each light,
-    // two through slot 1 and then two through slot 2.
+    // The slots asked for, in the order asked: a request only where the slot
+    // changes. The wheel starts at slot 1, so the two lights through it ask
+    // for nothing, and the two through slot 2 ask once.
     let slots: Vec<String> = core
         .server
         .received()
@@ -667,7 +671,7 @@ fn a_simulated_night_saves_every_planned_frame_once_and_sends_only_expected_comm
         .filter(|c| c.attribute("name") == Some("FILTER_SLOT_VALUE"))
         .map(|c| c.text)
         .collect();
-    assert_eq!(slots, ["1", "1", "2", "2"], "{slots:?}");
+    assert_eq!(slots, ["2"], "{slots:?}");
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     for request in phd2.received() {
         *tally.entry(request.method).or_default() += 1;

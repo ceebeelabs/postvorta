@@ -29,7 +29,9 @@ use postvorta_store::journal::{
     Cooler, Entry, Environment, Finding, FindingDecision, Journal, RecordedStep, SessionStart,
 };
 use postvorta_store::reconcile::{Acceptance, Cover, Report, Resolution, accept, reconcile};
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, Property, State};
+use postvorta_testkit::indi::{
+    CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, Member, Property, State,
+};
 use rig::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -232,6 +234,8 @@ fn a_plan_of_all_three_types_saves_each_frame_once_in_its_folder() {
         assert_eq!(exposures(&bench.server), 4);
 
         bench.server.set_image(image("Bias Frame"));
+        // The bias is taken at the camera's shortest time.
+        bench.server.image_follows_the_request();
         sequence.confirm_covered(2, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         assert_eq!(exposures(&bench.server), 5);
@@ -248,12 +252,9 @@ fn a_plan_of_all_three_types_saves_each_frame_once_in_its_folder() {
         for (_, state) in sequence.frame_states() {
             assert_eq!(state, FrameState::Saved);
         }
-        // The wheel was asked for the lights only.
-        let moves = commanded(&bench.server, FILTER_WHEEL)
-            .into_iter()
-            .filter(|name| name == "FILTER_SLOT")
-            .count();
-        assert_eq!(moves, 2);
+        // The wheel was asked for the lights only, and once: both are in
+        // the same slot.
+        assert_eq!(filter_moves(&bench.server), 1);
         // The cooler's target was sent once, and no warm-up ever.
         let cooler = cooler_commands(&bench.server);
         assert_eq!(cooler, ["CCD_TEMPERATURE"], "{cooler:?}");
@@ -920,6 +921,7 @@ impl Camera for Stub {
             gain: Reading::Unknown(never()),
             offset: Reading::Unknown(never()),
             gain_range: None,
+            exposure_range: None,
             offset_range: None,
             temperature_celsius: Reading::Unknown(never()),
             cooler: Reading::Unknown(never()),
@@ -991,6 +993,38 @@ fn dropping_the_capture_path_does_not_wait_for_a_stalled_journal() {
             started.elapsed()
         );
         held.release.send(()).unwrap();
+        drop(root.released());
+    });
+}
+
+/// A holder of the journal other than the capture path, such as the caller's
+/// clone of the keeper of the unclaimed images, can be the last one. Its drop
+/// is not held by a stalled append either.
+#[test]
+fn the_last_holder_of_the_journal_is_not_held_by_a_stalled_append() {
+    runtime(async {
+        let (spy, root) = (Spy::default(), TempRoot::new());
+        let plan = plan_of(vec![light_block(1)]);
+        let session = create_for(&root, &spy, &plan).await;
+        let held = spy.stall_record("session_ended");
+        let journal = session.journal.clone();
+        let keeper = session.unclaimed.clone();
+        drop(session);
+        let _pending = journal.append(Entry::SessionEnded {
+            reason: "test".into(),
+        });
+        drop(journal);
+        held.reached().await;
+
+        let (done, dropped) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            drop(keeper);
+            done.send(()).unwrap();
+        });
+        let returned = dropped.recv_timeout(Duration::from_secs(1)).is_ok();
+        held.release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(returned, "dropping the last holder waited for the append");
         drop(root.released());
     });
 }
@@ -1122,6 +1156,84 @@ fn cooling_lost_while_the_exposure_is_prepared_sends_no_exposure() {
         );
         assert_eq!(exposures(&bench.server), 0);
         // Nothing is outstanding: back at the target, it goes on.
+        assert_eq!(sequence.capture().stopped(), None);
+        drift_to(&bench, -10.0).await;
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 1);
+    });
+}
+
+/// Holds the camera's gain and offset command for `wait` and runs `during`
+/// once it has arrived, while the sequence waits for the camera to take it.
+async fn during_delayed_settings<F: std::future::Future<Output = ()>>(
+    bench: &Bench,
+    sequence: &mut Seq,
+    events: &mut Events,
+    wait: Duration,
+    during: F,
+) -> Ended {
+    bench.server.delay_next(CAMERA, "CCD_CONTROLS", wait);
+    let (ended, ()) = tokio::join!(sequence.run(events), async {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !(bench.server.received().iter())
+            .any(|r| r.element.attribute("name") == Some("CCD_CONTROLS"))
+        {
+            assert!(Instant::now() < limit, "the settings were never sent");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        during.await;
+    });
+    ended
+}
+
+#[test]
+fn a_device_event_during_delayed_camera_settings_sends_no_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (send, mut events) = events();
+        let ended = during_delayed_settings(
+            &bench,
+            &mut sequence,
+            &mut events,
+            Duration::from_millis(400),
+            async {
+                send.send(DeviceEvent::Appeared {
+                    device: format!("Camera {CAMERA_SERIAL}"),
+                })
+                .unwrap();
+            },
+        )
+        .await;
+        let changed = paused(ended).to_string();
+        assert!(changed.contains(CAMERA_SERIAL), "{changed}");
+        assert_eq!(exposures(&bench.server), 0);
+        // Nothing is outstanding but the device change itself.
+        assert_eq!(sequence.capture().stopped(), None);
+    });
+}
+
+#[test]
+fn cooling_lost_during_delayed_camera_settings_sends_no_exposure() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let ended = during_delayed_settings(
+            &bench,
+            &mut sequence,
+            &mut events,
+            Duration::from_millis(400),
+            drift_to(&bench, -5.0),
+        )
+        .await;
+        let pause = paused(ended);
+        assert!(
+            matches!(&pause, Pause::Refused(why) if why.contains("no longer at its target")),
+            "{pause}"
+        );
+        assert_eq!(exposures(&bench.server), 0);
+        // Back at the target, it goes on.
         assert_eq!(sequence.capture().stopped(), None);
         drift_to(&bench, -10.0).await;
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
@@ -1572,10 +1684,98 @@ fn a_stop_during_an_exposure_saves_it_and_starts_no_other() {
     });
 }
 
+/// The seconds of each exposure command the camera has had.
+fn exposure_requests(server: &FakeIndiServer) -> Vec<String> {
+    (server.received().into_iter())
+        .filter(|r| r.element.name == "newNumberVector")
+        .filter(|r| r.element.attribute("device") == Some(CAMERA))
+        .filter(|r| r.element.attribute("name") == Some("CCD_EXPOSURE"))
+        .filter_map(|r| r.element.children.first().map(|c| c.text.clone()))
+        .collect()
+}
+
+/// A bias is taken at the shortest time the camera reports, not at the
+/// plan's. The fake reports 0.01 s. What a driver reports is not checked.
+#[test]
+fn a_bias_is_exposed_for_the_cameras_shortest_time_when_it_reports_one() {
+    runtime(async {
+        let plan = plan_of(vec![bias_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        assert_eq!(
+            sequence.bias_time(0.05),
+            postvorta_core::sequence::BiasTime::Reported(0.01)
+        );
+        bench.server.set_image(image("Bias Frame"));
+        // The delivered header carries the time that was asked for.
+        bench.server.image_follows_the_request();
+        sequence.confirm_covered(0, None).await.unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposure_requests(&bench.server), ["0.01"]);
+        // The camera's own time needs no word to the operator.
+        assert!(sequence.take_notices().is_empty());
+        // The camera's own time needs no word to the operator.
+        assert!(sequence.take_notices().is_empty());
+        assert_eq!(saved_files(&bench.root).len(), 1);
+    });
+}
+
+/// A camera that reports no shortest time (here, a range that starts at
+/// zero) leaves the plan's value, and the sequence says so.
+#[test]
+fn a_bias_keeps_the_plans_time_when_the_camera_reports_no_shortest_one() {
+    runtime(async {
+        let plan = plan_of(vec![bias_block(2)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let mut member = Member::new("CCD_EXPOSURE_VALUE", "0");
+        member.range = (0.0, 3600.0, 1.0);
+        bench.server.define(Property::new(
+            CAMERA,
+            "CCD_EXPOSURE",
+            Kind::Number,
+            "rw",
+            vec![member],
+        ));
+        until(&bench.client, |s| {
+            s.range(CAMERA, "CCD_EXPOSURE", "CCD_EXPOSURE_VALUE")
+                .is_some_and(|range| range.min == 0.0)
+        })
+        .await;
+        let time = sequence.bias_time(0.05);
+        assert_eq!(time, postvorta_core::sequence::BiasTime::Planned(0.05));
+        assert!(time.to_string().contains("reports no shortest"), "{time}");
+        bench.server.set_image(image("Bias Frame"));
+        sequence.confirm_covered(0, None).await.unwrap();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposure_requests(&bench.server), ["0.05", "0.05"]);
+        // The operator is told once, not for each frame.
+        let told = sequence.take_notices();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("reports no shortest exposure"), "{told:?}");
+        assert!(sequence.take_notices().is_empty());
+    });
+}
+
 /// How often the wheel was told to move.
 fn filter_moves(server: &FakeIndiServer) -> usize {
     let sent = commanded(server, FILTER_WHEEL);
     sent.iter().filter(|name| *name == "FILTER_SLOT").count()
+}
+
+/// The wheel is told to move only when the slot it reports is not the one
+/// the light needs, not before every light.
+#[test]
+fn the_filter_is_selected_only_when_the_slot_changes() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(2), light_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        assert_eq!(sequence.run(&mut events).await, Ended::Finished);
+        assert_eq!(exposures(&bench.server), 3);
+        assert_eq!(saved_files(&bench.root).len(), 3);
+        assert_eq!(filter_moves(&bench.server), 1);
+    });
 }
 
 /// Runs the sequence, presses Stop while `held` holds it, and lets it go.

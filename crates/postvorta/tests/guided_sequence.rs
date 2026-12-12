@@ -2110,6 +2110,9 @@ fn past_the_cutoff_darks_and_bias_run_while_the_mount_is_stopped_and_no_light_do
 
             seq.confirm_covered(1, None).await.unwrap();
             bench.indi.set_image(delivered.clone());
+            // A bias is taken at the camera's shortest time, which the
+            // delivered header carries.
+            bench.indi.image_follows_the_request();
             let pause = paused(run(&mut seq, &mut events).await);
             assert!(matches!(pause, Pause::NeedsUncover { .. }), "{pause}");
             assert_eq!(exposures(&bench.indi), taken + 2);
