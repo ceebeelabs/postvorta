@@ -3566,6 +3566,8 @@ fn a_stop_keeps_a_cutoff_under_way_until_its_tracking_off_is_seen() {
     assert_eq!(state["mount"]["cutoff_in_force"], Value::Null, "{state:#}");
 }
 
+const NOT_CONFIRMED: &str = "tracking was not confirmed off, so check the mount";
+
 impl Rig {
     /// A kept claim whose cutoff waits for PHD2, tracking off not yet sent,
     /// beside a new session's unconfirmed claim.
@@ -3650,8 +3652,9 @@ fn a_cutoff_whose_stop_leaves_the_mount_tracking_is_sent_nothing_and_stays_said(
     thread::sleep(Duration::from_secs(1));
     let since = commanded(&rig.core.server, MOUNT).split_off(sent.len());
     assert!(since.iter().all(|name| name == ABORT), "{since:?}");
+    // Nothing more is awaited of an unknown mount (issue #554).
     let cutoff = state["mount"]["cutoff"].as_str().unwrap();
-    assert!(cutoff.contains("not confirmed off yet"), "{state:#}");
+    assert!(cutoff.contains(NOT_CONFIRMED), "{state:#}");
 
     // The mount still tracks: the new claim refuses what the cutoff refused.
     // Its own cutoff is not due, so that only the earlier one counts.

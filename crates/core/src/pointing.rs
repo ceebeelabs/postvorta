@@ -1395,7 +1395,9 @@ where
             cut = unsaid()?;
         }
         self.said_cutoff = cut.number;
-        Some(Pause::SecondSideLimit(cut))
+        Some(Pause::SecondSideLimit(
+            self.gate.cutoff_said().unwrap_or(cut),
+        ))
     }
 
     fn ready(&self) -> Result<(), String> {
