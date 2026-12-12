@@ -1,6 +1,6 @@
 # 0093. Give up opening a session when the data root does not answer
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-12
 
 ## Context
