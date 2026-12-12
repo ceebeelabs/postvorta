@@ -6,49 +6,49 @@
     },
     "answers": [
       {
-        "at": "2026-12-11T17:05:47.915Z",
+        "at": "2026-12-12T01:46:22.411Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
-        "at": "2026-12-11T17:05:48.671Z",
+        "at": "2026-12-12T01:46:23.152Z",
         "choice": null,
         "prompt": "mount_connect",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.196Z",
+        "at": "2026-12-12T01:46:23.935Z",
         "choice": null,
         "prompt": "mount_state",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.549Z",
+        "at": "2026-12-12T01:46:24.260Z",
         "choice": null,
         "prompt": "guider_connect",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.951Z",
+        "at": "2026-12-12T01:46:24.578Z",
         "choice": null,
         "prompt": "guiding",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:50.421Z",
+        "at": "2026-12-12T01:46:25.048Z",
         "choice": null,
         "prompt": "dither_scale",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:50.874Z",
+        "at": "2026-12-12T01:46:25.459Z",
         "choice": "expected pier side west",
         "prompt": "target",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:53.030Z",
+        "at": "2026-12-12T01:46:27.324Z",
         "choice": null,
         "prompt": "recalibration",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
@@ -74,13 +74,13 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T170547Z-33c96e-0001",
+        "id": "s20261212T014622Z-206b32-0001",
         "state": "saved"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T170547Z-33c96e-0002",
+        "id": "s20261212T014622Z-206b32-0002",
         "state": "not_taken"
       }
     ],
@@ -151,9 +151,16 @@
           "property": "ok",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.0014014269192,
-            "ra_hours": 6.027280449113885,
+            "dec_degrees": 20.001401331556778,
+            "ra_hours": 6.027252874020916,
             "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 5.00227255410909
           }
         },
         "tracking": {
@@ -200,14 +207,14 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T170547Z-33c96e-0001",
+      "frame": "s20261212T014622Z-206b32-0001",
       "gray": true,
       "state": "ready"
     },
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "82f4374d1fe50c314dd4781f27e960b1",
+      "id": "38cc1e087c2490bda3e852917feb8e1d",
       "kind": "cover",
       "pier_side": null,
       "text": "block 2 (1 darks of 0.05 s) needs the operator to confirm that the telescope or camera is covered"
@@ -288,11 +295,11 @@
         }
       }
     },
-    "revision": 49,
-    "run_id": "af5a47d2e94c56c3439dcaf17daefc29",
-    "session": "s20261211T170547Z-33c96e",
+    "revision": 63,
+    "run_id": "f8ad09f58a2d9e6ff930a737df1b4763",
+    "session": "s20261212T014622Z-206b32",
     "sessions": [
-      "s20261211T170547Z-33c96e"
+      "s20261212T014622Z-206b32"
     ],
     "status": "paused",
     "stop": null,
@@ -376,7 +383,7 @@
       }
     },
     "revision": 1,
-    "run_id": "de81c3b4b26dd82ccac39bd9b32b0560",
+    "run_id": "0379d0a1f15c581c276068b33e3df68c",
     "session": null,
     "sessions": [],
     "status": "idle",
@@ -427,7 +434,7 @@
       },
       {
         "number": 2,
-        "text": "the session was not opened: <home>/data/s20261211T170548Z-015fa0/journal.jsonl: No such file or directory (os error 2)"
+        "text": "the session was not opened: <home>/data/s20261212T014623Z-9b5bf1/journal.jsonl: No such file or directory (os error 2)"
       },
       {
         "number": 3,
@@ -487,8 +494,15 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 11.002202785717513,
+            "ra_hours": 11.00216442934465,
             "text": "RA 11h 00m 08s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 11.254946996124312
           }
         },
         "tracking": {
@@ -509,7 +523,7 @@
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "7e8a021c6b19c3eb0a3054f3f60e3823",
+      "id": "a2155e154c89ea1a798e799eaca1d444",
       "kind": "cutoff_stand_down",
       "pier_side": null,
       "text": "the tracking limit on the first side of the pier was reached: tracking was confirmed off; PHD2 did not confirm that it stopped; a command of the cutoff could not be recorded. The mount reports that it is stopped. Look at it: confirming lets it be moved again, and a new tracking cutoff is timed for what it does next."
@@ -569,11 +583,11 @@
         }
       }
     },
-    "revision": 56,
-    "run_id": "bbed73262509d121dc7cc6781644adc7",
+    "revision": 64,
+    "run_id": "f48c3df93866ca7a51da0fbca1a6d739",
     "session": null,
     "sessions": [
-      "s20261211T170548Z-015fa2"
+      "s20261212T014623Z-9b5bf0"
     ],
     "status": "idle",
     "stop": null,
@@ -599,8 +613,8 @@
     "frames": [
       {
         "attempts": null,
-        "detail": "A saved frame is missing or changed. (s20261211T170547Z-ee760c-0001, First/Green/lights/s20261211T170547Z-ee760c-0001.fits)",
-        "id": "s20261211T170547Z-ee760c-0001",
+        "detail": "A saved frame is missing or changed. (s20261212T014622Z-acccec-0001, First/Green/lights/s20261212T014622Z-acccec-0001.fits)",
+        "id": "s20261212T014622Z-acccec-0001",
         "state": "needs_attention"
       }
     ],
@@ -638,12 +652,12 @@
     "prompt": {
       "answer": "resolve",
       "frames": [
-        "s20261211T170547Z-ee760c-0001"
+        "s20261212T014622Z-acccec-0001"
       ],
-      "id": "a2a5e5a1c4e3ba59c96e853a7fbe6e06",
+      "id": "1bb605613fa7499379644528a69395ce",
       "kind": "finding",
       "pier_side": null,
-      "text": "A saved frame is missing or changed. (s20261211T170547Z-ee760c-0001, First/Green/lights/s20261211T170547Z-ee760c-0001.fits) Resolving it says that this frame is gone. No file is changed."
+      "text": "A saved frame is missing or changed. (s20261212T014622Z-acccec-0001, First/Green/lights/s20261212T014622Z-acccec-0001.fits) Resolving it says that this frame is gone. No file is changed."
     },
     "readings": {
       "camera": {
@@ -701,10 +715,10 @@
       }
     },
     "revision": 3,
-    "run_id": "3863cda10059e655dfce412f1ece8d7b",
-    "session": "s20261211T170547Z-ee760c",
+    "run_id": "4c034db838cbfede2d35b873b5fc4338",
+    "session": "s20261212T014622Z-acccec",
     "sessions": [
-      "s20261211T170547Z-ee760c"
+      "s20261212T014622Z-acccec"
     ],
     "status": "needs_resolution",
     "stop": null,
@@ -718,79 +732,79 @@
     },
     "answers": [
       {
-        "at": "2026-12-11T17:05:47.963Z",
+        "at": "2026-12-12T01:46:22.367Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
-        "at": "2026-12-11T17:05:48.815Z",
+        "at": "2026-12-12T01:46:23.129Z",
         "choice": null,
         "prompt": "mount_connect",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.242Z",
+        "at": "2026-12-12T01:46:23.777Z",
         "choice": null,
         "prompt": "mount_state",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.685Z",
+        "at": "2026-12-12T01:46:24.108Z",
         "choice": null,
         "prompt": "guider_connect",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:50.140Z",
+        "at": "2026-12-12T01:46:24.502Z",
         "choice": null,
         "prompt": "guiding",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:50.557Z",
+        "at": "2026-12-12T01:46:24.973Z",
         "choice": null,
         "prompt": "dither_scale",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:51.027Z",
+        "at": "2026-12-12T01:46:25.464Z",
         "choice": "expected pier side west",
         "prompt": "target",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:53.323Z",
+        "at": "2026-12-12T01:46:27.845Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
-        "at": "2026-12-11T17:05:53.944Z",
+        "at": "2026-12-12T01:46:28.352Z",
         "choice": null,
         "prompt": "mount_state",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:54.329Z",
+        "at": "2026-12-12T01:46:28.820Z",
         "choice": null,
         "prompt": "guider_connect",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:54.791Z",
+        "at": "2026-12-12T01:46:29.288Z",
         "choice": null,
         "prompt": "guiding",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:55.202Z",
+        "at": "2026-12-12T01:46:29.770Z",
         "choice": null,
         "prompt": "dither_scale",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:55.596Z",
+        "at": "2026-12-12T01:46:30.249Z",
         "choice": null,
         "prompt": "uncover",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
@@ -816,13 +830,13 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T170547Z-670f1d-0001",
+        "id": "s20261212T014622Z-b0ffba-0001",
         "state": "not_taken"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T170547Z-670f1d-0002",
+        "id": "s20261212T014622Z-b0ffba-0002",
         "state": "not_taken"
       }
     ],
@@ -839,11 +853,11 @@
       },
       {
         "number": 2,
-        "text": "The sequence last paused at 2026-12-11T17:05:53.008Z: guiding was not started: Postvorta has no record of a calibration it made and the operator checked; the saved calibration's pier side is not established, so no guide was sent: recalibration can be offered to the operator for confirmation; nothing was sent"
+        "text": "The sequence last paused at 2026-12-12T01:46:27.394Z: guiding was not started: Postvorta has no record of a calibration it made and the operator checked; the saved calibration's pier side is not established, so no guide was sent: recalibration can be offered to the operator for confirmation; nothing was sent"
       },
       {
         "number": 3,
-        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T17:05:51.027Z, choosing expected pier side west, with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
+        "text": "the operator's answer to the target prompt was accepted at 2026-12-12T01:46:25.464Z, choosing expected pier side west, with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
         "number": 4,
@@ -901,9 +915,16 @@
           "property": "ok",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.00140142691753,
-            "ra_hours": 6.027253036672998,
+            "dec_degrees": 20.00140133155678,
+            "ra_hours": 6.027252107506984,
             "text": "RA 06h 01m 38s, Dec +20° 00′ 05″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 6.195054090236354
           }
         },
         "tracking": {
@@ -945,7 +966,7 @@
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "4e29878ec47eb113504e4f865d1c0df3",
+      "id": "9a966b4606b23821ef26165199abfcc8",
       "kind": "flip",
       "pier_side": null,
       "text": "the target is past the meridian with the mount on the west side. Confirming flips the mount to the east side: PHD2 stops, the mount slews to the same target, and centering starts again from a zero offset. Look at the mount first"
@@ -1026,11 +1047,11 @@
         }
       }
     },
-    "revision": 25,
-    "run_id": "933129fef93b0aa8191ea7d6c3140822",
-    "session": "s20261211T170547Z-670f1d",
+    "revision": 41,
+    "run_id": "d6d3b61327720c8353fe4bacde0bb842",
+    "session": "s20261212T014622Z-b0ffba",
     "sessions": [
-      "s20261211T170547Z-670f1d"
+      "s20261212T014622Z-b0ffba"
     ],
     "status": "paused",
     "stop": null,
@@ -1044,25 +1065,25 @@
     },
     "answers": [
       {
-        "at": "2026-12-11T17:05:56.985Z",
+        "at": "2026-12-12T01:46:31.620Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported); PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:58.775Z",
+        "at": "2026-12-12T01:46:33.271Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:59.399Z",
+        "at": "2026-12-12T01:46:33.928Z",
         "choice": null,
         "prompt": "mount_state",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:06:06.079Z",
+        "at": "2026-12-12T01:46:40.404Z",
         "choice": null,
         "prompt": "cover",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
@@ -1097,7 +1118,7 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T170556Z-fc90f6-0001",
+        "id": "s20261212T014631Z-7f2f4d-0001",
         "state": "saved"
       }
     ],
@@ -1114,7 +1135,7 @@
       },
       {
         "number": 2,
-        "text": "the session was not opened: <home>/data/s20261211T170548Z-8fae00/journal.jsonl: No such file or directory (os error 2)"
+        "text": "the session was not opened: <home>/data/s20261212T014623Z-d12010/journal.jsonl: No such file or directory (os error 2)"
       },
       {
         "number": 3,
@@ -1134,7 +1155,7 @@
       },
       {
         "number": 7,
-        "text": "the operator's answer to the cutoff limit prompt was accepted at 2026-12-11T17:05:56.985Z, choosing tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second, with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported); PHD2: state stopped, equipment connected"
+        "text": "the operator's answer to the cutoff limit prompt was accepted at 2026-12-12T01:46:31.620Z, choosing tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second, with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported); PHD2: state stopped, equipment connected"
       },
       {
         "number": 8,
@@ -1193,8 +1214,15 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 4.766394426365834,
+            "ra_hours": 4.7663766905669105,
             "text": "RA 04h 45m 59s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 5.003029169244308
           }
         },
         "tracking": {
@@ -1224,14 +1252,14 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T170556Z-fc90f6-0001",
+      "frame": "s20261212T014631Z-7f2f4d-0001",
       "gray": true,
       "state": "ready"
     },
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "50b1e7fdeeec7df07d0754f030eb59fd",
+      "id": "f598d8bcbb92022b7620606d28fffa08",
       "kind": "cutoff_stand_down",
       "pier_side": null,
       "text": "the tracking limit on the first side of the pier was reached: tracking was confirmed off. The mount reports that it is stopped. Look at it: confirming lets it be moved again, and a new tracking cutoff is timed for what it does next."
@@ -1312,12 +1340,12 @@
         }
       }
     },
-    "revision": 113,
-    "run_id": "ca572ebc08a8aa62774634d1e19a442e",
-    "session": "s20261211T170556Z-fc90f6",
+    "revision": 128,
+    "run_id": "498c79d3ef80f3851cdc4b28a5537ead",
+    "session": "s20261212T014631Z-7f2f4d",
     "sessions": [
-      "s20261211T170548Z-8fae0f",
-      "s20261211T170556Z-fc90f6"
+      "s20261212T014623Z-d12019",
+      "s20261212T014631Z-7f2f4d"
     ],
     "status": "finished",
     "stop": {
@@ -1360,7 +1388,7 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T170547Z-e2630a-0001",
+        "id": "s20261212T014622Z-3e1ddc-0001",
         "state": "not_taken"
       }
     ],
@@ -1481,10 +1509,10 @@
       }
     },
     "revision": 7,
-    "run_id": "fcc154cf50fcd2927e1b531bb0000112",
-    "session": "s20261211T170547Z-e2630a",
+    "run_id": "90faf77d3aaac9c5ef39d41ab47a42bd",
+    "session": "s20261212T014622Z-3e1ddc",
     "sessions": [
-      "s20261211T170547Z-e2630a"
+      "s20261212T014622Z-3e1ddc"
     ],
     "status": "paused",
     "stop": null,
@@ -1498,7 +1526,7 @@
     },
     "answers": [
       {
-        "at": "2026-12-11T17:05:50.066Z",
+        "at": "2026-12-12T01:46:24.287Z",
         "choice": null,
         "prompt": "finding",
         "readings": "camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
@@ -1523,8 +1551,8 @@
     "frames": [
       {
         "attempts": null,
-        "detail": "A saved frame is missing or changed. (s20261211T170547Z-ee760c-0001, First/Green/lights/s20261211T170547Z-ee760c-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it",
-        "id": "s20261211T170547Z-ee760c-0001",
+        "detail": "A saved frame is missing or changed. (s20261212T014622Z-acccec-0001, First/Green/lights/s20261212T014622Z-acccec-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it",
+        "id": "s20261212T014622Z-acccec-0001",
         "state": "needs_attention"
       }
     ],
@@ -1541,11 +1569,11 @@
       },
       {
         "number": 2,
-        "text": "the operator's answer to the finding prompt was accepted at 2026-12-11T17:05:50.066Z with these readings: camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
+        "text": "the operator's answer to the finding prompt was accepted at 2026-12-12T01:46:24.287Z with these readings: camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
         "number": 3,
-        "text": "frames need the operator: s20261211T170547Z-ee760c-0001: A saved frame is missing or changed. (s20261211T170547Z-ee760c-0001, First/Green/lights/s20261211T170547Z-ee760c-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+        "text": "frames need the operator: s20261212T014622Z-acccec-0001: A saved frame is missing or changed. (s20261212T014622Z-acccec-0001, First/Green/lights/s20261212T014622Z-acccec-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
       }
     ],
     "mount": {
@@ -1554,7 +1582,7 @@
     },
     "pause": {
       "kind": "needs_attention",
-      "reason": "frames need the operator: s20261211T170547Z-ee760c-0001: A saved frame is missing or changed. (s20261211T170547Z-ee760c-0001, First/Green/lights/s20261211T170547Z-ee760c-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+      "reason": "frames need the operator: s20261212T014622Z-acccec-0001: A saved frame is missing or changed. (s20261212T014622Z-acccec-0001, First/Green/lights/s20261212T014622Z-acccec-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
     },
     "plan": {
       "blocks": [
@@ -1578,12 +1606,12 @@
     "prompt": {
       "answer": "resolve",
       "frames": [
-        "s20261211T170547Z-ee760c-0001"
+        "s20261212T014622Z-acccec-0001"
       ],
-      "id": "ec6d519171c98aec89dad142335db0c7",
+      "id": "dfd9ec3ba1f0a5bd58d3dbae941b4c2e",
       "kind": "retake",
       "pier_side": null,
-      "text": "frames need the operator: s20261211T170547Z-ee760c-0001: A saved frame is missing or changed. (s20261211T170547Z-ee760c-0001, First/Green/lights/s20261211T170547Z-ee760c-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
+      "text": "frames need the operator: s20261212T014622Z-acccec-0001: A saved frame is missing or changed. (s20261212T014622Z-acccec-0001, First/Green/lights/s20261212T014622Z-acccec-0001.fits) Accepted: this frame is gone. It is not taken again unless the operator asks for it"
     },
     "readings": {
       "camera": {
@@ -1664,10 +1692,10 @@
       }
     },
     "revision": 9,
-    "run_id": "3863cda10059e655dfce412f1ece8d7b",
-    "session": "s20261211T170547Z-ee760c",
+    "run_id": "4c034db838cbfede2d35b873b5fc4338",
+    "session": "s20261212T014622Z-acccec",
     "sessions": [
-      "s20261211T170547Z-ee760c"
+      "s20261212T014622Z-acccec"
     ],
     "status": "paused",
     "stop": null,
@@ -1681,49 +1709,49 @@
     },
     "answers": [
       {
-        "at": "2026-12-11T17:05:47.915Z",
+        "at": "2026-12-12T01:46:22.411Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
-        "at": "2026-12-11T17:05:48.671Z",
+        "at": "2026-12-12T01:46:23.152Z",
         "choice": null,
         "prompt": "mount_connect",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.196Z",
+        "at": "2026-12-12T01:46:23.935Z",
         "choice": null,
         "prompt": "mount_state",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.549Z",
+        "at": "2026-12-12T01:46:24.260Z",
         "choice": null,
         "prompt": "guider_connect",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.951Z",
+        "at": "2026-12-12T01:46:24.578Z",
         "choice": null,
         "prompt": "guiding",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:50.421Z",
+        "at": "2026-12-12T01:46:25.048Z",
         "choice": null,
         "prompt": "dither_scale",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:50.874Z",
+        "at": "2026-12-12T01:46:25.459Z",
         "choice": "expected pier side west",
         "prompt": "target",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:53.030Z",
+        "at": "2026-12-12T01:46:27.324Z",
         "choice": null,
         "prompt": "recalibration",
         "readings": "mount: connection connected, tracking on, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
@@ -1749,13 +1777,13 @@
       {
         "attempts": null,
         "detail": null,
-        "id": "s20261211T170547Z-33c96e-0001",
+        "id": "s20261212T014622Z-206b32-0001",
         "state": "saved"
       },
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T170547Z-33c96e-0002",
+        "id": "s20261212T014622Z-206b32-0002",
         "state": "not_taken"
       }
     ],
@@ -1834,9 +1862,16 @@
           "property": "idle",
           "state": "settled",
           "value": {
-            "dec_degrees": 20.0014014269192,
-            "ra_hours": 6.02753678596911,
+            "dec_degrees": 20.001401331556778,
+            "ra_hours": 6.027518952927554,
             "text": "RA 06h 01m 39s, Dec +20° 00′ 05″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 5.002598025646423
           }
         },
         "tracking": {
@@ -1883,7 +1918,7 @@
     },
     "preview": {
       "color_frame": false,
-      "frame": "s20261211T170547Z-33c96e-0001",
+      "frame": "s20261212T014622Z-206b32-0001",
       "gray": true,
       "state": "ready"
     },
@@ -1964,11 +1999,11 @@
         }
       }
     },
-    "revision": 55,
-    "run_id": "af5a47d2e94c56c3439dcaf17daefc29",
-    "session": "s20261211T170547Z-33c96e",
+    "revision": 69,
+    "run_id": "f8ad09f58a2d9e6ff930a737df1b4763",
+    "session": "s20261212T014622Z-206b32",
     "sessions": [
-      "s20261211T170547Z-33c96e"
+      "s20261212T014622Z-206b32"
     ],
     "status": "stopped",
     "stop": {
@@ -1992,37 +2027,37 @@
     },
     "answers": [
       {
-        "at": "2026-12-11T17:05:47.963Z",
+        "at": "2026-12-12T01:46:22.471Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
-        "at": "2026-12-11T17:05:48.761Z",
+        "at": "2026-12-12T01:46:23.196Z",
         "choice": null,
         "prompt": "mount_connect",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.522Z",
+        "at": "2026-12-12T01:46:23.787Z",
         "choice": null,
         "prompt": "mount_state",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.901Z",
+        "at": "2026-12-12T01:46:24.255Z",
         "choice": null,
         "prompt": "guider_connect",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:50.293Z",
+        "at": "2026-12-12T01:46:24.578Z",
         "choice": null,
         "prompt": "guiding",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:50.704Z",
+        "at": "2026-12-12T01:46:25.048Z",
         "choice": null,
         "prompt": "dither_scale",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
@@ -2048,7 +2083,7 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T170547Z-10ae2a-0001",
+        "id": "s20261212T014622Z-51eede-0001",
         "state": "not_taken"
       }
     ],
@@ -2112,8 +2147,15 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 11.001303369168062,
+            "ra_hours": 11.001278324941461,
             "text": "RA 11h 00m 05s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 5.001278324941461
           }
         },
         "tracking": {
@@ -2155,7 +2197,7 @@
     "prompt": {
       "answer": "confirm",
       "frames": [],
-      "id": "696d6d3924f9238b2a73a2f97c8dbf1d",
+      "id": "e521d387743625848b1bd08c6bb60505",
       "kind": "target",
       "pier_side": "west",
       "text": "approve the target First, at hour angle -1.026 h: the mount is on the west side and is expected on the west side"
@@ -2236,11 +2278,11 @@
         }
       }
     },
-    "revision": 36,
-    "run_id": "5ac114b2107ac07351c0f378c14be3e1",
-    "session": "s20261211T170547Z-10ae2a",
+    "revision": 37,
+    "run_id": "d6e84681e2141dd7a75b34487ce99a7e",
+    "session": "s20261212T014622Z-51eede",
     "sessions": [
-      "s20261211T170547Z-10ae2a"
+      "s20261212T014622Z-51eede"
     ],
     "status": "paused",
     "stop": null,
@@ -2254,49 +2296,49 @@
     },
     "answers": [
       {
-        "at": "2026-12-11T17:05:47.963Z",
+        "at": "2026-12-12T01:46:22.471Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
       },
       {
-        "at": "2026-12-11T17:05:48.761Z",
+        "at": "2026-12-12T01:46:23.196Z",
         "choice": null,
         "prompt": "mount_connect",
         "readings": "mount: connection disconnected, tracking unknown (never reported), park unknown (never reported), pier side unknown (never reported), position not recorded, sync points unknown (never reported), sync delta unknown (never reported); camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.522Z",
+        "at": "2026-12-12T01:46:23.787Z",
         "choice": null,
         "prompt": "mount_state",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:49.901Z",
+        "at": "2026-12-12T01:46:24.255Z",
         "choice": null,
         "prompt": "guider_connect",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment disconnected"
       },
       {
-        "at": "2026-12-11T17:05:50.293Z",
+        "at": "2026-12-12T01:46:24.578Z",
         "choice": null,
         "prompt": "guiding",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:50.704Z",
+        "at": "2026-12-12T01:46:25.048Z",
         "choice": null,
         "prompt": "dither_scale",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:52.046Z",
+        "at": "2026-12-12T01:46:26.545Z",
         "choice": "expected pier side west",
         "prompt": "target",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       },
       {
-        "at": "2026-12-11T17:05:52.636Z",
+        "at": "2026-12-12T01:46:27.120Z",
         "choice": "tracking cutoff at 900 s past the meridian on the first side of the pier and 3600 s on the second",
         "prompt": "cutoff_limit",
         "readings": "mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection unknown (never reported), cooler unknown (never reported), temperature in C unknown (never reported), exposure in s unknown (never reported); filter wheel: connection unknown (never reported), slot unknown (never reported)"
@@ -2322,7 +2364,7 @@
       {
         "attempts": 0,
         "detail": null,
-        "id": "s20261211T170547Z-10ae2a-0001",
+        "id": "s20261212T014622Z-51eede-0001",
         "state": "not_taken"
       }
     ],
@@ -2335,11 +2377,11 @@
     "messages": [
       {
         "number": 1,
-        "text": "The sequence last paused at 2026-12-11T17:05:50.708Z: approve the target First: the mount is on the west side and is expected on the west side"
+        "text": "The sequence last paused at 2026-12-12T01:46:25.057Z: approve the target First: the mount is on the west side and is expected on the west side"
       },
       {
         "number": 2,
-        "text": "the operator's answer to the target prompt was accepted at 2026-12-11T17:05:52.046Z, choosing expected pier side west, with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
+        "text": "the operator's answer to the target prompt was accepted at 2026-12-12T01:46:26.545Z, choosing expected pier side west, with these readings: mount: connection connected, tracking off, park unparked, pier side west, position not recorded, sync points 0, sync delta [0.0,0.0]; camera: connection connected, cooler off, temperature in C 20.0, exposure in s 0.0; filter wheel: connection connected, slot 1; PHD2: state stopped, equipment connected"
       }
     ],
     "mount": {
@@ -2368,8 +2410,15 @@
           "state": "settled",
           "value": {
             "dec_degrees": 90.0,
-            "ra_hours": 11.001857655793984,
+            "ra_hours": 11.00190493373716,
             "text": "RA 11h 00m 07s, Dec +90° 00′ 00″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 5.00190493373716
           }
         },
         "tracking": {
@@ -2403,7 +2452,7 @@
     "prompt": {
       "answer": "resolve",
       "frames": [],
-      "id": "0d23fd28094a3b86a609eb793dd9f02a",
+      "id": "031853c537fe79e41ca4e8b54daca06e",
       "kind": "unknown_step",
       "pier_side": null,
       "text": "the outcome of step 6 (go to RA 06h 01m 38s, Dec +20° 00′ 05″ of date) is unknown. Now: mount connected, tracking off, park unparked, pier side west. Position: RA 11h 00m 05s, Dec +90° 00′ 00″ of date. Resolving it treats the step as not done; nothing is sent."
@@ -2484,11 +2533,11 @@
         }
       }
     },
-    "revision": 12,
-    "run_id": "32dea7cc4b5ddd65dea18bb13922823b",
-    "session": "s20261211T170547Z-10ae2a",
+    "revision": 15,
+    "run_id": "52f1aab5b84ff743eb5f2048f698a21d",
+    "session": "s20261212T014622Z-51eede",
     "sessions": [
-      "s20261211T170547Z-10ae2a"
+      "s20261212T014622Z-51eede"
     ],
     "status": "needs_resolution",
     "stop": null,
