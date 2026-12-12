@@ -1,6 +1,6 @@
 # 0094. Give up waiting for the calibration record's save after ten seconds
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-12
 
 ## Context
