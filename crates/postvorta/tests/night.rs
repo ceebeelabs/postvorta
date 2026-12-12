@@ -75,42 +75,80 @@ fn off_target() -> J2000 {
     J2000::new(Hours::new(6.0).unwrap(), Degrees::new(20.3).unwrap()).unwrap()
 }
 
+/// The limit every device deadline of the night has, in seconds. Each is far
+/// longer than the fakes ever take, so that a loaded runner cannot make the
+/// core give up on a step the test did not mean to cut short.
+const DEADLINE: u32 = 60;
+/// The mount status timeout is also how long the tracking cutoff holds both
+/// axes stopped, and the cutoff lead of 60 s has to be longer than that and
+/// two journal waits (4 s), so it is the longest that fits.
+const STATUS_TIMEOUT: u32 = 30;
+
+/// How long PHD2 may take to settle, the margin the core adds and the
+/// calibration's time, in seconds.
+/// A night that does not test the giving up has them as long as the rest.
+#[derive(Clone, Copy)]
+struct SettleLimits {
+    timeout: f64,
+    margin: f64,
+    /// Added to the two when the guiding starts with a calibration.
+    calibration: f64,
+}
+
+const SETTLES_WITHOUT_GIVING_UP: SettleLimits = SettleLimits {
+    timeout: DEADLINE as f64,
+    margin: DEADLINE as f64,
+    calibration: DEADLINE as f64,
+};
+/// For the night in which `SettleDone` never comes: the core gives up on it.
+const GIVES_UP_ON_THE_SETTLE: SettleLimits = SettleLimits {
+    timeout: 2.0,
+    margin: 0.5,
+    calibration: 10.0,
+};
+
 fn configuration(
     home: &common::TempHome,
     indi: &FakeIndiServer,
     phd2: &FakePhd2Server,
     solver: &FakeSolver,
+    settle: SettleLimits,
 ) -> String {
     let databases = home.path().join("databases");
     fs::create_dir_all(&databases).unwrap();
     for n in 0..1476 {
         fs::write(databases.join(format!("d50_{n:04}.1476")), b"x").unwrap();
     }
+    let limit = DEADLINE;
     format!(
         "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
          [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
          [indi]\naddress = '{}'\n\
-         [mount]\ndevice = '{MOUNT}'\nconnect_seconds = 10\ngoto_seconds = 10\n\
-         slew_seconds = 20\ntracking_seconds = 1\nabort_seconds = 10\nsettle_seconds = 5\n\
-         status_timeout_seconds = 6\nposition_jump_degrees = 0.5\narrival_degrees = 0.05\n\
+         [mount]\ndevice = '{MOUNT}'\nconnect_seconds = {limit}\ngoto_seconds = {limit}\n\
+         slew_seconds = {limit}\ntracking_seconds = {limit}\nabort_seconds = {limit}\n\
+         settle_seconds = 5\nstatus_timeout_seconds = {STATUS_TIMEOUT}\n\
+         position_jump_degrees = 0.5\narrival_degrees = 0.05\n\
          meridian_margin_hours = 0.1\n\
          [phd2]\naddress = '{}'\nprofile = 'Guide'\nframe_width = 1280\nframe_height = 960\n\
-         camera = 'ZWO ASI Camera'\nmount = 'INDI Mount [EQMod Mount]'\nread_seconds = 2\n\
-         connect_seconds = 5\nstop_seconds = 5\npoll_seconds = 0.01\n\
-         settle_margin_seconds = 0.5\ncalibration_seconds = 10\nsettle_time_seconds = 0\n\
-         settle_timeout_seconds = 2\n\
+         camera = 'ZWO ASI Camera'\nmount = 'INDI Mount [EQMod Mount]'\nread_seconds = {limit}\n\
+         connect_seconds = {limit}\nstop_seconds = {limit}\npoll_seconds = 0.01\n\
+         settle_margin_seconds = {}\ncalibration_seconds = {}\nsettle_time_seconds = 0\n\
+         settle_timeout_seconds = {}\n\
          [centering]\ntolerance_degrees = 0.05\nmax_attempts = 2\nexposure_seconds = 0.8\n\
          gain = 139\noffset = 21\n\
          [solver]\npath = '{}'\ndatabase_dir = '{}'\nfield_height_degrees = 1.34\n\
          [meridian]\nh_max_seconds = 900\nh_end_seconds = 3600\ncutoff_lead_seconds = 60\n\
          exposure_margin_seconds = 120\n\
-         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
-         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 60\n\
-         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+         [deadlines]\ncamera_connect_seconds = {limit}\ncamera_command_seconds = {limit}\n\
+         cooler_command_seconds = {limit}\ncooling_wait_seconds = {limit}\n\
+         exposure_start_seconds = {limit}\nexposure_download_seconds = {limit}\n\
+         wheel_connect_seconds = {limit}\nfilter_change_seconds = {limit}\n",
         home.serving_lines(),
         indi.address(),
         phd2.address(),
+        settle.margin,
+        settle.calibration,
+        settle.timeout,
         solver.program().display(),
         databases.display(),
     )
@@ -381,6 +419,10 @@ struct Night {
 
 impl Night {
     fn new() -> Self {
+        Self::with_settle(SETTLES_WITHOUT_GIVING_UP)
+    }
+
+    fn with_settle(settle: SettleLimits) -> Self {
         let indi = fake();
         indi.set_image(image_of_800_ms());
         indi.set_sidereal_time(LST);
@@ -394,7 +436,7 @@ impl Night {
             Run::new(&solved(target()), 0),
         ]);
         let configure = |home: &common::TempHome, indi: &FakeIndiServer| {
-            configuration(home, indi, &phd2, &solver)
+            configuration(home, indi, &phd2, &solver, settle)
         };
         let core = Core::start_with(indi, configure);
         Self { core, phd2, solver }
@@ -429,6 +471,42 @@ fn night_plan() -> Value {
         {"type": "dark", "seconds": LIGHT, "count": 2, "gain": 139, "offset": 21},
         {"type": "bias", "seconds": LIGHT, "count": 1, "gain": 139, "offset": 21},
     ]}})
+}
+
+/// Every deadline of a night's configuration is a long one (at least 30 s), except what the
+/// test of the giving up shortens on purpose, so that a loaded runner cannot
+/// end a step the test did not mean to end.
+#[test]
+fn no_deadline_of_a_night_is_short_enough_for_a_loaded_runner_to_pass() {
+    let indi = fake();
+    let phd2 = FakePhd2Server::start().unwrap();
+    let solver = FakeSolver::new();
+    let home = common::TempHome::new();
+    let text = configuration(&home, &indi, &phd2, &solver, SETTLES_WITHOUT_GIVING_UP);
+    let mut limits = 0;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(" = ") else {
+            continue;
+        };
+        // An interval and a time to hold, not deadlines.
+        // The mount's `settle_seconds` is how long the axes stay stopped, which the
+        // cutoff lead has to hold, not a deadline.
+        let not_a_deadline = [
+            "poll_seconds",
+            "settle_time_seconds",
+            "exposure_seconds",
+            "settle_seconds",
+        ];
+        if !key.ends_with("_seconds") || not_a_deadline.contains(&key) {
+            continue;
+        }
+        let Ok(seconds) = value.trim().parse::<f64>() else {
+            continue;
+        };
+        limits += 1;
+        assert!(seconds >= f64::from(STATUS_TIMEOUT), "{key} = {seconds}");
+    }
+    assert!(limits >= 20, "only {limits} deadlines found");
 }
 
 #[test]
@@ -817,7 +895,7 @@ fn a_guider_lost_during_settling_starts_no_exposure_sends_nothing_and_asks() {
         Loss::GuidingStopped,
         Loss::SettleDoneNeverSent,
     ] {
-        let night = Night::new();
+        let night = Night::with_settle(GIVES_UP_ON_THE_SETTLE);
         let (core, phd2) = (&night.core, &night.phd2);
         let body = core.body("start", night_plan());
         assert_eq!(core.send(&body).1["outcome"], "needs_confirmation");
@@ -953,10 +1031,10 @@ fn capture_only(home: &common::TempHome, indi: &FakeIndiServer) -> String {
         "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
          [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
          [indi]\naddress = '{}'\n\
-         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
-         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
-         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+         [deadlines]\ncamera_connect_seconds = {DEADLINE}\ncamera_command_seconds = {DEADLINE}\n\
+         cooler_command_seconds = {DEADLINE}\ncooling_wait_seconds = {DEADLINE}\n\
+         exposure_start_seconds = {DEADLINE}\nexposure_download_seconds = {DEADLINE}\n\
+         wheel_connect_seconds = {DEADLINE}\nfilter_change_seconds = {DEADLINE}\n",
         home.serving_lines(),
         indi.address()
     )
