@@ -2373,6 +2373,9 @@ fn a_stop_withdrawing_an_unconfirmed_replacement_keeps_the_finished_cutoff() {
         state["mount"]["readings"]["tracking"]["value"] == "on"
     });
     rig.claim_with_no_session();
+    // What that cutoff reports of itself is not pinned here.
+    let text = rig.prompt("mount_state")["text"].clone();
+    assert!(text.as_str().unwrap().contains(TAKES_OVER), "{text}");
     rig.confirm("mount_state");
     let state = rig.core.until("the earlier cutoff said", |state| {
         state["mount"]["cutoff_in_force"].is_string()
@@ -2380,6 +2383,73 @@ fn a_stop_withdrawing_an_unconfirmed_replacement_keeps_the_finished_cutoff() {
     let note = state["mount"]["cutoff_in_force"].as_str().unwrap();
     assert!(note.contains("mount command"), "{note}");
     assert_eq!(state["session"], Value::Null, "{state:#}");
+}
+
+/// What a question about the mount's state says of a cutoff it takes over.
+const TAKES_OVER: &str = "takes over the cutoff of an earlier confirmation";
+
+fn assert_names_the_takeover(prompt: &Value) {
+    let text = prompt["text"].as_str().unwrap();
+    assert!(
+        text.contains(TAKES_OVER) && text.contains("tracking was confirmed off"),
+        "{text}"
+    );
+}
+
+/// Issue #547: the new claim's question names the finished cutoff that
+/// confirming it takes over, in a session and with none.
+#[test]
+fn a_new_claims_question_names_the_earlier_cutoff_it_takes_over() {
+    let rig = Rig::kept_after_a_cutoff();
+    rig.set_sidereal_time(LST);
+    rig.claim_with_no_session();
+    assert_names_the_takeover(&rig.prompt("mount_state"));
+
+    let rig = Rig::kept_after_a_cutoff();
+    rig.set_sidereal_time(LST);
+    rig.open(json!([darks(1)]));
+    assert_names_the_takeover(&rig.prompt("mount_state"));
+}
+
+/// A cutoff that finishes while the question is open is named by a new
+/// question: the one that did not name it can no longer be answered. Nothing
+/// is confirmed or sent by that answer.
+#[test]
+fn a_cutoff_that_finishes_under_an_open_question_is_named_by_a_new_one() {
+    for with_session in [true, false] {
+        let (rig, session) = Rig::tracking_darks();
+        rig.confirm_mount();
+        if with_session {
+            rig.open(json!([darks(1)]));
+        } else {
+            rig.lose_the_session(&session);
+            rig.claim_with_no_session();
+        }
+        let asked = rig.prompt("mount_state");
+        let text = asked["text"].as_str().unwrap();
+        assert!(!text.contains(TAKES_OVER), "{text}");
+
+        rig.past_the_limit();
+        let renewed = rig.core.until("the takeover named", |state| {
+            state["prompt"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(TAKES_OVER))
+        })["prompt"]
+            .clone();
+        assert_eq!(renewed["kind"], "mount_state");
+        assert_names_the_takeover(&renewed);
+        assert_ne!(renewed["id"], asked["id"]);
+
+        let sent = commanded(&rig.core.server, MOUNT);
+        let (status, said) = rig
+            .core
+            .command("confirm", json!({"prompt_id": asked["id"]}));
+        assert_eq!(status, 409, "{said}");
+        let state = rig.core.state();
+        assert_eq!(state["prompt"]["id"], renewed["id"], "{state:#}");
+        rig.confirm("mount_state");
+        assert_eq!(commanded(&rig.core.server, MOUNT), sent);
+    }
 }
 
 /// The cutoff of the claim itself is offered too, once it has finished.
@@ -3595,6 +3665,46 @@ fn a_cutoff_whose_stop_leaves_the_mount_tracking_is_sent_nothing_and_stays_said(
         cutoff.contains("tracking was not confirmed off"),
         "{state:#}"
     );
+}
+
+/// Issues #546 and #547: a cutoff the Stop cut into is taken over as not
+/// confirmed, and the new claim's question says so, in a session and with none.
+#[test]
+fn a_new_claims_question_names_a_cutoff_that_a_stop_cut_into() {
+    for with_session in [true, false] {
+        let rig = Rig::awaiting_phd2(|text| {
+            let abort = "abort_seconds = 10\n";
+            assert!(text.contains(abort));
+            text.replace(abort, "abort_seconds = 2\n")
+        });
+        // The mount goes on tracking, so the cutoff's end is not seen.
+        rig.core.server.ignore_next(MOUNT, ABORT);
+        rig.core.server.ignore_next(MOUNT, ABORT);
+        rig.core.stop();
+        rig.core.until("the stop", |state| {
+            state["stop"]["mount"]["state"].is_string()
+        });
+        rig.set_sidereal_time(LST);
+        if with_session {
+            rig.core.done("resume", json!({}));
+        } else {
+            let other = rig.core.state()["session"].as_str().unwrap().to_owned();
+            rig.lose_the_session(&other);
+            rig.claim_with_no_session();
+        }
+        let text = rig.prompt("mount_state")["text"].clone();
+        let text = text.as_str().unwrap();
+        assert!(
+            text.contains(TAKES_OVER) && text.contains("tracking was not confirmed off"),
+            "{with_session}: {text}"
+        );
+        let sent = commanded(&rig.core.server, MOUNT);
+        rig.confirm("mount_state");
+        rig.core.until("the earlier cutoff said", |state| {
+            state["mount"]["cutoff_in_force"].is_string()
+        });
+        assert_eq!(commanded(&rig.core.server, MOUNT), sent, "{with_session}");
+    }
 }
 
 /// Issue #546: the same claim is kept beside a claim of the `mount` command,
