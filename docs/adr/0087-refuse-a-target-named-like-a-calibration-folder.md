@@ -1,7 +1,7 @@
 # 0087. Refuse a target named like a calibration folder
 
-- Status: Proposed
-- Date: 2026-12-11
+- Status: Accepted
+- Date: 2026-12-12
 
 ## Context
 
