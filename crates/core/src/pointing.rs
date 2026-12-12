@@ -603,8 +603,10 @@ pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch = GS> {
     /// Light frames saved in each block of the plan.
     lights: BTreeMap<usize, u32>,
     dither_due: bool,
-    /// The next `guide` calibrates, as the operator asked.
-    recalibrate: bool,
+    /// The next `guide` calibrates, as the operator asked: the gate's count
+    /// of Stops when they did. A later Stop drops it, as it does the guider's
+    /// confirmation, and the offer is made again.
+    recalibrate: Option<u64>,
     /// The number of the last second-side cutoff the sequence paused for.
     said_cutoff: u64,
 }
@@ -651,7 +653,7 @@ where
             sides: BTreeMap::new(),
             lights: BTreeMap::new(),
             dither_due: false,
-            recalibrate: false,
+            recalibrate: None,
             said_cutoff: 0,
         }
     }
@@ -796,10 +798,11 @@ where
     }
 
     /// The operator says PHD2 may calibrate, which moves the mount: the next
-    /// `guide` does. Only an operator's press may call it.
+    /// `guide` does, unless a Stop comes first. Only an operator's press may
+    /// call it.
     pub fn approve_recalibration(&mut self) -> Result<(), String> {
         self.gate.confirm_recalibration()?;
-        self.recalibrate = true;
+        self.recalibrate = Some(self.gate.stops());
         self.guiding = false;
         Ok(())
     }
@@ -1303,14 +1306,14 @@ where
                 frames,
                 ..Health::default()
             };
-            let recalibrate = self.recalibrate;
+            let recalibrate = self.recalibrate == Some(self.gate.stops());
             let still = || self.health().lost.is_none() && go_on();
             let command = gate.guide_while(self.settings.settle, recalibrate, None, &still);
             let ended = Self::beside(self.monitor(None, false, timer), command).await;
             let ended = self.settled("guiding", ended);
             // The confirmation for a calibration is used up by an attempt.
             if ended.as_ref().err().is_none_or(|(_, sent)| *sent) {
-                self.recalibrate = false;
+                self.recalibrate = None;
             }
             ended.map_err(|(pause, _)| pause)?;
             self.guiding = true;

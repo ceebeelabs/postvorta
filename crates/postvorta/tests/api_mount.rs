@@ -3233,6 +3233,45 @@ fn a_recalibration_offered_pause_keeps_its_question_first_and_the_flip_follows_i
         .until("the flip's go-to", |_| rig.mount_sent(GOTO) > sent.0);
 }
 
+/// Issue #564: a Stop that comes before the calibrating `guide` drops the
+/// recalibration the operator confirmed. Resumed, the sequence offers it again
+/// and calibrates only on a new answer.
+#[test]
+fn a_stop_drops_a_confirmed_recalibration_and_it_is_offered_anew() {
+    let rig = Rig::start();
+    rig.core.server.ok_before_image(Duration::from_millis(500));
+    rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    // Holds the client's reads before the calibrating `guide`.
+    rig.phd2
+        .before_reply("get_settling", &[], Duration::from_secs(3));
+    let reads = rig.phd2_sent("get_settling");
+    let guides = rig.phd2_sent("guide");
+    rig.confirm("recalibration");
+    rig.core.until("the client's reads", |_| {
+        rig.phd2_sent("get_settling") > reads
+    });
+    rig.core.stop();
+    rig.core.until("the stop", |state| {
+        state["status"] == "stopped" && state["stop"]["mount"]["state"] == "done"
+    });
+    assert_eq!(rig.phd2_sent("guide"), guides);
+    // The first resume finds the mount stopped by the Stop; the next one
+    // asks for the target again.
+    rig.core.done("resume", json!({}));
+    rig.core.until("the pause for a stopped mount", |state| {
+        state["pause"]["kind"] == "not_tracking"
+    });
+    rig.core.done("resume", json!({}));
+    rig.confirm("target");
+    rig.prompt("recalibration");
+    assert_eq!(rig.phd2_sent("guide"), guides);
+    rig.confirm("recalibration");
+    rig.core
+        .until("the calibrating guide", |_| rig.phd2_sent("guide") > guides);
+}
+
 /// CRC-32 (IEEE), as a journal line starts with it
 /// (docs/06-session-journal.md, "Form").
 fn crc32(bytes: &[u8]) -> u32 {

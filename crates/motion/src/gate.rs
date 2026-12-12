@@ -161,10 +161,12 @@ pub trait Attachment: Send + Sync {
     /// read, which it is not while the connection is lost and until it has
     /// been made again and read. It sends nothing.
     fn reads_state(&self) -> Option<bool>;
-    /// Drops an unused confirmation of a connect
-    /// ([`GuiderControl::revoke_connect_confirmation`]). Without a guider,
-    /// nothing.
-    fn revoke_connect_confirmation(&self);
+    /// Drops the unused confirmations that a Stop takes back, of a connect
+    /// ([`GuiderControl::revoke_connect_confirmation`]) and of a
+    /// recalibration
+    /// ([`GuiderControl::revoke_recalibration_confirmation`]). Without a
+    /// guider, nothing.
+    fn revoke_on_stop(&self);
 }
 
 /// No guider is attached: a go-to does not involve one.
@@ -188,7 +190,7 @@ impl Attachment for NoGuider {
         None
     }
 
-    fn revoke_connect_confirmation(&self) {}
+    fn revoke_on_stop(&self) {}
 }
 
 /// The guider's command object, moved into the gate, and its reports.
@@ -215,8 +217,9 @@ impl<GC: GuiderControl, GS: GuiderStatus> Attachment for Guided<GC, GS> {
         Some(self.status.report().state.settled().is_some())
     }
 
-    fn revoke_connect_confirmation(&self) {
+    fn revoke_on_stop(&self) {
         self.control.revoke_connect_confirmation();
+        self.control.revoke_recalibration_confirmation();
     }
 }
 
@@ -1807,9 +1810,9 @@ where
         let mut mount_ended = Some(mount_ended);
         let mut guider_ended = Some(guider_ended);
         self.observe();
-        // Before the Stop is counted: a connect of PHD2 that begins after it
-        // must not find an answer given before it.
-        self.guider.revoke_connect_confirmation();
+        // Before the Stop is counted: a connect of PHD2 or a calibration that
+        // begins after it must not find an answer given before it.
+        self.guider.revoke_on_stop();
         let (sent, interrupted) = self.lock().begin_stop(self.deadlines.stop);
         let intent = Intent {
             step: Step::Stop,
@@ -1920,7 +1923,7 @@ where
     /// taken for a change that nothing explains.
     pub fn note_stop_sent_elsewhere(&self) {
         self.observe();
-        self.guider.revoke_connect_confirmation();
+        self.guider.revoke_on_stop();
         let interrupted = {
             let mut inner = self.lock();
             // What the Stop did is for the reports: there is no answer of it
@@ -1977,8 +1980,9 @@ where
         Ok(id)
     }
 
-    /// How many times the operator has pressed Stop.
-    fn stops(&self) -> u64 {
+    /// How many times the operator has pressed Stop, at this gate or one it
+    /// is told of.
+    pub fn stops(&self) -> u64 {
         self.lock().stops
     }
 
@@ -2048,7 +2052,7 @@ where
     /// The operator's answer that PHD2 may calibrate, which moves the mount,
     /// for the one `guide` with `recalibrate: true` that follows
     /// ([`GuiderControl::confirm_recalibration`]). Only an operator's press
-    /// may call it.
+    /// may call it. A Stop drops it if no `guide` has used it.
     pub fn confirm_recalibration(&self) -> Result<(), String> {
         self.guider.control.confirm_recalibration()
     }
