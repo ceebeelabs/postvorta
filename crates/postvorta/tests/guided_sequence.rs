@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use postvorta::config::{Meridian, Solver as SolverConfig};
 use postvorta::wiring::{
@@ -40,7 +40,7 @@ use postvorta_model::{
 };
 use postvorta_motion::{Alert, Guided, Limits, NoRoom, Phase, State, TrackingOff};
 use postvorta_phd2::{Client as Phd2Client, Control, Deadlines as Phd2Deadlines, Expected};
-use postvorta_store::journal::SessionStart;
+use postvorta_store::journal::{SessionStart, utc};
 use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
 use postvorta_testkit::phd2::FakePhd2Server;
 use postvorta_testkit::solver::{FakeSolver, NO_SOLUTION_INI, Run};
@@ -1089,6 +1089,59 @@ fn a_star_loss_past_the_limit_pauses_a_watch_that_has_fallen_behind() {
                 "{marks:#?}"
             );
         }
+    });
+}
+
+/// The watch notices a loss while it waits for the disk to take an earlier
+/// mark, so it can submit the record only long after: the record is still
+/// dated by when it was noticed.
+#[test]
+fn a_mark_that_had_to_wait_is_dated_by_when_the_watch_noticed_the_loss() {
+    runtime(async {
+        let options = Options {
+            // Far longer than the loss, however slow the runner.
+            star_loss: Duration::from_secs(60),
+            ..Options::default()
+        };
+        let (mut seq, bench) = bench(&one_target(2, 0), options).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        bench.indi.hang_exposure_after(1);
+        let (ended, (before, after)) = tokio::join!(run(&mut seq, &mut events), async {
+            bench.exposing(2).await;
+            let held = bench.spy.stall_record("guiding_interrupted");
+            bench.phd2.lose_star(Some(5));
+            held.reached().await;
+            // The watch cannot take in events now. It goes on reading PHD2's
+            // app state, which is where it notices this.
+            let read = bench.phd2_sent("get_app_state");
+            let before = SystemTime::now();
+            bench.phd2.stop_guiding();
+            // The third request from here follows a whole reply that says so.
+            bench.phd2_receives("get_app_state", read + 3).await;
+            let after = SystemTime::now();
+            // So that a record dated by when it was written is after `after`.
+            sleep(Duration::from_millis(500)).await;
+            held.release.send(()).unwrap();
+            bench
+                .written_saying("guiding_interrupted", "\"pauses\":true")
+                .await;
+            bench.indi.finish_exposure(CAMERA);
+            (before, after)
+        });
+        assert!(matches!(paused(ended), Pause::GuiderLost(_)));
+        let marks = bench.marks();
+        assert_eq!(marks.len(), 2, "{marks:#?}");
+        // Each line is a checksum and then the record.
+        let json = &marks[1][marks[1].find('{').unwrap()..];
+        let record: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(record["pauses"], true, "{marks:#?}");
+        let at = record["at"].as_str().unwrap();
+        let (before, after) = (utc(before).unwrap(), utc(after).unwrap());
+        assert!(
+            *before <= *at && *at <= *after,
+            "{at} is not between {before} and {after}"
+        );
     });
 }
 
