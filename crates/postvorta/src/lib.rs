@@ -383,14 +383,17 @@ mod tests {
         }
     }
 
-    /// Runs the core and its server on one thread, with one blocking thread,
-    /// which `before` may take to hold the listing back, while `client` looks.
-    /// A `lister` lists in the place of the real one.
+    /// A limit of a listing that a test which holds one back does not reach.
+    const HELD: Duration = Duration::from_secs(60);
+
+    /// Runs the core and its server on one thread while `client` looks. A
+    /// `lister` lists in the place of the real one, and each listing is waited
+    /// for no longer than `limit`.
     fn serving<F: Future<Output = ()>>(
         folder: &Folder,
         config: Arc<Config>,
         lister: Option<engine::Lister>,
-        before: impl FnOnce(),
+        limit: Duration,
         writers: Writers,
         client: impl FnOnce(SocketAddr, String, watch::Receiver<Arc<str>>) -> F,
     ) {
@@ -398,8 +401,9 @@ mod tests {
             if let Some(lister) = lister {
                 core.list_with(lister);
             }
+            core.limit_listing(limit);
         };
-        serving_with(folder, config, arrange, before, writers, client);
+        serving_with(folder, config, arrange, writers, client);
     }
 
     /// [`serving`], with `arrange` to change the core before it runs.
@@ -407,7 +411,6 @@ mod tests {
         folder: &Folder,
         config: Arc<Config>,
         arrange: impl FnOnce(&mut engine::Engine),
-        before: impl FnOnce(),
         writers: Writers,
         client: impl FnOnce(SocketAddr, String, watch::Receiver<Arc<str>>) -> F,
     ) {
@@ -418,11 +421,9 @@ mod tests {
         let checker = token::Checker::start(folder.0.clone()).unwrap();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .max_blocking_threads(1)
             .build()
             .unwrap()
             .block_on(async {
-                before();
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let (commands, inbox) = Commands::new("a-run".to_owned());
@@ -469,7 +470,7 @@ mod tests {
         loop {
             let mut line = String::new();
             assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-            // Not the heartbeat of a quiet stream.
+            // Not the keep-alive, which comes while the state does not change.
             if let Some(data) = line.strip_prefix("data: ")
                 && data.trim_end() != "alive"
             {
@@ -486,15 +487,12 @@ mod tests {
         let start = UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap();
         let session = SessionId::new(start, [1, 2, 3]).to_string();
         fs::create_dir(folder.0.join("data").join(&session)).unwrap();
-        let (release, held) = mpsc::channel::<()>();
-        let hold = move || {
-            tokio::task::spawn_blocking(move || held.recv());
-        };
+        let (lister, _begun, release) = held_back(0);
         serving(
             &folder,
             folder.config(),
-            None,
-            hold,
+            Some(lister),
+            HELD,
             Writers::default(),
             async move |address, token, _| {
                 let mut stream = events(address, &token).await;
@@ -539,7 +537,7 @@ mod tests {
             &folder,
             config,
             None,
-            || {},
+            HELD,
             Writers::default(),
             async |address, token, _| {
                 let mut stream = events(address, &token).await;
@@ -677,7 +675,7 @@ mod tests {
             &folder,
             config,
             Some(lister),
-            || {},
+            HELD,
             Writers::default(),
             async |address, token, _| {
                 connect_mount(indi.address()).await;
@@ -713,7 +711,7 @@ mod tests {
             &folder,
             folder.config(),
             Some(lister),
-            || {},
+            HELD,
             Writers::default(),
             async |address, token, _| {
                 until("the listing", || begun.try_recv().is_ok()).await;
@@ -774,7 +772,7 @@ mod tests {
             &folder,
             config,
             Some(lister),
-            || {},
+            HELD,
             Writers::default(),
             async |address, token, _| {
                 connect_mount(indi.address()).await;
@@ -857,7 +855,7 @@ mod tests {
             &folder,
             config,
             Some(lister),
-            || {},
+            HELD,
             Writers::default(),
             async |address, token, _| {
                 let mut stream = events(address, &token).await;
@@ -884,6 +882,210 @@ mod tests {
                 assert!(messages.iter().any(|m| m["text"] == why), "{after:#}");
             },
         );
+    }
+
+    /// A lister whose listing numbered `hung`, counted from 0, never returns,
+    /// as on a hung disk, and which says when that one has begun.
+    fn never_returns(hung: usize) -> (engine::Lister, mpsc::Receiver<()>) {
+        let (begun, has_begun) = mpsc::channel();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let lister: engine::Lister = Arc::new(move |root| {
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == hung {
+                begun.send(()).unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            engine::read_sessions(root)
+        });
+        (lister, has_begun)
+    }
+
+    fn gave_up(limit: Duration) -> String {
+        let seconds = limit.as_secs();
+        format!("the sessions could not be listed: the data root did not answer within {seconds} s")
+    }
+
+    fn said(state: &Value, text: &str) -> bool {
+        let messages = state["messages"].as_array().unwrap();
+        messages.iter().any(|m| m["text"] == text)
+    }
+
+    /// Sends a command of `kind` with the members of `more`.
+    async fn command(
+        address: SocketAddr,
+        token: &str,
+        id: &str,
+        kind: &str,
+        mut more: Value,
+    ) -> String {
+        more["command_id"] = json!(id);
+        more["run_id"] = json!("a-run");
+        more["type"] = json!(kind);
+        post(address, token, "/api/commands", &more.to_string()).await
+    }
+
+    // Issue #535, with the limit the core runs with.
+    #[test]
+    fn a_first_listing_that_never_returns_is_given_up_and_commands_are_taken() {
+        let folder = Folder::new("never-first");
+        let (lister, _begun) = never_returns(0);
+        serving(
+            &folder,
+            folder.config(),
+            Some(lister),
+            engine::LIST_LIMIT,
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                let state = state_where(&mut stream, |s| s["status"] == "idle").await;
+                assert_eq!(state.get("sessions"), Some(&Value::Null), "{state:#}");
+                assert!(said(&state, &gave_up(engine::LIST_LIMIT)), "{state:#}");
+
+                let answer = command(address, &token, "a", "list_sessions", json!({})).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                state_where(&mut stream, |s| s["sessions"] == json!([])).await;
+            },
+        );
+    }
+
+    // Issue #535.
+    #[test]
+    fn a_listing_after_a_start_that_never_returns_is_given_up() {
+        let folder = Folder::new("never-start");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n\
+             [camera]\ndevice = '{CAMERA}'\nserial = 'EXAMPLE-CAMERA-0001'\n\
+             [filter_wheel]\nnone = true\n\
+             [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+             cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+             exposure_start_seconds = 5\nexposure_download_seconds = 5\n",
+            folder.0.join("data").display(),
+            indi.address(),
+        );
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let (lister, _begun) = never_returns(1);
+        let limit = Duration::from_secs(2);
+        serving(
+            &folder,
+            config,
+            Some(lister),
+            limit,
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let dark = json!({
+                    "type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21,
+                });
+                let plan = json!({ "plan": { "cooling": null, "blocks": [dark] } });
+                let answer = command(address, &token, "a", "start", plan).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+
+                // The session opens and runs without the list, up to its first
+                // question.
+                let state = state_where(&mut stream, |s| s["status"] == "paused").await;
+                assert_eq!(state.get("sessions"), Some(&Value::Null), "{state:#}");
+                assert!(said(&state, &gave_up(limit)), "{state:#}");
+
+                let answer = command(address, &token, "b", "list_sessions", json!({})).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                state_where(&mut stream, |s| s["sessions"] == json!([state["session"]])).await;
+            },
+        );
+    }
+
+    // Issue #535. A kept claim's cutoff stops tracking while the sessions are
+    // listed, so the stand-down is due: it is offered once the listing is given
+    // up, and its answer is taken.
+    #[test]
+    fn a_stand_down_due_during_a_listing_that_never_returns_is_offered_after_the_limit() {
+        let folder = Folder::new("never-asked");
+        let indi = FakeIndiServer::start().unwrap();
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = mounted_config(&folder, indi.address(), phd2.address());
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let (lister, begun) = never_returns(1);
+        let limit = Duration::from_secs(8);
+        serving(
+            &folder,
+            config,
+            Some(lister),
+            limit,
+            Writers::default(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                track(indi.address()).await;
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                command(address, &token, "a", "mount", json!({})).await;
+                for (id, kind) in [("b", "cutoff_limit"), ("c", "mount_state")] {
+                    let asked = state_where(&mut stream, |s| s["prompt"]["kind"] == kind).await;
+                    let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                    let answer = command(address, &token, id, "confirm", prompt).await;
+                    assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                }
+                let tracking = state_where(&mut stream, |s| {
+                    s["mount"]["cutoff_running"] == true
+                        && s["mount"]["readings"]["position"]["state"] == "settled"
+                })
+                .await;
+                assert_eq!(tracking["prompt"], Value::Null, "{tracking:#}");
+                let ra = &tracking["mount"]["readings"]["position"]["value"]["ra_hours"];
+                let ra = ra.as_f64().unwrap();
+                let before = mount_had(&indi).len();
+
+                let listing = command(address, &token, "d", "list_sessions", json!({}));
+                let meanwhile = async {
+                    until("the listing", || begun.try_recv().is_ok()).await;
+                    // Past `h_max_seconds` less the lead.
+                    indi.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+                    let cut = state_where(&mut stream, |s| {
+                        s["mount"]["cutoff"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("tracking was confirmed off"))
+                    })
+                    .await;
+                    // Still listing: no offer is made yet.
+                    assert!(!said(&cut, &gave_up(limit)), "{cut:#}");
+                    assert_eq!(cut["prompt"], Value::Null, "{cut:#}");
+                };
+                let (answer, ()) = tokio::join!(listing, meanwhile);
+                assert!(answer.contains(&gave_up(limit)), "{answer}");
+
+                let asked =
+                    state_where(&mut stream, |s| s["prompt"]["kind"] == "cutoff_stand_down").await;
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let answer = command(address, &token, "e", "confirm", prompt).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                // The cutoff's one command: neither the listing nor the
+                // stand-down sends the mount anything.
+                assert_eq!(mount_had(&indi)[before..], ["TELESCOPE_TRACK_STATE"]);
+            },
+        );
+    }
+
+    /// Starts tracking as another client would.
+    async fn track(indi: SocketAddr) {
+        let (client, mut claims) = Client::new(indi);
+        client.connect(Duration::from_secs(20)).await.unwrap();
+        let handle = claims.take(MOUNT).unwrap();
+        let on = Command::Switch(vec![("TRACK_ON".to_string(), true)]);
+        let waiting = async {
+            let within = Duration::from_secs(1);
+            // Only a refusal means that nothing was sent.
+            while matches!(
+                handle
+                    .send("TELESCOPE_TRACK_STATE", on.clone(), within)
+                    .await,
+                Outcome::Refused(_)
+            ) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(20), waiting).await.unwrap();
     }
 
     fn list_again(id: &str) -> String {
@@ -915,7 +1117,7 @@ mod tests {
             &folder,
             config,
             Some(lister),
-            || {},
+            HELD,
             Writers::default(),
             async |address, token, _| {
                 connect_mount(indi.address()).await;
@@ -961,7 +1163,7 @@ mod tests {
             &folder,
             config,
             Some(lister),
-            || {},
+            HELD,
             Writers::default(),
             async |address, token, _| {
                 connect_mount(indi.address()).await;
@@ -1049,7 +1251,7 @@ mod tests {
             &folder,
             config,
             None,
-            || {},
+            HELD,
             writers.clone(),
             async |address, token, _| {
                 connect_mount(indi.address()).await;
@@ -1113,7 +1315,6 @@ mod tests {
             &folder,
             config,
             |core| core.record_with(recorder),
-            || {},
             Writers::default(),
             async |address, token, _| {
                 // The driver is left disconnected, so that the core asks to
