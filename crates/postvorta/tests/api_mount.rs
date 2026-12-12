@@ -24,7 +24,7 @@ use postvorta_testkit::indi::{
     CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, MOUNT, Member, Property, State as PulseState,
 };
 use postvorta_testkit::phd2::{FakePhd2Server, app_state};
-use postvorta_testkit::solver::{FakeSolver, Run};
+use postvorta_testkit::solver::{FakeSolver, NO_SOLUTION_INI, Run};
 use rig::{
     CAMERA_SERIAL, WHEEL_SERIAL, commanded, dark_of, delivery, exposures, fake, image_of_800_ms,
     solved,
@@ -3003,6 +3003,135 @@ fn the_flip_is_not_offered_after_a_restart_for_a_mount_that_is_not_where_it_was_
     assert_eq!(journal.matches("\"kind\":\"flip\"").count(), 0, "{journal}");
 }
 
+impl Rig {
+    /// The mount commands sent so far: go-tos, tracking and aborts.
+    fn mount_commands(&self) -> (usize, usize, usize) {
+        (
+            self.mount_sent(GOTO),
+            self.mount_sent(TRACK),
+            self.mount_sent(ABORT),
+        )
+    }
+
+    /// The sidereal time set `seconds` past the target's meridian crossing,
+    /// from the position the mount reports.
+    fn past_the_meridian_by(&self, seconds: f64) {
+        let state = self.core.state();
+        let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
+            .as_f64()
+            .unwrap();
+        self.core
+            .server
+            .set_sidereal_time((ra + seconds / 3600.0).rem_euclid(24.0));
+    }
+
+    /// Waits long enough for the periodic offer to have run several times.
+    fn let_the_offer_run(&self) {
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Issue #365, ADR 0083: a pause on `not_centered` asks no flip question and
+/// shows no reason for it, though the target is past `H_min`: a target that
+/// was not centered is not one the sequence may flip from (a failed centering
+/// leaves no held or adopted target, so the gate cannot offer), and nothing is
+/// sent to the mount. The pause is not among those that offer the flip.
+#[test]
+fn a_not_centered_pause_asks_no_flip_question_and_shows_no_reason() {
+    let rig = Rig::start();
+    rig._solver.script(&[Run::new(NO_SOLUTION_INI, 1)]);
+    rig.open(json!([lights(2)]));
+    rig.to_the_target();
+    rig.confirm("target");
+    let state = rig.core.until("the pause", |state| {
+        state["pause"]["kind"] == "not_centered"
+    });
+    assert!(state["prompt"]["kind"] != "flip", "{state:#}");
+    rig.past_the_meridian_by(600.0);
+    let sent = rig.mount_commands();
+    rig.let_the_offer_run();
+    let state = rig.core.state();
+    assert_eq!(state["pause"]["kind"], "not_centered", "{state:#}");
+    assert!(state["prompt"].is_null(), "{state:#}");
+    let said = state["messages"].to_string();
+    assert!(!said.contains("the flip is not offered"), "{said}");
+    assert_eq!(rig.mount_commands(), sent);
+}
+
+/// Issue #365, ADR 0083: on a lost guider the mount's question is asked, and
+/// no flip question is open beside it; nothing goes to the mount before the
+/// operator has answered.
+#[test]
+fn a_guider_lost_pause_asks_the_mount_question_first_and_sends_the_mount_nothing() {
+    let mut rig = Rig::waiting_for_images();
+    rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    rig.core.server.hang_exposure_after(0);
+    let before = exposures(&rig.core.server);
+    rig.confirm("recalibration");
+    rig.core
+        .until("the light", |_| exposures(&rig.core.server) > before);
+    rig.exposing();
+    // The target is past H_min while the light is taken.
+    rig.past_the_meridian_by(600.0);
+    let sent = rig.mount_commands();
+    rig.lose_phd2_and_have_it_back();
+    rig.exposing();
+    rig.core.server.finish_exposure(CAMERA);
+    rig.prompt("guider_connect");
+    let state = rig.core.state();
+    assert_eq!(state["pause"]["kind"], "guider_lost", "{state:#}");
+    rig.let_the_offer_run();
+    assert_eq!(rig.core.state()["prompt"]["kind"], "guider_connect");
+    assert_eq!(rig.mount_commands(), sent);
+    // The next question of the mount follows; the flip is not asked before.
+    rig.confirm("guider_connect");
+    rig.prompt("guider_recovery");
+    assert_eq!(rig.mount_commands(), sent);
+}
+
+/// Issue #365, ADR 0083: on `recalibration_offered` the recalibration
+/// question is always open, and answering it runs the sequence on, so the
+/// pause never offers the flip itself. Once it is answered the sequence stops
+/// at `no_room`, which offers the flip as before; nothing is sent to the
+/// mount until the operator answers that.
+#[test]
+fn a_recalibration_offered_pause_keeps_its_question_first_and_the_flip_follows_it() {
+    // A margin of 30 s makes the sequence stop 30 s before the window.
+    let rig = Rig::configured(&[], |text| {
+        text.replace(
+            "exposure_margin_seconds = 0.5",
+            "exposure_margin_seconds = 30",
+        )
+    });
+    rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    assert_eq!(
+        rig.core.state()["pause"]["kind"],
+        "recalibration_offered",
+        "{:#}",
+        rig.core.state()
+    );
+    rig.past_the_meridian_by(840.0 - 25.0);
+    let sent = rig.mount_commands();
+    rig.let_the_offer_run();
+    let state = rig.core.state();
+    assert_eq!(state["prompt"]["kind"], "recalibration", "{state:#}");
+    assert_eq!(rig.mount_commands(), sent);
+    rig.confirm("recalibration");
+    let flip = rig.prompt("flip");
+    assert!(flip["text"].as_str().unwrap().contains("east side"));
+    // Nothing went to the mount for the question.
+    assert_eq!(rig.mount_sent(GOTO), sent.0);
+    assert_eq!(rig.mount_sent(ABORT), sent.2);
+    // Answered, it goes to the mount.
+    rig.confirm("flip");
+    rig.core
+        .until("the flip's go-to", |_| rig.mount_sent(GOTO) > sent.0);
+}
+
 /// CRC-32 (IEEE), as a journal line starts with it
 /// (docs/06-session-journal.md, "Form").
 fn crc32(bytes: &[u8]) -> u32 {
@@ -4393,4 +4522,44 @@ fn at_start_the_files_of_the_thirty_most_recent_runs_are_kept() {
             .any(|name| name.contains("-r0.") || name.contains("-r2."))
     );
     assert!(names.iter().any(|name| name.contains("-r3.")));
+}
+
+/// Issue #365, ADR 0083: with PHD2's connection gone for good, the mount's
+/// questions cannot be read, and on the `guider_lost` pause the flip is
+/// offered: the target is past `H_min` and the mount is known, tracking, on
+/// the west side. Nothing is sent to the mount for the question, and an
+/// answer is refused while PHD2 is gone, with no go-to sent.
+#[test]
+fn a_guider_lost_pause_with_phd2_gone_offers_the_flip_and_sends_nothing_before_the_answer() {
+    let mut rig = Rig::waiting_for_images();
+    rig.open(json!([lights(2)]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    rig.core.server.hang_exposure_after(0);
+    let before = exposures(&rig.core.server);
+    rig.confirm("recalibration");
+    rig.core
+        .until("the light", |_| exposures(&rig.core.server) > before);
+    rig.exposing();
+    rig.past_the_meridian_by(600.0);
+    let sent = rig.mount_commands();
+    rig.phd2.go_away();
+    thread::sleep(Duration::from_millis(1500));
+    rig.core.server.finish_exposure(CAMERA);
+    let flip = rig.prompt("flip");
+    assert!(flip["text"].as_str().unwrap().contains("east side"));
+    let state = rig.core.state();
+    assert_eq!(state["pause"]["kind"], "guider_lost", "{state:#}");
+    rig.let_the_offer_run();
+    assert_eq!(rig.core.state()["prompt"]["kind"], "flip");
+    assert_eq!(rig.mount_commands(), sent);
+    // With PHD2 gone the flip cannot stop its capture first, so it is
+    // refused and no go-to is sent.
+    rig.confirm("flip");
+    let state = rig.core.until("the refusal", |state| {
+        state["pause"]["kind"] == "refused" && state["status"] == "paused"
+    });
+    let said = state["messages"].to_string();
+    assert!(said.contains("not connected to PHD2"), "{said}");
+    assert_eq!(rig.mount_sent(GOTO), sent.0);
 }
