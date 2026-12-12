@@ -4962,6 +4962,14 @@ fn an_unconfirmed_mount_on_the_second_side_is_alerted_and_sent_nothing() {
     assert_eq!((rig.mount_commands(), rig.phd2_sent("stop_capture")), sent);
     let state = rig.core.state();
     assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+    // The alert stays past the limit. Read once, so that an alert that went
+    // and came back later does not pass.
+    assert!(
+        state["mount"]["alert"]
+            .as_str()
+            .is_some_and(|text| text.contains("will not stop tracking")),
+        "{state:#}"
+    );
 }
 
 /// Issue #283: limits that cannot be used are refused at the start, with the
