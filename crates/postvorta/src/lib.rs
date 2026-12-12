@@ -351,8 +351,9 @@ mod tests {
     use postvorta_store::DataLock;
     use postvorta_store::fs::{Disk, FileSystem};
     use postvorta_store::journal::{Environment, Journal, SessionStart};
-    use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
+    use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT};
     use postvorta_testkit::phd2::FakePhd2Server;
+    use postvorta_testkit::solver::{FakeSolver, Run};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
@@ -623,13 +624,7 @@ mod tests {
     }
 
     async fn post(address: SocketAddr, token: &str, path: &str, body: &str) -> String {
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
-             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut stream = send(address, token, path, body).await;
         let mut answer = String::new();
         let read = stream.read_to_string(&mut answer);
         timeout(Duration::from_secs(20), read)
@@ -637,6 +632,18 @@ mod tests {
             .unwrap()
             .unwrap();
         answer
+    }
+
+    /// Sends a request and gives the stream its answer comes on.
+    async fn send(address: SocketAddr, token: &str, path: &str, body: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
     }
 
     /// The first snapshot from here on for which `done` holds.
@@ -1252,6 +1259,179 @@ mod tests {
                 },
             );
         }
+    }
+
+    /// A camera, wheel, mount, PHD2 and solver with all a light needs. The
+    /// deadlines are ones a loaded runner does not reach.
+    fn guided_config(
+        folder: &Folder,
+        indi: SocketAddr,
+        phd2: SocketAddr,
+        solver: &FakeSolver,
+    ) -> String {
+        let databases = folder.0.join("databases");
+        fs::create_dir_all(&databases).unwrap();
+        for n in 0..1476 {
+            fs::write(databases.join(format!("d50_{n:04}.1476")), b"x").unwrap();
+        }
+        format!(
+            "data_root = '{}'\n[indi]\naddress = '{indi}'\n\
+             [camera]\ndevice = '{CAMERA}'\nserial = 'EXAMPLE-CAMERA-0001'\n\
+             [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = 'EXAMPLE-WHEEL-0001'\n\
+             [mount]\ndevice = '{MOUNT}'\nconnect_seconds = 10\ngoto_seconds = 10\n\
+             slew_seconds = 20\ntracking_seconds = 1\nabort_seconds = 10\nsettle_seconds = 5\n\
+             status_timeout_seconds = 6\nposition_jump_degrees = 0.5\narrival_degrees = 0.05\n\
+             meridian_margin_hours = 0.1\n\
+             [phd2]\naddress = '{phd2}'\nprofile = 'Guide'\nframe_width = 1280\n\
+             frame_height = 960\ncamera = 'ZWO ASI Camera'\n\
+             mount = 'INDI Mount [EQMod Mount]'\nread_seconds = 60\nconnect_seconds = 60\n\
+             stop_seconds = 60\npoll_seconds = 0.01\nsettle_margin_seconds = 60\n\
+             calibration_seconds = 60\nsettle_time_seconds = 0\nsettle_timeout_seconds = 60\n\
+             [centering]\ntolerance_degrees = 0.05\nmax_attempts = 2\nexposure_seconds = 0.8\n\
+             gain = 139\noffset = 21\n\
+             [solver]\npath = '{}'\ndatabase_dir = '{}'\nfield_height_degrees = 1.34\n\
+             [meridian]\nh_max_seconds = 900\nh_end_seconds = 3600\ncutoff_lead_seconds = 60\n\
+             exposure_margin_seconds = 0.5\n\
+             [deadlines]\ncamera_connect_seconds = 60\ncamera_command_seconds = 60\n\
+             cooler_command_seconds = 60\ncooling_wait_seconds = 60\n\
+             exposure_start_seconds = 60\nexposure_download_seconds = 60\n\
+             wheel_connect_seconds = 60\nfilter_change_seconds = 60\n",
+            folder.0.join("data").display(),
+            solver.program().display(),
+            databases.display(),
+        )
+    }
+
+    /// Confirms the question of `kind` once it is asked.
+    async fn confirm(
+        address: SocketAddr,
+        token: &str,
+        stream: &mut BufReader<TcpStream>,
+        kind: &str,
+    ) {
+        let state = state_where(stream, |s| s["prompt"]["kind"] == kind).await;
+        let prompt = json!({ "prompt_id": state["prompt"]["id"] });
+        let answer = command(address, token, kind, "confirm", prompt).await;
+        assert!(answer.contains("\"status\":\"done\""), "{kind}: {answer}");
+    }
+
+    /// Issues #559 and #569: while the calibration record's save stalls, the
+    /// cutoff acts and Stop is sent. The limit of the save is one this test
+    /// does not reach, so a loaded runner does not end the save's wait first.
+    #[test]
+    fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
+        let folder = Folder::new("stalled-save");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        indi.set_serial(FILTER_WHEEL, Some("EXAMPLE-WHEEL-0001"));
+        // The centering exposure's delivery.
+        let mut image = delivery();
+        for (from, to) in [
+            ("                0.05", "                 0.8"),
+            ("'Dark Frame'", "'Light Frame'"),
+        ] {
+            let at = image.windows(from.len()).position(|w| w == from.as_bytes());
+            let at = at.unwrap();
+            image[at..at + to.len()].copy_from_slice(to.as_bytes());
+        }
+        indi.set_image(image);
+        // About an hour before the target's meridian.
+        indi.set_sidereal_time(5.0);
+        let phd2 = FakePhd2Server::start().unwrap();
+        let solver = FakeSolver::new();
+        // A solution at the target, written by hand.
+        let solved = b"PLTSOLVD=T\nCRPIX1=2328.5\nCRPIX2=1760.5\nCRVAL1=90\nCRVAL2=20\n\
+            CDELT1=-0.00038\nCDELT2=0.00038\nCROTA1=0.0\nCROTA2=0.0\nCD1_1=-0.00038\n\
+            CD1_2=0.0\nCD2_1=0.0\nCD2_2=0.00038\n\
+            CMDLINE=astap_cli -f frame.fits -o scratch/solve\n";
+        solver.script(&vec![Run::new(solved, 0); 8]);
+        let text = guided_config(&folder, indi.address(), phd2.address(), &solver);
+        let config = Arc::new(Config::parse(&text).unwrap());
+        // Opening it blocks until the other end is opened, as a disk that
+        // stalls would.
+        let part = folder.0.join("calibration.json.part");
+        let made = std::process::Command::new("mkfifo").arg(&part).status();
+        assert!(made.unwrap().success());
+        // Lets the save end when told to, or when the test fails. The time
+        // limit ends a save that holds this thread's runtime, which would
+        // otherwise hang the test.
+        let (release, released) = mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let _ = released.recv_timeout(Duration::from_secs(120));
+            fs::read(part).unwrap();
+        });
+        serving_with(
+            &folder,
+            config,
+            |core| core.open_with(Arc::new(|| Box::new(Disk)), Duration::from_secs(600)),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let light = json!({
+                    "type": "light", "target": "First", "filter_slot": 2, "seconds": 0.8,
+                    "count": 1, "gain": 139, "offset": 21,
+                    "position": { "ra_hours": 6.0, "dec_degrees": 20.0 },
+                });
+                let plan = json!({ "plan": { "cooling": null, "blocks": [light] } });
+                command(address, &token, "start", "start", plan).await;
+                for kind in [
+                    "cutoff_limit",
+                    "mount_connect",
+                    "mount_state",
+                    "guider_connect",
+                    "guiding",
+                    "dither_scale",
+                    "target",
+                    "recalibration",
+                ] {
+                    confirm(address, &token, &mut stream, kind).await;
+                }
+                let asked =
+                    state_where(&mut stream, |s| s["prompt"]["kind"] == "calibration_side").await;
+                let body = json!({
+                    "command_id": "side",
+                    "run_id": "a-run",
+                    "type": "confirm",
+                    "prompt_id": asked["prompt"]["id"],
+                })
+                .to_string();
+                let mut held = send(address, &token, "/api/commands", &body).await;
+                let confirming = tokio::spawn(async move {
+                    let mut answer = String::new();
+                    held.read_to_string(&mut answer).await.unwrap();
+                    answer
+                });
+                // The question is gone once the answer is taken, and with it
+                // the save has been begun.
+                let state = state_where(&mut stream, |s| {
+                    s["prompt"]["kind"] != "calibration_side"
+                        && s["mount"]["readings"]["position"]["state"] == "settled"
+                })
+                .await;
+                let ra = &state["mount"]["readings"]["position"]["value"]["ra_hours"];
+                let ra = ra.as_f64().unwrap();
+
+                // The cutoff is due, and acts.
+                let tracking = |indi: &FakeIndiServer| {
+                    let had = mount_had(indi);
+                    had.iter().filter(|n| *n == "TELESCOPE_TRACK_STATE").count()
+                };
+                let sent = tracking(&indi);
+                indi.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+                until("tracking off", || tracking(&indi) > sent).await;
+                post(address, &token, "/api/stop", "").await;
+                state_where(&mut stream, |s| s["stop"]["mount"]["state"] == "done").await;
+                let had = mount_had(&indi);
+                let aborts = had.iter().filter(|n| *n == "TELESCOPE_ABORT_MOTION");
+                assert_eq!(aborts.count(), 1, "{had:?}");
+                assert!(!confirming.is_finished(), "the save did not stall");
+
+                release.send(()).unwrap();
+                confirming.await.unwrap();
+            },
+        );
+        reader.join().unwrap();
     }
 
     /// Starts tracking as another client would.
