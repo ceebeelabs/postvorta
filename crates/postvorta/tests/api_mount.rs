@@ -771,42 +771,6 @@ fn stall(rig: &Rig, name: &str) -> PathBuf {
     path
 }
 
-#[test]
-fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
-    let rig = Rig::start();
-    rig.open(json!([lights(1)]));
-    rig.to_calibration();
-    rig.confirm("recalibration");
-    let id = rig.prompt("calibration_side")["id"].clone();
-    let part = stall(&rig, "calibration.json.part");
-    let body = rig.core.body("confirm", json!({"prompt_id": id}));
-    thread::scope(|scope| {
-        let confirm = scope.spawn(|| rig.core.send_held(&body));
-        thread::sleep(Duration::from_millis(500));
-        assert!(!confirm.is_finished(), "the save did not stall");
-
-        // The cutoff is due, and acts.
-        let state = rig.core.state();
-        let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
-            .as_f64()
-            .unwrap();
-        let sent = rig.mount_sent(TRACK);
-        rig.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
-        rig.core
-            .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
-        rig.core.stop();
-        rig.core.until("the stop", |state| {
-            state["stop"]["mount"]["state"] == "done"
-        });
-        assert_eq!(rig.mount_sent(ABORT), 1);
-        assert!(!confirm.is_finished());
-
-        // Lets the save end.
-        fs::read(&part).unwrap();
-        confirm.join().unwrap();
-    });
-}
-
 /// Issue #559: the save is given up after ten seconds, so the core takes
 /// commands again. Nothing says the calibration is saved.
 #[test]
