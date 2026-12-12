@@ -1,6 +1,6 @@
 # 0085. Correct the ADR 0068 link in ADR 0082
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-12
 
 ## Context
