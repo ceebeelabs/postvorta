@@ -120,3 +120,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0085](0085-correct-the-adr-0068-link-in-adr-0082.md) | Correct the ADR 0068 link in ADR 0082 | Accepted |
 | [0086](0086-settle-before-a-retried-caffeinate-is-said-to-run.md) | Say a retried caffeinate runs only after it has settled | Accepted |
 | [0087](0087-refuse-a-target-named-like-a-calibration-folder.md) | Refuse a target named like a calibration folder | Accepted |
+| [0089](0089-identify-the-mount-by-its-device-name-only.md) | Identify the mount by its device name only | Proposed |
