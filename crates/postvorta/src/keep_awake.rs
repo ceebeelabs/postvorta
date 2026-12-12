@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
@@ -19,6 +19,10 @@ use crate::log::{Event, Log};
 
 /// How often a running child is looked at. A choice, not a measurement.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// How long after a failure, or an early end, the child is started again,
+/// for as long as it is wanted and with no limit on tries. The owner's choice.
+const RETRY_EVERY: Duration = Duration::from_secs(10);
 
 /// What is known of the child.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,11 +49,16 @@ impl KeepAwake {
     /// `program` is run when [`Self::want`] first names an opening. A failure
     /// of it is written to the log in `logs`.
     pub(crate) fn new(program: PathBuf, logs: PathBuf) -> io::Result<Self> {
+        Self::retrying(program, logs, RETRY_EVERY)
+    }
+
+    /// As [`Self::new`], starting a failed or ended child again every `retry`.
+    fn retrying(program: PathBuf, logs: PathBuf, retry: Duration) -> io::Result<Self> {
         let (send, wanted) = mpsc::channel();
         let (report, heard) = watch::channel((None, Awake::Off));
         thread::Builder::new()
             .name("keep-awake".to_owned())
-            .spawn(move || tend(&program, &logs, &wanted, &report))?;
+            .spawn(move || tend(&program, &logs, retry, &wanted, &report))?;
         Ok(Self {
             wanted: None,
             send,
@@ -58,8 +67,9 @@ impl KeepAwake {
     }
 
     /// Wants it for the opening `session`, or not at all. It does not wait. A
-    /// child that failed or ended is not replaced while it stays wanted for
-    /// the same one.
+    /// child that failed or ended is started again by the thread every
+    /// [`RETRY_EVERY`] while it stays wanted, for a session or for a cutoff
+    /// alone, so asking again with the same number is not needed.
     pub(crate) fn want(&mut self, session: Option<u64>) {
         if session != self.wanted {
             self.wanted = session;
@@ -82,10 +92,12 @@ impl KeepAwake {
     }
 }
 
-/// The thread: starts and ends the child as asked, until the core is gone.
+/// The thread: starts and ends the child as asked, and starts it again every
+/// `retry` while it is wanted and has failed or ended, until the core is gone.
 fn tend(
     program: &Path,
     logs: &Path,
+    retry: Duration,
     wanted: &Receiver<Option<u64>>,
     report: &watch::Sender<(Option<u64>, Awake)>,
 ) {
@@ -93,56 +105,102 @@ fn tend(
     let mut child: Option<Child> = None;
     // Whether the current unreadable state has been written to the log.
     let mut unknown_logged = false;
+    // Whether a failure has been written and no success has followed it.
+    let mut failed = false;
+    // When a child that failed or ended may be started again.
+    let mut retry_at: Option<Instant> = None;
+    // Whether the child is one started again, not yet seen to keep running.
+    let mut recovering = false;
     loop {
         match wanted.recv_timeout(LOOK_EVERY) {
             Ok(next) => {
                 end(&mut child);
                 unknown_logged = false;
+                retry_at = None;
+                recovering = false;
                 session = next;
                 if session.is_none() {
+                    failed = false;
                     report.send_replace((None, Awake::Off));
                     continue;
                 }
-                let started = Command::new(program)
-                    .args(["-i", "-s", "-w", &std::process::id().to_string()])
-                    // Nothing of ours is left open in it.
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                let state = match started {
+                match start(program) {
                     Ok(started) => {
                         child = Some(started);
-                        Awake::Running
+                        report.send_replace((session, Awake::Running));
                     }
                     Err(error) => {
+                        retry_at = Some(Instant::now() + retry);
                         // Said first: a log on a slow disk delays nothing.
                         report.send_replace((
                             session,
                             Awake::Not(format!("caffeinate could not be started: {error}")),
                         ));
-                        write_log(logs, Event::AwakeNotStarted(error.kind()));
-                        continue;
+                        if !std::mem::replace(&mut failed, true) {
+                            write_log(logs, Event::AwakeNotStarted(error.kind()));
+                        }
                     }
-                };
-                report.send_replace((session, state));
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 let Some(running) = child.as_mut() else {
+                    if session.is_some() && retry_at.is_some_and(|at| Instant::now() >= at) {
+                        retry_at = Some(Instant::now() + retry);
+                        match start(program) {
+                            Ok(started) => {
+                                // Not said to run until a look finds it so.
+                                child = Some(started);
+                                recovering = true;
+                            }
+                            Err(error) => {
+                                report.send_replace((
+                                    session,
+                                    Awake::Not(format!("caffeinate could not be started: {error}")),
+                                ));
+                                if !std::mem::replace(&mut failed, true) {
+                                    write_log(logs, Event::AwakeNotStarted(error.kind()));
+                                }
+                            }
+                        }
+                    }
                     continue;
                 };
-                let Some((why, line)) = judge(running.try_wait(), &mut unknown_logged) else {
+                let looked = running.try_wait();
+                if recovering {
+                    match &looked {
+                        Ok(None) => {
+                            recovering = false;
+                            retry_at = None;
+                            report.send_replace((session, Awake::Running));
+                            if std::mem::replace(&mut failed, false) {
+                                write_log(logs, Event::AwakeRecovered);
+                            }
+                            continue;
+                        }
+                        Ok(Some(_)) => {
+                            // Ended again; the failure is already told.
+                            recovering = false;
+                            child = None;
+                            continue;
+                        }
+                        Err(_) => recovering = false,
+                    }
+                }
+                let Some((why, line)) = judge(looked, &mut unknown_logged) else {
                     continue;
                 };
-                if line
+                let ended = line
                     .as_ref()
-                    .is_some_and(|line| matches!(line, Event::AwakeEndedEarly(_)))
-                {
+                    .is_some_and(|line| matches!(line, Event::AwakeEndedEarly(_)));
+                if ended {
                     // Gone; nothing is left to end.
                     child = None;
+                    retry_at = Some(Instant::now() + retry);
                 }
                 report.send_replace((session, Awake::Not(why)));
-                if let Some(line) = line {
+                if let Some(line) = line
+                    && (!ended || !std::mem::replace(&mut failed, true))
+                {
                     write_log(logs, line);
                 }
             }
@@ -152,6 +210,16 @@ fn tend(
             }
         }
     }
+}
+
+fn start(program: &Path) -> io::Result<Child> {
+    Command::new(program)
+        .args(["-i", "-s", "-w", &std::process::id().to_string()])
+        // Nothing of ours is left open in it.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 /// What a look at the child shows: nothing to say (`None`), or what to tell
@@ -231,5 +299,113 @@ mod tests {
         let mut logged = true;
         let said = judge(Ok(Some(ExitStatus::from_raw(3 << 8))), &mut logged).unwrap();
         assert!(matches!(said.1, Some(Event::AwakeEndedEarly(_))));
+    }
+
+    /// A folder with the stand-in for caffeinate linked in it, and a log folder.
+    fn stand_in(name: &str) -> (PathBuf, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("keep-awake-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("caffeinate");
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fake-caffeinate.sh"
+        );
+        std::os::unix::fs::symlink(script, &program).unwrap();
+        (folder, program)
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let by = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < by, "timed out: {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn runs(folder: &Path) -> usize {
+        std::fs::read_to_string(folder.join("runs")).map_or(0, |text| text.lines().count())
+    }
+
+    fn log_text(folder: &Path) -> String {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_child_that_ended_is_started_again_while_wanted_and_the_alert_clears() {
+        let (folder, program) = stand_in("recover");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake =
+            KeepAwake::retrying(program, folder.clone(), Duration::from_millis(300)).unwrap();
+        // A cutoff that outlives its session asks with the same number.
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        std::fs::remove_file(folder.join("exit-now")).unwrap();
+        until("running again", || awake.state() == Awake::Running);
+        assert!(runs(&folder) >= 2);
+        let log = log_text(&folder);
+        assert_eq!(log.matches("ended early").count(), 1, "{log}");
+        assert_eq!(log.matches("kept awake again").count(), 1, "{log}");
+        awake.want(None);
+        until("off", || awake.state() == Awake::Off);
+    }
+
+    #[test]
+    fn a_child_that_keeps_failing_is_tried_no_faster_than_the_interval_and_logged_once() {
+        let (folder, program) = stand_in("persist");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake =
+            KeepAwake::retrying(program, folder.clone(), Duration::from_millis(500)).unwrap();
+        awake.want(Some(1));
+        let began = Instant::now();
+        thread::sleep(Duration::from_millis(1700));
+        let tries = runs(&folder);
+        let allowed = 1 + usize::try_from(began.elapsed().as_millis() / 500).unwrap();
+        assert!(
+            tries >= 2 && tries <= allowed,
+            "{tries} tries, {allowed} allowed"
+        );
+        assert!(matches!(awake.state(), Awake::Not(_)));
+        let log = log_text(&folder);
+        assert_eq!(log.matches("ended early").count(), 1, "{log}");
+        assert_eq!(log.matches("kept awake again").count(), 0, "{log}");
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_is_tried_again_and_logged_once() {
+        let (folder, _) = stand_in("missing");
+        let program = folder.join("later");
+        let mut awake =
+            KeepAwake::retrying(program.clone(), folder.clone(), Duration::from_millis(300))
+                .unwrap();
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        thread::sleep(Duration::from_millis(1000));
+        std::os::unix::fs::symlink(folder.join("caffeinate"), &program).unwrap();
+        until("running", || awake.state() == Awake::Running);
+        let log = log_text(&folder);
+        assert_eq!(log.matches("could not be started").count(), 1, "{log}");
+        assert_eq!(log.matches("kept awake again").count(), 1, "{log}");
+    }
+
+    #[test]
+    fn nothing_is_started_again_when_it_is_not_wanted() {
+        let (folder, program) = stand_in("unwanted");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake =
+            KeepAwake::retrying(program, folder.clone(), Duration::from_millis(200)).unwrap();
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        awake.want(None);
+        thread::sleep(Duration::from_millis(100));
+        let tries = runs(&folder);
+        thread::sleep(Duration::from_millis(800));
+        assert_eq!(runs(&folder), tries);
+        assert_eq!(awake.state(), Awake::Off);
     }
 }

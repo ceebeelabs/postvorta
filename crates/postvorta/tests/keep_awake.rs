@@ -186,7 +186,7 @@ fn a_failure_to_start_is_said_and_the_session_goes_on() {
 }
 
 #[test]
-fn an_early_exit_is_said_and_it_is_not_started_again_for_that_session() {
+fn an_early_exit_is_said_and_it_is_not_started_again_before_the_interval() {
     let core = start();
     fs::write(core.home.keep_awake().join("exit-now"), "").unwrap();
     core.start_plan(darks());
