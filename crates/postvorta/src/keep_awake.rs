@@ -119,8 +119,9 @@ fn tend(
                 retry_at = None;
                 recovering = false;
                 session = next;
+                // A new opening is a new run.
+                let was_failed = std::mem::replace(&mut failed, false);
                 if session.is_none() {
-                    failed = false;
                     report.send_replace((None, Awake::Off));
                     continue;
                 }
@@ -128,7 +129,7 @@ fn tend(
                     Ok(started) => {
                         child = Some(started);
                         report.send_replace((session, Awake::Running));
-                        if std::mem::replace(&mut failed, false) {
+                        if was_failed {
                             write_log(logs, Event::AwakeRecovered);
                         }
                     }
@@ -139,9 +140,8 @@ fn tend(
                             session,
                             Awake::Not(format!("caffeinate could not be started: {error}")),
                         ));
-                        if !std::mem::replace(&mut failed, true) {
-                            write_log(logs, Event::AwakeNotStarted(error.kind()));
-                        }
+                        failed = true;
+                        write_log(logs, Event::AwakeNotStarted(error.kind()));
                     }
                 }
             }
@@ -351,6 +351,9 @@ mod tests {
         std::fs::remove_file(folder.join("exit-now")).unwrap();
         until("running again", || awake.state() == Awake::Running);
         assert!(runs(&folder) >= 2);
+        until("recovery logged", || {
+            log_text(&folder).contains("kept awake again")
+        });
         let log = log_text(&folder);
         assert_eq!(log.matches("ended early").count(), 1, "{log}");
         assert_eq!(log.matches("kept awake again").count(), 1, "{log}");
@@ -391,6 +394,10 @@ mod tests {
         thread::sleep(Duration::from_millis(1000));
         std::os::unix::fs::symlink(folder.join("caffeinate"), &program).unwrap();
         until("running", || awake.state() == Awake::Running);
+        // The line is written after the state is reported.
+        until("recovery logged", || {
+            log_text(&folder).contains("kept awake again")
+        });
         let log = log_text(&folder);
         assert_eq!(log.matches("could not be started").count(), 1, "{log}");
         assert_eq!(log.matches("kept awake again").count(), 1, "{log}");
@@ -423,11 +430,30 @@ mod tests {
         std::fs::remove_file(folder.join("exit-now")).unwrap();
         awake.want(Some(2));
         until("running", || awake.state() == Awake::Running);
+        until("recovery logged", || {
+            log_text(&folder).contains("kept awake again")
+        });
         let log = log_text(&folder);
         assert_eq!(log.matches("ended early").count(), 1, "{log}");
         assert_eq!(log.matches("kept awake again").count(), 1, "{log}");
         // A later failure is a new run.
         awake.want(None);
         until("off", || awake.state() == Awake::Off);
+    }
+
+    #[test]
+    fn a_new_opening_that_fails_after_a_failure_logs_its_own_first_failure() {
+        let (folder, _) = stand_in("again");
+        let program = folder.join("never");
+        let mut awake =
+            KeepAwake::retrying(program, folder.clone(), Duration::from_secs(60)).unwrap();
+        awake.want(Some(1));
+        until("first logged", || {
+            log_text(&folder).contains("could not be started")
+        });
+        awake.want(Some(2));
+        until("second logged", || {
+            log_text(&folder).matches("could not be started").count() == 2
+        });
     }
 }
