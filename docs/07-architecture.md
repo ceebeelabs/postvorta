@@ -305,16 +305,17 @@ After any sleep, the existing rules apply: lost connections or stale reports mak
 Apple describes [`Application Support` and `Logs`](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/MacOSXDirectories/MacOSXDirectories.html) for these uses. It suggests a bundle-identifier folder name; Postvorta has no bundle, so it uses its name.
 
 - **The data root has no default.** The operator creates and chooses it.
-- The configuration holds, by table (the keys, their defaults and which need a bench check are in [config.example.toml](config.example.toml)):
+- The configuration holds these keys, by table (the values, defaults and bench checks are in [config.example.toml](config.example.toml); the list is the one the code accepts, `KEYS` in `crates/postvorta/src/config.rs`):
   - top level: `data_root` (no default), `listen` (default `127.0.0.1:8080`) and `host_names` ([section 6](#6-network-exposure-and-the-token));
-  - `[camera]` and `[filter_wheel]`: device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)); `[filter_wheel]` may say `none = true`;
-  - `[mount]`: the device and its timeouts (`connect_seconds`, `goto_seconds`, `slew_seconds`, `tracking_seconds`, `abort_seconds`, `settle_seconds`, `status_timeout_seconds`) and `position_jump_degrees`, `arrival_degrees`, `meridian_margin_hours`; with this table every one is required;
-  - `[indi]` and `[phd2]`: server addresses (default loopback); for PHD2 also the profile, frame size, expected camera and mount names, the wait and poll times (`read_seconds`, `connect_seconds`, `stop_seconds`, `poll_seconds`, `settle_margin_seconds`, `calibration_seconds`), settle and dither values and `star_loss_seconds`;
+  - `[camera]`: `device`, `serial`; `[filter_wheel]`: `device`, `serial`, `none` (`none = true` for a rig with no wheel); device roles and serials: [ADR 0004](adr/0004-device-identity-and-roles.md);
+  - `[mount]`: `device`, `serial`, `connect_seconds`, `goto_seconds`, `slew_seconds`, `tracking_seconds`, `abort_seconds`, `settle_seconds`, `status_timeout_seconds`, `position_jump_degrees`, `arrival_degrees`, `meridian_margin_hours`; with this table every one except `serial` is required;
+  - `[indi]`: `address` (default loopback);
+  - `[phd2]`: `address` (default loopback), `profile`, `frame_width`, `frame_height`, `camera`, `mount`, `read_seconds`, `connect_seconds`, `stop_seconds`, `poll_seconds`, `settle_margin_seconds`, `calibration_seconds`, `settle_pixels`, `settle_time_seconds`, `settle_timeout_seconds`, `dither_pixels`, `star_loss_seconds`;
   - `[centering]`: `tolerance_degrees`, `max_attempts`, `exposure_seconds`, `gain`, `offset`; required with `[mount]`;
-  - `[solver]`: program and database paths, `database`, `field_height_degrees` or `focal_length_mm`;
+  - `[solver]`: `path`, `database_dir`, `database`, `field_height_degrees`, `focal_length_mm`;
   - `[keep_awake]`: `path` ([section 9](#9-keeping-the-mac-awake));
-  - `[meridian]`: `h_min_seconds`, `h_max_seconds`, `h_end_seconds` ([ADR 0037](adr/0037-second-side-tracking-limit.md)), `cutoff_lead_seconds` and `exposure_margin_seconds`; `H_max`, `H_end`, the lead and the margin have no default;
-  - `[deadlines]`: how long each step of the sequence may take, none with a default.
+  - `[meridian]`: `h_min_seconds` (default 300), `h_max_seconds`, `h_end_seconds` ([ADR 0037](adr/0037-second-side-tracking-limit.md)), `cutoff_lead_seconds`, `exposure_margin_seconds`; the last four have no default;
+  - `[deadlines]`, none with a default: `camera_connect_seconds`, `camera_command_seconds`, `cooler_command_seconds`, `cooling_wait_seconds`, `exposure_start_seconds`, `exposure_download_seconds`, and on a rig with a wheel `wheel_connect_seconds`, `filter_change_seconds`.
 
   No site coordinates.
 - An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml).
