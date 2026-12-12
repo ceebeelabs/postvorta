@@ -2156,9 +2156,9 @@ impl Engine {
         let run = self.run_id.clone();
         let command_id = command_id.to_owned();
         let watch = Watch::default();
-        let mut environment = recording(self.writers.clone());
-        environment.files = watch.files(environment.files);
         let (files, limit) = (self.watched_files(&watch), self.disk_limit);
+        let mut environment = recording(self.writers.clone());
+        environment.files = files();
         let note = self.noting(Some(answered));
         // A decision given up may still have been written.
         let unknown = |why| {

@@ -4,6 +4,13 @@
 //!
 //! The limit is on one operation, not on the whole work: a session with many
 //! frames, on a disk that answers, takes as long as it takes.
+//!
+//! The watch stays around the session's journal and frame files for as long as
+//! the session is open. Only [`Watch::bounded`] gives up, so once the opening
+//! has ended it can no longer do so: no later operation is timed out or
+//! refused. Each one still pays for being watched: the watch's lock taken
+//! twice (not held while the disk is waited for), one reading of the clock, an
+//! entry put in a map and taken out, and a call through the wrapper.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};

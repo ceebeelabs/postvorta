@@ -1774,6 +1774,133 @@ mod tests {
             },
         );
     }
+    /// Waits until `hang` holds an operation, keeps it held for longer than
+    /// the limit, and lets it go.
+    async fn held_past_the_limit(hang: &Hang) {
+        until("the hung operation", || !hang.armed.load(Ordering::SeqCst)).await;
+        sleep(DISK + Duration::from_secs(1)).await;
+        hang.release();
+    }
+
+    // The watch stays around an open session's journal and frame files, and
+    // gives nothing up there: an operation that takes longer than the limit is
+    // waited for, and none after it is refused.
+    #[test]
+    fn a_write_of_an_open_session_that_takes_longer_than_the_limit_is_not_refused() {
+        let folder = Folder::new("slow-capture");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        indi.set_image(delivery());
+        let (journal, frames) = (Hang::at("sync"), Hang::at("sync_frame"));
+        journal.armed.store(false, Ordering::SeqCst);
+        frames.armed.store(false, Ordering::SeqCst);
+        let recorder: engine::Recorder = {
+            let files = journal.files();
+            Arc::new(move |writers| Environment {
+                files: files(),
+                writers,
+                ..Environment::default()
+            })
+        };
+        let files = frames.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| {
+                core.record_with(recorder);
+                core.open_with(files, DISK);
+            },
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                command(address, &token, "a", "start", dark_plan()).await;
+                let asked = state_where(&mut stream, |s| s["prompt"]["kind"] == "cover").await;
+
+                // The session is open. The next record's sync is the cover's,
+                // and the next frame file synced is the dark.
+                journal.armed.store(true, Ordering::SeqCst);
+                frames.armed.store(true, Ordering::SeqCst);
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let confirming = command(address, &token, "b", "confirm", prompt);
+                let meanwhile = async {
+                    held_past_the_limit(&journal).await;
+                    held_past_the_limit(&frames).await;
+                };
+                let (answer, ()) = tokio::join!(confirming, meanwhile);
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                let state = state_where(&mut stream, |s| s["status"] == "finished").await;
+                let session = state["session"].as_str().unwrap();
+                let records = journal_of(&folder, session);
+                assert!(records.contains("frame_saved"), "{records}");
+            },
+        );
+    }
+
+    /// A `resolve` whose decision is held at the operation `at`, after `skip`
+    /// of those, until it has been given up. The session is then opened again.
+    fn resolve_held_at(at: &'static str, skip: usize) {
+        let folder = Folder::new(&format!("late-{at}"));
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let id = session_on_disk(&folder, true);
+        let hang = Hang::at(at);
+        hang.armed.store(false, Ordering::SeqCst);
+        let files = hang.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| core.open_with(files, DISK),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let resume = json!({ "session": id.to_string() });
+                command(address, &token, "a", "resume", resume.clone()).await;
+                let asked = state_where(&mut stream, |s| s["prompt"]["id"].is_string()).await;
+                assert_eq!(asked["status"], "needs_resolution", "{asked:#}");
+
+                hang.skip.store(skip, Ordering::SeqCst);
+                hang.armed.store(true, Ordering::SeqCst);
+                let before = journal_of(&folder, &id.to_string());
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let answer = command(address, &token, "b", "resolve", prompt).await;
+                assert!(answer.contains(&unanswered()), "{answer}");
+                assert!(
+                    answer.contains("whether the decision was recorded is not known"),
+                    "{answer}"
+                );
+                hang.release();
+                until("the lock", || {
+                    DataLock::acquire(&folder.0.join("data")).is_ok()
+                })
+                .await;
+                // The held operation finished, so the decision is there.
+                let added = journal_of(&folder, &id.to_string()).split_off(before.len());
+                assert!(added.contains("operator_resolved"), "{added}");
+                assert!(!added.contains("operator_answered"), "{added}");
+
+                let answer = command(address, &token, "c", "resume", resume).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                let state = state_where(&mut stream, |s| s["prompt"]["kind"] == "cover").await;
+                assert_eq!(state["unknown_steps"], json!([]), "{state:#}");
+            },
+        );
+    }
+
+    // The appends of a resolve are `run_started` and then the decision.
+    #[test]
+    fn a_decision_appended_after_the_limit_is_found_when_the_session_is_opened_again() {
+        resolve_held_at("append", 1);
+    }
+
+    // Its syncs are the journal's on opening, `run_started`'s and then the
+    // decision's.
+    #[test]
+    fn a_decision_synced_after_the_limit_is_found_when_the_session_is_opened_again() {
+        resolve_held_at("sync", 2);
+    }
+
     const CRASH_ROOT: &str = "POSTVORTA_TEST_OPEN_ROOT";
     const CRASH_POINT: &str = "POSTVORTA_TEST_OPEN_POINT";
     const CRASH_INDI: &str = "POSTVORTA_TEST_OPEN_INDI";

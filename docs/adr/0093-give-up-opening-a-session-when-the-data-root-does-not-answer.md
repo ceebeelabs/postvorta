@@ -26,6 +26,10 @@ We will give up an opening, and a `resolve`, when **one file operation** on the 
 
 A hung disk no longer holds the core while a session is opened. The thread left waiting may keep the data lock, so another opening is refused as in use until the disk answers or Postvorta is restarted. A given-up `start` can leave a session folder, with or without its journal; a journal cut off in a write is repaired on the next open, and a connection whose record has no outcome is asked about. A step whose record did not return is not sent. A disk that takes more than 10 seconds for one operation, such as one that is waking, fails the opening, and the operator asks again.
 
+The watch stays around the session's journal and frame files for as long as the session is open. Nothing gives up once the opening has ended: no later operation is timed out or refused. Each operation, among them every journal append and sync and every write of a frame, still takes the session's one watch lock twice (not held while the disk is waited for), reads the clock once, puts an entry in a map and takes it out, and goes through one more indirect call. That cost was not measured.
+
+The operation that did not return may still finish. A `resolve` whose append or sync of its decision finishes after the limit leaves the decision in the journal, and the next opening takes it. The record of the readings the answer was given with is then missing.
+
 Not bounded: what a running sequence or a flip waits for, among it the frame commit and its journal records; the calibration record in the support folder; and the pruning of old answer logs. How a hung disk behaves, and whether the process can end while a thread waits on it, was not checked.
 
 ## References
