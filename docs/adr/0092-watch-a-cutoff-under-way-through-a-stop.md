@@ -1,6 +1,6 @@
 # 0092. Keep watching a cutoff under way when Stop is pressed beside a new claim
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-12
 
 ## Context
