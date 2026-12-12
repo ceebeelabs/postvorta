@@ -91,6 +91,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 const MOUNT_NOT_CONNECTED: &str = "the mount's driver is not connected, and connecting it is a \
      command that needs a session's record: connect it where it is controlled, or open a session";
 
+/// The status until the first listing of the sessions has ended (ADR 0088).
+/// Not `starting`, which is a session being opened and which Stop changes.
+const STARTING_UP: &str = "starting_up";
+
 /// The pause of a stopped capture path: the page's alert has the reason.
 const PATH_STOPPED_PAUSE: &str =
     "capture stopped: the alert \"The capture path has stopped\" says why";
@@ -485,8 +489,6 @@ pub(crate) struct Engine {
     published: Value,
     revision: u64,
     lister: Lister,
-    /// The first listing has ended: until then no state is published.
-    first_listed: bool,
     view: View,
     live: Option<Box<Live>>,
     resolving: Option<Resolving>,
@@ -503,8 +505,7 @@ pub(crate) struct Engine {
 
 impl Engine {
     /// The core, and where its snapshots come out. The channel holds an empty
-    /// string until [`Self::run`] has listed the sessions on disk: a state
-    /// from before that could not say which there are.
+    /// string until [`Self::run`] publishes the first state.
     pub(crate) fn new(
         config: Arc<Config>,
         run_id: String,
@@ -538,9 +539,8 @@ impl Engine {
             published: Value::Null,
             revision: 0,
             lister: Arc::new(read_sessions),
-            first_listed: false,
             view: View {
-                status: "idle",
+                status: STARTING_UP,
                 session: None,
                 sessions: None,
                 plan: Value::Null,
@@ -581,21 +581,24 @@ impl Engine {
         let device = self.config.mount.as_ref();
         self.watched = device.map(|role| mounted::watch(&self.config, &role.device));
         self.prune_answer_logs();
+        let mut tick = interval(PUBLISH_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // Waited for here: a command that comes meanwhile waits its turn. A
-        // Stop does not wait: it is sent, however long the disk takes.
+        // Stop does not wait: it is sent, however long the disk takes. Nor
+        // does the state, which says that the core is starting up.
         let mut listing = pin!(sessions(&self.lister, &self.config));
         let listed = loop {
+            self.publish();
             tokio::select! {
                 biased;
                 listed = &mut listing => break listed,
                 Ok(()) = self.pressed.changed() => self.on_stop(),
                 Some(news) = self.heard.recv() => self.on_news(news),
+                _ = tick.tick() => {}
             }
         };
         self.listed(listed);
-        self.first_listed = true;
-        let mut tick = interval(PUBLISH_EVERY);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        self.view.status = "idle";
         loop {
             self.publish();
             tokio::select! {
@@ -2475,7 +2478,7 @@ impl Engine {
     /// that it follows every change of the status and of the mount.
     fn awake_state(&mut self) -> Value {
         // Opening, running, paused, stopped, or waiting for decisions.
-        let open = !matches!(self.view.status, "idle" | "finished");
+        let open = !matches!(self.view.status, STARTING_UP | "idle" | "finished");
         // With or without a session (ADR 0049).
         let cutoff = [&self.mount, &self.held]
             .into_iter()
@@ -2495,11 +2498,6 @@ impl Engine {
     /// Publishes the state if it differs from what was published last. It
     /// waits for no one.
     fn publish(&mut self) {
-        // A state from before the first listing could not say which sessions
-        // there are.
-        if !self.first_listed {
-            return;
-        }
         self.keep_guider();
         let keep_awake = self.awake_state();
         let notices = self

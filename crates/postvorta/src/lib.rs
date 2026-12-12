@@ -340,6 +340,7 @@ pub fn token(home: &Path, rotate: bool) -> Result<String, StartError> {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::pin::pin;
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
@@ -458,8 +459,10 @@ mod tests {
         }
     }
 
+    /// Issue #297: a listing that is held back, as by a hung disk, leaves
+    /// clients a state that says the core is starting up.
     #[test]
-    fn no_state_is_sent_before_the_sessions_on_disk_are_listed() {
+    fn a_state_says_the_core_is_starting_up_while_the_sessions_are_listed() {
         let folder = Folder::new("held");
         let start = UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap();
         let session = SessionId::new(start, [1, 2, 3]).to_string();
@@ -474,17 +477,35 @@ mod tests {
             None,
             hold,
             Writers::default(),
-            async move |address, token, published| {
+            async move |address, token, _| {
                 let mut stream = events(address, &token).await;
-                let early = timeout(Duration::from_millis(300), snapshot(&mut stream)).await;
-                assert!(early.is_err(), "sent before the listing: {early:?}");
-                assert_eq!(&**published.borrow(), "");
+                let first = state_where(&mut stream, |_| true).await;
+                assert_eq!(first["status"], "starting_up", "{first:#}");
+                // Not an empty list: which there are is not yet known.
+                assert_eq!(first.get("sessions"), Some(&Value::Null), "{first:#}");
+                assert_eq!(first["session"], Value::Null);
+                assert_eq!(first["prompt"], Value::Null);
+                assert_eq!(first["messages"], json!([]));
+                // No session is being opened, so the Mac is not kept awake.
+                assert_eq!(first["keep_awake"]["state"], "off", "{first:#}");
+                assert_eq!(first["revision"], 1);
+
+                // A command still waits for its turn.
+                let body = json!({
+                    "command_id": "early",
+                    "run_id": first["run_id"],
+                    "type": "resume",
+                    "session": session,
+                })
+                .to_string();
+                let mut answer = pin!(post(address, &token, "/api/commands", &body));
+                let early = timeout(Duration::from_millis(300), &mut answer).await;
+                assert!(early.is_err(), "answered before the listing: {early:?}");
 
                 release.send(()).unwrap();
-                let first = timeout(Duration::from_secs(20), snapshot(&mut stream)).await;
-                let first = first.unwrap();
-                assert_eq!(first["sessions"], json!([session]), "{first:#}");
-                assert_eq!(first["revision"], 1);
+                let listed = state_where(&mut stream, |s| s["sessions"] != Value::Null).await;
+                assert_eq!(listed["sessions"], json!([session]), "{listed:#}");
+                answer.await;
             },
         );
     }
@@ -503,8 +524,7 @@ mod tests {
             Writers::default(),
             async |address, token, _| {
                 let mut stream = events(address, &token).await;
-                let first = timeout(Duration::from_secs(20), snapshot(&mut stream)).await;
-                let first = first.unwrap();
+                let first = state_where(&mut stream, |s| s["status"] == "idle").await;
                 assert_eq!(first.get("sessions"), Some(&Value::Null), "{first:#}");
                 let said = first["messages"][0]["text"].as_str().unwrap();
                 assert!(
@@ -640,7 +660,7 @@ mod tests {
             Some(lister),
             || {},
             Writers::default(),
-            async |address, token, published| {
+            async |address, token, _| {
                 connect_mount(indi.address()).await;
                 until("the listing", || begun.try_recv().is_ok()).await;
                 let before = mount_had(&indi).len();
@@ -652,14 +672,15 @@ mod tests {
                 })
                 .await;
                 assert_eq!(mount_had(&indi)[before..], ["TELESCOPE_ABORT_MOTION"]);
-                // Still no state: the listing is held back.
-                assert_eq!(&**published.borrow(), "");
-
-                release.send(()).unwrap();
+                // The outcome is shown while the listing is still held back.
                 let mut stream = events(address, &token).await;
                 let state = state_where(&mut stream, stop_ended).await;
+                assert_eq!(state["status"], "starting_up", "{state:#}");
                 assert_eq!(state["stop"]["mount"]["state"], "done", "{state:#}");
                 assert_eq!(state["stop"]["guider"]["state"], "done", "{state:#}");
+
+                release.send(()).unwrap();
+                let state = state_where(&mut stream, |s| s["status"] == "idle").await;
                 assert_eq!(state["sessions"], json!([]), "{state:#}");
             },
         );
@@ -675,15 +696,13 @@ mod tests {
             Some(lister),
             || {},
             Writers::default(),
-            async |address, token, published| {
+            async |address, token, _| {
                 until("the listing", || begun.try_recv().is_ok()).await;
                 post(address, &token, "/api/stop", "").await;
-                sleep(Duration::from_millis(200)).await;
-                assert_eq!(&**published.borrow(), "");
-
-                release.send(()).unwrap();
                 let mut stream = events(address, &token).await;
-                let state = state_where(&mut stream, |_| true).await;
+                let state = state_where(&mut stream, |s| s["messages"][0].is_object()).await;
+                assert_eq!(state["status"], "starting_up", "{state:#}");
+                release.send(()).unwrap();
                 let said = state["messages"][0]["text"].as_str().unwrap();
                 assert!(said.contains("sent it nothing"), "{said}");
                 assert_eq!(state["stop"], Value::Null);

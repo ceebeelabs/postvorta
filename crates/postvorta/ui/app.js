@@ -75,10 +75,14 @@ function newId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Nothing is sent from a view that may be old, and a prompt's button is not
-// active at once.
+// The core's first listing of the sessions has not ended.
+const startingUp = () => state?.status === "starting_up";
+
+// Nothing is sent from a view that may be old, nor while the core is starting
+// up, where it would wait and be carried out later; and a prompt's button is
+// not active at once.
 function enable() {
-  const off = !connected || stale || sending;
+  const off = !connected || stale || sending || startingUp();
   for (const id of ["resume", "skip-lights", "hold-mount", "start", "open", "again"]) {
     byId(id).disabled = off;
   }
@@ -563,11 +567,12 @@ function render() {
     }).join(" ");
   });
 
-  draw("sessions", [state.sessions, state.session], () => {
-    // null: the folder could not be listed, which is not that it is empty.
-    byId("sessions-said").textContent = state.sessions === null
-      ? "The sessions on disk could not be listed; Messages says why. There may be some."
-      : "";
+  draw("sessions", [state.sessions, state.session, startingUp()], () => {
+    // null: not listed yet, or the folder could not be listed. Neither is that
+    // it is empty.
+    let unlisted = "The sessions on disk could not be listed; Messages says why. There may be some.";
+    if (startingUp()) unlisted = "The sessions on disk are still being listed.";
+    byId("sessions-said").textContent = state.sessions === null ? unlisted : "";
     const sessions = state.sessions ?? [];
     const select = byId("sessions");
     const chosen = select.value;
