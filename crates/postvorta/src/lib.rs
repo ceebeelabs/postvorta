@@ -341,6 +341,7 @@ pub fn token(home: &Path, rotate: bool) -> Result<String, StartError> {
 mod tests {
     use std::future::Future;
     use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
@@ -396,6 +397,23 @@ mod tests {
         writers: Writers,
         client: impl FnOnce(SocketAddr, String, watch::Receiver<Arc<str>>) -> F,
     ) {
+        let arrange = |core: &mut engine::Engine| {
+            if let Some(lister) = lister {
+                core.list_with(lister);
+            }
+            core.limit_listing(limit);
+        };
+        serving_with(folder, config, arrange, writers, client);
+    }
+
+    /// [`serving`], with `arrange` to change the core before it runs.
+    fn serving_with<F: Future<Output = ()>>(
+        folder: &Folder,
+        config: Arc<Config>,
+        arrange: impl FnOnce(&mut engine::Engine),
+        writers: Writers,
+        client: impl FnOnce(SocketAddr, String, watch::Receiver<Arc<str>>) -> F,
+    ) {
         let token = token::read_or_create(&folder.0)
             .unwrap()
             .reveal()
@@ -418,10 +436,7 @@ mod tests {
                     writers,
                     KeepAwake::new(folder.0.join("no-caffeinate"), folder.0.clone()).unwrap(),
                 );
-                if let Some(lister) = lister {
-                    core.list_with(lister);
-                }
-                core.limit_listing(limit);
+                arrange(&mut core);
                 let previews = core.previews();
                 let limits = Limits::default();
                 let names = server::listening(Some(address), &[]).unwrap().names;
@@ -1256,6 +1271,111 @@ mod tests {
                 release.send(()).unwrap();
                 until("the end", || ending.is_finished()).await;
                 assert_eq!(ending.join().unwrap(), 0);
+            },
+        );
+    }
+
+    // Issue #102: the core's task waits for the journal before it connects
+    // the mount, and reads Stop meanwhile. The connection is then not made.
+    #[test]
+    fn a_stop_is_read_while_the_core_waits_for_the_journal_and_the_command_is_not_sent() {
+        let folder = Folder::new("stop-journal");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = mounted_config(&folder, indi.address(), phd2.address());
+        let config = Arc::new(Config::parse(&text).unwrap());
+        // The writer of the session's journal stalls at its next record once
+        // this is set.
+        let armed = Arc::new(AtomicBool::new(false));
+        let (stalled, has_stalled) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let held = Mutex::new(Some((stalled, released)));
+        let recorder: engine::Recorder = {
+            let armed = armed.clone();
+            Arc::new(move |writers| {
+                let (armed, held) = (armed.clone(), held.lock().unwrap().take());
+                Environment {
+                    clock: Box::new(move || {
+                        if let Some((stalled, released)) = &held
+                            && armed.swap(false, Ordering::SeqCst)
+                        {
+                            stalled.send(()).unwrap();
+                            // With a limit, so that a failed test ends.
+                            let _ = released.recv_timeout(Duration::from_secs(60));
+                        }
+                        std::time::SystemTime::now()
+                    }),
+                    writers,
+                    ..Environment::default()
+                }
+            })
+        };
+        serving_with(
+            &folder,
+            config,
+            |core| core.record_with(recorder),
+            Writers::default(),
+            async |address, token, _| {
+                // The driver is left disconnected, so that the core asks to
+                // connect it.
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let dark = json!({
+                    "type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21,
+                });
+                let start = json!({
+                    "command_id": "a",
+                    "run_id": "a-run",
+                    "type": "start",
+                    "plan": { "cooling": null, "blocks": [dark] },
+                })
+                .to_string();
+                let answer = post(address, &token, "/api/commands", &start).await;
+                assert!(answer.contains("needs_confirmation"), "{answer}");
+                // The tracking limits, and then the mount's connection.
+                let limit = state_where(&mut stream, |s| s["prompt"]["id"].is_string()).await;
+                let confirm = |command: &str, asked: &Value| {
+                    json!({
+                        "command_id": command,
+                        "run_id": "a-run",
+                        "type": "confirm",
+                        "prompt_id": asked["prompt"]["id"],
+                    })
+                    .to_string()
+                };
+                post(address, &token, "/api/commands", &confirm("b", &limit)).await;
+                let asked = state_where(&mut stream, |s| {
+                    s["prompt"]["id"].is_string() && s["prompt"]["id"] != limit["prompt"]["id"]
+                })
+                .await;
+                assert_eq!(asked["prompt"]["kind"], "mount_connect", "{asked:#}");
+
+                let before = mount_had(&indi).len();
+                armed.store(true, Ordering::SeqCst);
+                let body = confirm("c", &asked);
+                let answered = AtomicBool::new(false);
+                let connecting = async {
+                    let answer = post(address, &token, "/api/commands", &body).await;
+                    answered.store(true, Ordering::SeqCst);
+                    answer
+                };
+                let stopping = async {
+                    until("the stalled record", || has_stalled.try_recv().is_ok()).await;
+                    post(address, &token, "/api/stop", "").await;
+                    until("stop_capture", || stop_captures(&phd2) > 0).await;
+                    // Said while the record is still held back.
+                    let state = state_where(&mut stream, stop_ended).await;
+                    assert_eq!(state["stop"]["guider"]["state"], "done", "{state:#}");
+                    assert!(!answered.load(Ordering::SeqCst), "{state:#}");
+                    release.send(()).unwrap();
+                };
+                let (answer, ()) = tokio::join!(connecting, stopping);
+                assert!(!answer.contains("\"status\":\"done\""), "{answer}");
+                // Time for anything that was queued to arrive.
+                sleep(Duration::from_millis(500)).await;
+                let after = &mount_had(&indi)[before..];
+                assert!(!after.iter().any(|sent| sent == "CONNECTION"), "{after:?}");
             },
         );
     }
