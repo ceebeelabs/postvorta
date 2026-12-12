@@ -3460,6 +3460,88 @@ fn a_cutoff_under_way_is_not_said_once_stop_has_let_its_claim_go() {
     assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
 }
 
+impl Rig {
+    /// A kept claim whose cutoff has stopped PHD2 and sent tracking off, which
+    /// the driver has not acted on, beside a new session's unconfirmed claim:
+    /// the rig and the new session.
+    fn awaiting_tracking_off() -> (Self, String) {
+        let rig = Self::configured(&[], |text| {
+            let tracking = "tracking_seconds = 1\n";
+            assert!(text.contains(tracking));
+            text.replace(tracking, "tracking_seconds = 60\n")
+        });
+        let (rig, session) = Self::darks_on(rig);
+        rig.confirm_mount();
+        rig.lose_the_session(&session);
+        let tracking = rig.mount_sent(TRACK);
+        rig.core.server.ignore_next(MOUNT, TRACK);
+        rig.past_the_limit();
+        rig.core
+            .until("tracking off", |_| rig.mount_sent(TRACK) > tracking);
+        let second = rig.open(json!([darks(1)]));
+        rig.prompt("mount_state");
+        (rig, second)
+    }
+}
+
+/// Issue #546, what happens today: Stop lets the kept claim go with tracking
+/// off sent and its end not seen.
+#[test]
+fn a_stop_today_drops_a_cutoff_whose_tracking_off_is_not_seen_to_end() {
+    let (rig, second) = Rig::awaiting_tracking_off();
+    let state = rig.core.state();
+    let cutoff = state["mount"]["cutoff"].as_str().unwrap();
+    assert!(cutoff.contains("not confirmed off yet"), "{state:#}");
+
+    let sent = commanded(&rig.core.server, MOUNT);
+    let stops = rig.phd2_sent("stop_capture");
+    rig.core.stop();
+    let state = rig.core.until("the stop and tracking off", |state| {
+        state["stop"]["mount"]["state"] == "done"
+            && state["stop"]["guider"]["state"] == "done"
+            && state["mount"]["readings"]["tracking"]["value"] == "off"
+    });
+    // Sent: the Stop's abort and stop_capture, and nothing else.
+    assert_eq!(commanded(&rig.core.server, MOUNT)[sent.len()..], [ABORT]);
+    assert_eq!(rig.phd2_sent("stop_capture"), stops + 1);
+    // The journal holds the Stop's two steps and nothing of the cutoff.
+    let kinds: Vec<Value> = rig
+        .core
+        .records(&second, "step_intent")
+        .iter()
+        .map(|step| step["command"]["kind"].clone())
+        .collect();
+    assert_eq!(kinds, ["stop", "guide_stop"]);
+    // The state no longer says that there was a cutoff. The only alerts are
+    // the two of commands sent with no record, raised before the Stop: none
+    // says that the end of tracking off was not seen.
+    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+    assert_eq!(state["mount"]["cutoff_in_force"], Value::Null, "{state:#}");
+    let alerts: Vec<&str> = state["cutoff_alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|alert| alert["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        alerts,
+        [
+            "the guide_stop command of the cutoff was sent with no synced record of it",
+            "the tracking_off command of the cutoff was sent with no synced record of it",
+        ],
+    );
+
+    // Nor does the next confirmation.
+    rig.core.done("resume", json!({}));
+    let text = rig.prompt("mount_state")["text"].clone();
+    assert!(!text.as_str().unwrap().contains("Earlier"), "{text}");
+    rig.confirm("mount_state");
+    rig.prompt("cover");
+    let state = rig.core.state();
+    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
+    assert_eq!(state["mount"]["cutoff_in_force"], Value::Null, "{state:#}");
+}
+
 /// Issue #450: while a session is being resolved a kept claim is offered
 /// nothing, so its note does not say to wait for an offer. It names the way
 /// there is, which stands the cutoff down.
