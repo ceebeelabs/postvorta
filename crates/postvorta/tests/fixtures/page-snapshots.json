@@ -1362,6 +1362,149 @@
     "unknown_steps": [],
     "version": 1
   },
+  "limits": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "answers": [],
+    "camera_ranges": {
+      "gain": null,
+      "offset": null
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "off"
+    },
+    "lights_to_skip": null,
+    "messages": [],
+    "mount": {
+      "alert": "Postvorta will not stop tracking, so check the mount: no tracking cutoff is running",
+      "connected": true,
+      "cutoff_running": false,
+      "note": "No tracking cutoff is running and Postvorta will not stop the mount's tracking. Start or resume a session and confirm the mount to have one. Stop is still sent to the mount and PHD2.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "east"
+        },
+        "position": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.000002252922288,
+            "text": "RA 06h 00m 00s, Dec +20° 00′ 00″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 6.500502234338381
+          }
+        },
+        "tracking": {
+          "property": "ok",
+          "state": "settled",
+          "value": "on"
+        }
+      }
+    },
+    "pause": null,
+    "plan": null,
+    "preview": null,
+    "prompt": {
+      "answer": "confirm",
+      "frames": [],
+      "id": "8f8b368a4199234b1a51ccd1407808cf",
+      "kind": "cutoff_limit",
+      "pier_side": null,
+      "text": "approve the tracking cutoff with no session: tracking is stopped by 900 s past the meridian on the first side of the pier (meridian.h_max_seconds), and by 3600 s past it on the second (meridian.h_end_seconds). No session is opened: the mount is claimed and you are asked to confirm it, and only then does the cutoff act."
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "cooler": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "exposure_seconds": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "gain": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "offset": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "pixel_size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "temperature_celsius": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot_names": {
+          "state": "unknown",
+          "why": "never_reported"
+        }
+      }
+    },
+    "revision": 19,
+    "run_id": "2eca3cc61cdd2df915edcf7519f28a33",
+    "session": null,
+    "sessions": [],
+    "status": "idle",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
   "path_stopped": {
     "access": {
       "reachable_from_network": false,
@@ -1698,6 +1841,366 @@
       "s20261212T014622Z-acccec"
     ],
     "status": "paused",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "second_side": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "answers": [],
+    "camera_ranges": {
+      "gain": null,
+      "offset": null
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [],
+    "frames": [],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "running"
+    },
+    "lights_to_skip": null,
+    "messages": [
+      {
+        "number": 1,
+        "text": "the mount is confirmed and its tracking cutoff is running; no session is open"
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": null,
+      "cutoff_in_force": null,
+      "cutoff_running": true,
+      "cutoff_without_phd2": null,
+      "guider": {
+        "equipment": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "profile": {
+          "property": "ok",
+          "state": "settled",
+          "value": "Guide"
+        },
+        "state": {
+          "property": "ok",
+          "state": "settled",
+          "value": "guiding"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "No session is open. The tracking cutoff of the mount as confirmed earlier is still running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "east"
+        },
+        "position": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.000002252922288,
+            "text": "RA 06h 00m 00s, Dec +20° 00′ 00″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 6.500937908628688
+          }
+        },
+        "tracking": {
+          "property": "ok",
+          "state": "settled",
+          "value": "on"
+        }
+      },
+      "second_side": {
+        "state": "watched",
+        "text": "on the second side at hour angle 0.5009 h, with the limit at 1.0000 h: the cutoff begins in 1731 s"
+      },
+      "state": "tracking"
+    },
+    "pause": null,
+    "plan": null,
+    "preview": null,
+    "prompt": null,
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "cooler": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "exposure_seconds": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "gain": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "offset": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "pixel_size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "temperature_celsius": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot_names": {
+          "state": "unknown",
+          "why": "never_reported"
+        }
+      }
+    },
+    "revision": 30,
+    "run_id": "2eca3cc61cdd2df915edcf7519f28a33",
+    "session": null,
+    "sessions": [],
+    "status": "idle",
+    "stop": null,
+    "unknown_steps": [],
+    "version": 1
+  },
+  "second_side_cut_off": {
+    "access": {
+      "reachable_from_network": false,
+      "transport": "http"
+    },
+    "answers": [],
+    "camera_ranges": {
+      "gain": null,
+      "offset": null
+    },
+    "capture_path": {
+      "restart_needed": false,
+      "stopped": false,
+      "why": null
+    },
+    "cutoff_alerts": [
+      {
+        "number": 1,
+        "text": "the guide_stop command of the cutoff was sent with no synced record of it"
+      },
+      {
+        "number": 2,
+        "text": "the tracking_off command of the cutoff was sent with no synced record of it"
+      }
+    ],
+    "frames": [],
+    "instrume": "Fake Camera",
+    "keep_awake": {
+      "alert": null,
+      "state": "off"
+    },
+    "lights_to_skip": null,
+    "messages": [
+      {
+        "number": 1,
+        "text": "the mount is confirmed and its tracking cutoff is running; no session is open"
+      },
+      {
+        "number": 2,
+        "text": "tracking cutoff: the guide_stop command of the cutoff was sent with no synced record of it"
+      },
+      {
+        "number": 3,
+        "text": "tracking cutoff: the tracking_off command of the cutoff was sent with no synced record of it"
+      }
+    ],
+    "mount": {
+      "alert": null,
+      "connected": true,
+      "cutoff": "the tracking limit on the second side of the pier was reached: tracking was confirmed off; a command of the cutoff could not be recorded",
+      "cutoff_in_force": null,
+      "cutoff_running": true,
+      "cutoff_without_phd2": null,
+      "guider": {
+        "equipment": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "profile": {
+          "property": "ok",
+          "state": "settled",
+          "value": "Guide"
+        },
+        "state": {
+          "property": "ok",
+          "state": "settled",
+          "value": "stopped"
+        }
+      },
+      "h_end_seconds": 3600.0,
+      "h_max_seconds": 900.0,
+      "note": "No session is open. The tracking cutoff of the mount as confirmed earlier is still running. A cutoff sends nothing while the mount's state is unknown.",
+      "readings": {
+        "connection": {
+          "property": "ok",
+          "state": "settled",
+          "value": "connected"
+        },
+        "park": {
+          "property": "ok",
+          "state": "settled",
+          "value": "unparked"
+        },
+        "pier_side": {
+          "property": "ok",
+          "state": "settled",
+          "value": "east"
+        },
+        "position": {
+          "property": "idle",
+          "state": "settled",
+          "value": {
+            "dec_degrees": 20.0,
+            "ra_hours": 6.002091090428435,
+            "text": "RA 06h 00m 08s, Dec +20° 00′ 00″ of date"
+          }
+        },
+        "sidereal_time": {
+          "property": "ok",
+          "state": "settled",
+          "value": {
+            "hours": 6.988290803008591
+          }
+        },
+        "tracking": {
+          "property": "idle",
+          "state": "settled",
+          "value": "off"
+        }
+      },
+      "second_side": {
+        "state": "cut_off",
+        "text": "the tracking limit on the second side of the pier was reached: tracking was confirmed off; a command of the cutoff could not be recorded"
+      },
+      "state": "stopped"
+    },
+    "pause": null,
+    "plan": null,
+    "preview": null,
+    "prompt": {
+      "answer": "confirm",
+      "frames": [],
+      "id": "064fdc86dca9303f64b989d04d1af8e0",
+      "kind": "cutoff_stand_down",
+      "pier_side": null,
+      "text": "the tracking limit on the second side of the pier was reached: tracking was confirmed off; a command of the cutoff could not be recorded. The mount reports that it is stopped. Look at it: confirming lets it be moved again, and a new tracking cutoff is timed for what it does next."
+    },
+    "readings": {
+      "camera": {
+        "bayer": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "cooler": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "exposure_seconds": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "gain": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "offset": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "pixel_size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "size": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "temperature_celsius": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "unattributed": []
+      },
+      "filter_wheel": {
+        "connection": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot": {
+          "state": "unknown",
+          "why": "never_reported"
+        },
+        "slot_names": {
+          "state": "unknown",
+          "why": "never_reported"
+        }
+      }
+    },
+    "revision": 74,
+    "run_id": "2eca3cc61cdd2df915edcf7519f28a33",
+    "session": null,
+    "sessions": [],
+    "status": "idle",
     "stop": null,
     "unknown_steps": [],
     "version": 1
