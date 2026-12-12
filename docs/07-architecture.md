@@ -305,7 +305,18 @@ After any sleep, the existing rules apply: lost connections or stale reports mak
 Apple describes [`Application Support` and `Logs`](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/MacOSXDirectories/MacOSXDirectories.html) for these uses. It suggests a bundle-identifier folder name; Postvorta has no bundle, so it uses its name.
 
 - **The data root has no default.** The operator creates and chooses it.
-- The configuration holds device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)), server addresses (INDI and PHD2 default to loopback), the PHD2 profile name and frame size, settle values, solver paths and field, `H_min`, `H_max`, `H_end` ([ADR 0037](adr/0037-second-side-tracking-limit.md)), cutoff lead, and listen address. No site coordinates. `H_max` and `H_end` have no default.
+- The configuration holds, by table (the keys, their defaults and which need a bench check are in [config.example.toml](config.example.toml)):
+  - top level: `data_root` (no default), `listen` (default `127.0.0.1:8080`) and `host_names` ([section 6](#6-network-exposure-and-the-token));
+  - `[camera]` and `[filter_wheel]`: device roles and serials ([ADR 0004](adr/0004-device-identity-and-roles.md)); `[filter_wheel]` may say `none = true`;
+  - `[mount]`: the device and its timeouts (`connect_seconds`, `goto_seconds`, `slew_seconds`, `tracking_seconds`, `abort_seconds`, `settle_seconds`, `status_timeout_seconds`) and `position_jump_degrees`, `arrival_degrees`, `meridian_margin_hours`; with this table every one is required;
+  - `[indi]` and `[phd2]`: server addresses (default loopback); for PHD2 also the profile, frame size, expected camera and mount names, the wait and poll times (`read_seconds`, `connect_seconds`, `stop_seconds`, `poll_seconds`, `settle_margin_seconds`, `calibration_seconds`), settle and dither values and `star_loss_seconds`;
+  - `[centering]`: `tolerance_degrees`, `max_attempts`, `exposure_seconds`, `gain`, `offset`; required with `[mount]`;
+  - `[solver]`: program and database paths, `database`, `field_height_degrees` or `focal_length_mm`;
+  - `[keep_awake]`: `path` ([section 9](#9-keeping-the-mac-awake));
+  - `[meridian]`: `h_min_seconds`, `h_max_seconds`, `h_end_seconds` ([ADR 0037](adr/0037-second-side-tracking-limit.md)), `cutoff_lead_seconds` and `exposure_margin_seconds`; `H_max`, `H_end`, the lead and the margin have no default;
+  - `[deadlines]`: how long each step of the sequence may take, none with a default.
+
+  No site coordinates.
 - An unknown key or unreadable value stops startup with its name. The keys are listed in [config.example.toml](config.example.toml).
 - The instance lock stops a second core for the same user from commanding the same equipment, in addition to the data lock of [06](06-session-journal.md#form). Both are unlocked outright when dropped. A program being started holds a copy of each open descriptor until it runs, so a core started just after one was killed at that moment is refused as already running, and the message says to try again.
 - **IDs (design):** session `s<UTC as YYYYMMDDTHHMMSSZ>-<6 random hex>`; frame `<session-id>-<4 digits or more>`, in planned order. This meets [05's requirement](05-fits.md#6-file-names-and-folders).
