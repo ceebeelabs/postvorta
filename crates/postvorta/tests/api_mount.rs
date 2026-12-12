@@ -1177,6 +1177,16 @@ impl Rig {
         }
     }
 
+    /// Waits for a connection accepted after `accepted` were, and for it to be
+    /// the only one open.
+    fn phd2_connected_anew(&self, accepted: u64) {
+        let deadline = Instant::now() + LONG;
+        while self.phd2.accepted() <= accepted || self.phd2.connections() != 1 {
+            assert!(Instant::now() < deadline, "not connected anew");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The cutoff is due, and neither the mount nor PHD2 is sent anything.
     fn is_sent_nothing_at_the_limit(&self) {
         let sent = (self.mount_sent(TRACK), self.phd2_sent("stop_capture"));
@@ -1384,8 +1394,11 @@ fn a_claim_confirmed_with_no_session_connects_phd2_again() {
     rig.claim_with_no_session();
     rig.confirm("mount_state");
     rig.phd2_connected(1);
+    // Count only a connection made after the drop: right after it the core
+    // may not have noticed the loss, and the old count of 1 would still hold.
+    let accepted = rig.phd2.accepted();
     rig.phd2.drop_connections();
-    rig.phd2_connected(1);
+    rig.phd2_connected_anew(accepted);
     let stops = rig.phd2_sent("stop_capture");
     rig.past_the_limit();
     rig.core.until("a mount that does not track", |state| {
