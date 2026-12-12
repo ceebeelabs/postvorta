@@ -5,7 +5,7 @@
 
 ## Context
 
-[ADR 0080](0080-record-answers-made-with-no-session.md) says the readings of the answers log are the closed list of ADRs 0064, 0068, 0076 and 0079, with "no position unless the mount tracks". [ADR 0068](0068-record-no-mount-position-with-an-operators-answer.md) and the implementation say "no mount position". The line is wrong, and an accepted ADR is not edited (issue #492).
+[ADR 0080](0080-record-answers-made-with-no-session.md) says the readings of the answers log are the closed list of ADRs 0064, 0068, 0076 and 0079, with "no position unless the mount tracks". [ADR 0068](0068-record-the-mount-state-with-each-operator-answer.md) and the implementation say "no mount position". The line is wrong, and an accepted ADR is not edited (issue #492).
 
 ADR 0080 also has the pruning of old files touch "a regular file of the folder whose name has the form". The code skipped directories only, so a link or another kind of entry named like a log could be removed.
 
