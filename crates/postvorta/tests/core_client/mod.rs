@@ -278,6 +278,18 @@ impl Core {
             .send(&[&line, "Host: localhost", &self.bearer()], body)
     }
 
+    /// As [`Self::send`] for a request the test holds open on purpose: the
+    /// answer is waited for up to a minute, not ten seconds.
+    pub fn send_held(&self, body: &Value) -> (u16, Value) {
+        let line = "POST /api/commands HTTP/1.1";
+        let held = self.served.send_waiting(
+            &[line, "Host: localhost", &self.bearer()],
+            &body.to_string(),
+            Duration::from_secs(60),
+        );
+        reply(&held)
+    }
+
     pub fn id(&self) -> String {
         format!("command-{}", self.ids.fetch_add(1, Ordering::Relaxed))
     }

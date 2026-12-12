@@ -242,6 +242,12 @@ impl Served {
     /// One request on its own connection. `head` is the request line and the
     /// headers, a line each; the whole answer is given back.
     pub fn send(&self, head: &[&str], body: &str) -> Answer {
+        self.send_waiting(head, body, Duration::from_secs(10))
+    }
+
+    /// As [`Self::send`], waiting up to `wait` for the answer: for a request a
+    /// test holds open on purpose while it does other things.
+    pub fn send_waiting(&self, head: &[&str], body: &str, wait: Duration) -> Answer {
         let mut request = String::new();
         for line in head {
             request += line;
@@ -252,9 +258,7 @@ impl Served {
             body.len()
         );
         let mut stream = TcpStream::connect(self.address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        stream.set_read_timeout(Some(wait)).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).unwrap();
