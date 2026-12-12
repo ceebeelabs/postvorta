@@ -3329,9 +3329,11 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
     let second = rig.open(json!([lights(1)]));
     rig.prompt("mount_state");
     rig.core.stop();
-    rig.core.until("the stop", |state| {
+    let state = rig.core.until("the stop", |state| {
         state["stop"]["mount"]["state"] == "done"
     });
+    // Issue #539: the report stays in view until the new mount is confirmed.
+    says_cut_off(&state);
     // Another client turns tracking on, and the operator confirms it.
     rig.connect_mount_elsewhere(true);
     rig.core.until("a tracking mount", |state| {
@@ -3358,6 +3360,104 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
     assert!(!text.contains("not confirmed off yet"), "{text}");
     assert_eq!(state["mount"]["readings"]["tracking"]["value"], "off");
     assert_eq!(rig.mount_sent(GOTO), 0);
+}
+
+fn says_cut_off(state: &Value) {
+    let text = state["mount"]["cutoff"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no report of the cutoff: {state:#}"));
+    assert!(text.contains("tracking was confirmed off"), "{text}");
+}
+
+impl Rig {
+    /// A claim kept after its session, whose cutoff has stopped the mount.
+    fn kept_and_cut_off() -> Self {
+        let (rig, session) = Self::tracking_darks();
+        rig.confirm_mount();
+        rig.lose_the_session(&session);
+        rig.past_the_limit();
+        rig.core.until("the cutoff finished", |state| {
+            state["mount"]["cutoff"]
+                .as_str()
+                .is_some_and(|text| text.contains("tracking was confirmed off"))
+        });
+        rig.set_sidereal_time(LST);
+        rig
+    }
+
+    /// Stops and gives the state once the mount's abort has ended.
+    fn stopped(&self) -> Value {
+        self.core.stop();
+        self.core.until("the stop", |state| {
+            state["stop"]["mount"]["state"] == "done"
+        })
+    }
+}
+
+/// Issue #539: Stop lets the kept claim go beside a new session's unconfirmed
+/// one. Its finished cutoff stays said when that session is gone too.
+#[test]
+fn a_finished_cutoff_let_go_by_stop_stays_said_once_the_new_session_is_gone() {
+    let rig = Rig::kept_and_cut_off();
+    let second = rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    says_cut_off(&rig.stopped());
+    rig.lose_the_session(&second);
+
+    let state = rig.core.state();
+    says_cut_off(&state);
+    assert_eq!(state["mount"]["cutoff_running"], false, "{state:#}");
+}
+
+/// Issue #539: the same beside a claim of the `mount` command, which Stop lets
+/// go too. Confirming the stopped mount then ends the report (ADR 0048).
+#[test]
+fn a_finished_cutoff_let_go_beside_an_unconfirmed_mount_command_stays_said() {
+    let rig = Rig::kept_and_cut_off();
+    rig.claim_with_no_session();
+    rig.prompt("mount_state");
+    let sent = commanded(&rig.core.server, MOUNT);
+    let state = rig.stopped();
+    says_cut_off(&state);
+    assert_eq!(state["mount"]["cutoff_running"], false, "{state:#}");
+    // The Stop's aborts and nothing else.
+    let since = commanded(&rig.core.server, MOUNT).split_off(sent.len());
+    assert!(
+        since.iter().all(|name| name == "TELESCOPE_ABORT_MOTION"),
+        "{since:?}"
+    );
+
+    rig.claim_with_no_session();
+    rig.confirm("mount_state");
+    let state = rig.core.until("no report of a cutoff", |state| {
+        state["mount"]["cutoff_running"] == true && state["mount"]["cutoff"].is_null()
+    });
+    assert!(state["mount"]["cutoff_in_force"].is_null(), "{state:#}");
+}
+
+/// Only a finished cutoff is said for a claim that Stop let go: one under way
+/// goes with its claim, which no longer follows it.
+#[test]
+fn a_cutoff_under_way_is_not_said_once_stop_has_let_its_claim_go() {
+    let (rig, session) = Rig::tracking_darks();
+    rig.confirm_mount();
+    rig.lose_the_session(&session);
+    // The cutoff waits for PHD2, so it stays under way.
+    rig.phd2.ignore_stop_capture();
+    rig.past_the_limit();
+    rig.core.until("the cutoff under way", |state| {
+        state["mount"]["cutoff"]
+            .as_str()
+            .is_some_and(|text| text.contains("not confirmed off yet"))
+    });
+    rig.open(json!([darks(1)]));
+    rig.prompt("mount_state");
+    rig.core.stop();
+    // Its result waits for PHD2, which goes on guiding.
+    let state = rig
+        .core
+        .until("the press", |state| state["stop"]["press"].is_number());
+    assert_eq!(state["mount"]["cutoff"], Value::Null, "{state:#}");
 }
 
 /// Issue #450: while a session is being resolved a kept claim is offered
