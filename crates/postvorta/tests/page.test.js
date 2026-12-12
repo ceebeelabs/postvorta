@@ -903,6 +903,16 @@ test("Resume is not shown beside a question of an unresolved session", () => {
   }
 });
 
+test("a list that can no longer be read offers no session from before", () => {
+  const page = load();
+  const offered = () => page.el("sessions").children.map((option) => option.value);
+  page.say({ sessions: ["s1"] });
+  assert.deepEqual(offered(), ["", "s1"]);
+  page.say({ sessions: null });
+  assert.deepEqual(offered(), [""]);
+  assert.match(page.el("sessions-said").textContent, /could not be listed/);
+});
+
 test("a paused sequence is resumed without naming a session", () => {
   const page = load();
   page.say({ status: "paused", session: "s1" });
