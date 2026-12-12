@@ -24,6 +24,14 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// for as long as it is wanted and with no limit on tries. The owner's choice.
 const RETRY_EVERY: Duration = Duration::from_secs(10);
 
+/// How long a child that was started again must stay alive before it is said
+/// to run, the alert cleared and the recovery logged. One second is ten looks,
+/// well past a program that fails a moment after it starts, and a tenth of the
+/// retry interval, so a child that fails each time is tried again at the
+/// interval whether or not it outlives a look. The first start of a run does
+/// not wait for it. A choice, not a measurement.
+const SETTLE: Duration = Duration::from_secs(1);
+
 /// What is known of the child.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Awake {
@@ -49,16 +57,22 @@ impl KeepAwake {
     /// `program` is run when [`Self::want`] first names an opening. A failure
     /// of it is written to the log in `logs`.
     pub(crate) fn new(program: PathBuf, logs: PathBuf) -> io::Result<Self> {
-        Self::retrying(program, logs, RETRY_EVERY)
+        Self::retrying(program, logs, RETRY_EVERY, SETTLE)
     }
 
-    /// As [`Self::new`], starting a failed or ended child again every `retry`.
-    fn retrying(program: PathBuf, logs: PathBuf, retry: Duration) -> io::Result<Self> {
+    /// As [`Self::new`], starting a failed or ended child again every `retry`,
+    /// and saying it runs once it has lived `settle`.
+    fn retrying(
+        program: PathBuf,
+        logs: PathBuf,
+        retry: Duration,
+        settle: Duration,
+    ) -> io::Result<Self> {
         let (send, wanted) = mpsc::channel();
         let (report, heard) = watch::channel((None, Awake::Off));
         thread::Builder::new()
             .name("keep-awake".to_owned())
-            .spawn(move || tend(&program, &logs, retry, &wanted, &report))?;
+            .spawn(move || tend(&program, &logs, retry, settle, &wanted, &report))?;
         Ok(Self {
             wanted: None,
             send,
@@ -98,6 +112,7 @@ fn tend(
     program: &Path,
     logs: &Path,
     retry: Duration,
+    settle: Duration,
     wanted: &Receiver<Option<u64>>,
     report: &watch::Sender<(Option<u64>, Awake)>,
 ) {
@@ -109,15 +124,15 @@ fn tend(
     let mut failed = false;
     // When a child that failed or ended may be started again.
     let mut retry_at: Option<Instant> = None;
-    // Whether the child is one started again, not yet seen to keep running.
-    let mut recovering = false;
+    // For a child started again, when it has lived long enough to be said to run.
+    let mut recovering: Option<Instant> = None;
     loop {
         match wanted.recv_timeout(LOOK_EVERY) {
             Ok(next) => {
                 end(&mut child);
                 unknown_logged = false;
                 retry_at = None;
-                recovering = false;
+                recovering = None;
                 session = next;
                 // A new opening is a new run.
                 let was_failed = std::mem::replace(&mut failed, false);
@@ -151,9 +166,9 @@ fn tend(
                         retry_at = Some(Instant::now() + retry);
                         match start(program) {
                             Ok(started) => {
-                                // Not said to run until a look finds it so.
+                                // Not said to run until it has lived `settle`.
                                 child = Some(started);
-                                recovering = true;
+                                recovering = Some(Instant::now() + settle);
                             }
                             Err(error) => {
                                 report.send_replace((
@@ -169,24 +184,29 @@ fn tend(
                     continue;
                 };
                 let looked = running.try_wait();
-                if recovering {
+                if let Some(settled) = recovering {
                     match &looked {
                         Ok(None) => {
-                            recovering = false;
-                            retry_at = None;
-                            report.send_replace((session, Awake::Running));
-                            if std::mem::replace(&mut failed, false) {
-                                write_log(logs, Event::AwakeRecovered);
+                            if Instant::now() >= settled {
+                                recovering = None;
+                                retry_at = None;
+                                report.send_replace((session, Awake::Running));
+                                if std::mem::replace(&mut failed, false) {
+                                    write_log(logs, Event::AwakeRecovered);
+                                }
                             }
                             continue;
                         }
                         Ok(Some(_)) => {
-                            // Ended again; the failure is already told.
-                            recovering = false;
+                            // Ended again; the failure is already told and the
+                            // alert stays up. The next try is a full interval
+                            // after this end, not after the start.
+                            recovering = None;
                             child = None;
+                            retry_at = Some(Instant::now() + retry);
                             continue;
                         }
-                        Err(_) => recovering = false,
+                        Err(_) => recovering = None,
                     }
                 }
                 let Some((why, line)) = judge(looked, &mut unknown_logged) else {
@@ -343,8 +363,13 @@ mod tests {
     fn a_child_that_ended_is_started_again_while_wanted_and_the_alert_clears() {
         let (folder, program) = stand_in("recover");
         std::fs::write(folder.join("exit-now"), "").unwrap();
-        let mut awake =
-            KeepAwake::retrying(program, folder.clone(), Duration::from_millis(300)).unwrap();
+        let mut awake = KeepAwake::retrying(
+            program,
+            folder.clone(),
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+        )
+        .unwrap();
         // A cutoff that outlives its session asks with the same number.
         awake.want(Some(1));
         until("not kept", || matches!(awake.state(), Awake::Not(_)));
@@ -365,8 +390,13 @@ mod tests {
     fn a_child_that_keeps_failing_is_tried_no_faster_than_the_interval_and_logged_once() {
         let (folder, program) = stand_in("persist");
         std::fs::write(folder.join("exit-now"), "").unwrap();
-        let mut awake =
-            KeepAwake::retrying(program, folder.clone(), Duration::from_millis(500)).unwrap();
+        let mut awake = KeepAwake::retrying(
+            program,
+            folder.clone(),
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         awake.want(Some(1));
         let began = Instant::now();
         thread::sleep(Duration::from_millis(1700));
@@ -386,9 +416,13 @@ mod tests {
     fn a_program_that_cannot_be_started_is_tried_again_and_logged_once() {
         let (folder, _) = stand_in("missing");
         let program = folder.join("later");
-        let mut awake =
-            KeepAwake::retrying(program.clone(), folder.clone(), Duration::from_millis(300))
-                .unwrap();
+        let mut awake = KeepAwake::retrying(
+            program.clone(),
+            folder.clone(),
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+        )
+        .unwrap();
         awake.want(Some(1));
         until("not kept", || matches!(awake.state(), Awake::Not(_)));
         thread::sleep(Duration::from_millis(1000));
@@ -404,11 +438,92 @@ mod tests {
     }
 
     #[test]
+    fn a_child_that_exits_after_a_look_but_before_the_settle_time_is_not_reported_running() {
+        let (folder, program) = stand_in("settle");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake = KeepAwake::retrying(
+            program,
+            folder.clone(),
+            Duration::from_millis(300),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        // From now the stand-in lives until told to exit.
+        std::fs::remove_file(folder.join("exit-now")).unwrap();
+        std::fs::write(folder.join("exit-on-go"), "").unwrap();
+        until("started again", || runs(&folder) >= 2);
+        // Many looks pass; it is alive but has not lived the settle time.
+        thread::sleep(Duration::from_millis(600));
+        assert!(matches!(awake.state(), Awake::Not(_)));
+        std::fs::write(folder.join("go"), "").unwrap();
+        until("tried again", || runs(&folder) >= 4);
+        assert!(matches!(awake.state(), Awake::Not(_)));
+        let log = log_text(&folder);
+        assert_eq!(log.matches("ended early").count(), 1, "{log}");
+        assert_eq!(log.matches("kept awake again").count(), 0, "{log}");
+    }
+
+    #[test]
+    fn a_retried_child_that_ends_before_settling_is_tried_again_a_full_interval_after_its_end() {
+        let (folder, program) = stand_in("interval");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake = KeepAwake::retrying(
+            program,
+            folder.clone(),
+            Duration::from_millis(600),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        std::fs::remove_file(folder.join("exit-now")).unwrap();
+        std::fs::write(folder.join("exit-on-go"), "").unwrap();
+        until("started again", || runs(&folder) >= 2);
+        // The stand-in ends when told, well after its start.
+        thread::sleep(Duration::from_millis(300));
+        std::fs::write(folder.join("go"), "").unwrap();
+        let ended = Instant::now();
+        until("tried again", || runs(&folder) >= 3);
+        assert!(
+            ended.elapsed() >= Duration::from_millis(550),
+            "tried again {:?} after the end",
+            ended.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_child_that_lives_the_settle_time_is_reported_running() {
+        let (folder, program) = stand_in("lives");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake = KeepAwake::retrying(
+            program,
+            folder.clone(),
+            Duration::from_millis(300),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        std::fs::remove_file(folder.join("exit-now")).unwrap();
+        let began = Instant::now();
+        until("running", || awake.state() == Awake::Running);
+        assert!(runs(&folder) >= 2);
+        assert!(began.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[test]
     fn nothing_is_started_again_when_it_is_not_wanted() {
         let (folder, program) = stand_in("unwanted");
         std::fs::write(folder.join("exit-now"), "").unwrap();
-        let mut awake =
-            KeepAwake::retrying(program, folder.clone(), Duration::from_millis(200)).unwrap();
+        let mut awake = KeepAwake::retrying(
+            program,
+            folder.clone(),
+            Duration::from_millis(200),
+            Duration::from_millis(100),
+        )
+        .unwrap();
         awake.want(Some(1));
         until("not kept", || matches!(awake.state(), Awake::Not(_)));
         awake.want(None);
@@ -424,7 +539,7 @@ mod tests {
         let (folder, program) = stand_in("opening");
         std::fs::write(folder.join("exit-now"), "").unwrap();
         let mut awake =
-            KeepAwake::retrying(program, folder.clone(), Duration::from_secs(60)).unwrap();
+            KeepAwake::retrying(program, folder.clone(), Duration::from_secs(60), SETTLE).unwrap();
         awake.want(Some(1));
         until("not kept", || matches!(awake.state(), Awake::Not(_)));
         std::fs::remove_file(folder.join("exit-now")).unwrap();
@@ -446,7 +561,7 @@ mod tests {
         let (folder, _) = stand_in("again");
         let program = folder.join("never");
         let mut awake =
-            KeepAwake::retrying(program, folder.clone(), Duration::from_secs(60)).unwrap();
+            KeepAwake::retrying(program, folder.clone(), Duration::from_secs(60), SETTLE).unwrap();
         awake.want(Some(1));
         until("first logged", || {
             log_text(&folder).contains("could not be started")
