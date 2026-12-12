@@ -4739,11 +4739,11 @@ fn the_second_side_is_shown_and_its_cutoff_with_no_session() {
     });
     let text = state["mount"]["second_side"]["text"].as_str().unwrap();
     assert!(
-        text.starts_with("on the second side at hour angle 0.5"),
+        text.starts_with("on the second side at hour angle 0 h 30 min,"),
         "{text}"
     );
     assert!(
-        text.contains("with the limit at 1.0000 h: the cutoff begins in "),
+        text.contains("with the limit at 1 h 00 min: the cutoff begins in 0 h "),
         "{text}"
     );
     assert_eq!(state["mount"]["alert"], Value::Null, "{state:#}");

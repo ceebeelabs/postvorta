@@ -261,6 +261,19 @@ fn hours(time: Duration) -> f64 {
     time.as_secs_f64() / 3600.0
 }
 
+/// Whole minutes as the operator reads them.
+fn said_minutes(minutes: u64) -> String {
+    format!("{} h {:02} min", minutes / 60, minutes % 60)
+}
+
+/// An hour angle to the nearest minute, with a sign before the meridian.
+fn said_hour_angle(h: HourAngle) -> String {
+    let hours = h.hours().get();
+    let minutes = (hours.abs() * 60.0).round() as u64;
+    let sign = if hours < 0.0 && minutes > 0 { "-" } else { "" };
+    format!("{sign}{}", said_minutes(minutes))
+}
+
 impl Plan {
     pub fn h_min(&self) -> Duration {
         self.0.h_min
@@ -434,12 +447,19 @@ impl fmt::Display for SecondSide {
             } => {
                 write!(
                     f,
-                    "on the second side at hour angle {:.4} h, with the limit at {:.4} h: ",
-                    hour_angle.hours().get(),
-                    hours(*h_end)
+                    "on the second side at hour angle {}, with the limit at {}: ",
+                    said_hour_angle(*hour_angle),
+                    said_minutes(h_end.as_secs() / 60)
                 )?;
                 match left {
-                    Some(left) => write!(f, "the cutoff begins in {} s", left.as_secs()),
+                    Some(left) if left.as_secs() < 60 => {
+                        f.write_str("the cutoff begins in less than 1 min")
+                    }
+                    Some(left) => write!(
+                        f,
+                        "the cutoff begins in {}",
+                        said_minutes(left.as_secs() / 60)
+                    ),
                     None => f.write_str("the cutoff is due"),
                 }
             }
