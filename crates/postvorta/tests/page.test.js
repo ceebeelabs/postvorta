@@ -321,6 +321,23 @@ test("a test cannot say what the core's states do not have", () => {
   assert.throws(() => snapshot({ prompt: { id: 7 } }), /no number at state\.prompt\.id/);
 });
 
+// Issue #297: the first listing of the sessions has not ended.
+test("the page says the core is starting up, and sends no command then", () => {
+  const page = load();
+  page.say({ status: "starting_up", sessions: null });
+  assert.ok(texts(page.el("session")).includes("Status: starting up"));
+  assert.equal(page.el("sessions-said").textContent,
+    "The sessions on disk are still being listed.");
+  assert.deepEqual(page.off(), BUTTONS);
+  page.el("stop").click();
+  assert.equal(page.requests.at(-1).path, "/api/stop");
+
+  // A listing that failed gives the same list, `null`, and is not one under way.
+  page.say({ status: "idle", sessions: null });
+  assert.match(page.el("sessions-said").textContent, /could not be listed/);
+  assert.deepEqual(page.off(), []);
+});
+
 // Issue #462: beside the plan, from the core's word and nothing filled in.
 const ranges = (page) => page.el("ranges").textContent;
 
