@@ -786,7 +786,7 @@ fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
     let part = stall(&rig, "calibration.json.part");
     let body = rig.core.body("confirm", json!({"prompt_id": id}));
     thread::scope(|scope| {
-        let confirm = scope.spawn(|| rig.core.send(&body));
+        let confirm = scope.spawn(|| rig.core.send_held(&body));
         thread::sleep(Duration::from_millis(500));
         assert!(!confirm.is_finished(), "the save did not stall");
 
@@ -827,7 +827,7 @@ fn a_stalled_read_of_the_calibration_record_does_not_hold_stop() {
     let id = rig.prompt("cutoff_limit")["id"].clone();
     let body = rig.core.body("confirm", json!({"prompt_id": id}));
     thread::scope(|scope| {
-        let confirm = scope.spawn(|| rig.core.send(&body));
+        let confirm = scope.spawn(|| rig.core.send_held(&body));
         thread::sleep(Duration::from_millis(500));
         assert!(!confirm.is_finished(), "the read did not stall");
         rig.core.stop();
