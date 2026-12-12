@@ -8,6 +8,7 @@
 // Each test file uses only part of this.
 #![allow(dead_code)]
 
+use std::fmt::Debug;
 use std::fs;
 use std::io::{self, Read};
 use std::net::SocketAddr;
@@ -22,6 +23,7 @@ use postvorta::wiring::{
     BlockingThreads, Deadlines, DeviceError, Devices, Session, SessionError, capture,
     connect_devices, new_session, open_session,
 };
+use postvorta_core::sequence::Timer;
 use postvorta_core::{Capture, Light};
 use postvorta_indi::{CameraDeadlines, Client, IndiCamera, IndiFilterWheel, WheelDeadlines};
 use postvorta_model::{FrameId, IdleOrOk, J2000, Reading, SessionId, UtcSecond};
@@ -32,6 +34,16 @@ use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer};
 use tokio::time::{Instant, sleep};
 
 pub const LONG: Duration = Duration::from_secs(10);
+/// A deadline for a step a test does not mean to cut short: a loaded runner
+/// does not take this long to answer.
+pub const ROOMY: Duration = Duration::from_secs(60);
+/// The deadline of a tracking command. The fake, like the EQMod driver, never
+/// answers tracking on with Ok, so every tracking on waits this out: it is
+/// only long enough that a loaded runner writes the command within it.
+pub const TRACKING: Duration = Duration::from_secs(5);
+/// The same for the mount's status. It is shorter because it is also the
+/// cutoff's hold, which a cutoff lead of 60 s has to exceed.
+pub const STATUS_ROOM: Duration = Duration::from_secs(30);
 pub const CAMERA_SERIAL: &str = "EXAMPLE-CAMERA-0001";
 pub const WHEEL_SERIAL: &str = "EXAMPLE-WHEEL-0001";
 
@@ -318,6 +330,66 @@ impl Held {
             assert!(Instant::now() < deadline, "the sync did not start");
             sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Runs `run`, with `then` once the stalled sync has started, and gives
+    /// how the run ended. A run that ends before the record is written fails
+    /// the test with how it ended.
+    pub async fn during<R: Debug>(
+        &self,
+        run: impl Future<Output = R>,
+        then: impl Future<Output = ()>,
+    ) -> R {
+        let mut run = std::pin::pin!(run);
+        tokio::select! {
+            biased;
+            () = self.reached() => {}
+            ended = &mut run => {
+                assert!(
+                    self.started.try_recv().is_ok(),
+                    "the run ended before the stalled record was written: {ended:?}"
+                );
+                then.await;
+                return ended;
+            }
+        }
+        tokio::join!(run, then).0
+    }
+}
+
+/// Tokio's clock, for a sequence, which a test can move on. A test of the
+/// cooling wait's expiry keeps a long wait, so that the cooling that has to
+/// succeed first is not cut short, and moves the clock past it.
+#[derive(Clone, Default)]
+pub struct Clock {
+    passed: Arc<Mutex<Duration>>,
+    sleeps: Arc<AtomicU32>,
+}
+
+impl Clock {
+    pub fn pass(&self, time: Duration) {
+        *self.passed.lock().unwrap() += time;
+    }
+
+    /// Waits until the sequence sleeps again: it goes on waiting.
+    pub async fn waiting(&self) {
+        let before = self.sleeps.load(Ordering::SeqCst);
+        let deadline = Instant::now() + LONG;
+        while self.sleeps.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < deadline, "the sequence is not waiting");
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl Timer for Clock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now() + *self.passed.lock().unwrap()
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        self.sleeps.fetch_add(1, Ordering::SeqCst);
+        sleep(duration)
     }
 }
 
