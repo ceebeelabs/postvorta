@@ -61,6 +61,8 @@ pub(crate) enum Event<'a> {
     AwakeEndedEarly(String),
     /// Whether caffeinate runs could not be found out.
     AwakeUnknown(ErrorKind),
+    /// caffeinate runs again after a failure.
+    AwakeRecovered,
 }
 
 /// Moves a log in `folder` that has reached [`LIMIT`] aside, over the one
@@ -135,6 +137,7 @@ impl Log {
             Event::AwakeEndedEarly(status) => {
                 format!("the Mac is not kept awake: caffeinate ended early ({status})")
             }
+            Event::AwakeRecovered => "the Mac is kept awake again: caffeinate runs".to_owned(),
             Event::AwakeUnknown(kind) => format!(
                 "the Mac may not be kept awake: whether caffeinate runs is not known: {kind}"
             ),
