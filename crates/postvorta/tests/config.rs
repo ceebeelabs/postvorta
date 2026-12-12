@@ -362,6 +362,28 @@ fn a_file_that_is_not_toml_is_refused_by_line_and_known_key() {
     );
 }
 
+/// ADR 0089: whatever its value, the key is refused, not read and ignored.
+#[test]
+fn a_mount_serial_is_refused_by_name_and_a_mount_without_one_loads() {
+    let home = TempHome::new();
+    let config = parse(&home, "[mount]\ndevice = 'm'").unwrap();
+    assert_eq!(config.mount.unwrap().device, "m");
+
+    for rest in [
+        "[mount]\ndevice = 'm'\nserial = 'TEST-SERIAL-1'",
+        "[mount]\ndevice = 'm'\nserial = ''",
+        "[mount]\ndevice = 'm'\nserial = 1",
+        "[mount]\nserial = 'TEST-SERIAL-1'",
+        "mount.device = 'm'\nmount.serial = 'TEST-SERIAL-1'",
+    ] {
+        assert_eq!(
+            refusal(rest),
+            "`mount.serial`: cannot be set: the mount is identified by its device name only",
+            "{rest}"
+        );
+    }
+}
+
 #[test]
 fn a_refusal_never_repeats_a_value() {
     for rest in [

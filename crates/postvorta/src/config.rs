@@ -25,6 +25,7 @@ const KEYS: &[(&str, &[&str])] = &[
         "mount",
         &[
             "device",
+            // Known only so that `mount` can refuse it by name (ADR 0089).
             "serial",
             "connect_seconds",
             "goto_seconds",
@@ -803,16 +804,22 @@ fn device(file: &mut Table, role: &'static str) -> Result<Option<Device>, Config
     Ok(Some(Device { device, serial }))
 }
 
-/// The `[mount]` table: the role, as [`device`] reads it, and its figures.
+/// The `[mount]` table: the role, which has a device name and no serial
+/// (ADR 0089), and its figures.
 fn mount(file: &mut Table) -> Result<(Option<Device>, MountKeys), ConfigError> {
     if !file.contains_key("mount") {
         return Ok((None, MountKeys::default()));
     }
     let mut section = Section::take(file, "mount")?;
+    if section.values.contains_key("serial") {
+        return Err(section.refuse(
+            "serial",
+            "cannot be set: the mount is identified by its device name only",
+        ));
+    }
     let device = section
         .name("device")?
         .ok_or_else(|| section.refuse("device", "is required for this role"))?;
-    let serial = section.name("serial")?.map(Serial::new);
     let margin = section.positive("meridian_margin_hours")?;
     let margin = match margin {
         None => None,
@@ -834,7 +841,11 @@ fn mount(file: &mut Table) -> Result<(Option<Device>, MountKeys), ConfigError> {
         arrival: section.degrees("arrival_degrees")?,
         meridian_margin: margin,
     };
-    Ok((Some(Device { device, serial }), keys))
+    let mount = Device {
+        device,
+        serial: None,
+    };
+    Ok((Some(mount), keys))
 }
 
 /// Whether `name` is a DNS name (letters, digits and hyphens in labels of 1
