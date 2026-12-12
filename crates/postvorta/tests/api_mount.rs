@@ -637,9 +637,7 @@ fn the_cutoff_runs_for_darks_alone_and_sends_nothing_while_the_mount_is_unknown(
     let sent = rig.mount_sent(TRACK);
     // 850 s past the meridian: the cutoff is due, 50 s before
     // `h_max_seconds`, but nothing is sent to a mount whose state is unknown.
-    rig.core
-        .server
-        .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+    rig.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(rig.mount_sent(TRACK), sent);
     // The operator is told that the mount is not watched.
@@ -704,9 +702,7 @@ fn after_a_cutoff_the_operator_stands_it_down_and_the_session_goes_on() {
         .as_f64()
         .unwrap();
     let sent = rig.mount_sent(TRACK);
-    rig.core
-        .server
-        .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+    rig.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
     rig.confirm("mount_state");
     rig.prompt("guider_connect");
     rig.core
@@ -714,7 +710,7 @@ fn after_a_cutoff_the_operator_stands_it_down_and_the_session_goes_on() {
     // Back to before the meridian of the target. The cutoff that has begun
     // keeps what it began with, and holds the axes stopped for the status
     // timeout before it ends.
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     thread::sleep(Duration::from_secs(9));
 
     rig.confirm("guider_connect");
@@ -754,9 +750,7 @@ fn an_alert_of_the_cutoff_stays_in_the_state_apart_from_the_messages() {
     rig.core
         .server
         .update(MOUNT, "TELESCOPE_TIMED_GUIDE_NS", PulseState::Busy, &[]);
-    rig.core
-        .server
-        .set_sidereal_time((ra + 950.0 / 3600.0).rem_euclid(24.0));
+    rig.set_sidereal_time((ra + 950.0 / 3600.0).rem_euclid(24.0));
     rig.confirm("mount_state");
     rig.core.until("the alert", |state| {
         let alerts = state["cutoff_alerts"].to_string();
@@ -796,9 +790,7 @@ fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
             .as_f64()
             .unwrap();
         let sent = rig.mount_sent(TRACK);
-        rig.core
-            .server
-            .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+        rig.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
         rig.core
             .until("tracking off", |_| rig.mount_sent(TRACK) > sent);
         rig.core.stop();
@@ -1008,7 +1000,7 @@ fn a_lost_guider_and_changed_sync_data_are_asked_about_and_answered_once() {
 fn the_pier_side_the_operator_names_is_recorded_with_the_answer() {
     let rig = Rig::start();
     // The target is on the meridian.
-    rig.core.server.set_sidereal_time(6.0);
+    rig.set_sidereal_time(6.0);
     let session = rig.open(json!([lights(1)]));
     rig.to_the_target();
     assert_eq!(rig.prompt("target")["pier_side"], Value::Null);
@@ -1143,9 +1135,7 @@ impl Rig {
         let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
             .as_f64()
             .unwrap();
-        self.core
-            .server
-            .set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+        self.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
     }
 
     /// Puts the mount 910 s past the meridian: past `h_max_seconds`, where a
@@ -1158,9 +1148,7 @@ impl Rig {
         let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
             .as_f64()
             .unwrap();
-        self.core
-            .server
-            .set_sidereal_time((ra + 910.0 / 3600.0).rem_euclid(24.0));
+        self.set_sidereal_time((ra + 910.0 / 3600.0).rem_euclid(24.0));
     }
 
     /// The state says that tracking will not be stopped.
@@ -1613,7 +1601,7 @@ fn a_paused_session_with_an_unknown_mount_sends_phd2_no_command_after_connecting
     rig.phd2.drop_connections();
     rig.phd2_connected(1);
     // Past the limit by the last position there was: no reading comes now.
-    rig.core.server.set_sidereal_time(LST + 6.0);
+    rig.set_sidereal_time(LST + 6.0);
     thread::sleep(Duration::from_secs(2));
     assert_eq!((rig.mount_sent(TRACK), rig.phd2_sent("stop_capture")), sent);
 }
@@ -1689,7 +1677,7 @@ fn a_running_sequence_with_an_unknown_mount_sends_phd2_no_command_after_connecti
     rig.lose_phd2_and_have_it_back();
     rig.exposing();
     // Past the limit by the position that is still read.
-    rig.core.server.set_sidereal_time(LST + 6.0);
+    rig.set_sidereal_time(LST + 6.0);
     thread::sleep(Duration::from_secs(2));
     assert_eq!((rig.mount_sent(TRACK), rig.phd2_sent("stop_capture")), sent);
 }
@@ -1936,7 +1924,7 @@ fn a_mount_never_confirmed_in_this_run_is_alerted_and_sent_nothing() {
 
     // The limits approved, and the session gone before the mount was looked
     // at.
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     let session = rig.open(json!([darks(1)]));
     rig.prompt("mount_state");
     rig.alerted(true);
@@ -1945,7 +1933,7 @@ fn a_mount_never_confirmed_in_this_run_is_alerted_and_sent_nothing() {
     rig.is_sent_nothing_at_the_limit();
 
     // A confirmation does not survive a restart.
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     rig.open(json!([darks(1)]));
     rig.confirm_mount();
     let rig = rig.restart();
@@ -2070,7 +2058,7 @@ fn the_operator_confirms_the_mount_with_no_session_and_the_cutoff_acts() {
     rig.prompt("mount_state");
     assert_eq!(commanded(&rig.core.server, MOUNT), ["CONNECTION", TRACK]);
     rig.is_sent_nothing_at_the_limit();
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     rig.confirm("mount_state");
     let state = rig.core.until("a running cutoff", |state| {
         state["mount"]["cutoff_running"] == true && state["prompt"].is_null()
@@ -2259,7 +2247,7 @@ impl Rig {
                 .as_str()
                 .is_some_and(|text| text.contains("tracking was confirmed off"))
         });
-        rig.core.server.set_sidereal_time(LST);
+        rig.set_sidereal_time(LST);
         rig.connect_mount_elsewhere(true);
         rig.core.until("a tracking mount", |state| {
             state["mount"]["readings"]["tracking"]["value"] == "on"
@@ -2347,7 +2335,7 @@ fn the_offer_with_no_session_lapses_when_the_mount_becomes_unknown() {
 #[test]
 fn a_stop_withdrawing_an_unconfirmed_replacement_keeps_the_finished_cutoff() {
     let rig = Rig::kept_after_a_cutoff();
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     rig.connect_mount_elsewhere(true);
     rig.core.until("a tracking mount", |state| {
         state["mount"]["readings"]["tracking"]["value"] == "on"
@@ -2461,7 +2449,7 @@ fn the_offer_on_a_kept_claim_lapses_when_the_mount_becomes_unknown() {
 #[test]
 fn an_earlier_cutoff_is_said_and_stood_down_on_a_claim_kept_after_its_session() {
     let rig = Rig::kept_after_a_cutoff();
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     let second = rig.open(json!([darks(1)]));
     rig.prompt("mount_state");
     // Lets the first claim go, so that its cutoff does not act beside this.
@@ -2637,7 +2625,7 @@ fn a_cutoff_of_a_kept_claim_needs_no_stand_down_in_the_next_session() {
         state["mount"]["readings"]["tracking"]["value"] == "off"
     });
     // Back to before the meridian of the target.
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
 
     rig.open(json!([lights(1)]));
     rig.confirm("mount_state");
@@ -2783,9 +2771,7 @@ fn a_light_that_does_not_fit_offers_the_flip_which_is_confirmed_once_and_the_ses
         .as_f64()
         .unwrap();
     // 25 s before the window opens at 840 s past the meridian.
-    rig.core
-        .server
-        .set_sidereal_time((ra + 840.0 / 3600.0 - 25.0 / 3590.0).rem_euclid(24.0));
+    rig.set_sidereal_time((ra + 840.0 / 3600.0 - 25.0 / 3590.0).rem_euclid(24.0));
     let go_tos = rig.mount_sent(GOTO);
     rig.confirm("recalibration");
 
@@ -2828,9 +2814,7 @@ impl Rig {
         let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
             .as_f64()
             .unwrap();
-        self.core
-            .server
-            .set_sidereal_time((ra + seconds / 3600.0).rem_euclid(24.0));
+        self.set_sidereal_time((ra + seconds / 3600.0).rem_euclid(24.0));
         let rig = self.restart();
         rig.core.done("resume", json!({"session": session}));
         rig.confirm("cutoff_limit");
@@ -3020,9 +3004,25 @@ impl Rig {
         let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
             .as_f64()
             .unwrap();
+        self.set_sidereal_time((ra + seconds / 3600.0).rem_euclid(24.0));
+    }
+
+    /// Sets the fake's sidereal time and waits until the core's state shows
+    /// it: the core reads the mount on a poll, so acting at once could be
+    /// acting on the time before.
+    fn set_sidereal_time(&self, hours: f64) {
+        self.core.server.set_sidereal_time(hours);
         self.core
-            .server
-            .set_sidereal_time((ra + seconds / 3600.0).rem_euclid(24.0));
+            .until("the new sidereal time in the state", |state| {
+                let reading = &state["mount"]["readings"]["sidereal_time"];
+                // A reading that is not settled (the mount is not connected,
+                // or its state is unknown) is not one the core acts on, and
+                // the fake's new value reaches it when it is read again.
+                reading["state"] != "settled"
+                    || reading["value"]["hours"]
+                        .as_f64()
+                        .is_some_and(|shown| (shown - hours).abs() < 1e-3)
+            });
     }
 
     /// Waits long enough for the periodic offer to have run several times.
@@ -3180,7 +3180,7 @@ impl Rig {
     /// Returns the state in the pause before that light.
     fn east_imaged_then_resumed_from_the_west(edit: impl Fn(&str) -> String) -> (Self, Value) {
         let rig = Self::start();
-        rig.core.server.set_sidereal_time(6.5);
+        rig.set_sidereal_time(6.5);
         let session = rig.open(json!([lights(1), darks(1), lights(1)]));
         rig.to_calibration();
         rig.confirm("recalibration");
@@ -3273,7 +3273,7 @@ fn a_cutoff_of_a_kept_claim_is_known_to_the_next_session_and_stood_down_by_its_c
     rig.core.until("a mount that does not track", |state| {
         state["mount"]["readings"]["tracking"]["value"] == "off"
     });
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
 
     rig.open(json!([lights(1)]));
     rig.prompt("mount_state");
@@ -3306,7 +3306,7 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
             .as_str()
             .is_some_and(|text| text.contains("tracking was confirmed off"))
     });
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
 
     let second = rig.open(json!([lights(1)]));
     rig.prompt("mount_state");
@@ -3405,7 +3405,7 @@ fn an_earlier_cutoff_is_still_said_after_it_has_acted_again_and_until_it_is_stoo
             .as_str()
             .is_some_and(|text| text.contains("tracking was confirmed off"))
     });
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     let second = rig.open(json!([lights(1)]));
     rig.prompt("mount_state");
     // Not before the confirmation.
@@ -3469,7 +3469,7 @@ impl Rig {
                 .as_str()
                 .is_some_and(|text| text.contains("tracking was confirmed off"))
         });
-        rig.core.server.set_sidereal_time(LST);
+        rig.set_sidereal_time(LST);
         rig.core.server.set_image(dark_of(image_of_800_ms()));
         let second = rig.open(blocks);
         rig.prompt("mount_state");
@@ -3893,9 +3893,7 @@ fn skipping_the_lights_withdraws_the_flip_and_reaches_the_darks() {
     let ra = state["mount"]["readings"]["position"]["value"]["ra_hours"]
         .as_f64()
         .unwrap();
-    rig.core
-        .server
-        .set_sidereal_time((ra + 840.0 / 3600.0 - 25.0 / 3590.0).rem_euclid(24.0));
+    rig.set_sidereal_time((ra + 840.0 / 3600.0 - 25.0 / 3590.0).rem_euclid(24.0));
     rig.confirm("recalibration");
     let flip = rig.prompt("flip")["id"].clone();
     let sent = (rig.mount_sent(GOTO), rig.mount_sent(ABORT));
@@ -4388,7 +4386,7 @@ fn the_answers_made_with_no_session_are_recorded_in_the_runs_log() {
     let rig = Rig::tracking_with_no_session();
     rig.claim_with_no_session();
     rig.prompt("mount_state");
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     rig.confirm("mount_state");
     rig.core.until("a running cutoff", |state| {
         state["mount"]["cutoff_running"] == true && state["prompt"].is_null()
@@ -4473,7 +4471,7 @@ fn a_log_that_cannot_be_written_is_said_and_delays_nothing() {
     fs::write(rig.core.answer_folder(), b"").unwrap();
     rig.claim_with_no_session();
     rig.prompt("mount_state");
-    rig.core.server.set_sidereal_time(LST);
+    rig.set_sidereal_time(LST);
     rig.confirm("mount_state");
     let state = rig.core.until("the cutoff and the message", |state| {
         state["mount"]["cutoff_running"] == true
