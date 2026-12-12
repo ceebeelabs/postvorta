@@ -326,6 +326,8 @@ struct Prompt {
     id: String,
     ask: Ask,
     text: String,
+    /// The earlier cutoff that `text` says the answer takes over.
+    takes_over: Option<CutReport>,
 }
 
 /// A session on disk that waits for the operator's decisions.
@@ -403,7 +405,12 @@ impl View {
         match token::random() {
             Ok(id) => {
                 let text = for_operator(&text.into());
-                self.prompt = Some(Prompt { id, ask, text });
+                self.prompt = Some(Prompt {
+                    id,
+                    ask,
+                    text,
+                    takes_over: None,
+                });
             }
             Err(error) => self.say(format!("no prompt could be made: {error}")),
         }
@@ -620,7 +627,11 @@ impl Engine {
                 Ok(()) = self.pressed.changed() => self.on_stop(),
                 Some(news) = self.heard.recv() => self.on_news(news),
                 job = self.jobs.recv() => match job {
-                    Some(job) => self.carry_out(job).await,
+                    Some(job) => {
+                        // A cutoff may have finished since the last look.
+                        self.name_the_takeover();
+                        self.carry_out(job).await;
+                    }
                     None => return,
                 },
                 _ = tick.tick() => {
@@ -1965,12 +1976,7 @@ impl Engine {
             Question::State(prompt) => {
                 // Exactly what was shown is acknowledged.
                 let sync = prompt.sync().clone();
-                // A cutoff that ran for the kept claim is not forgotten with it.
-                let earlier = self
-                    .held
-                    .as_ref()
-                    .and_then(|held| held.gate().cutoff_report())
-                    .or(self.earlier_cutoff);
+                let earlier = self.earlier_report();
                 mount.confirm_state(prompt, &sync, earlier)?;
                 self.record(answered);
                 // This claim's cutoff watches from here on.
@@ -2023,6 +2029,57 @@ impl Engine {
         }
     }
 
+    /// The cutoff of an earlier claim that a confirmation of the mount is
+    /// given. One that ran for the kept claim is not forgotten with it.
+    fn earlier_report(&self) -> Option<CutReport> {
+        self.held
+            .as_ref()
+            .and_then(|held| held.gate().cutoff_report())
+            .or(self.earlier_cutoff)
+    }
+
+    /// Keeps an open question about the mount's state saying which earlier
+    /// cutoff its answer takes over (ADR 0052): a finished one, by a claim with
+    /// none of its own. One can finish while the question is open. The question
+    /// is then asked anew, of the mount as it reports now, so that an answer to
+    /// the other text is refused. Nothing is sent.
+    fn name_the_takeover(&mut self) {
+        let Some(prompt) = &self.view.prompt else {
+            return;
+        };
+        let Ask::Mount(Question::State(_)) = prompt.ask else {
+            return;
+        };
+        let Some(mount) = self.mount.as_ref().or(self.claiming.as_ref()) else {
+            return;
+        };
+        let cut = self.earlier_report().filter(|cut| {
+            cut.tracking_off != TrackingOff::Pending && mount.gate().cutoff_report().is_none()
+        });
+        if cut == prompt.takes_over {
+            return;
+        }
+        // A mount that cannot be asked about now is asked at the next look.
+        let Ok(asked) = mount.gate().ask_state() else {
+            return;
+        };
+        let question = Question::State(asked);
+        let mut text = question_text(&question, mount, None);
+        if let Some(cut) = cut {
+            text.push_str(&format!(
+                " This confirmation takes over the cutoff of an earlier confirmation: {cut}. \
+                 Confirming a mount that does not track lets it be moved again; confirming one \
+                 that tracks does not."
+            ));
+        }
+        // The old question goes even if no new one could be made.
+        self.view.prompt = None;
+        self.view.ask(Ask::Mount(question), text);
+        if let Some(prompt) = &mut self.view.prompt {
+            prompt.takes_over = cut;
+        }
+    }
+
     /// The answer to a question about the mount claimed with no session. Only
     /// the state is asked.
     async fn answer_without_session(
@@ -2036,12 +2093,7 @@ impl Engine {
         };
         // Exactly what was shown is acknowledged.
         let sync = prompt.sync().clone();
-        // A cutoff that ran for the kept claim is not forgotten with it.
-        let earlier = self
-            .held
-            .as_ref()
-            .and_then(|held| held.gate().cutoff_report())
-            .or(self.earlier_cutoff);
+        let earlier = self.earlier_report();
         mount.confirm_state(prompt, &sync, earlier)?;
         self.record(answered);
         // This claim's cutoff watches from here on, in place of the earlier.
@@ -2544,6 +2596,7 @@ impl Engine {
     /// waits for no one.
     fn publish(&mut self) {
         self.keep_guider();
+        self.name_the_takeover();
         let keep_awake = self.awake_state();
         let notices = self
             .view
