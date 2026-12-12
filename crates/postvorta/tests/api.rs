@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use common::TempHome;
 use core_client::*;
-use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT, Received, State};
+use postvorta_testkit::indi::{
+    CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, MOUNT, Member, Property, Received, State,
+};
 use rig::{CAMERA_SERIAL, WHEEL_SERIAL, delivery, exposures, fake};
 use serde_json::{Value, json};
 
@@ -65,6 +67,17 @@ fn dark_image() -> Vec<u8> {
         .position(|window| window == b"Light Frame")
         .unwrap();
     bytes[at..at + 11].copy_from_slice(b"Dark Frame ");
+    bytes
+}
+
+/// The delivered image of a bias: the card has the same length.
+fn bias_image() -> Vec<u8> {
+    let mut bytes = delivery();
+    let at = bytes
+        .windows(11)
+        .position(|window| window == b"Light Frame")
+        .unwrap();
+    bytes[at..at + 11].copy_from_slice(b"Bias Frame ");
     bytes
 }
 
@@ -113,6 +126,36 @@ fn wheel_to_slot_one(core: &Core) {
     core.until("the wheel at slot 1", |state| {
         state["readings"]["filter_wheel"]["slot"]["value"] == 1
     });
+}
+
+/// Issue #251: a bias block taken at the plan's time, because the camera
+/// reports no shortest exposure, is said so once in the messages.
+#[test]
+fn a_bias_at_the_plans_time_is_said_so_once() {
+    let core = walkthrough();
+    let mut member = Member::new("CCD_EXPOSURE_VALUE", "0");
+    member.range = (0.0, 3600.0, 1.0);
+    core.server.define(Property::new(
+        CAMERA,
+        "CCD_EXPOSURE",
+        Kind::Number,
+        "rw",
+        vec![member],
+    ));
+    core.server.set_image(bias_image());
+    let bias = json!({"type": "bias", "seconds": 0.05, "count": 2, "gain": 139, "offset": 21});
+    core.start_plan(json!([bias]));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "cover");
+    core.done("confirm", json!({"prompt_id": prompt}));
+    let state = core.until_status("finished");
+    let said: Vec<&Value> = state["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.to_string().contains("reports no shortest exposure"))
+        .collect();
+    assert_eq!(said.len(), 1, "{state:#}");
 }
 
 /// Issue #391: `remove` brings up a finding, and then a retake.

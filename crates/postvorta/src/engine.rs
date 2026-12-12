@@ -1346,12 +1346,15 @@ impl Engine {
         if self.presses.count() != stops {
             self.view.status = "stopping";
         }
-        let (live, ended) = self
+        let (mut live, ended) = self
             .during(async move {
                 let ended = live.sequence.run(&mut live.events).await;
                 (live, ended)
             })
             .await;
+        for notice in live.sequence.take_notices() {
+            self.view.say(notice);
+        }
         if let Some(why) = live.sequence.capture().stopped() {
             self.path_stopped = Some(why.to_owned());
             self.view.say(format!(

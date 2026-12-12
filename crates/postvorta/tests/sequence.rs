@@ -1712,6 +1712,10 @@ fn a_bias_is_exposed_for_the_cameras_shortest_time_when_it_reports_one() {
         sequence.confirm_covered(0, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         assert_eq!(exposure_requests(&bench.server), ["0.01"]);
+        // The camera's own time needs no word to the operator.
+        assert!(sequence.take_notices().is_empty());
+        // The camera's own time needs no word to the operator.
+        assert!(sequence.take_notices().is_empty());
         assert_eq!(saved_files(&bench.root).len(), 1);
     });
 }
@@ -1721,7 +1725,7 @@ fn a_bias_is_exposed_for_the_cameras_shortest_time_when_it_reports_one() {
 #[test]
 fn a_bias_keeps_the_plans_time_when_the_camera_reports_no_shortest_one() {
     runtime(async {
-        let plan = plan_of(vec![bias_block(1)]);
+        let plan = plan_of(vec![bias_block(2)]);
         let (mut sequence, bench) = start(&plan).await;
         let (_keep, mut events) = events();
         let mut member = Member::new("CCD_EXPOSURE_VALUE", "0");
@@ -1744,7 +1748,12 @@ fn a_bias_keeps_the_plans_time_when_the_camera_reports_no_shortest_one() {
         bench.server.set_image(image("Bias Frame"));
         sequence.confirm_covered(0, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
-        assert_eq!(exposure_requests(&bench.server), ["0.05"]);
+        assert_eq!(exposure_requests(&bench.server), ["0.05", "0.05"]);
+        // The operator is told once, not for each frame.
+        let told = sequence.take_notices();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("reports no shortest exposure"), "{told:?}");
+        assert!(sequence.take_notices().is_empty());
     });
 }
 

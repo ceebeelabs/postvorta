@@ -464,6 +464,10 @@ pub struct Sequence<
     /// The side recorded with each target's latest light before this run, by
     /// the target's name, where it has one (ADR 0057).
     recorded_sides: BTreeMap<String, PierSide>,
+    /// A bias taken at the plan's time has been said so to the operator.
+    bias_told: bool,
+    /// What the operator is to be told and has not been.
+    notices: Vec<String>,
     /// Told where the sequence stands.
     observer: Option<Box<dyn Fn(Progress) + Send + Sync>>,
 }
@@ -506,6 +510,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             stop: self.stop,
             stopped_during: self.stopped_during,
             recorded_sides: self.recorded_sides,
+            bias_told: self.bias_told,
+            notices: self.notices,
             observer: self.observer,
         })
     }
@@ -572,6 +578,8 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer> Sequence
             stop: StopSignal::default(),
             stopped_during: BTreeSet::new(),
             recorded_sides: BTreeMap::new(),
+            bias_told: false,
+            notices: Vec::new(),
             observer: None,
         })
     }
@@ -964,9 +972,6 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         for index in 0..self.shots.len() {
             self.look(events)?;
             let (block, mut shot) = self.shots[index].clone();
-            if matches!(shot.subject, Subject::Bias) {
-                shot.seconds = self.bias_time(shot.seconds).seconds();
-            }
             let frame = shot.frame;
             if self.capture.history().is_saved(frame)
                 || self.attention.contains_key(&frame)
@@ -998,6 +1003,15 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     what: self.plan.blocks[block].describe(),
                     not_known: self.cover == Cover::NotKnown,
                 });
+            }
+            if matches!(shot.subject, Subject::Bias) {
+                let time = self.bias_time(shot.seconds);
+                shot.seconds = time.seconds();
+                // Said once: the operator is told the plan's time is used.
+                if matches!(time, BiasTime::Planned(_)) && !self.bias_told {
+                    self.bias_told = true;
+                    self.notices.push(format!("bias exposure time: {time}"));
+                }
             }
             let (position, dither_every) = match self.plan.blocks[block] {
                 Block::Light {
@@ -1168,6 +1182,11 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
                     .collect(),
             ))
         }
+    }
+
+    /// What the operator has not yet been told, once: the caller shows it.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
     }
 
     /// The exposure time of a bias frame planned at `planned` seconds: the

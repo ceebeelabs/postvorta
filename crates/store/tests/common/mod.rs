@@ -44,14 +44,7 @@ impl TempRoot {
     /// The data lock, once the last holder of an earlier journal has let go:
     /// that happens on a thread of its own.
     pub fn lock(&self) -> DataLock {
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match DataLock::acquire(&self.0) {
-                Ok(lock) => return lock,
-                Err(error) => assert!(std::time::Instant::now() < limit, "{error}"),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        lock_when_free(&self.0)
     }
 
     pub fn directory(&self) -> PathBuf {
@@ -440,5 +433,18 @@ impl StoreFile for FaultyFile {
         }
         self.faults.check(Op::Sync)?;
         self.file.sync()
+    }
+}
+
+/// [`DataLock::acquire`], tried again until the last holder of an earlier
+/// journal has let go.
+pub fn lock_when_free(root: &Path) -> DataLock {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match DataLock::acquire(root) {
+            Ok(lock) => return lock,
+            Err(error) => assert!(std::time::Instant::now() < limit, "{error}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

@@ -1,4 +1,4 @@
-# 0086. Refuse a target named like a calibration folder
+# 0088. Refuse a target named like a calibration folder
 
 - Status: Proposed
 - Date: 2026-12-11

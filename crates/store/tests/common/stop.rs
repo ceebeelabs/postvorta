@@ -12,7 +12,6 @@ use std::sync::Arc;
 use postvorta_model::{
     ExposureRequest, FrameSink, FrameType, Intent, IntentJournal, PierSide, Step, UnclaimedImages,
 };
-use postvorta_store::DataLock;
 use postvorta_store::commit::Frames;
 use postvorta_store::crash::{self, CrashPoint};
 use postvorta_store::fs::Disk;
@@ -95,7 +94,7 @@ pub fn commit_until_stopped() {
         plan: serde_json::json!({}),
         frames: vec![frame(1)],
     };
-    let lock = DataLock::acquire(&PathBuf::from(root)).unwrap();
+    let lock = super::lock_when_free(&PathBuf::from(root));
     let journal =
         Arc::new(Journal::create(lock, disk(), session(), "run-1".into(), start).unwrap());
     let frames = Frames::new(journal.clone(), Box::new(Disk));
