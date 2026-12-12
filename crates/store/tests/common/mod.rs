@@ -41,8 +41,17 @@ impl TempRoot {
         &self.0
     }
 
+    /// The data lock, once the last holder of an earlier journal has let go:
+    /// that happens on a thread of its own.
     pub fn lock(&self) -> DataLock {
-        DataLock::acquire(&self.0).unwrap()
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match DataLock::acquire(&self.0) {
+                Ok(lock) => return lock,
+                Err(error) => assert!(std::time::Instant::now() < limit, "{error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     pub fn directory(&self) -> PathBuf {

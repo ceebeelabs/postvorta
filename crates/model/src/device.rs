@@ -175,6 +175,9 @@ pub struct CameraReport {
     pub cooler: Reading<CoolerState>,
     /// The seconds the device reports for the exposure; busy while one runs.
     pub exposure_seconds: Reading<f64>,
+    /// The shortest and longest exposure the camera says it takes; `None`
+    /// where it reports no range.
+    pub exposure_range: Option<NumberRange>,
     /// Names of the camera's properties the adapter read but does not know,
     /// in name order, so that the operator can see what a driver version
     /// added. Empty when there are none.

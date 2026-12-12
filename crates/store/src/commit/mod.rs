@@ -35,7 +35,7 @@ use crate::crash::{self, CrashPoint};
 use crate::folders::{self, NameError, Unprepared};
 use crate::fs::{FileSystem, FrameFile};
 use crate::journal::reply::{self, Reply};
-use crate::journal::{Busy, Durations, Entry, Journal, Pending};
+use crate::journal::{Busy, Durations, Entry, Held, Journal, Pending};
 use file::Tally;
 pub use unclaimed::{Notice, Unclaimed};
 
@@ -60,7 +60,8 @@ fn frame_length(width: u32, height: u32) -> u64 {
 /// Commits the frames of one session. Every call blocks: use the frame thread,
 /// never an async executor's (ADR 0030).
 pub struct Frames {
-    journal: Arc<Journal>,
+    /// Let go of on a thread of its own, whoever drops the frames last.
+    journal: Held,
     files: Box<dyn FileSystem>,
     /// The destination folders this run has made durable.
     prepared: Mutex<HashSet<PathBuf>>,
@@ -278,7 +279,7 @@ impl Frames {
 
     fn build(journal: Arc<Journal>, files: Box<dyn FileSystem>, preflight: bool) -> Arc<Self> {
         Arc::new(Self {
-            journal,
+            journal: Held::new(journal),
             files,
             prepared: Mutex::new(HashSet::new()),
             stopped: AtomicBool::new(false),

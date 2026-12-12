@@ -144,6 +144,7 @@ fn report(snapshot: &Snapshot, device: &str) -> CameraReport {
         temperature_celsius: temperature(snapshot, device),
         cooler: cooler(snapshot, device),
         exposure_seconds: exposure_reading(snapshot, device),
+        exposure_range: snapshot.range(device, EXPOSURE.0, EXPOSURE.1),
         unattributed: unattributed(snapshot, device),
     }
 }

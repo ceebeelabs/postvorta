@@ -100,6 +100,21 @@ fn a_light_and_a_dark(core: &Core) -> String {
     session
 }
 
+/// Puts the wheel at slot 1, once the core reads it there, so that the next
+/// light must move it: a wheel that already reports the slot is not told to
+/// move.
+fn wheel_to_slot_one(core: &Core) {
+    core.server.update(
+        FILTER_WHEEL,
+        "FILTER_SLOT",
+        State::Ok,
+        &[("FILTER_SLOT_VALUE", "1")],
+    );
+    core.until("the wheel at slot 1", |state| {
+        state["readings"]["filter_wheel"]["slot"]["value"] == 1
+    });
+}
+
 /// Issue #391: `remove` brings up a finding, and then a retake.
 #[test]
 fn the_walkthrough_brings_up_a_finding_and_a_retake() {
@@ -277,6 +292,7 @@ fn the_walkthrough_restart_keeps_the_address_and_the_login() {
 fn the_walkthrough_reads_commands_while_unknown_waits() {
     let core = walkthrough();
     let session = a_light_and_a_dark(&core);
+    wheel_to_slot_one(&core);
     let run = core.state()["run_id"].clone();
     let sent = Core::filter_moves(&core.server.received());
     let (typed, lines) = mpsc::channel();
@@ -322,6 +338,7 @@ fn the_walkthrough_brings_up_an_unknown_step() {
     let core = walkthrough();
     // A move made before is not the one waited for.
     a_light_and_a_dark(&core);
+    wheel_to_slot_one(&core);
     // With no move there is no restart, and the wait is given up.
     let run = core.state()["run_id"].clone();
     let core = core.restart_at_the_next_filter_move(Duration::ZERO);
