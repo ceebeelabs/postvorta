@@ -125,3 +125,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0090](0090-list-the-sessions-again-when-the-operator-asks.md) | List the sessions again when the operator asks | Accepted |
 | [0091](0091-give-up-a-listing-of-the-sessions-after-ten-seconds.md) | Give up a listing of the sessions after ten seconds | Accepted |
 | [0092](0092-watch-a-cutoff-under-way-through-a-stop.md) | Keep watching a cutoff under way when Stop is pressed beside a new claim | Accepted |
+| [0093](0093-give-up-opening-a-session-when-the-data-root-does-not-answer.md) | Give up opening a session when the data root does not answer | Proposed |

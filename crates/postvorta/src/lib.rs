@@ -6,6 +6,7 @@
 
 mod commands;
 pub mod config;
+mod data_root;
 mod engine;
 mod keep_awake;
 mod lock;
@@ -341,13 +342,14 @@ pub fn token(home: &Path, rotate: bool) -> Result<String, StartError> {
 mod tests {
     use std::future::Future;
     use std::pin::pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use postvorta_indi::{Client, Command};
     use postvorta_model::{Intent, IntentJournal, Outcome, SessionId, Step, UtcSecond};
     use postvorta_store::DataLock;
+    use postvorta_store::fs::{Disk, FileSystem};
     use postvorta_store::journal::{Environment, Journal, SessionStart};
     use postvorta_testkit::indi::{CAMERA, FakeIndiServer, MOUNT};
     use postvorta_testkit::phd2::FakePhd2Server;
@@ -358,6 +360,10 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
+    use crate::data_root::{Around, Wrapped};
+    use postvorta_core::plan::Plan;
+    use postvorta_store::crash::{self, CrashPoint};
+    use postvorta_store::reconcile::Status;
 
     /// A folder with a data root, removed when dropped.
     struct Folder(PathBuf);
@@ -1378,5 +1384,645 @@ mod tests {
                 assert!(!after.iter().any(|sent| sent == "CONNECTION"), "{after:?}");
             },
         );
+    }
+
+    /// Where the file operations of a test stop: the first one `at` picks,
+    /// and counts to `skip`, does not return until `release` is used.
+    #[derive(Clone)]
+    struct Hang {
+        at: &'static str,
+        /// Picked operations that are let through first.
+        skip: Arc<AtomicUsize>,
+        armed: Arc<AtomicBool>,
+        /// How long each operation takes that does return.
+        each: Duration,
+        /// Operations made, and those made since the hung one.
+        made: Arc<AtomicUsize>,
+        held: Arc<Mutex<mpsc::Receiver<()>>>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl Hang {
+        fn at(at: &'static str) -> Self {
+            let (release, held) = mpsc::channel();
+            Self {
+                at,
+                skip: Arc::default(),
+                armed: Arc::new(AtomicBool::new(true)),
+                each: Duration::ZERO,
+                made: Arc::default(),
+                held: Arc::new(Mutex::new(held)),
+                release,
+            }
+        }
+
+        fn files(&self) -> engine::Files {
+            let hang = self.clone();
+            Arc::new(move || {
+                Box::new(Wrapped {
+                    inner: Box::new(Disk) as Box<dyn FileSystem>,
+                    around: hang.clone(),
+                })
+            })
+        }
+
+        fn release(&self) {
+            self.release.send(()).unwrap();
+        }
+    }
+
+    impl Around for Hang {
+        type Guard = ();
+
+        fn before(&self, name: &'static str) -> std::io::Result<()> {
+            self.made.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.each);
+            if name == self.at
+                && self.armed.load(Ordering::SeqCst)
+                && self.skip.fetch_sub(1, Ordering::SeqCst).wrapping_sub(1) == usize::MAX
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                // With a limit, so that a failed test ends.
+                let held = self.held.lock().unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(60));
+            }
+            Ok(())
+        }
+    }
+
+    /// The limit of a test's file operations.
+    const DISK: Duration = Duration::from_secs(2);
+
+    fn unanswered() -> String {
+        "the data root did not answer within 2 s".to_owned()
+    }
+
+    fn dark_plan() -> Value {
+        let dark = json!({
+            "type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21,
+        });
+        json!({ "plan": { "cooling": null, "blocks": [dark] } })
+    }
+
+    fn camera_config(folder: &Folder, indi: SocketAddr) -> Arc<Config> {
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{indi}'\n\
+             [camera]\ndevice = '{CAMERA}'\nserial = 'EXAMPLE-CAMERA-0001'\n\
+             [filter_wheel]\nnone = true\n\
+             [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+             cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+             exposure_start_seconds = 5\nexposure_download_seconds = 5\n",
+            folder.0.join("data").display(),
+        );
+        Arc::new(Config::parse(&text).unwrap())
+    }
+
+    /// The journal of the one session under the data root.
+    fn journal_of(folder: &Folder, session: &str) -> String {
+        let path = folder.0.join("data").join(session).join("journal.jsonl");
+        fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// A session on disk whose journal has no more than its start and, if
+    /// `unresolved`, a filter move with no outcome.
+    fn session_on_disk(folder: &Folder, unresolved: bool) -> SessionId {
+        let start = UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap();
+        let id = SessionId::new(start, [1, 2, 3]);
+        let lock = DataLock::acquire(&folder.0.join("data")).unwrap();
+        let plan = Plan::from_json(&dark_plan()["plan"]).unwrap();
+        let start = SessionStart {
+            plan: plan.to_json(),
+            frames: plan.shots(id).iter().map(|(_, shot)| shot.frame).collect(),
+        };
+        let environment = Environment::default();
+        let journal = Journal::create(lock, environment, id, "a-run".into(), start).unwrap();
+        if unresolved {
+            drop(journal.step_intent(Intent {
+                step: Step::Filter { slot: 2 },
+                command_id: None,
+                cutoff: false,
+            }));
+        }
+        id
+    }
+
+    // Issue #543. The open that is given up holds the data lock until the
+    // disk answers, and makes no further operation then.
+    #[test]
+    fn a_reopen_that_the_disk_never_answers_is_given_up_and_writes_nothing_more() {
+        let folder = Folder::new("hung-reopen");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let id = session_on_disk(&folder, false);
+        // Reconcile's look at the session's folder.
+        let hang = Hang::at("list");
+        let files = hang.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| core.open_with(files, DISK),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let resume = json!({ "session": id.to_string() });
+                let answer = command(address, &token, "a", "resume", resume.clone()).await;
+                assert!(answer.contains(&unanswered()), "{answer}");
+                let state = state_where(&mut stream, |s| s["status"] == "idle").await;
+                assert!(
+                    said(
+                        &state,
+                        &format!("the session was not opened: {}", unanswered())
+                    ),
+                    "{state:#}"
+                );
+                assert_eq!(state["session"], Value::Null, "{state:#}");
+
+                // The core takes commands again.
+                let answer = command(address, &token, "b", "list_sessions", json!({})).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+
+                let made = hang.made.load(Ordering::SeqCst);
+                let before = journal_of(&folder, &id.to_string());
+                hang.release();
+                until("the lock", || {
+                    DataLock::acquire(&folder.0.join("data")).is_ok()
+                })
+                .await;
+                assert_eq!(hang.made.load(Ordering::SeqCst), made);
+                assert_eq!(journal_of(&folder, &id.to_string()), before);
+
+                // With the disk answering, the session opens.
+                let answer = command(address, &token, "c", "resume", resume).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+            },
+        );
+    }
+
+    // Issue #543, the data root's lock.
+    #[test]
+    fn a_start_whose_lock_never_returns_is_given_up() {
+        let folder = Folder::new("hung-lock");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let hang = Hang::at("lock");
+        let files = hang.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| core.open_with(files, DISK),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let answer = command(address, &token, "a", "start", dark_plan()).await;
+                assert!(answer.contains(&unanswered()), "{answer}");
+                let state = state_where(&mut stream, |s| s["status"] == "idle").await;
+                assert!(
+                    said(
+                        &state,
+                        &format!("the session did not start: {}", unanswered())
+                    ),
+                    "{state:#}"
+                );
+                assert_eq!(state["sessions"], json!([]), "{state:#}");
+                hang.release();
+            },
+        );
+    }
+
+    // Issue #543. Here the disk stops answering once the session is made, at
+    // the record of the camera's connection, which is then not sent.
+    #[test]
+    fn a_start_whose_journal_stops_answering_is_given_up_and_sends_no_more() {
+        let folder = Folder::new("hung-intent");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(Some(released));
+        let recorder: engine::Recorder = Arc::new(move |writers| {
+            let released = released.lock().unwrap().take();
+            let mut environment = Environment {
+                writers,
+                ..Environment::default()
+            };
+            if let Some(released) = released {
+                let hang = Hang {
+                    held: Arc::new(Mutex::new(released)),
+                    ..Hang::at("append")
+                };
+                // After `session_started`.
+                hang.skip.store(1, Ordering::SeqCst);
+                environment.files = (hang.files())();
+            }
+            environment
+        });
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| {
+                core.record_with(recorder);
+                core.open_with(Arc::new(|| Box::new(Disk)), DISK);
+            },
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let answer = command(address, &token, "a", "start", dark_plan()).await;
+                assert!(answer.contains(&unanswered()), "{answer}");
+                let state = state_where(&mut stream, |s| s["status"] == "idle").await;
+                assert!(
+                    said(
+                        &state,
+                        &format!("the session did not start: {}", unanswered())
+                    ),
+                    "{state:#}"
+                );
+                let sent = indi.received().into_iter();
+                let sent = sent.filter(|r| r.element.name.starts_with("new")).count();
+                assert_eq!(sent, 0);
+                release.send(()).unwrap();
+            },
+        );
+    }
+
+    // Issue #543. The mount's state is unknown, as after every start: an open
+    // that is given up sends it nothing.
+    #[test]
+    fn a_reopen_with_a_mount_that_is_given_up_sends_the_mount_nothing() {
+        let folder = Folder::new("hung-mounted");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = mounted_config(&folder, indi.address(), phd2.address());
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let id = session_on_disk(&folder, false);
+        let hang = Hang::at("list");
+        let files = hang.files();
+        serving_with(
+            &folder,
+            config,
+            |core| core.open_with(files, DISK),
+            Writers::default(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                let before = mount_had(&indi).len();
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let resume = json!({ "session": id.to_string() });
+                command(address, &token, "a", "resume", resume).await;
+                let asked =
+                    state_where(&mut stream, |s| s["prompt"]["kind"] == "cutoff_limit").await;
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let answer = command(address, &token, "b", "confirm", prompt).await;
+                assert!(answer.contains(&unanswered()), "{answer}");
+                let state = state_where(&mut stream, |s| s["status"] == "idle").await;
+                assert!(
+                    said(
+                        &state,
+                        &format!("the session was not opened: {}", unanswered())
+                    ),
+                    "{state:#}"
+                );
+                assert_eq!(state["prompt"], Value::Null, "{state:#}");
+                hang.release();
+                sleep(Duration::from_millis(500)).await;
+                assert_eq!(mount_had(&indi).len(), before);
+                assert_eq!(stop_captures(&phd2), 0);
+            },
+        );
+    }
+
+    // Issue #543, a decision on a session: a reopening of it.
+    #[test]
+    fn a_resolve_that_the_disk_never_answers_is_given_up() {
+        let folder = Folder::new("hung-resolve");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let id = session_on_disk(&folder, true);
+        let hang = Hang::at("list");
+        hang.armed.store(false, Ordering::SeqCst);
+        let files = hang.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| core.open_with(files, DISK),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let resume = json!({ "session": id.to_string() });
+                command(address, &token, "a", "resume", resume).await;
+                let asked = state_where(&mut stream, |s| s["prompt"]["id"].is_string()).await;
+                assert_eq!(asked["status"], "needs_resolution", "{asked:#}");
+
+                hang.armed.store(true, Ordering::SeqCst);
+                let before = journal_of(&folder, &id.to_string());
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let answer = command(address, &token, "b", "resolve", prompt).await;
+                assert!(
+                    answer.contains(&format!("{}; whether", unanswered())),
+                    "{answer}"
+                );
+                // Asked again, and nothing was resolved.
+                let again = state_where(&mut stream, |s| {
+                    s["prompt"]["id"].is_string() && s["prompt"]["id"] != asked["prompt"]["id"]
+                })
+                .await;
+                assert_eq!(again["status"], "needs_resolution", "{again:#}");
+                hang.release();
+                until("the lock", || {
+                    DataLock::acquire(&folder.0.join("data")).is_ok()
+                })
+                .await;
+                let added = journal_of(&folder, &id.to_string()).split_off(before.len());
+                assert!(!added.contains("operator_resolved"), "{added}");
+
+                let prompt = json!({ "prompt_id": again["prompt"]["id"] });
+                let answer = command(address, &token, "c", "resolve", prompt).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                state_where(&mut stream, |s| s["status"] == "ready_to_resume").await;
+            },
+        );
+    }
+
+    // The limit is on one operation: an open that takes longer than it in all,
+    // on a disk that answers, goes through.
+    #[test]
+    fn an_open_on_a_slow_disk_that_answers_is_not_given_up() {
+        let folder = Folder::new("slow-disk");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let id = session_on_disk(&folder, false);
+        let mut hang = Hang::at("nothing");
+        hang.each = Duration::from_millis(400);
+        let files = hang.files();
+        let limit = Duration::from_secs(1);
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| core.open_with(files, limit),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let from = std::time::Instant::now();
+                let resume = json!({ "session": id.to_string() });
+                let answer = command(address, &token, "a", "resume", resume).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                assert!(from.elapsed() > limit, "{:?}", from.elapsed());
+            },
+        );
+    }
+    /// Waits until `hang` holds an operation, keeps it held for longer than
+    /// the limit, and lets it go.
+    async fn held_past_the_limit(hang: &Hang) {
+        until("the hung operation", || !hang.armed.load(Ordering::SeqCst)).await;
+        sleep(DISK + Duration::from_secs(1)).await;
+        hang.release();
+    }
+
+    // The watch stays around an open session's journal and frame files, and
+    // gives nothing up there: an operation that takes longer than the limit is
+    // waited for, and none after it is refused.
+    #[test]
+    fn a_write_of_an_open_session_that_takes_longer_than_the_limit_is_not_refused() {
+        let folder = Folder::new("slow-capture");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        indi.set_image(delivery());
+        let (journal, frames) = (Hang::at("sync"), Hang::at("sync_frame"));
+        journal.armed.store(false, Ordering::SeqCst);
+        frames.armed.store(false, Ordering::SeqCst);
+        let recorder: engine::Recorder = {
+            let files = journal.files();
+            Arc::new(move |writers| Environment {
+                files: files(),
+                writers,
+                ..Environment::default()
+            })
+        };
+        let files = frames.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| {
+                core.record_with(recorder);
+                core.open_with(files, DISK);
+            },
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                command(address, &token, "a", "start", dark_plan()).await;
+                let asked = state_where(&mut stream, |s| s["prompt"]["kind"] == "cover").await;
+
+                // The session is open. The next record's sync is the cover's,
+                // and the next frame file synced is the dark.
+                journal.armed.store(true, Ordering::SeqCst);
+                frames.armed.store(true, Ordering::SeqCst);
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let confirming = command(address, &token, "b", "confirm", prompt);
+                let meanwhile = async {
+                    held_past_the_limit(&journal).await;
+                    held_past_the_limit(&frames).await;
+                };
+                let (answer, ()) = tokio::join!(confirming, meanwhile);
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                let state = state_where(&mut stream, |s| s["status"] == "finished").await;
+                let session = state["session"].as_str().unwrap();
+                let records = journal_of(&folder, session);
+                assert!(records.contains("frame_saved"), "{records}");
+            },
+        );
+    }
+
+    /// A `resolve` whose decision is held at the operation `at`, after `skip`
+    /// of those, until it has been given up. The session is then opened again.
+    fn resolve_held_at(at: &'static str, skip: usize) {
+        let folder = Folder::new(&format!("late-{at}"));
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let id = session_on_disk(&folder, true);
+        let hang = Hang::at(at);
+        hang.armed.store(false, Ordering::SeqCst);
+        let files = hang.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| core.open_with(files, DISK),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let resume = json!({ "session": id.to_string() });
+                command(address, &token, "a", "resume", resume.clone()).await;
+                let asked = state_where(&mut stream, |s| s["prompt"]["id"].is_string()).await;
+                assert_eq!(asked["status"], "needs_resolution", "{asked:#}");
+
+                hang.skip.store(skip, Ordering::SeqCst);
+                hang.armed.store(true, Ordering::SeqCst);
+                let before = journal_of(&folder, &id.to_string());
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let answer = command(address, &token, "b", "resolve", prompt).await;
+                assert!(answer.contains(&unanswered()), "{answer}");
+                assert!(
+                    answer.contains("whether the decision was recorded is not known"),
+                    "{answer}"
+                );
+                hang.release();
+                until("the lock", || {
+                    DataLock::acquire(&folder.0.join("data")).is_ok()
+                })
+                .await;
+                // The held operation finished, so the decision is there.
+                let added = journal_of(&folder, &id.to_string()).split_off(before.len());
+                assert!(added.contains("operator_resolved"), "{added}");
+                assert!(!added.contains("operator_answered"), "{added}");
+
+                let answer = command(address, &token, "c", "resume", resume).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                let state = state_where(&mut stream, |s| s["prompt"]["kind"] == "cover").await;
+                assert_eq!(state["unknown_steps"], json!([]), "{state:#}");
+            },
+        );
+    }
+
+    // The appends of a resolve are `run_started` and then the decision.
+    #[test]
+    fn a_decision_appended_after_the_limit_is_found_when_the_session_is_opened_again() {
+        resolve_held_at("append", 1);
+    }
+
+    // Its syncs are the journal's on opening, `run_started`'s and then the
+    // decision's.
+    #[test]
+    fn a_decision_synced_after_the_limit_is_found_when_the_session_is_opened_again() {
+        resolve_held_at("sync", 2);
+    }
+
+    const CRASH_ROOT: &str = "POSTVORTA_TEST_OPEN_ROOT";
+    const CRASH_POINT: &str = "POSTVORTA_TEST_OPEN_POINT";
+    const CRASH_INDI: &str = "POSTVORTA_TEST_OPEN_INDI";
+    const CRASH_POINTS: [CrashPoint; 3] = [
+        CrashPoint::AfterTempSync,
+        CrashPoint::AfterCommitIntent,
+        CrashPoint::AfterSaved,
+    ];
+
+    /// A delivery of the fake camera: a 4 by 4 image, made here by hand, with
+    /// the header cards a driver gives.
+    fn delivery() -> Vec<u8> {
+        let cards = [
+            "SIMPLE  =                    T",
+            "BITPIX  =                   16",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    4",
+            "NAXIS2  =                    4",
+            "BZERO   =                32768",
+            "BSCALE  =                    1",
+            "ROWORDER= 'TOP-DOWN'",
+            "INSTRUME= 'Fake Camera'",
+            "EXPTIME =                 0.05",
+            "XBINNING=                    1",
+            "YBINNING=                    1",
+            "XPIXSZ  =                  3.8",
+            "YPIXSZ  =                  3.8",
+            "CCD-TEMP=                -10.0",
+            "IMAGETYP= 'Dark Frame'",
+            "DATE-OBS= '2000-01-02T03:04:05.678'",
+            "GAIN    =                  139",
+            "OFFSET  =                   21",
+            "END",
+        ];
+        let header: String = cards.iter().map(|card| format!("{card:<80}")).collect();
+        let mut bytes = format!("{header:<2880}").into_bytes();
+        // Sixteen pixels of value 32768, in a block of their own.
+        bytes.resize(2 * 2880, 0);
+        bytes
+    }
+
+    /// The core takes one dark, in a session it opened through the watched
+    /// files, and is stopped at a point of its commit.
+    #[test]
+    #[ignore = "run by the test below, in a process of its own"]
+    fn crash_child() {
+        let (Ok(root), Ok(point), Ok(indi)) = (
+            std::env::var(CRASH_ROOT),
+            std::env::var(CRASH_POINT),
+            std::env::var(CRASH_INDI),
+        ) else {
+            return;
+        };
+        let point = CRASH_POINTS.into_iter().find(|p| format!("{p:?}") == point);
+        let folder = Folder(root.into());
+        crash::arm(point.unwrap());
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.parse().unwrap()),
+            |_| {},
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                command(address, &token, "a", "start", dark_plan()).await;
+                let asked = state_where(&mut stream, |s| s["prompt"]["id"].is_string()).await;
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                command(address, &token, "b", "confirm", prompt).await;
+                sleep(Duration::from_secs(60)).await;
+            },
+        );
+    }
+
+    // A session's frames are written through the files it was opened on
+    // (ADR 0093): stopped on each side of the commit, restart finds the same
+    // as before.
+    #[test]
+    fn a_stop_on_each_side_of_the_commit_of_a_frame_of_an_opened_session() {
+        for point in CRASH_POINTS {
+            let folder = Folder::new(&format!("crash-{point:?}"));
+            let indi = FakeIndiServer::start().unwrap();
+            indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+            indi.set_image(delivery());
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["tests::crash_child", "--exact", "--ignored", "--nocapture"])
+                .env(CRASH_ROOT, &folder.0)
+                .env(CRASH_POINT, format!("{point:?}"))
+                .env(CRASH_INDI, indi.address().to_string())
+                .output()
+                .unwrap();
+            // Aborted, not finished and not failed.
+            assert_eq!(output.status.code(), None, "{point:?}: {output:?}");
+
+            let data = folder.0.join("data");
+            let sessions = engine::read_sessions(data.clone()).unwrap();
+            let id = sessions[0].parse().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let session = runtime.block_on(wiring::open_session(
+                data,
+                id,
+                "run-2".into(),
+                Environment::default(),
+                Box::new(Disk),
+                |_| {},
+            ));
+            let frames = session.unwrap().report.unwrap().frames;
+            let [frame] = frames.as_slice() else {
+                panic!("{point:?}: {frames:?}");
+            };
+            match (point, &frame.status) {
+                (CrashPoint::AfterTempSync, Status::UnverifiedKept { .. }) => {}
+                (CrashPoint::AfterCommitIntent, Status::Saved { recovered, .. }) => {
+                    assert!(*recovered);
+                }
+                (CrashPoint::AfterSaved, Status::Saved { recovered, .. }) => {
+                    assert!(!recovered);
+                }
+                (point, status) => panic!("{point:?}: {status:?}"),
+            }
+        }
     }
 }

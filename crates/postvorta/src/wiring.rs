@@ -2,14 +2,15 @@
 //! devices on the INDI server and the core's [`Capture`], and the mount's gate
 //! with PHD2 and the tracking cutoff, for the server's core task.
 //!
-//! Opening a session and its journal blocks, so it runs on a thread that may
-//! block (ADR 0030).
+//! Opening a session and its journal blocks, so it runs on a thread of its
+//! own (ADR 0030, ADR 0093).
 
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use postvorta_astap::Astap;
@@ -32,7 +33,6 @@ use postvorta_motion::{
 use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Deadlines as Phd2Deadlines, Expected,
 };
-use postvorta_store::DataLock;
 use postvorta_store::calibration::CalibrationFile;
 use postvorta_store::commit::{Frames, Unclaimed};
 use postvorta_store::fs::FileSystem;
@@ -42,6 +42,8 @@ use postvorta_store::journal::{
 use postvorta_store::reconcile::{
     Acceptance, Report, Resolution, ResolveError, accept, reconcile, resolve,
 };
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 use crate::config::{Config, Device, Meridian, Solver as SolverConfig, StepDeadlines};
 
@@ -154,8 +156,27 @@ fn keeper(frames: &Arc<Frames>) -> Result<Unclaimed, SessionError> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, SessionError> + Send + 'static,
 ) -> Result<T, SessionError> {
-    let done = BlockingThreads.run(work).await;
+    let done = on_own_thread(work).await;
     done.unwrap_or_else(|| Err(SessionError::Failed("opening the session failed".into())))
+}
+
+/// Runs `work` on a thread of its own, inside this runtime. It is not one of
+/// the runtime's blocking threads, which the runtime would wait for at its
+/// end: a caller may stop waiting for a disk that hangs, and what `work` then
+/// returns is dropped there (ADR 0093). `None` if it ended with nothing.
+pub(crate) async fn on_own_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let runtime = Handle::current();
+    let (done, ended) = oneshot::channel();
+    thread::Builder::new()
+        .name("data".into())
+        .spawn(move || {
+            let _entered = runtime.enter();
+            let _ = done.send(work());
+        })
+        .ok()?;
+    ended.await.ok()
 }
 
 fn failed(error: impl fmt::Display) -> SessionError {
@@ -174,7 +195,7 @@ pub async fn new_session(
     blocking(move || {
         let history = History::new(start.frames.iter().copied());
         let plan = start.plan.clone();
-        let lock = DataLock::acquire(&data_root).map_err(failed)?;
+        let lock = files.lock(&data_root).map_err(failed)?;
         let journal = Journal::create(lock, environment, id, run, start).map_err(failed)?;
         let journal = Arc::new(journal);
         let frames = Frames::new(journal.clone(), files);
@@ -204,7 +225,7 @@ pub async fn open_session(
     note: impl FnOnce(&Journal) + Send + 'static,
 ) -> Result<Session, SessionError> {
     blocking(move || {
-        let lock = DataLock::acquire(&data_root).map_err(failed)?;
+        let lock = files.lock(&data_root).map_err(failed)?;
         let opened = Journal::open(lock, environment, id, run).map_err(failed)?;
         let (plan, planned) = started(&opened.records)?;
         let repaired = opened.repaired.clone();
@@ -258,18 +279,17 @@ pub async fn accept_finding(
     acceptance: Acceptance,
     note: impl FnOnce(&Journal) + Send + 'static,
 ) -> Result<Report, String> {
-    let done = BlockingThreads
-        .run(move || {
-            let lock = DataLock::acquire(&data_root).map_err(|e| e.to_string())?;
-            let opened =
-                Journal::open(lock, environment, id, run).map_err(|error| error.to_string())?;
-            let (journal, mut report) =
-                reconcile(opened, files.as_ref()).map_err(|error| error.to_string())?;
-            accept(&journal, &mut report, acceptance).map_err(|error| error.to_string())?;
-            note(&journal);
-            Ok(report)
-        })
-        .await;
+    let done = on_own_thread(move || {
+        let lock = files.lock(&data_root).map_err(|e| e.to_string())?;
+        let opened =
+            Journal::open(lock, environment, id, run).map_err(|error| error.to_string())?;
+        let (journal, mut report) =
+            reconcile(opened, files.as_ref()).map_err(|error| error.to_string())?;
+        accept(&journal, &mut report, acceptance).map_err(|error| error.to_string())?;
+        note(&journal);
+        Ok(report)
+    })
+    .await;
     done.unwrap_or_else(|| Err("accepting the finding failed".into()))
 }
 
@@ -290,19 +310,19 @@ pub async fn resolve_step(
     resolution: Resolution,
     note: impl FnOnce(&Journal) + Send + 'static,
 ) -> Result<Report, ResolutionError> {
-    let done = BlockingThreads
-        .run(move || {
-            let lock = DataLock::acquire(&data_root)
-                .map_err(|e| ResolutionError::Failed(e.to_string()))?;
-            let opened = Journal::open(lock, environment, id, run)
-                .map_err(|e| ResolutionError::Failed(e.to_string()))?;
-            let (journal, mut report) = reconcile(opened, files.as_ref())
-                .map_err(|e| ResolutionError::Failed(e.to_string()))?;
-            resolve(&journal, &mut report, resolution).map_err(ResolutionError::Refused)?;
-            note(&journal);
-            Ok(report)
-        })
-        .await;
+    let done = on_own_thread(move || {
+        let lock = files
+            .lock(&data_root)
+            .map_err(|e| ResolutionError::Failed(e.to_string()))?;
+        let opened = Journal::open(lock, environment, id, run)
+            .map_err(|e| ResolutionError::Failed(e.to_string()))?;
+        let (journal, mut report) = reconcile(opened, files.as_ref())
+            .map_err(|e| ResolutionError::Failed(e.to_string()))?;
+        resolve(&journal, &mut report, resolution).map_err(ResolutionError::Refused)?;
+        note(&journal);
+        Ok(report)
+    })
+    .await;
     done.unwrap_or_else(|| Err(ResolutionError::Failed("resolving the step failed".into())))
 }
 

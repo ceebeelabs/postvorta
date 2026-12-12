@@ -46,9 +46,8 @@ use postvorta_motion::{
     State, SyncData, TrackingOff,
 };
 use postvorta_phd2::Client as Phd2Client;
-use postvorta_store::DataLock;
 use postvorta_store::commit::Unclaimed;
-use postvorta_store::fs::Disk;
+use postvorta_store::fs::{Disk, FileSystem};
 use postvorta_store::journal::answers::{self, AnswerLog, KEEP_RUNS};
 use postvorta_store::journal::{
     CameraReadings, Choice, Disconnectable, Entry, Environment, Finding, FindingDecision,
@@ -63,6 +62,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 
 use crate::commands::{Command, Commands, Inbox, Job, Reply};
 use crate::config::{Config, Device, MountSetup, StepDeadlines};
+use crate::data_root::Watch;
 use crate::keep_awake::{Awake, KeepAwake};
 use crate::mounted::{self, Mount, Needs, News, Points, Question};
 use crate::preview::Previews;
@@ -70,8 +70,8 @@ use crate::snapshot;
 use crate::token;
 use crate::wiring::{
     BlockingThreads, Connected, SessionError, TokioTimer, Wheel, accept_finding, capture_either,
-    centering, connect_camera, connect_devices, cutoff_proposal, new_session, open_session,
-    resolve_step, start_solver,
+    centering, connect_camera, connect_devices, cutoff_proposal, new_session, on_own_thread,
+    open_session, resolve_step, start_solver,
 };
 use postvorta_core::Aside;
 
@@ -108,6 +108,22 @@ const MOST_FRAMES: u64 = 10_000;
 /// How long a listing of the sessions is waited for before it is given up
 /// (ADR 0091). A choice, not a measurement.
 pub(crate) const LIST_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long one file operation on the data root may take while a session is
+/// opened, or a decision on it recorded, before that is given up (ADR 0093). A
+/// choice, not a measurement.
+pub(crate) const DISK_LIMIT: Duration = Duration::from_secs(10);
+
+/// The file system a session is opened through. A test puts another in its
+/// place.
+pub(crate) type Files = Arc<dyn Fn() -> Box<dyn FileSystem> + Send + Sync>;
+
+/// What a session is opened on: what its journal writes through, and the file
+/// system of everything else.
+struct OnDisk {
+    journal: Environment,
+    files: Files,
+}
 
 /// Reads the sessions in a data root, on a thread of its own. A test puts
 /// another in its place, to hold the listing back.
@@ -502,6 +518,9 @@ pub(crate) struct Engine {
     recorder: Recorder,
     /// [`LIST_LIMIT`], which a test may change.
     list_limit: Duration,
+    disk: Files,
+    /// [`DISK_LIMIT`], which a test may change.
+    disk_limit: Duration,
     view: View,
     live: Option<Box<Live>>,
     resolving: Option<Resolving>,
@@ -554,6 +573,8 @@ impl Engine {
             lister: Arc::new(read_sessions),
             recorder: Arc::new(recording),
             list_limit: LIST_LIMIT,
+            disk: Arc::new(|| Box::new(Disk)),
+            disk_limit: DISK_LIMIT,
             view: View {
                 status: STARTING_UP,
                 session: None,
@@ -589,6 +610,12 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn record_with(&mut self, recorder: Recorder) {
         self.recorder = recorder;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with(&mut self, disk: Files, limit: Duration) {
+        self.disk = disk;
+        self.disk_limit = limit;
     }
 
     #[cfg(test)]
@@ -1094,6 +1121,13 @@ impl Engine {
         Err(why)
     }
 
+    /// The file system of one opening or decision, whose operations `watch`
+    /// sees.
+    fn watched_files(&self, watch: &Watch) -> Files {
+        let (disk, watch) = (self.disk.clone(), watch.clone());
+        Arc::new(move || watch.files(disk()))
+    }
+
     /// Opens a session, new or on disk, and with `mount` claims it and PHD2.
     /// `answered` is the record of the operator's answer that asked for it,
     /// written to its journal.
@@ -1116,6 +1150,9 @@ impl Engine {
         let run = self.run_id.clone();
         let writers = self.writers.clone();
         let recorder = self.recorder.clone();
+        // Given up if an operation on the data root does not return.
+        let watch = Watch::default();
+        let (files, limit) = (self.watched_files(&watch), self.disk_limit);
         let mount = mount.map(|(setup, meridian)| WithMount {
             setup,
             meridian,
@@ -1125,17 +1162,22 @@ impl Engine {
         });
         let (session, plan) = match opening {
             Opening::Start(plan) => {
-                let opened = self
-                    .during(open_new(
-                        config,
-                        deadlines,
-                        run,
-                        *plan,
-                        mount,
-                        recorder(writers),
-                        self.previews.clone(),
-                    ))
-                    .await;
+                let mut environment = recorder(writers);
+                environment.files = watch.files(environment.files);
+                let opening = open_new(
+                    config,
+                    deadlines,
+                    run,
+                    *plan,
+                    mount,
+                    OnDisk {
+                        journal: environment,
+                        files,
+                    },
+                    self.previews.clone(),
+                );
+                let opened = self.during(watch.bounded(limit, opening)).await;
+                let opened = opened.and_then(|opened| opened);
                 let listing = sessions(&self.lister, &self.config, self.list_limit);
                 let listed = self.during(listing).await;
                 self.listed(listed);
@@ -1145,17 +1187,22 @@ impl Engine {
                 };
             }
             Opening::Reopen(session) => {
-                let opened = self
-                    .during(open_existing(
-                        config,
-                        deadlines,
-                        run,
-                        session,
-                        mount,
-                        writers,
-                        self.previews.clone(),
-                    ))
-                    .await;
+                let mut environment = recording(writers);
+                environment.files = watch.files(environment.files);
+                let opening = open_existing(
+                    config,
+                    deadlines,
+                    run,
+                    session,
+                    mount,
+                    OnDisk {
+                        journal: environment,
+                        files,
+                    },
+                    self.previews.clone(),
+                );
+                let opened = self.during(watch.bounded(limit, opening)).await;
+                let opened = opened.and_then(|opened| opened);
                 match opened {
                     Ok(Reopened::Ready(opened)) => return Ok(self.reopened(*opened, stops)),
                     Ok(Reopened::Stops {
@@ -2120,8 +2167,18 @@ impl Engine {
         let root = self.config.data_root.clone();
         let run = self.run_id.clone();
         let command_id = command_id.to_owned();
-        let environment = recording(self.writers.clone());
+        let watch = Watch::default();
+        let (files, limit) = (self.watched_files(&watch), self.disk_limit);
+        let mut environment = recording(self.writers.clone());
+        environment.files = files();
         let note = self.noting(Some(answered));
+        // A decision given up may still have been written.
+        let unknown = |why| {
+            Err(format!(
+                "{why}; whether the decision was recorded is not known until the session is \
+                 opened again"
+            ))
+        };
         let report = match prompt.ask {
             Ask::Finding {
                 frame,
@@ -2136,12 +2193,13 @@ impl Engine {
                     decision,
                     command_id,
                 };
-                self.during(async move {
-                    unlocked(&root).await?;
-                    let files = Box::new(Disk);
+                let recording = async move {
+                    unlocked(&root, &files).await?;
+                    let files = files();
                     accept_finding(root, session, run, environment, files, acceptance, note).await
-                })
-                .await
+                };
+                let recorded = self.during(watch.bounded(limit, recording)).await;
+                recorded.unwrap_or_else(unknown)
             }
             Ask::Step {
                 step,
@@ -2160,14 +2218,15 @@ impl Engine {
                     command_id,
                     shown_state: shown,
                 };
-                self.during(async move {
-                    unlocked(&root).await?;
-                    let files = Box::new(Disk);
+                let recording = async move {
+                    unlocked(&root, &files).await?;
+                    let files = files();
                     resolve_step(root, session, run, environment, files, resolution, note)
                         .await
                         .map_err(|error| error.to_string())
-                })
-                .await
+                };
+                let recorded = self.during(watch.bounded(limit, recording)).await;
+                recorded.unwrap_or_else(unknown)
             }
             _ => Err(ANSWERED.to_owned()),
         };
@@ -2924,13 +2983,13 @@ fn sessions(
 }
 
 /// Waits until the data root's lock is free.
-async fn unlocked(root: &std::path::Path) -> Result<(), String> {
+async fn unlocked(root: &std::path::Path, files: &Files) -> Result<(), String> {
     let until = Instant::now() + LOCK_WAIT;
     loop {
-        let path = root.to_owned();
-        let free = tokio::task::spawn_blocking(move || DataLock::acquire(&path).map(drop))
+        let (path, files) = (root.to_owned(), files());
+        let free = on_own_thread(move || files.lock(&path).map(drop))
             .await
-            .map_err(|_| "the data root's lock could not be looked at".to_owned())?;
+            .ok_or("the data root's lock could not be looked at")?;
         match free {
             Ok(()) => return Ok(()),
             Err(error) if Instant::now() >= until => return Err(error.to_string()),
@@ -3316,10 +3375,14 @@ async fn open_new(
     run: String,
     plan: Plan,
     mount: Option<WithMount>,
-    environment: Environment,
+    on: OnDisk,
     previews: Previews,
 ) -> Result<Opened, String> {
-    unlocked(&config.data_root).await?;
+    let OnDisk {
+        journal: environment,
+        files,
+    } = on;
+    unlocked(&config.data_root, &files).await?;
     let id = new_id()?;
     // Before the session folder is made, so that a start refused here leaves
     // none.
@@ -3335,7 +3398,7 @@ async fn open_new(
         run,
         start,
         environment,
-        Box::new(Disk),
+        files(),
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -3354,10 +3417,14 @@ async fn open_existing(
     run: String,
     id: SessionId,
     mount: Option<WithMount>,
-    writers: Writers,
+    on: OnDisk,
     previews: Previews,
 ) -> Result<Reopened, String> {
-    unlocked(&config.data_root).await?;
+    let OnDisk {
+        journal: environment,
+        files,
+    } = on;
+    unlocked(&config.data_root, &files).await?;
     let answered = mount
         .as_ref()
         .map(|with| noting(with.news.clone(), with.answered.clone()));
@@ -3365,8 +3432,8 @@ async fn open_existing(
         config.data_root.clone(),
         id,
         run,
-        recording(writers),
-        Box::new(Disk),
+        environment,
+        files(),
         move |journal| {
             if let Some(note) = answered {
                 note(journal);
@@ -3676,13 +3743,17 @@ mod tests {
         runtime.block_on(async {
             let run = "a-run".to_owned();
             let writers = Writers::default();
+            let on = |writers| OnDisk {
+                journal: recording(writers),
+                files: Arc::new(|| Box::new(Disk)),
+            };
             let new = open_new(
                 config.clone(),
                 deadlines,
                 run.clone(),
                 plan,
                 None,
-                recording(writers.clone()),
+                on(writers.clone()),
                 Previews::new(),
             )
             .await;
@@ -3690,8 +3761,16 @@ mod tests {
             assert!(!new.live.sequence.capture().journal().waits_on_drop());
             let id = new.session;
             drop(new);
-            let again =
-                open_existing(config, deadlines, run, id, None, writers, Previews::new()).await;
+            let again = open_existing(
+                config,
+                deadlines,
+                run,
+                id,
+                None,
+                on(writers),
+                Previews::new(),
+            )
+            .await;
             let Reopened::Ready(again) = again.unwrap() else {
                 panic!("nothing was taken, so nothing stops it");
             };
