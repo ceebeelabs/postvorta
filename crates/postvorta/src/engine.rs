@@ -108,6 +108,10 @@ const MOST_FRAMES: u64 = 10_000;
 /// another in its place, to hold the listing back.
 pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send + Sync>;
 
+/// What a new session's journal writes through. A test puts another in its
+/// place, to hold a record back.
+pub(crate) type Recorder = Arc<dyn Fn(Writers) -> Environment + Send + Sync>;
+
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
@@ -489,6 +493,7 @@ pub(crate) struct Engine {
     published: Value,
     revision: u64,
     lister: Lister,
+    recorder: Recorder,
     view: View,
     live: Option<Box<Live>>,
     resolving: Option<Resolving>,
@@ -539,6 +544,7 @@ impl Engine {
             published: Value::Null,
             revision: 0,
             lister: Arc::new(read_sessions),
+            recorder: Arc::new(recording),
             view: View {
                 status: STARTING_UP,
                 session: None,
@@ -569,6 +575,11 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn list_with(&mut self, lister: Lister) {
         self.lister = lister;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_with(&mut self, recorder: Recorder) {
+        self.recorder = recorder;
     }
 
     /// The previews this core makes, for the server to serve.
@@ -1072,6 +1083,7 @@ impl Engine {
         let config = self.config.clone();
         let run = self.run_id.clone();
         let writers = self.writers.clone();
+        let recorder = self.recorder.clone();
         let mount = mount.map(|(setup, meridian)| WithMount {
             setup,
             meridian,
@@ -1088,7 +1100,7 @@ impl Engine {
                         run,
                         *plan,
                         mount,
-                        writers,
+                        recorder(writers),
                         self.previews.clone(),
                     ))
                     .await;
@@ -3254,7 +3266,7 @@ async fn open_new(
     run: String,
     plan: Plan,
     mount: Option<WithMount>,
-    writers: Writers,
+    environment: Environment,
     previews: Previews,
 ) -> Result<Opened, String> {
     unlocked(&config.data_root).await?;
@@ -3272,7 +3284,7 @@ async fn open_new(
         id,
         run,
         start,
-        recording(writers),
+        environment,
         Box::new(Disk),
     )
     .await
@@ -3620,7 +3632,7 @@ mod tests {
                 run.clone(),
                 plan,
                 None,
-                writers.clone(),
+                recording(writers.clone()),
                 Previews::new(),
             )
             .await;

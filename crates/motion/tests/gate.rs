@@ -5289,3 +5289,148 @@ fn a_cutoff_under_way_or_a_gate_with_its_own_cutoff_takes_none() {
     assert!(rig.gate.inherit_cutoff(earlier));
     assert!(!rig.gate.inherit_cutoff(earlier));
 }
+
+// A command not yet sent when Stop interrupts its intent write (issue #102)
+
+/// Holds the write of the next intent of `command`, presses Stop, then lets
+/// the write end. The command ends refused as withdrawn.
+fn stop_while_its_intent_is_written<T: std::fmt::Debug>(
+    what: &str,
+    log: &Log,
+    command: impl Future<Output = Result<T, Refusal>>,
+    stop: impl Future<Output = Executed>,
+) {
+    let release = Arc::new(AtomicBool::new(false));
+    log.with(|w| w.hold_intents = Some(release.clone()));
+    let before = log.steps().len();
+    let mut command = pin!(command);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(command.as_mut().poll(&mut cx).is_pending(), "{what}");
+    assert_eq!(log.steps().len(), before + 1, "{what}");
+    // The Stop's own records are not held.
+    log.with(|w| w.hold_intents = None);
+    let _ = block_on(stop);
+    release.store(true, Ordering::SeqCst);
+    match command.as_mut().poll(&mut cx) {
+        Poll::Ready(Err(Refusal::Withdrawn)) => {}
+        other => panic!("{what}: {other:?}"),
+    }
+    let held = StepId(before as u64);
+    let ended = log.with(|w| {
+        w.outcomes
+            .iter()
+            .filter(|o| o.0 == held)
+            .map(|o| (o.1, o.2.starts_with("not sent: ")))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(ended, [(StepResult::Failed, true)], "{what}");
+}
+
+#[test]
+fn a_mount_command_interrupted_by_stop_while_its_intent_is_written_is_never_sent() {
+    let ready = |_: Duration| std::future::ready(());
+    for what in ["connect", "tracking on", "tracking off", "go-to", "flip"] {
+        let rig = match what {
+            "connect" => Rig::new(),
+            "tracking on" => Rig::known(false),
+            "tracking off" => Rig::known(true),
+            _ => tracking_at(FLIP_RA, FLIP_DEC, PierSide::West),
+        };
+        rig.gate.set_plan(plan());
+        let stop = rig.gate.stop(None);
+        match what {
+            "connect" => {
+                let prompt = rig.gate.ask_connect().unwrap();
+                let command = rig.gate.connect(prompt, None);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+            "tracking on" | "tracking off" => {
+                let to = if what == "tracking on" {
+                    Tracking::On
+                } else {
+                    Tracking::Off
+                };
+                let command = rig.gate.set_tracking(to, None);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+            "go-to" => {
+                let command = rig.gate.goto(of_date(6.0, 20.0), None, None);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+            _ => {
+                let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+                let command = rig
+                    .gate
+                    .flip_while(prompt, flip_target(), None, &|| true, ready);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+        }
+        assert_eq!(rig.mount.received(), ["abort"], "{what}");
+        assert_eq!(rig.mount.with(|sim| sim.coordinates), 0, "{what}");
+    }
+}
+
+#[test]
+fn a_guider_command_interrupted_by_stop_while_its_intent_is_written_is_never_sent() {
+    let ready = |_: Duration| std::future::ready(());
+    for what in [
+        "connect PHD2",
+        "guide",
+        "dither",
+        "PHD2's stop before a go-to",
+        "PHD2's stop before a flip",
+    ] {
+        let rig = flip_rig();
+        let stop = rig.gate.stop(None);
+        match what {
+            "connect PHD2" => {
+                let command = rig.gate.connect_guider("Guide", None);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+            "guide" => {
+                let command = rig.gate.guide(GUIDE_SETTLE, false, None);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+            "dither" => {
+                let command = rig.gate.dither(3.0, GUIDE_SETTLE, None);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+            "PHD2's stop before a go-to" => {
+                let command = rig.gate.goto(of_date(6.0, 20.0), None, None);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+            _ => {
+                let prompt = rig.gate.ask_flip(flip_target()).unwrap();
+                let command = rig
+                    .gate
+                    .flip_while(prompt, flip_target(), None, &|| true, ready);
+                stop_while_its_intent_is_written(what, &rig.log, command, stop);
+            }
+        }
+        // Only what the Stop itself sends.
+        assert_eq!(rig.guider.received(), ["stop"], "{what}");
+        assert_eq!(rig.mount.received(), ["abort"], "{what}");
+        assert_eq!(rig.guider.with(|g| g.queued), 0, "{what}");
+    }
+}
+
+#[test]
+fn the_cutoffs_stop_of_phd2_is_still_sent_after_a_stop_interrupts_its_intent_write() {
+    let rig = GRig::tracking();
+    let release = Arc::new(AtomicBool::new(false));
+    rig.log.with(|w| w.hold_intents = Some(release.clone()));
+    let mut cutoff = rig.gate.cutoff(plan(), cutoff_target());
+    let _ = run(&|| rig.poll(), &mut cutoff, 57);
+    assert_eq!(rig.log.steps(), [Step::GuideStop]);
+    assert!(rig.guider.received().is_empty());
+    rig.log.with(|w| w.hold_intents = None);
+    let _ = block_on(rig.gate.stop(None));
+    rig.mount.with(Sim::halt);
+    // PHD2 is guiding again, as when the Stop's own request did nothing.
+    rig.guider.set_state(ok(GuiderState::Guiding));
+    release.store(true, Ordering::SeqCst);
+    let _ = run(&|| rig.poll(), &mut cutoff, 3);
+    // The Stop's and the cutoff's. The mount reads stopped and gets nothing.
+    assert_eq!(rig.guider.received(), ["stop", "stop"]);
+    assert_eq!(rig.mount.received(), ["abort"]);
+}

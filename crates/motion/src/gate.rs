@@ -499,6 +499,8 @@ struct Inner<C> {
     /// by any change.
     flip_basis: Option<flip::Basis>,
     flip_changes: u64,
+    /// How many times the operator has pressed Stop.
+    stops: u64,
 }
 
 impl<C: Clock> Inner<C> {
@@ -682,6 +684,7 @@ where
                 left_tracking: false,
                 flip_basis: None,
                 flip_changes: 0,
+                stops: 0,
             }),
         }
     }
@@ -1699,7 +1702,9 @@ where
         if !self.guider.present() {
             return Ok(());
         }
+        let stops = self.stops();
         let id = self.write_intent(Step::GuideStop, command_id).await?;
+        self.not_stopped_since(stops, id).await?;
         let Some(outcome) = self.guider.stop_capture().await else {
             return Ok(());
         };
@@ -1765,6 +1770,7 @@ where
             let mut inner = self.lock();
             inner.epoch += 1;
             inner.lapses += 1;
+            inner.stops += 1;
             // Whatever the reports have shown is latched already. A tracking
             // command still waiting is interrupted: the Stop replaces its
             // deadline, so nothing else would end it. Marked queued, so that
@@ -1916,6 +1922,23 @@ where
         Ok(id)
     }
 
+    /// How many times the operator has pressed Stop.
+    fn stops(&self) -> u64 {
+        self.lock().stops
+    }
+
+    /// For a command that only a Stop withdraws: ends its step as not sent,
+    /// and refuses it, if Stop was pressed since `stops` was read, which is
+    /// to be before its intent is written.
+    async fn not_stopped_since(&self, stops: u64, step: StepId) -> Result<(), Refusal> {
+        if self.stops() == stops {
+            return Ok(());
+        }
+        self.not_sent(step, "Stop was pressed while the intent was written")
+            .await;
+        Err(Refusal::Withdrawn)
+    }
+
     /// Ends a step whose intent was written and whose command was not sent.
     async fn not_sent(&self, step: StepId, why: &str) {
         let reported = format!("not sent: {why}");
@@ -1991,9 +2014,11 @@ where
     ) -> Result<Executed, Refusal> {
         self.observe();
         let _busy = self.take(&mut self.lock())?;
+        let stops = self.stops();
         let id = self
             .write_intent(Step::Connect(DeviceRole::Guider), command_id)
             .await?;
+        self.not_stopped_since(stops, id).await?;
         let outcome = self.guider.control.connect_profile(profile).await;
         self.record(id, &outcome).await;
         Ok(Executed {
