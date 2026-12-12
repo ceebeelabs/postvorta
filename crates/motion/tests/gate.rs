@@ -891,6 +891,64 @@ fn a_confirmation_put_by_another_gate_confirms_nothing() {
 
 // Review round 1
 
+/// ADR 0092: a gate told of a Stop that another gate sends.
+#[test]
+fn a_stop_sent_elsewhere_sends_nothing_and_the_reports_end_it() {
+    let rig = Rig::known(true);
+    rig.gate.note_stop_sent_elsewhere();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Stopping));
+    // What the other gate's abort does.
+    rig.mount.with(Sim::halt);
+    rig.poll();
+    rig.poll();
+    assert_eq!(rig.gate.state(), State::Known(Phase::Stopped));
+    assert!(rig.mount.received().is_empty());
+    assert!(rig.log.steps().is_empty());
+}
+
+#[test]
+fn a_stop_sent_elsewhere_that_does_not_stop_the_mount_leaves_it_unknown() {
+    let rig = Rig::known(true);
+    rig.gate.note_stop_sent_elsewhere();
+    let until = rig.gate.now() + STOP;
+    while rig.gate.now() <= until {
+        rig.poll();
+    }
+    assert!(matches!(rig.gate.state(), State::Unknown(_)));
+    assert!(matches!(
+        tracking(&rig, Tracking::Off),
+        Err(Refusal::Mount(Refused::Unknown(_)))
+    ));
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
+fn a_stop_sent_elsewhere_leaves_an_unknown_mount_unknown() {
+    let rig = Rig::new();
+    let before = rig.unknown_cause();
+    rig.gate.note_stop_sent_elsewhere();
+    assert_eq!(rig.unknown_cause(), before);
+    assert!(rig.mount.received().is_empty());
+}
+
+#[test]
+fn a_stop_sent_elsewhere_withdraws_a_tracking_command_not_yet_sent() {
+    let rig = Rig::known(false);
+    let release = Arc::new(AtomicBool::new(false));
+    rig.log.with(|w| w.hold_intents = Some(release.clone()));
+    let mut first = Box::pin(rig.gate.set_tracking(Tracking::On, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    rig.gate.note_stop_sent_elsewhere();
+    release.store(true, Ordering::SeqCst);
+    let ended = match first.as_mut().poll(&mut cx) {
+        Poll::Ready(done) => done,
+        Poll::Pending => panic!("the command did not end"),
+    };
+    assert_eq!(ended.unwrap_err(), Refusal::Withdrawn);
+    assert!(rig.mount.received().is_empty());
+}
+
 #[test]
 fn a_stop_while_a_tracking_intent_is_written_cancels_the_command() {
     let rig = Rig::known(false);
@@ -5433,4 +5491,24 @@ fn the_cutoffs_stop_of_phd2_is_still_sent_after_a_stop_interrupts_its_intent_wri
     // The Stop's and the cutoff's. The mount reads stopped and gets nothing.
     assert_eq!(rig.guider.received(), ["stop", "stop"]);
     assert_eq!(rig.mount.received(), ["abort"]);
+}
+
+/// Issue #102 and ADR 0092: a Stop that another gate sends withdraws a PHD2
+/// command whose intent is being written too.
+#[test]
+fn a_guider_command_interrupted_by_a_stop_sent_elsewhere_is_never_sent() {
+    let rig = flip_rig();
+    let release = Arc::new(AtomicBool::new(false));
+    rig.log.with(|w| w.hold_intents = Some(release.clone()));
+    let mut command = pin!(rig.gate.connect_guider("Guide", None));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(command.as_mut().poll(&mut cx).is_pending());
+    rig.gate.note_stop_sent_elsewhere();
+    release.store(true, Ordering::SeqCst);
+    match command.as_mut().poll(&mut cx) {
+        Poll::Ready(Err(Refusal::Withdrawn)) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(rig.guider.received().is_empty());
+    assert!(rig.mount.received().is_empty());
 }

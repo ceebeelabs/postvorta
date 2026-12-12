@@ -726,7 +726,8 @@ impl Engine {
     fn on_stop(&mut self) {
         const SAID: &str = "Stop pressed: nothing more is started, and an exposure under way is \
                             finished and saved.";
-        match &self.config.mount {
+        let config = self.config.clone();
+        match &config.mount {
             Some(role) => {
                 let press = self.presses.count();
                 self.view.stop = Some(Stopping {
@@ -735,21 +736,13 @@ impl Engine {
                 });
                 // With no session the Stop goes through an earlier claim's
                 // gate, which so knows of it. Beside an open session's claim
-                // it would not be told, so it is let go.
+                // it would not be told, so it is let go, unless its cutoff is
+                // under way: that is told here and watched on (ADR 0092).
                 // A claim made with no session and not yet confirmed is the
                 // same: the Stop goes through it, and it is let go after.
                 let unconfirmed = self.claiming.take();
                 if self.mount.is_some() || unconfirmed.is_some() {
-                    // What its cutoff finished is not forgotten with it. One
-                    // still under way ends with the claim and is not kept.
-                    let finished = self
-                        .held
-                        .take()
-                        .and_then(|held| held.gate().cutoff_report())
-                        .filter(|cut| cut.tracking_off != TrackingOff::Pending);
-                    if finished.is_some() {
-                        self.earlier_cutoff = finished;
-                    }
+                    self.let_earlier_claim_go();
                 }
                 mounted::stop(
                     self.config.clone(),
@@ -778,6 +771,25 @@ impl Engine {
             self.view.prompt = None;
         }
         self.publish();
+    }
+
+    /// A Stop goes through another claim's gate than the kept one's. The kept
+    /// claim is dropped, and what its cutoff finished is not forgotten with
+    /// it. One whose cutoff is under way stays, and its gate is told of the
+    /// Stop before it is sent (ADR 0092).
+    fn let_earlier_claim_go(&mut self) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        let cut = held.gate().cutoff_report();
+        if cut.is_some_and(|cut| cut.tracking_off == TrackingOff::Pending) {
+            held.note_stop_sent_elsewhere();
+            return;
+        }
+        if cut.is_some() {
+            self.earlier_cutoff = cut;
+        }
+        self.held = None;
     }
 
     fn on_news(&mut self, news: News) {
@@ -2065,12 +2077,13 @@ impl Engine {
     }
 
     /// The cutoff of an earlier claim that a confirmation of `mount` takes
-    /// over (ADR 0052): a finished one, where `mount` has none of its own. One
-    /// that ran for the kept claim is not forgotten with it.
+    /// over (ADR 0052): a finished one, or one a Stop cut into (ADR 0092), where
+    /// `mount` has none of its own. One that ran for the kept claim is not
+    /// forgotten with it.
     fn takeover(&self, mount: &Mount) -> Option<CutReport> {
         self.held
             .as_ref()
-            .and_then(|held| held.gate().cutoff_report())
+            .and_then(|held| held.cutoff_to_hand_on())
             .or(self.earlier_cutoff)
             .filter(|cut| {
                 cut.tracking_off != TrackingOff::Pending && mount.gate().cutoff_report().is_none()
