@@ -116,3 +116,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0081](0081-wait-for-phd2-inside-the-cutoff-window.md) | Wait for PHD2 inside the cutoff window | Accepted |
 | [0082](0082-fix-the-readings-wording-and-prune-regular-files-only.md) | Say "no mount position" in the answers log, and prune regular files only | Accepted |
 | [0083](0083-offer-the-flip-on-a-lost-guider.md) | Offer the flip on a lost guider | Accepted |
+| [0084](0084-retry-caffeinate-while-it-is-wanted.md) | Start caffeinate again while it is wanted | Accepted |
