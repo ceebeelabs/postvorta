@@ -1,6 +1,6 @@
 # 0089. Identify the mount by its device name only
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-12
 
 ## Context
