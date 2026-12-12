@@ -1,6 +1,6 @@
 # 0087. Say a retried caffeinate runs only after it has settled
 
-- Status: Accepted
+- Status: Proposed
 - Date: 2026-12-12
 
 ## Context
