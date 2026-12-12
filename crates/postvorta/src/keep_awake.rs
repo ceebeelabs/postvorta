@@ -199,9 +199,11 @@ fn tend(
                         }
                         Ok(Some(_)) => {
                             // Ended again; the failure is already told and the
-                            // alert stays up.
+                            // alert stays up. The next try is a full interval
+                            // after this end, not after the start.
                             recovering = None;
                             child = None;
+                            retry_at = Some(Instant::now() + retry);
                             continue;
                         }
                         Err(_) => recovering = None,
@@ -461,6 +463,34 @@ mod tests {
         let log = log_text(&folder);
         assert_eq!(log.matches("ended early").count(), 1, "{log}");
         assert_eq!(log.matches("kept awake again").count(), 0, "{log}");
+    }
+
+    #[test]
+    fn a_retried_child_that_ends_before_settling_is_tried_again_a_full_interval_after_its_end() {
+        let (folder, program) = stand_in("interval");
+        std::fs::write(folder.join("exit-now"), "").unwrap();
+        let mut awake = KeepAwake::retrying(
+            program,
+            folder.clone(),
+            Duration::from_millis(600),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        awake.want(Some(1));
+        until("not kept", || matches!(awake.state(), Awake::Not(_)));
+        std::fs::remove_file(folder.join("exit-now")).unwrap();
+        std::fs::write(folder.join("exit-on-go"), "").unwrap();
+        until("started again", || runs(&folder) >= 2);
+        // The stand-in ends when told, well after its start.
+        thread::sleep(Duration::from_millis(300));
+        std::fs::write(folder.join("go"), "").unwrap();
+        let ended = Instant::now();
+        until("tried again", || runs(&folder) >= 3);
+        assert!(
+            ended.elapsed() >= Duration::from_millis(550),
+            "tried again {:?} after the end",
+            ended.elapsed()
+        );
     }
 
     #[test]
