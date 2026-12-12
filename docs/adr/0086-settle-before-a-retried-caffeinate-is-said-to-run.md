@@ -1,4 +1,4 @@
-# 0087. Say a retried caffeinate runs only after it has settled
+# 0086. Say a retried caffeinate runs only after it has settled
 
 - Status: Proposed
 - Date: 2026-12-12
