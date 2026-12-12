@@ -931,6 +931,94 @@ mod tests {
         post(address, token, "/api/commands", &more.to_string()).await
     }
 
+    // What the core does at its start, with the real disk (ADR 0080).
+    #[test]
+    fn the_core_removes_the_answer_logs_of_old_runs_at_its_start() {
+        let folder = Folder::new("prune-old");
+        let logs = folder.0.join("data").join("answers");
+        fs::create_dir(&logs).unwrap();
+        let log = |day: u32| logs.join(format!("202601{day:02}T000000000Z-earlier.jsonl"));
+        for day in 1..=31 {
+            fs::write(log(day), "").unwrap();
+        }
+        serving_with(
+            &folder,
+            folder.config(),
+            |_| {},
+            Writers::default(),
+            async |_, _, _| until("the oldest log gone", || !log(1).exists()).await,
+        );
+        assert!((2..=31).all(|day| log(day).exists()));
+    }
+
+    // Issue #544: a removal that does not return, as on a hung disk, holds up
+    // neither the core nor the end of its runtime.
+    #[test]
+    fn a_pruning_that_does_not_return_does_not_hold_up_the_end_of_the_runtime() {
+        let folder = Folder::new("prune-hung");
+        let (begun, has_begun) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let returned = Arc::new(AtomicBool::new(false));
+        let pruner: engine::Pruner = {
+            let returned = returned.clone();
+            Arc::new(move |_, _| {
+                begun.send(()).unwrap();
+                // Bounded, so that a runtime which waits fails the test.
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+                returned.store(true, Ordering::SeqCst);
+                Ok(0)
+            })
+        };
+        serving_with(
+            &folder,
+            folder.config(),
+            |core| core.prune_with(pruner),
+            Writers::default(),
+            async |address, token, _| {
+                until("the pruning", || has_begun.try_recv().is_ok()).await;
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+            },
+        );
+        // The runtime has ended.
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "it waited for the pruning"
+        );
+        release.send(()).unwrap();
+    }
+
+    /// Runs the core with `pruner` until it tells the operator `why` the old
+    /// logs were not removed.
+    fn tells_of_the_pruning(name: &str, pruner: engine::Pruner, why: &str) {
+        let folder = Folder::new(name);
+        let text = format!("the answer logs of earlier runs were not removed: {why}");
+        serving_with(
+            &folder,
+            folder.config(),
+            |core| core.prune_with(pruner),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| said(s, &text)).await;
+            },
+        );
+    }
+
+    #[test]
+    fn a_pruning_that_fails_is_told_to_the_operator() {
+        let failing: engine::Pruner =
+            Arc::new(|_, _| Err(std::io::Error::other("the disk did not answer")));
+        tells_of_the_pruning("prune-fails", failing, "the disk did not answer");
+        let panicking: engine::Pruner = Arc::new(|_, _| panic!("a test panic"));
+        let why = "the pruning ended without an answer";
+        tells_of_the_pruning("prune-panics", panicking, why);
+    }
+
     // Issue #535, with the limit the core runs with.
     #[test]
     fn a_first_listing_that_never_returns_is_given_up_and_commands_are_taken() {

@@ -135,6 +135,10 @@ pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send +
 /// place, to hold a record back.
 pub(crate) type Recorder = Arc<dyn Fn(Writers) -> Environment + Send + Sync>;
 
+/// Removes the old answer logs under a data root, given the run's ID, and says
+/// how many it removed.
+pub(crate) type Pruner = Arc<dyn Fn(PathBuf, String) -> io::Result<usize> + Send + Sync>;
+
 /// What the snapshot says of the mount when none is configured.
 const MOUNT_NOTE: &str = "Postvorta is not connected to the mount here: it does not point, guide \
      or stop it, sends it nothing and will not stop its tracking.";
@@ -529,6 +533,7 @@ pub(crate) struct Engine {
     revision: u64,
     lister: Lister,
     recorder: Recorder,
+    pruner: Pruner,
     /// [`LIST_LIMIT`], which a test may change.
     list_limit: Duration,
     disk: Files,
@@ -587,6 +592,7 @@ impl Engine {
             revision: 0,
             lister: Arc::new(read_sessions),
             recorder: Arc::new(recording),
+            pruner: Arc::new(prune),
             list_limit: LIST_LIMIT,
             disk: Arc::new(|| Box::new(Disk)),
             disk_limit: DISK_LIMIT,
@@ -637,6 +643,11 @@ impl Engine {
     pub(crate) fn open_with(&mut self, disk: Files, limit: Duration) {
         self.disk = disk;
         self.disk_limit = limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_with(&mut self, pruner: Pruner) {
+        self.pruner = pruner;
     }
 
     #[cfg(test)]
@@ -691,18 +702,21 @@ impl Engine {
     }
 
     /// Removes the answer logs of the runs before the 30 most recent, off the
-    /// core's task and not waited for (ADR 0080).
+    /// core's task and not waited for (ADR 0080). The thread is not one of the
+    /// runtime's, which would wait for it at its end, on a hung disk for ever.
     fn prune_answer_logs(&self) {
         let (root, run) = (self.config.data_root.clone(), self.run_id.clone());
-        let news = self.news.clone();
+        let (pruner, news) = (self.pruner.clone(), self.news.clone());
+        let (done, pruned) = oneshot::channel();
+        let spawned = thread::Builder::new()
+            .name("pruning".into())
+            .spawn(move || done.send(pruner(root, run)));
         tokio::spawn(async move {
-            let pruned =
-                tokio::task::spawn_blocking(move || answers::prune(&Disk, &root, KEEP_RUNS, &run))
-                    .await;
-            let why = match pruned {
-                Ok(Ok(_)) => return,
-                Ok(Err(error)) => error.to_string(),
-                Err(error) => error.to_string(),
+            let why = match (spawned, pruned.await) {
+                (Err(error), _) => error.to_string(),
+                (Ok(_), Ok(Ok(_))) => return,
+                (Ok(_), Ok(Err(error))) => error.to_string(),
+                (Ok(_), Err(_)) => "the pruning ended without an answer".to_owned(),
             };
             let _ = news.send(News::Said(format!(
                 "the answer logs of earlier runs were not removed: {why}"
@@ -3083,6 +3097,11 @@ fn sessions(
             )),
         }
     }
+}
+
+/// Keeps the answer logs of the most recent runs (ADR 0080).
+fn prune(root: PathBuf, run: String) -> io::Result<usize> {
+    answers::prune(&Disk, &root, KEEP_RUNS, &run)
 }
 
 /// Waits until the data root's lock is free.
