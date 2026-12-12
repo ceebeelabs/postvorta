@@ -599,6 +599,36 @@ fn a_confirmation_revoked_while_the_attempt_reads_connects_nothing() {
     });
 }
 
+/// A Stop withdraws what an attempt has still to send, also once the attempt
+/// has used its confirmation. A new answer given meanwhile does not revive it.
+#[test]
+fn a_confirmation_revoked_while_set_profile_waits_withholds_set_connected() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        server.change(|s| s.selected = 2);
+        let (_client, control) = open(&server, expected()).await;
+        server.before_reply("set_profile", &[], Duration::from_millis(500));
+        control.confirm_connect().unwrap();
+        let (outcome, ()) = tokio::join!(control.connect_profile("Guide"), async {
+            timeout(LONG, async {
+                while sent(&server, "set_profile") == 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            control.revoke_connect_confirmation();
+            control.confirm_connect().unwrap();
+        });
+        failed(outcome, "withdrawn");
+        assert_eq!(sent(&server, "set_connected"), 0);
+        assert!(!server.state().connected);
+        // The new answer is good for the next attempt.
+        assert_eq!(control.connect_profile("Guide").await, Outcome::Done);
+        assert_eq!(sent(&server, "set_connected"), 1);
+    });
+}
+
 #[test]
 fn a_lost_answer_is_unknown_and_nothing_is_sent_again() {
     for carried_out in [false, true] {

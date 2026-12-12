@@ -714,9 +714,11 @@ pub trait GuiderControl: Send + Sync {
     /// connected, on the current connection. Only the gate calls it, from the
     /// operator's answer. The error says why it was not recorded.
     fn confirm_connect(&self) -> Result<(), String>;
-    /// Drops the confirmation of [`GuiderControl::confirm_connect`] if no
-    /// attempt has used it, so that the next one needs a new answer. Only the
-    /// gate calls it, on a Stop. It sends nothing and does not wait.
+    /// Withdraws the confirmation of [`GuiderControl::confirm_connect`], so
+    /// that the next attempt needs a new answer, and one under way that has
+    /// used it sends no further command that changes the guider's profile or
+    /// equipment. Only the gate calls it, on a Stop. It sends nothing and does
+    /// not wait.
     fn revoke_connect_confirmation(&self);
     /// Records the operator's confirmation that `guide` and `dither` may be
     /// sent on the current connection: after a start or a loss the guider's

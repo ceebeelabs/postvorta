@@ -275,3 +275,59 @@ fn a_go_to_is_not_sent_when_the_guiders_capture_does_not_stop() {
         assert_eq!(coordinates_sent(&indi), 0);
     });
 }
+
+/// Both kinds of Stop, while PHD2 has still to answer `set_profile`.
+#[test]
+fn a_stop_while_the_profile_is_selected_connects_no_equipment() {
+    for elsewhere in [false, true] {
+        runtime(async {
+            let (indi, spy, root) = (fake(), Spy::default(), TempRoot::new());
+            let session = create(&root, &spy).await;
+            let (client, mut claims) = Client::new(indi.address());
+            client.connect(LONG).await.unwrap();
+            let handle = claims.take(MOUNT).unwrap();
+            let deadlines = MountDeadlines {
+                connect: LONG,
+                goto: LONG,
+                slew: Duration::from_secs(20),
+                tracking: TRACKING,
+                abort: LONG,
+            };
+            let phd2 = FakePhd2Server::start().unwrap();
+            phd2.change(|s| s.selected = 2);
+            phd2.before_reply("set_profile", &[], Duration::from_millis(500));
+            let (running, phd2_client) = start_guided_mount(
+                client.clone(),
+                handle,
+                session.journal.clone(),
+                deadlines,
+                Duration::from_secs(5),
+                limits(),
+                Duration::from_millis(50),
+                setup(&phd2, &root),
+            );
+            let gate = running.gate.clone();
+            phd2_client.connect(LONG).await.unwrap();
+            gate.confirm_guider_connect().unwrap();
+
+            let (connected, ()) = tokio::join!(gate.connect_guider("Guide", None), async {
+                timeout(LONG, async {
+                    while count(&phd2, "set_profile") == 0 {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("set_profile was not sent");
+                if elsewhere {
+                    gate.note_stop_sent_elsewhere();
+                } else {
+                    let _ = gate.stop(None).await;
+                }
+            });
+            let outcome = connected.unwrap().outcome;
+            assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+            assert_eq!(count(&phd2, "set_connected"), 0);
+            assert!(!phd2.state().connected);
+        });
+    }
+}
