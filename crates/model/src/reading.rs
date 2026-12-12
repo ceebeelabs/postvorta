@@ -156,6 +156,12 @@ in_words_as_displayed!(
     crate::OfDate
 );
 
+impl InWords for crate::SiderealTime {
+    fn in_words(&self) -> String {
+        format!("{:?} h", self.hours().get())
+    }
+}
+
 impl InWords for Vec<String> {
     fn in_words(&self) -> String {
         self.join(", ")

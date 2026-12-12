@@ -150,6 +150,9 @@ pub(crate) fn mount(report: &MountReport) -> Value {
         "position": reading(&report.position, |p| json!({
             "ra_hours": p.ra().get(), "dec_degrees": p.dec().get(), "text": p.in_words(),
         })),
+        // Shown for the tests to wait on; nothing acts on it, and the journal
+        // does not hold it.
+        "sidereal_time": reading(&report.sidereal_time, |t| json!({"hours": t.hours().get()})),
     })
 }
 
