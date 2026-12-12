@@ -30,15 +30,26 @@ fn start() -> Core {
     Core::start_with(fake(), configuration)
 }
 
+/// A core whose wait for the camera to connect is short, for a test that waits
+/// for it to expire.
+fn start_with_short_camera_connect() -> Core {
+    Core::start_with(fake(), |home, server| {
+        let long = "camera_connect_seconds = 60\n";
+        let config = configuration(home, server);
+        assert!(config.contains(long), "{config}");
+        config.replace(long, "camera_connect_seconds = 5\n")
+    })
+}
+
 fn configuration(home: &TempHome, server: &FakeIndiServer) -> String {
     format!(
         "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
          [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
          [indi]\naddress = '{}'\n\
-         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
-         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
-         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+         [deadlines]\ncamera_connect_seconds = 60\ncamera_command_seconds = 60\n\
+         cooler_command_seconds = 60\ncooling_wait_seconds = 60\n\
+         exposure_start_seconds = 60\nexposure_download_seconds = 60\n\
+         wheel_connect_seconds = 60\nfilter_change_seconds = 60\n",
         home.serving_lines(),
         server.address()
     )
@@ -443,7 +454,7 @@ fn the_same_id_and_content_returns_the_stored_result_and_does_nothing() {
 
 #[test]
 fn the_same_id_while_it_runs_is_in_progress() {
-    let core = start();
+    let core = start_with_short_camera_connect();
     // The role check waits for an answer that does not come.
     core.server.ignore_next(CAMERA, "CONNECTION");
     let plan = json!({"cooling": null, "blocks": [lights(1)]});
@@ -566,9 +577,10 @@ fn a_device_change_is_confirmed_before_the_sequence_goes_on() {
 /// stopped, why, and that a restart is needed, and it says so until then.
 #[test]
 fn a_stopped_capture_path_is_in_the_state_with_why_and_that_a_restart_is_needed() {
+    // The filter change's deadline is short: it is meant to expire.
     let core = Core::start_with(fake(), |home, server| {
         configuration(home, server)
-            .replace("filter_change_seconds = 5", "filter_change_seconds = 1")
+            .replace("filter_change_seconds = 60", "filter_change_seconds = 1")
     });
     let state = core.until("the first state", |state| state["status"] == "idle");
     assert_eq!(
@@ -789,7 +801,7 @@ fn stop_works_with_an_old_run_id_and_sends_the_mount_nothing() {
 
 #[test]
 fn a_stop_while_the_session_opens_leaves_no_exposure() {
-    let core = start();
+    let core = start_with_short_camera_connect();
     // The role check waits for an answer that does not come.
     core.server.ignore_next(CAMERA, "CONNECTION");
     let plan = json!({"cooling": null, "blocks": [lights(3)]});
@@ -1789,11 +1801,20 @@ fn connections(core: &Core) -> usize {
     ids.len()
 }
 
-/// The configuration with a short wait for a device to be listed, and with no
-/// wheel if not `wheel`.
-fn short_connect(home: &TempHome, server: &FakeIndiServer, wheel: bool) -> String {
-    let config =
-        configuration(home, server).replace("connect_seconds = 5\n", "connect_seconds = 1\n");
+/// The configuration with a short wait for `absent` to be listed, and with no
+/// wheel if not `wheel`. That wait is meant to expire. The other device keeps
+/// the long one; `absent` itself is connected within the short one in the
+/// cases that connect before it is removed.
+fn short_connect(home: &TempHome, server: &FakeIndiServer, absent: &str, wheel: bool) -> String {
+    let key = if absent == CAMERA {
+        "camera_connect_seconds"
+    } else {
+        "wheel_connect_seconds"
+    };
+    let long = format!("{key} = 60\n");
+    let config = configuration(home, server);
+    assert!(config.contains(&long), "{config}");
+    let config = config.replace(&long, &format!("{key} = 5\n"));
     let assigned = format!("device = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n");
     if wheel {
         config
@@ -1814,7 +1835,9 @@ fn a_device_the_server_does_not_list_leaves_no_session() {
     ] {
         // On a first start no device is connected yet; later both are.
         for connected in [false, true] {
-            let core = Core::start_with(fake(), |home, server| short_connect(home, server, wheel));
+            let core = Core::start_with(fake(), |home, server| {
+                short_connect(home, server, device, wheel)
+            });
             let mut block = block_with("offset", 139);
             if !wheel {
                 block.as_object_mut().unwrap().remove("filter_slot");

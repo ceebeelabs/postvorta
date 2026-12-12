@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use postvorta::config::Config;
 use postvorta::wiring::{
-    BlockingThreads, DeviceError, Session, TokioTimer, capture, capture_without_wheel,
-    connect_camera, connect_devices, new_session,
+    BlockingThreads, DeviceError, Session, capture, capture_without_wheel, connect_camera,
+    connect_devices, new_session,
 };
 use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::sequence::{Ended, Pause, Sequence};
@@ -167,12 +167,13 @@ fn saved_files(root: &TempRoot) -> Vec<String> {
     files
 }
 
-type WheelSequence = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, TokioTimer>;
+type WheelSequence = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, Clock>;
 
 struct Bench {
     server: FakeIndiServer,
     root: TempRoot,
     client: postvorta_indi::Client,
+    clock: Clock,
 }
 
 /// A rig with a wheel, whose steps have the deadlines of `set`.
@@ -192,11 +193,12 @@ async fn with_wheel(plan: &Plan, set: &[(&str, &str)]) -> (WheelSequence, Bench)
     })
     .await;
     let client = devices.client.clone();
+    let clock = Clock::default();
     let sequence = Sequence::new(
         capture(session, devices),
         plan.clone(),
         session_id(),
-        TokioTimer,
+        clock.clone(),
         steps.cooling_wait,
     )
     .unwrap()
@@ -207,6 +209,7 @@ async fn with_wheel(plan: &Plan, set: &[(&str, &str)]) -> (WheelSequence, Bench)
             server,
             root,
             client,
+            clock,
         },
     )
 }
@@ -278,7 +281,7 @@ fn light_dark_and_bias_blocks_run_with_no_wheel_configured() {
             capture_without_wheel(session, camera),
             plan.clone(),
             session_id(),
-            TokioTimer,
+            Clock::default(),
             steps.cooling_wait,
         )
         .unwrap()
@@ -343,7 +346,7 @@ fn a_plan_naming_a_filter_is_refused_before_anything_is_sent_with_no_wheel() {
             capture_without_wheel(session, camera),
             plan,
             session_id(),
-            TokioTimer,
+            Clock::default(),
             steps.cooling_wait,
         );
         let error = refused.err().expect("refused").to_string();
@@ -445,7 +448,9 @@ fn a_wheel_that_goes_away_during_the_sequence_pauses_it_with_the_device_named() 
     });
 }
 
-// The deadline of each step
+// The deadline of each step. The deadline a test lets expire is short, to
+// keep the test short; the steps that have to succeed before it have longer
+// ones.
 
 #[test]
 fn a_filter_change_that_is_not_answered_by_its_deadline_ends_unknown() {
@@ -509,7 +514,10 @@ fn a_cooler_command_that_is_not_answered_by_its_deadline_ends_unknown() {
 fn the_wait_for_the_temperature_pauses_at_its_deadline_and_says_what_the_camera_reports() {
     runtime(async {
         let plan = plan_of(vec![light_block(Some(2)), dark_block()]);
-        let (mut sequence, bench) = with_wheel(&plan, &[("cooling_wait_seconds", "0.6")]).await;
+        // Cooling has to succeed before the wait that expires, so the wait is
+        // long and the clock is moved past it.
+        let wait = Duration::from_secs(60);
+        let (mut sequence, bench) = with_wheel(&plan, &[("cooling_wait_seconds", "60")]).await;
         let (_keep, mut events) = events();
         let pause = paused(sequence.run(&mut events).await);
         assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
@@ -519,12 +527,18 @@ fn the_wait_for_the_temperature_pauses_at_its_deadline_and_says_what_the_camera_
         bench.server.set_image(image("Dark Frame"));
         sequence.confirm_covered(1, None).await.unwrap();
         let started = Instant::now();
-        let pause = paused(sequence.run(&mut events).await);
-        assert!(started.elapsed() >= Duration::from_millis(550));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        let Pause::CoolingTimedOut { reported, .. } = &pause else {
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
+            bench.clock.waiting().await;
+            bench.clock.pass(wait / 2);
+            bench.clock.waiting().await;
+            bench.clock.pass(wait / 2);
+        });
+        let pause = paused(ended);
+        let Pause::CoolingTimedOut { waited, reported } = &pause else {
             panic!("{pause}");
         };
+        assert!(*waited >= wait, "{waited:?}");
+        assert!(started.elapsed() < LONG);
         assert!(reported.contains("-5"), "{reported}");
         assert_eq!(exposures(&bench.server), 1);
     });
@@ -614,16 +628,15 @@ fn an_image_that_stops_arriving_for_its_deadline_stops_the_path_and_saves_nothin
 fn a_camera_setting_that_is_not_answered_by_its_deadline_sends_no_exposure() {
     runtime(async {
         let plan = plan_of(vec![light_block(Some(2))]);
-        let (mut sequence, bench) = with_wheel(&plan, &[("camera_command_seconds", "0.3")]).await;
+        // Not as short as the others: turning the cooler on comes first and
+        // has this deadline too.
+        let (mut sequence, bench) = with_wheel(&plan, &[("camera_command_seconds", "5")]).await;
         bench.server.ignore_next(CAMERA, "CCD_CONTROLS");
         let (_keep, mut events) = events();
         let started = Instant::now();
         let pause = paused(sequence.run(&mut events).await);
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
+        // Before the ten seconds that the other deadlines have.
+        assert!(started.elapsed() < LONG, "{:?}", started.elapsed());
         assert!(matches!(pause, Pause::PathStopped(_)), "{pause}");
         assert_eq!(exposures(&bench.server), 0);
         let (_, reported) = last_outcome(&bench.root, sequence);

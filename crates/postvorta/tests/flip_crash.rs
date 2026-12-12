@@ -52,14 +52,14 @@ const DEADLINES: MountDeadlines = MountDeadlines {
     connect: LONG,
     goto: LONG,
     slew: Duration::from_secs(20),
-    tracking: Duration::from_secs(1),
+    tracking: TRACKING,
     abort: LONG,
 };
 const SETTLE: Duration = Duration::from_secs(5);
 
 fn limits() -> Limits {
     Limits {
-        status_timeout: Duration::from_secs(3),
+        status_timeout: STATUS_ROOM,
         position_jump: Degrees::new(0.5).unwrap(),
         arrival: Degrees::new(0.05).unwrap(),
         meridian_margin: Hours::new(0.1).unwrap(),
