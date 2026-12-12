@@ -227,8 +227,12 @@ function heard() {
   }
 }
 
-// A network that drops without a close leaves the stream open and silent.
+// A network that drops without a close leaves the stream open and silent. A
+// hidden tab is not checked, as browsers slow its timers and may pause its
+// stream; heardAt is left as it was, so the check on showing the tab again
+// finds any real silence.
 function checkStale() {
+  if (document.visibilityState === "hidden") return;
   if (!connected || stale || Date.now() - heardAt <= STALE_MS) return;
   stale = true;
   const seconds = Math.round((Date.now() - heardAt) / 1000);
@@ -238,6 +242,7 @@ function checkStale() {
   listen();
 }
 setInterval(checkStale, 1000);
+document.addEventListener("visibilitychange", checkStale);
 
 function listen() {
   if (source) source.close();
