@@ -2,7 +2,9 @@
 //! This shows that the client and the fake agree, nothing about PHD2.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use postvorta_model::{
@@ -1641,6 +1643,8 @@ struct Kept {
     unreadable: bool,
     fail_save: AtomicBool,
     fail_remove: AtomicBool,
+    /// A save says it has begun and waits to be let go, as on a hung disk.
+    hold_save: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl Kept {
@@ -1660,6 +1664,11 @@ impl CalibrationStore for Kept {
     fn save(&self, record: &CalibrationRecord) -> Result<(), String> {
         if self.fail_save.load(Ordering::SeqCst) {
             return Err("disk full".to_string());
+        }
+        let held = self.hold_save.lock().unwrap().take();
+        if let Some((begun, release)) = held {
+            begun.send(()).unwrap();
+            release.recv().unwrap();
         }
         *self.record.lock().unwrap() = Some(record.clone());
         Ok(())
@@ -1820,6 +1829,53 @@ fn a_calibration_that_cannot_be_saved_is_not_recorded_and_can_be_confirmed_again
         assert_eq!(client.recorded_pier_side(), None);
         store.fail_save.store(false, Ordering::SeqCst);
         control.confirm_calibration_side(SIDE).unwrap();
+        assert_eq!(client.recorded_pier_side(), Some(SIDE));
+        assert_eq!(store.record().map(|r| r.pier_side), Some(SIDE));
+    });
+}
+
+/// Issue #559: the core gives up waiting for a save that does not return, and
+/// goes on taking the operator's commands. None of them may wait behind it.
+#[test]
+fn nothing_waits_behind_a_save_of_the_record_that_has_not_returned() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        let (begun, has_begun) = channel();
+        let (release, held) = channel();
+        *store.hold_save.lock().unwrap() = Some((begun, held));
+        let (client, control) = run_with(&server, &store).await;
+        let control = Arc::new(control);
+        calibrated_by_postvorta(&control).await;
+        control.calibration_pier_side_after(Some(SIDE));
+        let saving = control.clone();
+        let first = thread::spawn(move || saving.confirm_calibration_side(SIDE));
+        has_begun.recv_timeout(LONG).unwrap();
+
+        // A second check is refused at once.
+        let again = control.clone();
+        let (said, second) = channel();
+        thread::spawn(move || said.send(again.confirm_calibration_side(SIDE)));
+        let why = second.recv_timeout(LONG).unwrap().unwrap_err();
+        assert!(why.contains("has not returned"), "{why}");
+
+        // Nor is a recalibration sent: the save could put the old record back
+        // after it was removed.
+        control.confirm_recalibration().unwrap();
+        server.forget_received();
+        let end = tokio::time::timeout(LONG, guide(&control, SETTLE, true, SIDE, &ALLOW))
+            .await
+            .expect("the guide waited behind the save");
+        let Outcome::Refused(why) = end else {
+            panic!("{end:?}");
+        };
+        assert!(why.contains("has not returned"), "{why}");
+        assert_eq!(sent(&server, "guide"), 0);
+
+        // A save that returns after all is taken into use.
+        assert_eq!(client.recorded_pier_side(), None);
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Ok(()));
         assert_eq!(client.recorded_pier_side(), Some(SIDE));
         assert_eq!(store.record().map(|r| r.pier_side), Some(SIDE));
     });
