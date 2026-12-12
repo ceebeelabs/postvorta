@@ -807,6 +807,55 @@ fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
     });
 }
 
+/// Issue #559: the save is given up after ten seconds, so the core takes
+/// commands again. Nothing says the calibration is saved.
+#[test]
+fn a_calibration_save_that_does_not_return_is_given_up() {
+    let rig = Rig::start();
+    rig.open(json!([lights(1)]));
+    rig.to_calibration();
+    rig.confirm("recalibration");
+    let id = rig.prompt("calibration_side")["id"].clone();
+    let part = stall(&rig, "calibration.json.part");
+
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    let started = Instant::now();
+    let (status, said) = rig.core.send_held(&body);
+    assert_eq!(status, 409, "{said}");
+    let why = "did not return within 10 s; whether it was saved is not known";
+    assert!(said.to_string().contains(why), "{said}");
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(!rig.core.home.support().join("calibration.json").exists());
+
+    // Asked again, and refused at once while that save has not returned.
+    let again = rig.prompt("calibration_side")["id"].clone();
+    assert_ne!(again, id);
+    let body = rig.core.body("confirm", json!({"prompt_id": again}));
+    let (status, said) = rig.core.send(&body);
+    assert_eq!(status, 409, "{said}");
+    assert!(said.to_string().contains("has not returned"), "{said}");
+
+    // Lets the save end. Whether a FIFO can be synced is the system's to say,
+    // so it then fails or succeeds, and the operator is told which.
+    fs::read(&part).unwrap();
+    let state = rig.core.until("what became of the save", |state| {
+        let messages = state["messages"].to_string();
+        messages.contains("given up earlier, has returned")
+    });
+    let messages = state["messages"].to_string();
+    if messages.contains("the calibration could not be saved") {
+        // Still asked, and saved when it is answered again.
+        fs::remove_file(&part).unwrap_or_default();
+        rig.confirm("calibration_side");
+        assert!(rig.core.home.support().join("calibration.json").exists());
+    } else {
+        assert!(messages.contains("the calibration is saved"), "{messages}");
+        rig.core.until("no question left to answer", |state| {
+            state["prompt"]["kind"] != "calibration_side"
+        });
+    }
+}
+
 #[test]
 fn a_stalled_read_of_the_calibration_record_does_not_hold_stop() {
     let rig = Rig::start();

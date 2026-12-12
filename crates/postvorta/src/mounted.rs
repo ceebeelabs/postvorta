@@ -100,6 +100,8 @@ pub(crate) enum News {
     NotRecorded(&'static str, String),
     /// Something for the operator to read.
     Said(String),
+    /// What became of a save of the calibration record that was given up.
+    CalibrationSaved(Result<(), String>),
     /// The record of an answer is written, in this session's journal.
     Answered(SessionId, Box<AnsweredRecord>),
     /// What became of the Stop of this press.
