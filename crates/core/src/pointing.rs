@@ -460,9 +460,11 @@ struct Health {
     /// The count of locked frames when the last star loss was noted. A loss
     /// has ended once the count is higher.
     star_gone: Option<u64>,
-    /// Journal marks that are not yet written: the reason, and whether it
-    /// pauses the sequence.
-    marks: Vec<(String, bool)>,
+    /// Journal marks that are not yet written: the reason, whether it
+    /// pauses the sequence, and when the watch noticed it. That is the real
+    /// time, not the timer's: the journal measures how long it has waited
+    /// since with its own.
+    marks: Vec<(String, bool, Instant)>,
     /// The exposure was sent.
     sent: bool,
 }
@@ -471,7 +473,7 @@ impl Health {
     /// The mount stopped being on the target.
     fn mount_off(&mut self, why: String) {
         if self.mount.is_none() {
-            self.marks.push((why.clone(), true));
+            self.marks.push((why.clone(), true, Instant::now()));
             self.mount = Some(why);
         }
     }
@@ -479,7 +481,7 @@ impl Health {
     fn lose(&mut self, why: impl Into<String>) {
         if self.lost.is_none() {
             let why = why.into();
-            self.marks.push((why.clone(), true));
+            self.marks.push((why.clone(), true, Instant::now()));
             self.lost = Some(why);
         }
     }
@@ -498,7 +500,8 @@ impl Health {
             GuiderEvent::StarLost { locked_frames } => {
                 if self.star_gone.is_none_or(|noted| locked_frames > noted) {
                     self.star_gone = Some(locked_frames);
-                    self.marks.push(("a guide star was lost".to_owned(), false));
+                    self.marks
+                        .push(("a guide star was lost".to_owned(), false, Instant::now()));
                 }
             }
             // The end of a settle or of a calibration is the command's own
@@ -972,13 +975,16 @@ where
         // cannot be written stops the frames on its own.
         let written: Vec<_> = marks
             .into_iter()
-            .map(|(reason, pauses)| {
-                journal.append(Entry::GuidingInterrupted {
-                    frame: exposure.frame,
-                    attempt: exposure.attempt,
-                    reason,
-                    pauses,
-                })
+            .map(|(reason, pauses, noticed)| {
+                journal.append_noticed(
+                    Entry::GuidingInterrupted {
+                        frame: exposure.frame,
+                        attempt: exposure.attempt,
+                        reason,
+                        pauses,
+                    },
+                    noticed.elapsed(),
+                )
             })
             .collect();
         for one in written {

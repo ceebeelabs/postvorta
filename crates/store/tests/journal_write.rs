@@ -288,6 +288,75 @@ fn a_record_is_not_reported_before_its_sync_returns() {
     assert_eq!(root.open(disk()).unwrap().records.len(), 3);
 }
 
+fn interruption() -> Entry {
+    Entry::GuidingInterrupted {
+        frame: frame(1),
+        attempt: 1,
+        reason: "PHD2 stopped guiding".into(),
+        pauses: true,
+    }
+}
+
+/// The clock of `common` reads 03:04:05 for the first record and a second more
+/// for each after it.
+#[test]
+fn a_record_of_an_earlier_event_is_dated_by_the_event() {
+    let root = TempRoot::new();
+    let journal = root.create(environment(Faulty::default())).unwrap();
+    wait(journal.append_noticed(interruption(), Duration::from_secs(10))).unwrap();
+    wait(journal.append(interruption())).unwrap();
+    drop(journal);
+
+    let records = root.open(disk()).unwrap().records;
+    // The writer read the clock at 03:04:06; the loss was 10 s before.
+    assert!(
+        records[1].at.starts_with("2026-01-02T03:03:5"),
+        "{}",
+        records[1].at
+    );
+    // One appended as before is dated when it is written.
+    assert!(
+        records[2].at.starts_with("2026-01-02T03:04:07."),
+        "{}",
+        records[2].at
+    );
+    assert_eq!(records[1].seq + 1, records[2].seq);
+}
+
+/// A writer held up by the disk must not make the loss later.
+#[test]
+fn a_record_waiting_for_the_writer_is_dated_by_the_event_not_the_write() {
+    let root = TempRoot::new();
+    let files = Faulty::default();
+    let journal = root.create(environment(files.clone())).unwrap();
+    let (started, release) = files.stall_sync();
+    let held = journal.step_intent(intent(dither())).1;
+    started.recv().unwrap();
+    let written = journal.append_noticed(interruption(), Duration::ZERO);
+    thread::sleep(Duration::from_millis(300));
+    release.send(()).unwrap();
+    wait(held).unwrap();
+    wait(written).unwrap();
+    drop(journal);
+
+    let records = root.open(disk()).unwrap().records;
+    // Read at 03:04:07 (the intent took 03:04:06), less the 0.3 s or more it waited.
+    let at = &records[2].at;
+    assert!(at.starts_with("2026-01-02T03:04:06."), "{at}");
+    assert!(at.as_str() < "2026-01-02T03:04:06.800", "{at}");
+}
+
+#[test]
+fn a_record_with_its_own_way_in_is_not_taken_by_append_noticed() {
+    let root = TempRoot::new();
+    let journal = root.create(environment(Faulty::default())).unwrap();
+    let refused = Entry::SessionStarted {
+        plan: serde_json::Value::Null,
+        frames: Vec::new(),
+    };
+    assert!(wait(journal.append_noticed(refused, Duration::ZERO)).is_err());
+}
+
 /// For an owner whose thread must not stand still with the disk, as the
 /// core's: it would hold the operator's Stop.
 #[test]

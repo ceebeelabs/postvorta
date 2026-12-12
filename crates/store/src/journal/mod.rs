@@ -272,7 +272,7 @@ impl Steps {
             let (reply, _written) = written();
             if let Some(requests) = requests.as_ref() {
                 self.unwritten.fetch_add(1, Ordering::SeqCst);
-                if requests.send((entry, reply)).is_err() {
+                if requests.send((entry, None, reply)).is_err() {
                     self.unwritten.fetch_sub(1, Ordering::SeqCst);
                 }
             }
@@ -374,7 +374,19 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> OpenError {
     move |error| OpenError::Io { path, error }
 }
 
-type Request = (Entry, reply::Reply<Result<(), JournalError>>);
+/// How long before its submission a record's event happened, and when it was
+/// submitted, so that the writer can date the record by the event.
+#[derive(Clone, Copy)]
+struct Noticed {
+    ago: Duration,
+    submitted: Instant,
+}
+
+type Request = (
+    Entry,
+    Option<Noticed>,
+    reply::Reply<Result<(), JournalError>>,
+);
 
 fn written() -> (reply::Reply<Result<(), JournalError>>, Written) {
     reply::pair(|| Err(JournalError("the journal writer stopped".into())))
@@ -444,10 +456,13 @@ impl Journal {
             _lock: lock,
         };
         writer
-            .write(Entry::SessionStarted {
-                plan: start.plan,
-                frames: start.frames,
-            })
+            .write(
+                Entry::SessionStarted {
+                    plan: start.plan,
+                    frames: start.frames,
+                },
+                None,
+            )
             .map_err(|error| OpenError::Write {
                 path: path.clone(),
                 error,
@@ -545,8 +560,8 @@ impl Journal {
         let thread = thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
-                for (entry, reply) in received {
-                    let written = writer.write(entry);
+                for (entry, noticed, reply) in received {
+                    let written = writer.write(entry, noticed);
                     left.fetch_sub(1, Ordering::SeqCst);
                     reply.send(written);
                 }
@@ -610,6 +625,26 @@ impl Journal {
         self.submit(entry)
     }
 
+    /// Like [`append`](Self::append) for a record of something that happened
+    /// `ago` before this call: the record's `at` is the time it happened,
+    /// not the time the writer gets to it, however long that takes. Its `seq`
+    /// is still the order of writing, so `at` may be earlier than the
+    /// previous record's. An `ago` longer than the time since 1970 is refused
+    /// as a clock that cannot be read.
+    pub fn append_noticed(&self, entry: Entry, ago: Duration) -> Written {
+        let noticed = Noticed {
+            ago,
+            submitted: Instant::now(),
+        };
+        if matches!(
+            entry,
+            Entry::SessionStarted { .. } | Entry::StepIntent { .. } | Entry::FindingAccepted { .. }
+        ) {
+            return self.append(entry);
+        }
+        self.submit_noticed(entry, Some(noticed))
+    }
+
     /// Counts a frame commit of this journal's process as under way until the
     /// result is dropped ([`Writers::quit`] waits for it).
     pub fn busy(&self) -> Busy {
@@ -641,11 +676,15 @@ impl Journal {
     }
 
     pub(crate) fn submit(&self, entry: Entry) -> Written {
+        self.submit_noticed(entry, None)
+    }
+
+    fn submit_noticed(&self, entry: Entry, noticed: Option<Noticed>) -> Written {
         let (reply, written) = written();
         if let Some(requests) = &self.requests {
             self.unwritten.fetch_add(1, Ordering::SeqCst);
             // If the writer is gone, the reply is dropped, which answers.
-            if requests.send((entry, reply)).is_err() {
+            if requests.send((entry, noticed, reply)).is_err() {
                 self.unwritten.fetch_sub(1, Ordering::SeqCst);
             }
         }
@@ -906,13 +945,21 @@ struct Writer {
 }
 
 impl Writer {
-    fn write(&mut self, mut entry: Entry) -> Result<(), JournalError> {
+    fn write(&mut self, mut entry: Entry, noticed: Option<Noticed>) -> Result<(), JournalError> {
         entry.leave_out_outside_text();
         if let Some(first) = &self.failed {
             return Err(JournalError(format!("an earlier write failed: {first}")));
         }
         // A record refused here leaves the file untouched and the journal usable.
-        let at = time::utc((self.clock)())
+        let mut when = (self.clock)();
+        if let Some(noticed) = noticed {
+            // The time it waited for the writer counts as well as `ago`.
+            let age = noticed.ago.saturating_add(noticed.submitted.elapsed());
+            when = when
+                .checked_sub(age)
+                .ok_or_else(|| JournalError("the clock reads an impossible time".into()))?;
+        }
+        let at = time::utc(when)
             .ok_or_else(|| JournalError("the clock reads an impossible time".into()))?;
         let marked = match &entry {
             Entry::StepIntent {

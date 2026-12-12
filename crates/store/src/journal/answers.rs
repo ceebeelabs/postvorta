@@ -57,7 +57,7 @@ impl AnswerLog {
         let writer = thread::Builder::new()
             .name("answer-log".into())
             .spawn(move || {
-                for (entry, reply) in received {
+                for (entry, _, reply) in received {
                     let result = file.write(&run, entry);
                     left.fetch_sub(1, Ordering::SeqCst);
                     reply.send(result);
@@ -83,7 +83,7 @@ impl AnswerLog {
         }
         if let Some(requests) = &self.requests {
             self.unwritten.fetch_add(1, Ordering::SeqCst);
-            if requests.send((entry, reply)).is_err() {
+            if requests.send((entry, None, reply)).is_err() {
                 self.unwritten.fetch_sub(1, Ordering::SeqCst);
             }
         }
