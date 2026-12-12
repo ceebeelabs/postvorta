@@ -12,25 +12,29 @@ use std::time::Duration;
 use std::time::Instant;
 
 use postvorta::wiring::{
-    BlockingThreads, ResolutionError, SessionError, capture, new_session, resolve_step,
+    BlockingThreads, ResolutionError, Session, SessionError, capture, mount_gate, new_session,
+    resolve_step,
 };
 use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::pointing::Unpointed;
 use postvorta_core::sequence::{Ended, FrameState, Pause, Sequence, frame_states};
 use postvorta_core::stop::Presses;
 use postvorta_core::{Capture, History, NoWheel};
-use postvorta_indi::{IndiCamera, IndiFilterWheel};
+use postvorta_indi::{Client, IndiCamera, IndiFilterWheel, MountDeadlines};
 use postvorta_model::{
-    Camera, CameraReport, DeviceEvent, DeviceEvents, FrameId, IntentJournal, Outcome, Reading, Why,
+    Camera, CameraReport, Degrees, DeviceEvent, DeviceEvents, FrameId, Hours, IntentJournal,
+    Outcome, Reading, Why,
 };
+use postvorta_motion::Limits;
 use postvorta_store::commit::Frames;
 use postvorta_store::fs::Disk;
 use postvorta_store::journal::{
-    Cooler, Entry, Environment, Finding, FindingDecision, Journal, RecordedStep, SessionStart,
+    Cooler, Detachable, Entry, Environment, Finding, FindingDecision, Journal, RecordedStep,
+    SessionStart,
 };
 use postvorta_store::reconcile::{Acceptance, Cover, Report, Resolution, accept, reconcile};
 use postvorta_testkit::indi::{
-    CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, Member, Property, State,
+    CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, MOUNT, Member, Property, State,
 };
 use rig::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -1943,5 +1947,95 @@ fn skipping_leaves_the_saved_lights_as_they_are() {
         let after = saved_files(&bench.root);
         assert_eq!(after.len(), 2);
         assert!(before.iter().all(|file| after.contains(file)), "{after:?}");
+    });
+}
+
+/// Each way of holding a session's journal, held last and dropped while an
+/// append of it is stalled, is not held by that append (ADR 0030). `take`
+/// makes the holder from the open session.
+fn let_go_last_while_stalled<H: Send + 'static>(take: impl FnOnce(&Session) -> H) {
+    runtime(async {
+        let (spy, root) = (Spy::default(), TempRoot::new());
+        let plan = plan_of(vec![light_block(1)]);
+        let session = create_for(&root, &spy, &plan).await;
+        let held = spy.stall_record("session_ended");
+        let holder = take(&session);
+        let _pending = session.journal.append(Entry::SessionEnded {
+            reason: "test".into(),
+        });
+        drop(session);
+        held.reached().await;
+
+        let (done, dropped) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            drop(holder);
+            done.send(()).unwrap();
+        });
+        let returned = dropped.recv_timeout(Duration::from_secs(1)).is_ok();
+        held.release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(returned, "dropping the last holder waited for the append");
+        drop(root.released());
+    });
+}
+
+#[test]
+fn the_sessions_own_journal_handle_is_not_held_by_a_stalled_append() {
+    let_go_last_while_stalled(|session| session.journal.clone());
+}
+
+#[test]
+fn a_journal_handed_out_by_the_capture_path_is_not_held_by_a_stalled_append() {
+    let_go_last_while_stalled(|session| {
+        let journal = session.journal.clone();
+        let frames = Frames::new(journal.clone(), Box::new(Disk));
+        let path = Capture::new(
+            journal,
+            frames,
+            History::new([]),
+            Stub,
+            NoWheel,
+            BlockingThreads,
+        );
+        let handed = path.journal();
+        // Its own handles go first, each on a thread of its own.
+        drop(path);
+        std::thread::sleep(Duration::from_millis(200));
+        handed
+    });
+}
+
+#[test]
+fn the_mount_gates_journal_is_not_held_by_a_stalled_append() {
+    let_go_last_while_stalled(|session| Detachable::new(session.journal.clone()));
+}
+
+#[test]
+fn a_journal_taken_from_the_mount_gate_is_not_held_by_a_stalled_append() {
+    let_go_last_while_stalled(|session| Detachable::new(session.journal.clone()).detach());
+}
+
+#[test]
+fn a_gate_made_with_the_sessions_journal_is_not_held_by_a_stalled_append() {
+    let_go_last_while_stalled(|session| {
+        // Never connected: nothing is read or sent.
+        let (client, mut claims) = Client::new("127.0.0.1:1".parse().unwrap());
+        let handle = claims.take(MOUNT).unwrap();
+        let second = Duration::from_secs(1);
+        let deadlines = MountDeadlines {
+            connect: second,
+            goto: second,
+            slew: second,
+            tracking: second,
+            abort: second,
+        };
+        let limits = Limits {
+            status_timeout: second,
+            position_jump: Degrees::new(1.0).unwrap(),
+            arrival: Degrees::new(1.0).unwrap(),
+            meridian_margin: Hours::new(0.0).unwrap(),
+        };
+        let journal = session.journal.clone();
+        mount_gate(client, handle, journal, deadlines, second, limits)
     });
 }

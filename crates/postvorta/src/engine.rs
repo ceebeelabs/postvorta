@@ -3047,15 +3047,33 @@ fn prune(root: PathBuf, run: String) -> io::Result<usize> {
 
 /// Waits until the data root's lock is free.
 async fn unlocked(root: &std::path::Path) -> Result<(), String> {
+    unlocked_by(root, |path| {
+        DataLock::acquire(&path)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// [`unlocked`], with `look` to try the lock. Each look has a thread of its
+/// own that is not one of the runtime's, which would wait for it at its end,
+/// on a hung disk for ever.
+async fn unlocked_by(
+    root: &std::path::Path,
+    look: fn(PathBuf) -> Result<(), String>,
+) -> Result<(), String> {
+    const NOT_LOOKED_AT: &str = "the data root's lock could not be looked at";
     let until = Instant::now() + LOCK_WAIT;
     loop {
         let path = root.to_owned();
-        let free = tokio::task::spawn_blocking(move || DataLock::acquire(&path).map(drop))
-            .await
-            .map_err(|_| "the data root's lock could not be looked at".to_owned())?;
-        match free {
+        let (done, looked) = oneshot::channel();
+        thread::Builder::new()
+            .name("lock".into())
+            .spawn(move || done.send(look(path)))
+            .map_err(|_| NOT_LOOKED_AT.to_owned())?;
+        match looked.await.map_err(|_| NOT_LOOKED_AT.to_owned())? {
             Ok(()) => return Ok(()),
-            Err(error) if Instant::now() >= until => return Err(error.to_string()),
+            Err(error) if Instant::now() >= until => return Err(error),
             Err(_) => sleep(Duration::from_millis(20)).await,
         }
     }
@@ -3763,6 +3781,31 @@ mod tests {
             guide_ns: unread(),
             guide_we: unread(),
         }
+    }
+
+    /// A look at the data root's lock that hangs, as on a hung disk, does
+    /// not hold the end of the runtime.
+    #[test]
+    fn a_hung_look_at_the_data_roots_lock_does_not_hold_the_end_of_the_runtime() {
+        static LOOKING: AtomicBool = AtomicBool::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(unlocked_by(std::path::Path::new("unused"), |_| {
+                LOOKING.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(())
+            }));
+            while !LOOKING.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        drop(runtime);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
     }
 
     /// The core's task may be the last to hold a session's journal, whose drop

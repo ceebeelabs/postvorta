@@ -564,6 +564,8 @@ fn a_detached_journal_writes_nothing_and_lets_go_of_the_data_root() {
     assert!(wait(held.step_intent(intent(Step::TrackingOff)).1).is_err());
     assert!(wait(held.step_outcome(step, StepResult::Done, "off")).is_err());
     assert_eq!(root.bytes(), before);
-    // The data root is free, with the detachable still there.
+    // The data root is freed, with the detachable still there: the journal is
+    // dropped on a thread of its own.
+    drop(root.lock());
     root.open(disk()).unwrap();
 }

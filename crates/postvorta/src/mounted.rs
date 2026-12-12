@@ -35,7 +35,7 @@ use postvorta_motion::{
 use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
 };
-use postvorta_store::journal::{Detachable, Journal};
+use postvorta_store::journal::{Detachable, Held};
 use postvorta_store::reconcile::AnsweredRecord;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -193,7 +193,7 @@ pub(crate) async fn attach(
     config: &Config,
     setup: MountSetup,
     meridian: Meridian,
-    journal: Option<Arc<Journal>>,
+    journal: Option<Held>,
     support: PathBuf,
     news: UnboundedSender<News>,
 ) -> Result<Mount, String> {
@@ -399,14 +399,13 @@ impl Mount {
         self.phd2.standing().map(|standing| standing.connection)
     }
 
-    /// The session is closed: its journal is let go. It is dropped on a thread
-    /// that may block, since that waits for its writes.
+    /// The session is closed: its journal is let go. Where this is its last
+    /// holder, the wait for its writes is on a thread of its own, which the
+    /// runtime does not wait for at its end.
     pub(crate) fn leave_session(&self) {
         // What keeps PHD2 connected for a session reads from it too.
         self.leave_guider();
-        if let Some(journal) = self.journal.detach() {
-            tokio::task::spawn_blocking(move || drop(journal));
-        }
+        drop(self.journal.detach());
     }
 
     pub(crate) fn report(&self) -> MountReport {
@@ -784,4 +783,127 @@ pub(crate) fn stop(
             guider,
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use postvorta_model::UtcSecond;
+    use postvorta_store::DataLock;
+    use postvorta_store::journal::{Entry, Environment, Journal, SessionStart};
+    use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+    use crate::wiring::cutoff_proposal;
+
+    /// How long the stalled append is held, if nothing lets it go sooner.
+    const STALL: Duration = Duration::from_secs(5);
+
+    /// A claim of the fake's mount with a session's journal, of which the
+    /// claim's gate is the last holder, is let go by `let_go` while an append
+    /// is stalled. Neither the runtime's thread nor its end waits for it (ADR
+    /// 0030).
+    fn last_claim_of_a_stalled_journal(name: &str, let_go: impl FnOnce(Mount)) {
+        let name = format!("postvorta-claim-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let indi = FakeIndiServer::start().unwrap();
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n\
+             [mount]\ndevice = '{MOUNT}'\nconnect_seconds = 10\ngoto_seconds = 10\n\
+             slew_seconds = 20\ntracking_seconds = 1\nabort_seconds = 10\nsettle_seconds = 5\n\
+             status_timeout_seconds = 6\nposition_jump_degrees = 0.5\narrival_degrees = 0.05\n\
+             meridian_margin_hours = 0.1\n\
+             [phd2]\naddress = '127.0.0.1:1'\nprofile = 'Guide'\nframe_width = 1280\n\
+             frame_height = 960\ncamera = 'ZWO ASI Camera'\n\
+             mount = 'INDI Mount [EQMod Mount]'\nread_seconds = 2\nconnect_seconds = 5\n\
+             stop_seconds = 5\npoll_seconds = 0.01\nsettle_margin_seconds = 0.5\n\
+             calibration_seconds = 10\nsettle_time_seconds = 0\nsettle_timeout_seconds = 2\n\
+             [centering]\ntolerance_degrees = 0.05\nmax_attempts = 2\nexposure_seconds = 0.8\n\
+             gain = 139\noffset = 21\n\
+             [meridian]\nh_max_seconds = 900\nh_end_seconds = 3600\ncutoff_lead_seconds = 60\n\
+             exposure_margin_seconds = 0.5\n",
+            root.display(),
+            indi.address(),
+        );
+        let config = Config::parse(&text).unwrap();
+        let setup = config.mount_setup().unwrap().unwrap();
+        let proposal = cutoff_proposal(&config.meridian, &setup.limits).unwrap();
+        let meridian = proposal
+            .approve(proposal.h_max(), proposal.h_end())
+            .unwrap();
+
+        // The writer stalls ahead of every record but the first.
+        let (stalled, has_stalled) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let first = AtomicBool::new(true);
+        let environment = Environment {
+            clock: Box::new(move || {
+                if !first.swap(false, Ordering::SeqCst) {
+                    let _ = stalled.send(());
+                    let _ = released.recv_timeout(STALL);
+                }
+                std::time::SystemTime::now()
+            }),
+            ..Environment::default()
+        };
+        let start = SessionStart {
+            plan: serde_json::json!({}),
+            frames: Vec::new(),
+        };
+        let session = SessionId::new(UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap(), [0; 3]);
+        let lock = DataLock::acquire(&root).unwrap();
+        let journal = Journal::create(lock, environment, session, "a-run".into(), start).unwrap();
+        let journal = Arc::new(journal);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let claim = runtime.block_on(async {
+            let (news, _heard) = unbounded_channel();
+            let claimed = Some(journal.clone().into());
+            attach(&config, setup, meridian, claimed, root.clone(), news)
+                .await
+                .unwrap()
+        });
+        let _pending = journal.append(Entry::SessionEnded {
+            reason: "test".into(),
+        });
+        has_stalled.recv_timeout(STALL).unwrap();
+        drop(journal);
+
+        let started = Instant::now();
+        runtime.block_on(async {
+            let_go(claim);
+            // The claim's stopped tasks let go of the gate on this thread.
+            sleep(Duration::from_millis(100)).await;
+        });
+        drop(runtime);
+        let took = started.elapsed();
+        // It fails where the stall has already given up.
+        let _ = release.send(());
+        // The data root is free once the journal is written.
+        let until = Instant::now() + STALL;
+        while let Err(error) = DataLock::acquire(&root) {
+            assert!(Instant::now() < until, "{error}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn a_claim_that_is_dropped_is_not_held_by_a_stalled_append() {
+        last_claim_of_a_stalled_journal("dropped", drop);
+    }
+
+    #[test]
+    fn a_session_that_is_left_does_not_hold_the_end_of_the_runtime() {
+        last_claim_of_a_stalled_journal("left", |claim| claim.leave_session());
+    }
 }

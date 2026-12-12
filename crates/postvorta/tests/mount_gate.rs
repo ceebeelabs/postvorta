@@ -22,7 +22,7 @@ use postvorta_model::{
 use postvorta_motion::{Cause, GotoRefusal, Limits, NotConfirmable, Phase, Refusal, State};
 use postvorta_store::DataLock;
 use postvorta_store::fs::Disk;
-use postvorta_store::journal::{Entry, Environment, Journal, RecordedResult};
+use postvorta_store::journal::{Entry, Environment, Held, Journal, RecordedResult};
 use postvorta_store::reconcile::{Resolution, reconcile};
 use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
 use rig::*;
@@ -80,7 +80,7 @@ struct Wired {
 }
 
 /// A gate on its own connection to the server.
-async fn wired(server: &FakeIndiServer, journal: Arc<Journal>) -> Wired {
+async fn wired(server: &FakeIndiServer, journal: Held) -> Wired {
     let (client, mut claims) = Client::new(server.address());
     client.connect(LONG).await.unwrap();
     until(&client, |s| {
@@ -140,7 +140,7 @@ async fn state_is(gate: &MountGate, wanted: State) {
     }
 }
 
-fn started(session: &Session) -> Arc<Journal> {
+fn started(session: &Session) -> Held {
     session.journal.clone()
 }
 
@@ -487,12 +487,12 @@ fn mount_steps() -> Vec<Step> {
 
 /// The journal as a restarted core has it: opened and reconciled, with the
 /// steps that have no outcome listed.
-fn restarted(root: &TempRoot) -> (Arc<Journal>, Vec<u64>) {
+fn restarted(root: &TempRoot) -> (Held, Vec<u64>) {
     let lock = DataLock::acquire(root.path()).unwrap();
     let opened = Journal::open(lock, Environment::default(), session_id(), "run-2".into()).unwrap();
     let (journal, report) = reconcile(opened, &Disk).unwrap();
     let unknown = report.unknown_steps.iter().map(|(step, _)| *step).collect();
-    (Arc::new(journal), unknown)
+    (Held::new(journal), unknown)
 }
 
 #[test]
@@ -693,7 +693,7 @@ fn coordinates(server: &FakeIndiServer) -> Vec<(f64, f64)> {
 /// A connected mount, known and stopped, with the sidereal time scripted.
 async fn known(
     server: &FakeIndiServer,
-    journal: Arc<Journal>,
+    journal: Held,
 ) -> (Wired, Arc<MountGate>, tokio::task::JoinHandle<()>) {
     server.set_sidereal_time(LST);
     driver_connected(server).await;

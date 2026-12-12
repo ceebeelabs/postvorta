@@ -29,7 +29,7 @@ use postvorta_motion::{
 use postvorta_store::DataLock;
 use postvorta_store::crash::{self, CrashPoint};
 use postvorta_store::fs::Disk;
-use postvorta_store::journal::{Entry, Environment, Journal, RecordedStep, SessionStart};
+use postvorta_store::journal::{Entry, Environment, Held, Journal, RecordedStep, SessionStart};
 use postvorta_store::reconcile::reconcile;
 use postvorta_testkit::indi::{FakeIndiServer, MOUNT};
 use rig::*;
@@ -285,16 +285,11 @@ fn child() {
 
 /// The journal as a restarted core has it: opened and reconciled, with the
 /// steps that have no outcome listed.
-fn restarted(
-    root: &TempRoot,
-) -> (
-    Arc<Journal>,
-    Vec<(u64, postvorta_store::journal::RecordedStep)>,
-) {
+fn restarted(root: &TempRoot) -> (Held, Vec<(u64, postvorta_store::journal::RecordedStep)>) {
     let lock = DataLock::acquire(root.path()).unwrap();
     let opened = Journal::open(lock, Environment::default(), session_id(), "run-2".into()).unwrap();
     let (journal, report) = reconcile(opened, &Disk).unwrap();
-    (Arc::new(journal), report.unknown_steps.clone())
+    (Held::new(journal), report.unknown_steps.clone())
 }
 
 /// Brings the fake mount to tracking `target(TARGET_RA)` on the west side

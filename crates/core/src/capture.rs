@@ -32,7 +32,7 @@ use postvorta_model::{
     Why, for_operator,
 };
 use postvorta_store::commit::{Cause, Frames, NotSaved, Saved};
-use postvorta_store::journal::Journal;
+use postvorta_store::journal::Held;
 use postvorta_store::reconcile::{FrameReport, Status};
 
 /// Runs work that blocks on a thread that may block, never on the async
@@ -283,7 +283,7 @@ impl<T: Send + 'static> Drop for OffThread<T> {
 }
 
 struct Parts<C, W, A> {
-    journal: Arc<Journal>,
+    journal: Held,
     frames: Arc<Frames>,
     camera: C,
     wheel: W,
@@ -346,7 +346,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
     /// `frames` is what the frames are committed through; the session's
     /// unclaimed images are kept through the same one.
     pub fn new(
-        journal: Arc<Journal>,
+        journal: impl Into<Held>,
         frames: Arc<Frames>,
         history: History,
         camera: C,
@@ -356,7 +356,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
         Self {
             parts: OffThread(Some(Parts {
                 frames,
-                journal,
+                journal: journal.into(),
                 camera,
                 wheel,
                 aside,
@@ -378,7 +378,7 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside> Capture<C, W, A> {
 
     /// The session's journal, for a record the capture path does not write
     /// itself.
-    pub fn journal(&self) -> Arc<Journal> {
+    pub fn journal(&self) -> Held {
         self.parts.journal.clone()
     }
 
