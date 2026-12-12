@@ -2797,12 +2797,25 @@ fn ready_to_start(config: &Config) -> Result<StepDeadlines, String> {
     config.step_deadlines().map_err(|error| error.to_string())
 }
 
-/// The sessions in the data root.
+/// The sessions in the data root. An entry that cannot be read fails the
+/// listing: a partial list must not pass for the whole one.
 fn read_sessions(root: PathBuf) -> io::Result<Vec<String>> {
-    let mut found: Vec<String> = std::fs::read_dir(root)?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.parse::<SessionId>().is_ok())
-        .collect();
+    session_names(std::fs::read_dir(root)?.map(|entry| entry.map(|entry| entry.file_name())))
+}
+
+/// The names among `entries` that are session IDs, sorted. Other names are
+/// not sessions; an entry that is an error is not skipped.
+fn session_names(
+    entries: impl Iterator<Item = io::Result<std::ffi::OsString>>,
+) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.into_string()
+            && name.parse::<SessionId>().is_ok()
+        {
+            found.push(name);
+        }
+    }
     found.sort();
     Ok(found)
 }
@@ -3351,6 +3364,20 @@ mod tests {
     use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
 
     use super::*;
+
+    /// Issue #300: an entry the listing cannot read fails it, so a partial
+    /// list is not taken for the whole.
+    #[test]
+    fn a_listing_with_an_unreadable_entry_fails_and_names_what_is_not_a_session_are_skipped() {
+        let id = SessionId::new(UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap(), [1, 2, 3]);
+        let name = id.to_string();
+        let entry = |text: &str| Ok(std::ffi::OsString::from(text));
+        let listed = session_names([entry("notes.txt"), entry(&name)].into_iter()).unwrap();
+        assert_eq!(listed, vec![name.clone()]);
+        let unreadable = io::Error::new(io::ErrorKind::PermissionDenied, "entry unreadable");
+        let failed = session_names([entry(&name), Err(unreadable)].into_iter());
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
 
     /// Issue #421: the unclaimed `.fits` files that no record names are one
     /// count; every other file set aside is named; and the pause reason comes
