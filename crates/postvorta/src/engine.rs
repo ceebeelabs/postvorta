@@ -2591,7 +2591,7 @@ impl Engine {
         let cutoff = [&self.mount, &self.held]
             .into_iter()
             .flatten()
-            .find_map(|mount| mount.gate().cutoff_report())
+            .find_map(|mount| mount.gate().cutoff_said())
             .or(self.earlier_cutoff);
         let note = match (&self.mount, &self.held) {
             (None, _) => HELD_NOTE,
