@@ -6,10 +6,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{LONG, runtime, until};
+use common::{LONG, runtime, unknown_because, until};
 use postvorta_indi::{Client, IndiMountControl, IndiMountStatus, MountDeadlines};
 use postvorta_model::{
-    Degrees, Hours, Link, MountControl, MountStatus, OfDate, Outcome, Reading, Tracking,
+    Degrees, Hours, Link, MountControl, MountStatus, OfDate, Outcome, Reading, Tracking, Why,
 };
 use postvorta_testkit::indi::{FakeIndiServer, MOUNT, State};
 
@@ -462,7 +462,7 @@ fn a_go_to_that_only_drift_answers_ends_unknown_and_a_later_idle_report_is_reada
     runtime(async {
         let rig = rig_with(MountDeadlines {
             connect: LONG,
-            goto: Duration::from_millis(200),
+            goto: Duration::from_secs(1),
             slew: Duration::ZERO,
             tracking: Duration::from_millis(600),
             abort: LONG,
@@ -475,20 +475,28 @@ fn a_go_to_that_only_drift_answers_ends_unknown_and_a_later_idle_report_is_reada
                 .is_some()
         })
         .await;
-        rig.server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
-        let go = rig.control.goto(stopped_target(), &|queue| {
-            queue();
-            true
-        });
-        drift(&rig.server, 1.0);
-        let outcome = go.await;
+        let server = &rig.server;
+        // Only the test reports the position from here on: the fake's own
+        // polls of a stopped mount would replace what it sends.
+        server.hold_mount_polls();
+        server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
+        let outcome = rig
+            .control
+            .goto(stopped_target(), &|queue| {
+                queue();
+                drift(server, 1.0);
+                true
+            })
+            .await;
         assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        let ra = || {
+            let snapshot = rig.client.snapshot();
+            snapshot.number(MOUNT, "EQUATORIAL_EOD_COORD", "RA")
+        };
+        unknown_because(ra(), Why::Stale);
         // The operator's reconfirmation needs a readable position again.
-        drift(&rig.server, 1.1);
-        until(&rig.client, |s| {
-            s.number(MOUNT, "EQUATORIAL_EOD_COORD", "RA").settled() == Some(&1.1)
-        })
-        .await;
+        drift(server, 1.1);
+        until(&rig.client, |_| ra().settled() == Some(&1.1)).await;
     });
 }
 
