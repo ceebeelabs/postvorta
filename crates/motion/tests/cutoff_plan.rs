@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use postvorta_model::{Degrees, HourAngle, Hours, OfDate, SiderealTime};
-use postvorta_motion::{ApprovalRefusal, JOURNAL_WAIT, NoRoom, PlanRefusal, Proposal};
+use postvorta_motion::{ApprovalRefusal, JOURNAL_WAIT, NoRoom, PlanRefusal, Proposal, SecondSide};
 
 fn secs(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
@@ -177,4 +177,53 @@ fn an_exposure_starts_only_if_it_and_the_margin_fit() {
     // With nothing left, not even a very short exposure.
     let late = plan.fits(at(0.4), Duration::from_millis(10), Duration::ZERO);
     assert_eq!(late.unwrap_err(), NoRoom::None);
+}
+
+/// What is said of a watched second side, at `h` hours of hour angle.
+fn watched(h: f64, h_end: u64, left: Option<Duration>) -> String {
+    SecondSide::Watched {
+        hour_angle: at(h),
+        h_end: secs(h_end),
+        left,
+    }
+    .to_string()
+}
+
+#[test]
+fn the_second_side_is_said_in_hours_and_minutes() {
+    assert_eq!(
+        watched(0.5009, 3600, Some(secs(1731))),
+        "on the second side at hour angle 0 h 30 min, with the limit at 1 h 00 min: the cutoff \
+         begins in 0 h 28 min"
+    );
+    // The hour angle is rounded to the nearest minute and carries into the
+    // hour; the limit and the time left are never said to be later or longer
+    // than they are.
+    assert_eq!(
+        watched(0.9999, 5459, Some(secs(3659))),
+        "on the second side at hour angle 1 h 00 min, with the limit at 1 h 30 min: the cutoff \
+         begins in 1 h 00 min"
+    );
+}
+
+#[test]
+fn an_hour_angle_before_the_meridian_keeps_its_sign() {
+    let said = watched(-0.25, 3600, None);
+    assert!(said.contains("hour angle -0 h 15 min,"), "{said}");
+    // What rounds to nothing has none.
+    let said = watched(-0.001, 3600, None);
+    assert!(said.contains("hour angle 0 h 00 min,"), "{said}");
+}
+
+#[test]
+fn the_last_minute_and_a_due_cutoff_are_not_said_as_no_time_left() {
+    let said = watched(0.9, 3600, Some(secs(60)));
+    assert!(said.ends_with("the cutoff begins in 0 h 01 min"), "{said}");
+    let said = watched(0.9, 3600, Some(Duration::from_millis(59_999)));
+    assert!(
+        said.ends_with("the cutoff begins in less than 1 min"),
+        "{said}"
+    );
+    let said = watched(0.9, 3600, None);
+    assert!(said.ends_with("the cutoff is due"), "{said}");
 }
