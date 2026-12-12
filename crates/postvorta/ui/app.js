@@ -83,7 +83,7 @@ const startingUp = () => state?.status === "starting_up";
 // not active at once.
 function enable() {
   const off = !connected || stale || sending || startingUp();
-  for (const id of ["resume", "skip-lights", "hold-mount", "start", "open", "again"]) {
+  for (const id of ["resume", "skip-lights", "hold-mount", "start", "open", "list-sessions", "again"]) {
     byId(id).disabled = off;
   }
   // Stop is not among them. Start and Resume would be refused by the core.
@@ -573,6 +573,7 @@ function render() {
     let unlisted = "The sessions on disk could not be listed; Messages says why. There may be some.";
     if (startingUp()) unlisted = "The sessions on disk are still being listed.";
     byId("sessions-said").textContent = state.sessions === null ? unlisted : "";
+    byId("list-sessions").hidden = state.sessions !== null || startingUp();
     const sessions = state.sessions ?? [];
     const select = byId("sessions");
     const chosen = select.value;
@@ -809,6 +810,8 @@ byId("resume").addEventListener("click", () =>
 byId("skip-lights").addEventListener("click", () =>
   command("skip_lights", state.run_id, { session: state.session }));
 byId("hold-mount").addEventListener("click", () => command("mount", state.run_id, {}));
+byId("list-sessions").addEventListener("click", () =>
+  command("list_sessions", state.run_id, {}));
 byId("open").addEventListener("click", () => {
   const session = byId("sessions").value;
   if (session) command("resume", state.run_id, { session });
