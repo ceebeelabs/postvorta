@@ -362,7 +362,7 @@ impl Plan {
     pub fn check_names(&self, filters: &[&str]) -> Result<(), PlanError> {
         // A target folder next to the calibration folders (`dark_<exp>s_...`,
         // `bias_...`) must not be mistaken for one: refused by its prefix, in
-        // any letter case, which is broader than their pattern (ADR 0088).
+        // any letter case, which is broader than their pattern (ADR 0087).
         for target in self.targets() {
             let lower = target.to_ascii_lowercase();
             if lower.starts_with("dark_") || lower.starts_with("bias_") {
@@ -890,7 +890,7 @@ mod tests {
                 "{calibration}"
             );
         }
-        // Only the prefix with its underscore is refused (ADR 0088).
+        // Only the prefix with its underscore is refused (ADR 0087).
         for plain in ["darkroom", "bias", "Dark", "my_dark_sky", "M31 dark_"] {
             assert!(named(plain).check_names(&["Ha"]).is_ok(), "{plain}");
         }
