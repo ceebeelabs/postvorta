@@ -498,7 +498,7 @@ The step of [02, section 3](02-mount.md#the-step), as amended by [ADR 0026](adr/
 Done when:
 - Only the gate can build the confirmation; it expires when a precondition changes; an early one is not queued.
 - Success requires `PIER_EAST`, tracking, both initialized and RA running; then centering from zero, calibration check, guiding, sequence.
-- Each failure makes the mount unknown with no retry; a failed solve after good flip checks does not.
+- A failure from the go-to on makes the mount unknown with no retry; a refusal before it (guider not stopped, pulses not clear, intent not journaled) and a failed solve after good flip checks leave a known mount known.
 - Unknown state sends nothing.
 - Stops at `after_flip_intent` and `during_flip` leave the mount unknown on restart, with one go-to only after confirmation.
 
