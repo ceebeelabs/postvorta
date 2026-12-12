@@ -64,14 +64,24 @@ impl Core {
         home.configure(&configuration(&home, &server));
         let served = home.serve(&[]);
         let token = fs::read_to_string(home.support().join("token")).unwrap();
-        Self {
+        let core = Self {
             served,
             token: token.trim().to_owned(),
             server,
             home,
             ids: AtomicU32::new(0),
             awaiting: None,
-        }
+        };
+        core.until_started();
+        core
+    }
+
+    /// Waits for the sessions to have been listed: until then the state says
+    /// that the core is starting up.
+    fn until_started(&self) {
+        self.until("the sessions to be listed", |state| {
+            state["status"] != "starting_up"
+        });
     }
 
     /// Kills the core, as a crash would, and starts it again.
@@ -102,14 +112,16 @@ impl Core {
             awaiting,
         } = self;
         served.stop();
-        Self {
+        let core = Self {
             served: serve(&home),
             token,
             server,
             home,
             ids,
             awaiting,
-        }
+        };
+        core.until_started();
+        core
     }
 
     /// Prints where the page is and the token of this throwaway home, and
