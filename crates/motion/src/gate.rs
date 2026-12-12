@@ -161,6 +161,10 @@ pub trait Attachment: Send + Sync {
     /// read, which it is not while the connection is lost and until it has
     /// been made again and read. It sends nothing.
     fn reads_state(&self) -> Option<bool>;
+    /// Drops an unused confirmation of a connect
+    /// ([`GuiderControl::revoke_connect_confirmation`]). Without a guider,
+    /// nothing.
+    fn revoke_connect_confirmation(&self);
 }
 
 /// No guider is attached: a go-to does not involve one.
@@ -183,6 +187,8 @@ impl Attachment for NoGuider {
     fn reads_state(&self) -> Option<bool> {
         None
     }
+
+    fn revoke_connect_confirmation(&self) {}
 }
 
 /// The guider's command object, moved into the gate, and its reports.
@@ -207,6 +213,10 @@ impl<GC: GuiderControl, GS: GuiderStatus> Attachment for Guided<GC, GS> {
 
     fn reads_state(&self) -> Option<bool> {
         Some(self.status.report().state.settled().is_some())
+    }
+
+    fn revoke_connect_confirmation(&self) {
+        self.control.revoke_connect_confirmation();
     }
 }
 
@@ -1783,6 +1793,9 @@ where
         let mut mount_ended = Some(mount_ended);
         let mut guider_ended = Some(guider_ended);
         self.observe();
+        // Before the Stop is counted: a connect of PHD2 that begins after it
+        // must not find an answer given before it.
+        self.guider.revoke_connect_confirmation();
         let (sent, interrupted) = self.lock().begin_stop(self.deadlines.stop);
         let intent = Intent {
             step: Step::Stop,
@@ -1893,6 +1906,7 @@ where
     /// taken for a change that nothing explains.
     pub fn note_stop_sent_elsewhere(&self) {
         self.observe();
+        self.guider.revoke_connect_confirmation();
         let interrupted = {
             let mut inner = self.lock();
             // What the Stop did is for the reports: there is no answer of it
@@ -1996,7 +2010,8 @@ where
 {
     /// The operator's answer that PHD2's equipment may be connected, on the
     /// current connection ([`GuiderControl::confirm_connect`]). Only an
-    /// operator's press may call it: the gate cannot tell who asked.
+    /// operator's press may call it: the gate cannot tell who asked. A Stop
+    /// drops it if no attempt has used it.
     pub fn confirm_guider_connect(&self) -> Result<(), String> {
         self.guider.control.confirm_connect()
     }

@@ -559,6 +559,47 @@ fn one_confirmation_is_one_attempt() {
 }
 
 #[test]
+fn a_revoked_confirmation_connects_nothing() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = open(&server, expected()).await;
+        control.confirm_connect().unwrap();
+        control.revoke_connect_confirmation();
+        refused(&control.connect_profile("Guide").await);
+        assert_eq!(sent(&server, "set_profile"), 0);
+        assert_eq!(sent(&server, "set_connected"), 0);
+        // A new confirmation is good for its attempt.
+        control.confirm_connect().unwrap();
+        assert_eq!(control.connect_profile("Guide").await, Outcome::Done);
+        assert_eq!(sent(&server, "set_connected"), 1);
+    });
+}
+
+/// An attempt that is still reading has not used its confirmation yet.
+#[test]
+fn a_confirmation_revoked_while_the_attempt_reads_connects_nothing() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = open(&server, expected()).await;
+        server.before_reply("get_connected", &[], Duration::from_millis(500));
+        control.confirm_connect().unwrap();
+        let (outcome, ()) = tokio::join!(control.connect_profile("Guide"), async {
+            timeout(LONG, async {
+                while sent(&server, "get_connected") == 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            control.revoke_connect_confirmation();
+        });
+        refused(&outcome);
+        assert_eq!(sent(&server, "set_profile"), 0);
+        assert_eq!(sent(&server, "set_connected"), 0);
+    });
+}
+
+#[test]
 fn a_lost_answer_is_unknown_and_nothing_is_sent_again() {
     for carried_out in [false, true] {
         runtime(async {

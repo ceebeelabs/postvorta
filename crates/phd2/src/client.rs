@@ -1073,6 +1073,12 @@ impl Control {
         Ok(())
     }
 
+    /// Drops the confirmation of [`Control::confirm_connect`] if no attempt
+    /// has used it. Nothing is sent.
+    pub fn revoke_connect_confirmation(&self) {
+        self.client.shared.lock().confirmed = None;
+    }
+
     fn spend_confirmation(&self) -> bool {
         let mut inner = self.client.shared.lock();
         let current = inner.connection.as_ref().map(|c| c.generation);
@@ -1895,6 +1901,10 @@ impl GuiderControl for Control {
 
     fn confirm_connect(&self) -> Result<(), String> {
         Self::confirm_connect(self).map_err(|e| e.to_string())
+    }
+
+    fn revoke_connect_confirmation(&self) {
+        Self::revoke_connect_confirmation(self);
     }
 
     /// Records the operator's confirmation that `guide` and `dither` may be

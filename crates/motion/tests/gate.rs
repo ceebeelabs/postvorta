@@ -1834,6 +1834,8 @@ struct GSim {
     amounts: Vec<f64>,
     /// The operator's confirmations the gate passed on.
     confirmations: Vec<&'static str>,
+    /// A connect was confirmed, and no Stop has revoked it since.
+    connect_confirmed: bool,
     /// Run after the guider's own reads, right before the request is queued.
     before_queue: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The stop stays pending for this many polls.
@@ -1873,6 +1875,7 @@ impl Guider {
             stop_makes_stopped: true,
             amounts: Vec::new(),
             confirmations: Vec::new(),
+            connect_confirmed: false,
             before_queue: None,
             stop_polls: 0,
             queued: 0,
@@ -1997,8 +2000,15 @@ impl GuiderControl for Guider {
     }
 
     fn confirm_connect(&self) -> Result<(), String> {
-        self.with(|g| g.confirmations.push("connect"));
+        self.with(|g| {
+            g.confirmations.push("connect");
+            g.connect_confirmed = true;
+        });
         Ok(())
+    }
+
+    fn revoke_connect_confirmation(&self) {
+        self.with(|g| g.connect_confirmed = false);
     }
 
     fn confirm_guiding(&self) -> Result<(), String> {
@@ -2328,6 +2338,26 @@ fn the_operators_confirmations_reach_the_guider_only_through_the_gate() {
     );
     // Nothing was sent by confirming.
     rig.nothing_happened();
+}
+
+/// Issue #552: a connect that a Stop withdraws does not leave the operator's
+/// confirmation for a later one. A Stop sent through another gate counts too.
+#[test]
+fn a_stop_revokes_the_connect_confirmation() {
+    for elsewhere in [false, true] {
+        let rig = GRig::tracking();
+        rig.gate.confirm_guider_connect().unwrap();
+        assert!(rig.guider.with(|g| g.connect_confirmed));
+        if elsewhere {
+            rig.gate.note_stop_sent_elsewhere();
+        } else {
+            let _ = block_on(rig.gate.stop(None));
+        }
+        assert!(!rig.guider.with(|g| g.connect_confirmed), "{elsewhere}");
+        // A new answer of the operator's counts again.
+        rig.gate.confirm_guider_connect().unwrap();
+        assert!(rig.guider.with(|g| g.connect_confirmed), "{elsewhere}");
+    }
 }
 
 #[test]
