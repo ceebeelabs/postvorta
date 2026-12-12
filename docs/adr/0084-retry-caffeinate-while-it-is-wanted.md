@@ -1,6 +1,6 @@
 # 0084. Start caffeinate again while it is wanted
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-12
 
 ## Context
