@@ -350,11 +350,34 @@ fn a_record_waiting_for_the_writer_is_dated_by_the_event_not_the_write() {
 fn a_record_with_its_own_way_in_is_not_taken_by_append_noticed() {
     let root = TempRoot::new();
     let journal = root.create(environment(Faulty::default())).unwrap();
-    let refused = Entry::SessionStarted {
-        plan: serde_json::Value::Null,
-        frames: Vec::new(),
-    };
-    assert!(wait(journal.append_noticed(refused, Duration::ZERO)).is_err());
+    let before = root.bytes();
+    for refused in [
+        Entry::SessionStarted {
+            plan: serde_json::Value::Null,
+            frames: Vec::new(),
+        },
+        Entry::StepIntent {
+            step: 1,
+            command: RecordedStep::Filter { slot: 3 },
+            command_id: None,
+            reason: None,
+        },
+        Entry::FindingAccepted {
+            frame: frame(1),
+            attempt: 1,
+            finding: Finding::LostAfterValidation,
+            decision: FindingDecision::FrameGone,
+            command_id: "command-1".into(),
+        },
+    ] {
+        let error = wait(journal.append_noticed(refused.clone(), Duration::ZERO)).unwrap_err();
+        assert!(
+            error.0.contains("not appended directly"),
+            "{refused:?}: {error}"
+        );
+    }
+    drop(journal);
+    assert_eq!(root.bytes(), before);
 }
 
 /// For an owner whose thread must not stand still with the disk, as the
