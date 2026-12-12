@@ -84,6 +84,7 @@ pub(crate) fn camera(report: Option<CameraReport>) -> Value {
             gain: Reading::Unknown(never),
             offset: Reading::Unknown(never),
             gain_range: None,
+            exposure_range: None,
             offset_range: None,
             temperature_celsius: Reading::Unknown(never),
             cooler: Reading::Unknown(never),

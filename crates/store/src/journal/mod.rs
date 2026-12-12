@@ -818,6 +818,40 @@ impl Future for Intended {
     }
 }
 
+/// A holder of a journal that lets go of it on a thread of its own. The
+/// journal's writer is joined when the last holder lets go, and that blocks
+/// while an append is stalled: a holder that is the last one and is dropped
+/// on an executor thread must not stall it (ADR 0030).
+pub struct Held(Option<Arc<Journal>>);
+
+impl Held {
+    pub fn new(journal: Arc<Journal>) -> Self {
+        Self(Some(journal))
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Journal;
+
+    fn deref(&self) -> &Journal {
+        match &self.0 {
+            Some(held) => held,
+            None => unreachable!("only dropping takes it"),
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            // If no thread can be made, the journal is dropped here instead.
+            let _ = thread::Builder::new()
+                .name("teardown".into())
+                .spawn(move || drop(held));
+        }
+    }
+}
+
 /// A session's journal as held by something that may outlive the session: the
 /// mount's motion gate (ADR 0047). Once detached it records nothing and every
 /// write fails, so the gate sends no command that needs a record. It is never

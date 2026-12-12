@@ -119,3 +119,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0084](0084-retry-caffeinate-while-it-is-wanted.md) | Start caffeinate again while it is wanted | Accepted |
 | [0085](0085-correct-the-adr-0068-link-in-adr-0082.md) | Correct the ADR 0068 link in ADR 0082 | Accepted |
 | [0086](0086-settle-before-a-retried-caffeinate-is-said-to-run.md) | Say a retried caffeinate runs only after it has settled | Accepted |
+| [0087](0087-refuse-a-target-named-like-a-calibration-folder.md) | Refuse a target named like a calibration folder | Accepted |

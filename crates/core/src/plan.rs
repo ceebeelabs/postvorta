@@ -361,7 +361,8 @@ impl Plan {
     /// names the wheel reports for the slots the plan uses.
     pub fn check_names(&self, filters: &[&str]) -> Result<(), PlanError> {
         // A target folder next to the calibration folders (`dark_<exp>s_...`,
-        // `bias_...`) must not be mistaken for one: refused by its prefix.
+        // `bias_...`) must not be mistaken for one: refused by its prefix, in
+        // any letter case, which is broader than their pattern (ADR 0087).
         for target in self.targets() {
             let lower = target.to_ascii_lowercase();
             if lower.starts_with("dark_") || lower.starts_with("bias_") {
@@ -878,11 +879,20 @@ mod tests {
         for reserved in ["quarantine", "Unclaimed", "journal.jsonl"] {
             assert!(named(reserved).check_names(&["Ha"]).is_err(), "{reserved}");
         }
-        for calibration in ["dark_60s_g100_o10_t-10", "Bias_g100_o10_t-10"] {
+        for calibration in [
+            "dark_60s_g100_o10_t-10",
+            "Bias_g100_o10_t-10",
+            "dark_sky",
+            "Bias_notes",
+        ] {
             assert!(
                 named(calibration).check_names(&["Ha"]).is_err(),
                 "{calibration}"
             );
+        }
+        // Only the prefix with its underscore is refused (ADR 0087).
+        for plain in ["darkroom", "bias", "Dark", "my_dark_sky", "M31 dark_"] {
+            assert!(named(plain).check_names(&["Ha"]).is_ok(), "{plain}");
         }
         assert!(named("M31").check_names(&["Ha", "ha"]).is_err());
         let two = plan(vec![light("M 31"), light("M-31")]);

@@ -181,6 +181,8 @@ enum Action {
     Image,
     TemperatureReached(String),
     FilterArrived(String),
+    /// A command whose handling a test delayed.
+    Command(Element),
 }
 
 struct Job {
@@ -209,6 +211,8 @@ struct Inner {
     silenced: Vec<Scope>,
     alerts: Vec<Scope>,
     ignored: Vec<Scope>,
+    /// Commands to be acted on late, by how long.
+    delayed: Vec<(Scope, Duration)>,
     /// What the next command to a property is answered with, as it stands.
     garbled: Vec<(Scope, Vec<u8>)>,
     blob_fault: Option<BlobFault>,
@@ -370,6 +374,11 @@ impl Inner {
     }
 
     fn command(&mut self, device: &str, name: &str, element: &Element) {
+        self.command_at(device, name, element, false);
+    }
+
+    /// `late` is a command that a test delayed, now due.
+    fn command_at(&mut self, device: &str, name: &str, element: &Element, late: bool) {
         if self.is_silent(device, name) {
             return;
         }
@@ -388,6 +397,16 @@ impl Inner {
         }
         if let Some(at) = self.ignored.iter().position(|s| s.covers(device, name)) {
             self.ignored.remove(at);
+            return;
+        }
+        if !late && let Some(at) = self.delayed.iter().position(|d| d.0.covers(device, name)) {
+            let (_, wait) = self.delayed.remove(at);
+            self.jobs.push(Job {
+                due: Instant::now() + wait,
+                device: device.to_string(),
+                name: name.to_string(),
+                action: Action::Command(element.clone()),
+            });
             return;
         }
         if let Some(at) = self.garbled.iter().position(|g| g.0.covers(device, name)) {
@@ -621,6 +640,7 @@ impl Inner {
                 let values = [("FILTER_SLOT_VALUE", slot.as_str())];
                 self.update(&job.device, &job.name, State::Ok, &values);
             }
+            Action::Command(element) => self.command_at(&job.device, &job.name, &element, true),
         }
     }
 
@@ -713,6 +733,7 @@ impl FakeIndiServer {
                 silenced: Vec::new(),
                 alerts: Vec::new(),
                 ignored: Vec::new(),
+                delayed: Vec::new(),
                 garbled: Vec::new(),
                 blob_fault: None,
                 blob_pause: None,
@@ -873,6 +894,13 @@ impl FakeIndiServer {
     pub fn ignore_next(&self, device: &str, name: &str) {
         let scope = Scope::new(device, Some(name));
         self.shared.lock().ignored.push(scope);
+    }
+
+    /// Fault: the next command to this property is acted on, and answered,
+    /// `wait` after it arrives.
+    pub fn delay_next(&self, device: &str, name: &str, wait: Duration) {
+        let scope = Scope::new(device, Some(name));
+        self.shared.lock().delayed.push((scope, wait));
     }
 
     /// Fault: the next command to this property is not acted on, and `bytes`

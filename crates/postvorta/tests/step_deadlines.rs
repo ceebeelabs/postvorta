@@ -297,6 +297,8 @@ fn light_dark_and_bias_blocks_run_with_no_wheel_configured() {
             "{pause}"
         );
         server.set_image(image("Bias Frame"));
+        // The bias is taken at the camera's shortest time.
+        server.image_follows_the_request();
         sequence.confirm_covered(2, None).await.unwrap();
         assert_eq!(sequence.run(&mut events).await, Ended::Finished);
         drop(sequence);
