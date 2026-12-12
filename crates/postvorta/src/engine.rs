@@ -2805,7 +2805,7 @@ fn ready_to_start(config: &Config) -> Result<StepDeadlines, String> {
 
 /// The sessions in the data root. An entry that cannot be read fails the
 /// listing: a partial list must not pass for the whole one.
-fn read_sessions(root: PathBuf) -> io::Result<Vec<String>> {
+pub(crate) fn read_sessions(root: PathBuf) -> io::Result<Vec<String>> {
     session_names(std::fs::read_dir(root)?.map(|entry| entry.map(|entry| entry.file_name())))
 }
 
