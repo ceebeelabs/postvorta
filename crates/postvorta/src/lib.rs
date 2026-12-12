@@ -782,6 +782,69 @@ mod tests {
         );
     }
 
+    // Issue #299: the list from before a Start does not have the new session,
+    // so it must not stay as if it did.
+    #[test]
+    fn a_list_from_before_a_start_is_dropped_when_the_listing_after_it_fails() {
+        let folder = Folder::new("failed-start");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let text = format!(
+            "data_root = '{}'\n[indi]\naddress = '{}'\n\
+             [camera]\ndevice = '{CAMERA}'\nserial = 'EXAMPLE-CAMERA-0001'\n\
+             [filter_wheel]\nnone = true\n\
+             [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
+             cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
+             exposure_start_seconds = 5\nexposure_download_seconds = 5\n",
+            folder.0.join("data").display(),
+            indi.address(),
+        );
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let start = UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap();
+        let earlier = SessionId::new(start, [1, 2, 3]).to_string();
+        // The first listing finds the earlier session; every later one fails.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let found = earlier.clone();
+        let lister: engine::Lister = Arc::new(move |_| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Ok(vec![found.clone()])
+            } else {
+                Err(std::io::Error::other("the disk did not answer"))
+            }
+        });
+        serving(
+            &folder,
+            config,
+            Some(lister),
+            || {},
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                let before = state_where(&mut stream, |_| true).await;
+                assert_eq!(before["sessions"], json!([earlier]), "{before:#}");
+
+                let dark = json!({
+                    "type": "dark", "seconds": 0.05, "count": 1, "gain": 139, "offset": 21,
+                });
+                let start = json!({
+                    "command_id": "a",
+                    "run_id": "a-run",
+                    "type": "start",
+                    "plan": { "cooling": null, "blocks": [dark] },
+                })
+                .to_string();
+                let answer = post(address, &token, "/api/commands", &start).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+
+                let after = state_where(&mut stream, |s| s["session"].is_string()).await;
+                assert_eq!(after.get("sessions"), Some(&Value::Null), "{after:#}");
+                let messages = after["messages"].as_array().unwrap();
+                let why = "the sessions could not be listed: the disk did not answer";
+                assert!(messages.iter().any(|m| m["text"] == why), "{after:#}");
+            },
+        );
+    }
+
     #[test]
     fn a_stop_is_sent_while_the_end_of_the_process_waits_for_a_journal() {
         let folder = Folder::new("stop-ending");

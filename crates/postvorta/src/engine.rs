@@ -329,7 +329,8 @@ struct Resolving {
 struct View {
     status: &'static str,
     session: Option<SessionId>,
-    /// The sessions in the data root; `None` while they were never listed.
+    /// The sessions in the data root; `None` before the first listing, and
+    /// after one that failed.
     sessions: Option<Vec<String>>,
     plan: Value,
     frames: watch::Receiver<Progress>,
@@ -2365,13 +2366,17 @@ impl Engine {
         })
     }
 
+    /// Takes what a listing found. One that failed leaves no list: an
+    /// earlier one may be out of date.
     fn listed(&mut self, found: Result<Vec<String>, String>) {
-        match found {
-            Ok(found) => self.view.sessions = Some(found),
-            Err(why) => self
-                .view
-                .say(format!("the sessions could not be listed: {why}")),
-        }
+        self.view.sessions = match found {
+            Ok(found) => Some(found),
+            Err(why) => {
+                self.view
+                    .say(format!("the sessions could not be listed: {why}"));
+                None
+            }
+        };
     }
 
     /// What the state says of a configured mount: its readings, whether a
