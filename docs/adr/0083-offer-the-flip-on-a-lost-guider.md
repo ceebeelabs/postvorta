@@ -1,6 +1,6 @@
 # 0083. Offer the flip on a lost guider
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
