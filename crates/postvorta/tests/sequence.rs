@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use postvorta::wiring::{
-    BlockingThreads, ResolutionError, SessionError, TokioTimer, capture, new_session, resolve_step,
+    BlockingThreads, ResolutionError, SessionError, capture, new_session, resolve_step,
 };
 use postvorta_core::plan::{Block, Cooling, Plan};
 use postvorta_core::pointing::Unpointed;
@@ -35,7 +35,7 @@ use postvorta_testkit::indi::{
 use rig::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-type Seq = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, TokioTimer>;
+type Seq = Sequence<IndiCamera, IndiFilterWheel, BlockingThreads, Clock>;
 
 /// The device events the test sends.
 struct Events(tokio::sync::mpsc::UnboundedReceiver<DeviceEvent>);
@@ -85,8 +85,13 @@ fn bias_block(count: u32) -> Block {
     }
 }
 
-/// The fake reaches its target in 100 ms. The wait may be short.
-const COOLING_WAIT: Duration = Duration::from_millis(600);
+/// The fake reaches its target in 100 ms. A loaded runner takes longer, and
+/// no test here may be cut short by that: a test of this wait's expiry moves
+/// its [`Clock`] on, or uses [`SHORT_COOLING_WAIT`].
+const COOLING_WAIT: Duration = ROOMY;
+
+/// For an expiry that no successful step comes before.
+const SHORT_COOLING_WAIT: Duration = Duration::from_millis(600);
 
 fn cooling() -> Cooling {
     Cooling {
@@ -141,25 +146,33 @@ struct Bench {
     spy: Spy,
     root: TempRoot,
     client: postvorta_indi::Client,
+    clock: Clock,
 }
 
 fn sequence_of(
     session: postvorta::wiring::Session,
     devices: postvorta::wiring::Devices,
     plan: &Plan,
+    clock: Clock,
+    cooling_wait: Duration,
 ) -> Seq {
     Sequence::new(
         capture(session, devices),
         plan.clone(),
         session_id(),
-        TokioTimer,
-        COOLING_WAIT,
+        clock,
+        cooling_wait,
     )
     .unwrap()
     .with_poll(Duration::from_millis(20))
 }
 
 async fn start(plan: &Plan) -> (Seq, Bench) {
+    start_waiting(plan, COOLING_WAIT).await
+}
+
+/// [`start`] with another wait for the temperature.
+async fn start_waiting(plan: &Plan, cooling_wait: Duration) -> (Seq, Bench) {
     let (server, spy, root) = (fake(), Spy::default(), TempRoot::new());
     let session = create_for(&root, &spy, plan).await;
     let devices = devices(&root, &server, &session).await.unwrap();
@@ -170,13 +183,15 @@ async fn start(plan: &Plan) -> (Seq, Bench) {
     })
     .await;
     let client = devices.client.clone();
+    let clock = Clock::default();
     (
-        sequence_of(session, devices, plan),
+        sequence_of(session, devices, plan, clock.clone(), cooling_wait),
         Bench {
             server,
             spy,
             root,
             client,
+            clock,
         },
     )
 }
@@ -337,17 +352,23 @@ fn exposures_wait_for_the_temperature_then_the_sequence_pauses_and_asks() {
         drift_to(&bench, -5.0).await;
         bench.server.set_image(image("Dark Frame"));
         sequence.confirm_covered(1, None).await.unwrap();
+        // It waits for the operator's time, not longer: half of it is not
+        // the end, the whole of it is.
         let started = Instant::now();
-        let pause = paused(sequence.run(&mut events).await);
-        match &pause {
-            Pause::CoolingTimedOut { reported, .. } => {
-                assert!(reported.contains("-5"), "{reported}")
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
+            bench.clock.waiting().await;
+            bench.clock.pass(COOLING_WAIT / 2);
+            bench.clock.waiting().await;
+            bench.clock.pass(COOLING_WAIT / 2);
+        });
+        match &paused(ended) {
+            Pause::CoolingTimedOut { waited, reported } => {
+                assert!(*waited >= COOLING_WAIT, "{waited:?}");
+                assert!(reported.contains("-5"), "{reported}");
             }
             other => panic!("{other}"),
         }
-        // It waited for the operator's time (600 ms here), not longer.
-        assert!(started.elapsed() >= Duration::from_millis(550));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < LONG);
         assert_eq!(exposures(&bench.server), 1);
 
         // Back within the tolerance (the edge of it too): the sequence goes on.
@@ -405,7 +426,7 @@ fn after_a_restart_each_frame_shows_and_resuming_takes_only_unsaved_ones() {
             capture(session, devices),
             plan.clone(),
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
             &report,
         )
@@ -502,7 +523,7 @@ fn a_lost_saved_frame_needs_attention_and_is_not_retaken_unasked() {
             capture(session, devices),
             plan.clone(),
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
             &report,
         )
@@ -599,7 +620,7 @@ fn a_cooler_step_cut_short_by_a_crash_needs_confirmation_first() {
             capture(session, devices),
             plan.clone(),
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
             &report,
         );
@@ -692,7 +713,7 @@ fn a_plan_with_a_target_named_like_a_session_folder_starts_nothing() {
             capture(session, devices),
             plan,
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
         );
         let error = refused.err().unwrap().to_string();
@@ -716,7 +737,7 @@ fn a_filter_slot_the_wheel_does_not_name_is_refused_before_a_start() {
             capture(session, devices),
             plan,
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
         );
         assert!(refused.err().unwrap().to_string().contains("slot 99"));
@@ -762,7 +783,7 @@ async fn refusal_of(plan: Plan, change: impl FnOnce(&mut Property)) -> Option<St
         capture(session, devices),
         plan,
         session_id(),
-        TokioTimer,
+        Clock::default(),
         COOLING_WAIT,
     );
     let sent = commanded(&server, CAMERA);
@@ -856,7 +877,7 @@ fn resuming_checks_the_range_only_for_blocks_with_frames_to_take() {
             capture(session, devices),
             plan.clone(),
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
             &report,
         );
@@ -875,20 +896,30 @@ fn no_serial_or_site_is_in_the_journal_or_a_pause() {
         drift_to(&bench, 3.0).await;
         bench.server.set_image(image("Dark Frame"));
         sequence.confirm_covered(1, None).await.unwrap();
-        let timed_out = paused(sequence.run(&mut events).await).to_string();
+        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
+            bench.clock.waiting().await;
+            bench.clock.pass(COOLING_WAIT);
+        });
+        let timed_out = paused(ended);
+        assert!(
+            matches!(timed_out, Pause::CoolingTimedOut { .. }),
+            "{timed_out}"
+        );
+        let timed_out = timed_out.to_string();
         // A driver may put a serial in a device's name. The operator is told
         // the name; no record holds it, the exposure's outcome included.
         drift_to(&bench, -10.0).await;
         let held = bench.spy.stall_record("\"kind\":\"exposure\"");
         let (send, mut changes) = self::events();
-        let (ended, ()) = tokio::join!(sequence.run(&mut changes), async {
-            held.reached().await;
-            send.send(DeviceEvent::Appeared {
-                device: format!("Camera {CAMERA_SERIAL}"),
+        let ended = held
+            .during(sequence.run(&mut changes), async {
+                send.send(DeviceEvent::Appeared {
+                    device: format!("Camera {CAMERA_SERIAL}"),
+                })
+                .unwrap();
+                held.release.send(()).unwrap();
             })
-            .unwrap();
-            held.release.send(()).unwrap();
-        });
+            .await;
         let changed = paused(ended).to_string();
         assert!(changed.contains(CAMERA_SERIAL), "{changed}");
         drop(sequence);
@@ -1029,6 +1060,19 @@ fn the_last_holder_of_the_journal_is_not_held_by_a_stalled_append() {
     });
 }
 
+/// The dark waits for its cover, so no exposure is ever recorded.
+#[test]
+#[should_panic(expected = "ended before the stalled record was written: Paused(NeedsCover")]
+fn a_run_that_ends_before_the_stalled_record_says_how_it_ended() {
+    runtime(async {
+        let plan = plan_of(vec![dark_block(1)]);
+        let (mut sequence, bench) = start(&plan).await;
+        let (_keep, mut events) = events();
+        let held = bench.spy.stall_record("\"kind\":\"exposure\"");
+        held.during(sequence.run(&mut events), async {}).await;
+    });
+}
+
 #[test]
 fn cancelling_during_a_stalled_exposure_intent_sends_no_exposure() {
     runtime(async {
@@ -1037,7 +1081,7 @@ fn cancelling_during_a_stalled_exposure_intent_sends_no_exposure() {
         let (_keep, mut events) = events();
         let held = bench.spy.stall_record("\"kind\":\"exposure\"");
         tokio::select! {
-            _ = sequence.run(&mut events) => panic!("it finished"),
+            ended = sequence.run(&mut events) => panic!("it finished: {ended:?}"),
             () = async {
                 held.reached().await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1097,7 +1141,8 @@ fn a_light_block_after_calibration_frames_asks_whether_the_cover_is_off() {
 fn the_cooling_wait_covers_the_cooler_command_too() {
     runtime(async {
         let plan = plan_of(vec![light_block(1)]);
-        let (mut sequence, bench) = start(&plan).await;
+        // The command is the first step, so the short wait cuts only it.
+        let (mut sequence, bench) = start_waiting(&plan, SHORT_COOLING_WAIT).await;
         let (_keep, mut events) = events();
         // The camera never answers the target; its own deadline is 10 s.
         bench.server.ignore_next(CAMERA, "CCD_TEMPERATURE");
@@ -1144,11 +1189,12 @@ fn cooling_lost_while_the_exposure_is_prepared_sends_no_exposure() {
         let (mut sequence, bench) = start(&plan).await;
         let (_keep, mut events) = events();
         let held = bench.spy.stall_record("\"kind\":\"exposure\"");
-        let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
-            held.reached().await;
-            drift_to(&bench, -5.0).await;
-            held.release.send(()).unwrap();
-        });
+        let ended = held
+            .during(sequence.run(&mut events), async {
+                drift_to(&bench, -5.0).await;
+                held.release.send(()).unwrap();
+            })
+            .await;
         let pause = paused(ended);
         assert!(
             matches!(&pause, Pause::Refused(why) if why.contains("no longer at its target")),
@@ -1282,7 +1328,7 @@ fn a_retaken_light_after_darks_asks_whether_the_cover_is_off() {
             capture(session, devices),
             plan.clone(),
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
             &report,
         )
@@ -1344,7 +1390,7 @@ fn a_dark_accepted_as_gone_still_means_the_cover_may_be_on_after_a_restart() {
             capture(session, devices),
             plan.clone(),
             session_id(),
-            TokioTimer,
+            Clock::default(),
             COOLING_WAIT,
             &report,
         )
@@ -1379,7 +1425,7 @@ fn a_sequence_that_points_refuses_a_light_block_with_no_position() {
         };
         let session = create_for(&root, &spy, &plan).await;
         let devices = devices(&root, &server, &session).await.unwrap();
-        let refused = sequence_of(session, devices, &plan)
+        let refused = sequence_of(session, devices, &plan, Clock::default(), COOLING_WAIT)
             .with_pointing(Unpointed)
             .err()
             .expect("refused");
@@ -1404,7 +1450,7 @@ async fn restart(
         capture(session, devices),
         plan.clone(),
         session_id(),
-        TokioTimer,
+        Clock::default(),
         COOLING_WAIT,
         &report,
     )
@@ -1537,11 +1583,12 @@ fn the_last_text_comes_from_the_journal_in_this_run_and_after_a_restart() {
                 paused(sequence.run(&mut events).await);
             } else {
                 let held = bench.spy.stall_record("\"kind\":\"exposure\"");
-                let (ended, ()) = tokio::join!(sequence.run(&mut events), async {
-                    held.reached().await;
-                    drift_to(&bench, -5.0).await;
-                    held.release.send(()).unwrap();
-                });
+                let ended = held
+                    .during(sequence.run(&mut events), async {
+                        drift_to(&bench, -5.0).await;
+                        held.release.send(()).unwrap();
+                    })
+                    .await;
                 paused(ended);
             }
             let now = lasts(&sequence.frame_states());
@@ -1782,11 +1829,10 @@ fn the_filter_is_selected_only_when_the_slot_changes() {
 async fn stop_while_held(sequence: &mut Seq, held: Held, events: &mut Events) -> Presses {
     let presses = stoppable(sequence);
     let stop = async {
-        held.reached().await;
         presses.press();
         held.release.send(()).unwrap();
     };
-    let (ended, ()) = tokio::join!(sequence.run(events), stop);
+    let ended = held.during(sequence.run(events), stop).await;
     assert_eq!(paused(ended), Pause::Stopped);
     assert_eq!(sequence.capture().stopped(), None);
     presses

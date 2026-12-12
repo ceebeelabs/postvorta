@@ -43,6 +43,9 @@ struct Rig {
     _solver: FakeSolver,
 }
 
+// `tracking_seconds` is the one deadline left short on purpose: the fake never
+// answers tracking on with Ok, so every tracking on waits it out, on a loaded
+// runner or not.
 /// The configuration without the lines whose key is in `without`.
 fn configuration(
     home: &common::TempHome,
@@ -65,19 +68,19 @@ fn configuration(
          status_timeout_seconds = 6\nposition_jump_degrees = 0.5\narrival_degrees = 0.05\n\
          meridian_margin_hours = 0.1\n\
          [phd2]\naddress = '{}'\nprofile = 'Guide'\nframe_width = 1280\nframe_height = 960\n\
-         camera = 'ZWO ASI Camera'\nmount = 'INDI Mount [EQMod Mount]'\nread_seconds = 2\n\
-         connect_seconds = 5\nstop_seconds = 5\npoll_seconds = 0.01\n\
-         settle_margin_seconds = 0.5\ncalibration_seconds = 10\nsettle_time_seconds = 0\n\
-         settle_timeout_seconds = 2\n\
+         camera = 'ZWO ASI Camera'\nmount = 'INDI Mount [EQMod Mount]'\nread_seconds = 60\n\
+         connect_seconds = 60\nstop_seconds = 60\npoll_seconds = 0.01\n\
+         settle_margin_seconds = 60\ncalibration_seconds = 60\nsettle_time_seconds = 0\n\
+         settle_timeout_seconds = 60\n\
          [centering]\ntolerance_degrees = 0.05\nmax_attempts = 2\nexposure_seconds = 0.8\n\
          gain = 139\noffset = 21\n\
          [solver]\npath = '{}'\ndatabase_dir = '{}'\nfield_height_degrees = 1.34\n\
          [meridian]\nh_max_seconds = 900\nh_end_seconds = 3600\ncutoff_lead_seconds = 60\n\
          exposure_margin_seconds = 0.5\n\
-         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
-         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
-         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+         [deadlines]\ncamera_connect_seconds = 60\ncamera_command_seconds = 60\n\
+         cooler_command_seconds = 60\ncooling_wait_seconds = 60\n\
+         exposure_start_seconds = 60\nexposure_download_seconds = 60\n\
+         wheel_connect_seconds = 60\nfilter_change_seconds = 60\n",
         home.serving_lines(),
         indi.address(),
         phd2.address(),
@@ -553,10 +556,8 @@ fn a_stop_in_a_pause_withdraws_the_question_and_is_still_sent() {
 
 #[test]
 fn a_stalled_phd2_does_not_hold_the_mounts_second_abort() {
-    // Far longer than the bound below.
-    let rig = Rig::configured(&[], |text| {
-        text.replace("\nstop_seconds = 5\n", "\nstop_seconds = 60\n")
-    });
+    // PHD2's stop deadline, 60 s, is far longer than the bound below.
+    let rig = Rig::start();
     rig.phd2.change(|phd2| {
         phd2.connected = true;
         phd2.app_state = app_state::GUIDING.to_string();
@@ -873,7 +874,9 @@ fn a_session_with_a_mount_does_not_start_while_a_key_is_missing() {
 #[test]
 fn a_mount_the_server_does_not_list_leaves_no_session() {
     let rig = Rig::configured(&[], |config| {
-        config.replace("\nconnect_seconds = 10\n", "\nconnect_seconds = 1\n")
+        // This wait is meant to expire. It is short, and still well above
+        // what connecting to the server takes on a loaded runner.
+        config.replace("\nconnect_seconds = 10\n", "\nconnect_seconds = 5\n")
     });
     rig.core.server.remove_device(MOUNT);
     let plan = json!({"plan": {"cooling": null, "blocks": [darks(1)]}});
@@ -1086,6 +1089,16 @@ fn an_unknown_guider_step_is_resolved_from_the_interface() {
 }
 
 impl Rig {
+    /// One whose wait for PHD2's answer to a read is short, for a test that
+    /// waits for it to expire.
+    fn with_short_reads() -> Self {
+        Self::configured(&[], |text| {
+            let read = "read_seconds = 60\n";
+            assert!(text.contains(read));
+            text.replace(read, "read_seconds = 2\n")
+        })
+    }
+
     /// A tracking mount, PHD2 guiding and a darks session that waits for the
     /// operator to look at the mount.
     fn tracking_darks() -> (Self, String) {
@@ -1299,7 +1312,7 @@ fn a_running_sequence_says_that_its_claim_has_no_phd2_connection() {
 /// the notice stays until a new connection has answered (issue #440).
 #[test]
 fn the_state_says_without_phd2_until_a_new_connection_has_answered() {
-    let (mut rig, session) = Rig::tracking_darks();
+    let (mut rig, session) = Rig::darks_on(Rig::with_short_reads());
     rig.confirm_mount();
     rig.lose_the_session(&session);
     rig.phd2.go_away();
@@ -1428,7 +1441,7 @@ impl Rig {
 /// so that the cutoff can still stop PHD2 (ADR 0069).
 #[test]
 fn a_kept_claim_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
-    let (rig, session) = Rig::tracking_darks();
+    let (rig, session) = Rig::darks_on(Rig::with_short_reads());
     rig.confirm_mount();
     rig.lose_the_session(&session);
     rig.stall_phd2_and_have_it_replaced();
@@ -1437,7 +1450,7 @@ fn a_kept_claim_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
 
 #[test]
 fn a_kept_claim_with_an_unknown_mount_sends_phd2_no_command_after_replacing_it() {
-    let (rig, session) = Rig::tracking_darks();
+    let (rig, session) = Rig::darks_on(Rig::with_short_reads());
     rig.confirm_mount();
     rig.lose_the_session(&session);
     rig.core.server.drop_connections();
@@ -1448,7 +1461,7 @@ fn a_kept_claim_with_an_unknown_mount_sends_phd2_no_command_after_replacing_it()
 
 #[test]
 fn a_running_sequence_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
-    let rig = Rig::exposing_a_dark();
+    let rig = Rig::exposing_a_dark_on(Rig::with_short_reads());
     rig.phd2.change(|phd2| {
         phd2.app_state = app_state::GUIDING.to_string();
     });
@@ -1464,11 +1477,11 @@ fn a_running_sequence_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it(
 #[test]
 fn a_long_light_replaces_a_silent_phd2_connection_and_its_cutoff_stops_it() {
     let rig = Rig::configured(&[], |text| {
-        let read = "read_seconds = 2\n";
-        let download = "exposure_download_seconds = 5\n";
-        assert!(text.contains(read) && text.contains(download));
+        // Short, because the silent connection is found by this deadline
+        // expiring.
+        let read = "read_seconds = 60\n";
+        assert!(text.contains(read));
         text.replace(read, "read_seconds = 5\n")
-            .replace(download, "exposure_download_seconds = 60\n")
     });
     rig.open(json!([lights(2)]));
     rig.to_calibration();
@@ -1632,19 +1645,15 @@ fn a_paused_session_with_an_unconfirmed_mount_does_not_connect_phd2_again() {
 }
 
 impl Rig {
-    /// One that waits long enough for an image that comes late.
-    fn waiting_for_images() -> Self {
-        Self::configured(&[], |text| {
-            let wait = "exposure_download_seconds = 5\n";
-            assert!(text.contains(wait));
-            text.replace(wait, "exposure_download_seconds = 60\n")
-        })
-    }
-
     /// A confirmed, tracking mount with a dark under way for far longer than
     /// PHD2 is lost for.
     fn exposing_a_dark() -> Self {
-        let (rig, _) = Rig::darks_on(Rig::waiting_for_images());
+        Self::exposing_a_dark_on(Rig::start())
+    }
+
+    /// [`Rig::exposing_a_dark`] on this rig.
+    fn exposing_a_dark_on(rig: Self) -> Self {
+        let (rig, _) = Rig::darks_on(rig);
         rig.confirm_mount();
         rig.core.server.set_image(dark_of(delivery()));
         rig.core.server.hang_exposure_after(0);
@@ -1700,7 +1709,7 @@ fn a_running_sequence_with_an_unknown_mount_sends_phd2_no_command_after_connecti
 /// without the operator.
 #[test]
 fn a_running_sequence_still_pauses_for_a_guider_lost_and_connected_again() {
-    let mut rig = Rig::waiting_for_images();
+    let mut rig = Rig::start();
     let session = rig.open(json!([lights(2)]));
     rig.to_calibration();
     // Centered: the next exposure is the first light.
@@ -1732,7 +1741,7 @@ impl Rig {
     /// exposure of a light is under way. Its solve will be off the target, so
     /// a correction is due.
     fn lose_phd2_while_centering() -> Self {
-        let rig = Rig::waiting_for_images();
+        let rig = Rig::start();
         rig.open(json!([lights(1)]));
         rig.to_the_target();
         let off = J2000::new(Hours::new(6.0).unwrap(), Degrees::new(20.2).unwrap()).unwrap();
@@ -1855,12 +1864,8 @@ fn a_recalibration_or_recovery_asked_on_a_lost_phd2_connection_is_asked_anew() {
 /// read, so the answer falls in that window.
 #[test]
 fn an_answer_given_before_phd2_is_read_again_is_recorded_as_the_page_showed_it() {
-    // The held read is answered within its deadline.
-    let rig = Rig::configured(&[], |text| {
-        let read = "read_seconds = 2\n";
-        assert!(text.contains(read), "{text}");
-        text.replace(read, "read_seconds = 10\n")
-    });
+    // The held read is answered within its deadline, 60 s.
+    let rig = Rig::start();
     rig.core.server.ok_before_image(Duration::from_millis(500));
     let session = rig.open(json!([lights(3)]));
     rig.to_calibration();
@@ -3076,7 +3081,7 @@ fn a_not_centered_pause_asks_no_flip_question_and_shows_no_reason() {
 /// operator has answered.
 #[test]
 fn a_guider_lost_pause_asks_the_mount_question_first_and_sends_the_mount_nothing() {
-    let mut rig = Rig::waiting_for_images();
+    let mut rig = Rig::start();
     rig.open(json!([lights(2)]));
     rig.to_calibration();
     rig.prompt("recalibration");
@@ -4178,8 +4183,9 @@ fn record_finding_and_retake(pages: &PageStates) {
 
 /// A filter wheel that does not answer stops the path.
 fn record_path_stopped(pages: &PageStates) {
+    // The filter change's deadline is short: it is meant to expire.
     let core = Core::start_with(fake(), |home, indi| {
-        without_mount(home, indi).replace("filter_change_seconds = 5", "filter_change_seconds = 1")
+        without_mount(home, indi).replace("filter_change_seconds = 60", "filter_change_seconds = 1")
     });
     core.server.ignore_next(FILTER_WHEEL, "FILTER_SLOT");
     core.start_plan(json!([unpointed_light()]));
@@ -4275,10 +4281,10 @@ fn without_mount(home: &common::TempHome, indi: &FakeIndiServer) -> String {
         "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
          [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
          [indi]\naddress = '{}'\n\
-         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
-         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
-         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+         [deadlines]\ncamera_connect_seconds = 60\ncamera_command_seconds = 60\n\
+         cooler_command_seconds = 60\ncooling_wait_seconds = 60\n\
+         exposure_start_seconds = 60\nexposure_download_seconds = 60\n\
+         wheel_connect_seconds = 60\nfilter_change_seconds = 60\n",
         home.serving_lines(),
         indi.address()
     )
@@ -4574,7 +4580,7 @@ fn at_start_the_files_of_the_thirty_most_recent_runs_are_kept() {
 /// answer is refused while PHD2 is gone, with no go-to sent.
 #[test]
 fn a_guider_lost_pause_with_phd2_gone_offers_the_flip_and_sends_nothing_before_the_answer() {
-    let mut rig = Rig::waiting_for_images();
+    let mut rig = Rig::start();
     rig.open(json!([lights(2)]));
     rig.to_calibration();
     rig.prompt("recalibration");

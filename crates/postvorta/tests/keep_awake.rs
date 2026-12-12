@@ -20,15 +20,26 @@ use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer};
 use rig::{CAMERA_SERIAL, WHEEL_SERIAL, dark_of, delivery, fake};
 use serde_json::{Value, json};
 
+/// A core whose wait for the camera to connect is short, for a test that waits
+/// for it to expire.
+fn start_with_short_camera_connect() -> Core {
+    Core::start_with(fake(), |home, server| {
+        let long = "camera_connect_seconds = 60\n";
+        let config = configuration(home, server);
+        assert!(config.contains(long), "{config}");
+        config.replace(long, "camera_connect_seconds = 5\n")
+    })
+}
+
 fn configuration(home: &TempHome, server: &FakeIndiServer) -> String {
     format!(
         "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
          [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
          [indi]\naddress = '{}'\n\
-         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
-         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
-         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+         [deadlines]\ncamera_connect_seconds = 60\ncamera_command_seconds = 60\n\
+         cooler_command_seconds = 60\ncooling_wait_seconds = 60\n\
+         exposure_start_seconds = 60\nexposure_download_seconds = 60\n\
+         wheel_connect_seconds = 60\nfilter_change_seconds = 60\n",
         home.serving_lines(),
         server.address()
     )
@@ -89,7 +100,7 @@ fn it_runs_with_the_documented_arguments_while_the_session_is_paused_and_ends_wi
 
 #[test]
 fn it_runs_while_a_session_opens_and_ends_if_the_session_does_not_open() {
-    let core = start();
+    let core = start_with_short_camera_connect();
     // The role check waits for an answer that does not come.
     core.server.ignore_next(CAMERA, "CONNECTION");
     let body = core.body(

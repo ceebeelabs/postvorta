@@ -29,10 +29,10 @@ fn configuration(home: &TempHome, server: &FakeIndiServer) -> String {
         "{}[camera]\ndevice = '{CAMERA}'\nserial = '{CAMERA_SERIAL}'\n\
          [filter_wheel]\ndevice = '{FILTER_WHEEL}'\nserial = '{WHEEL_SERIAL}'\n\
          [indi]\naddress = '{}'\n\
-         [deadlines]\ncamera_connect_seconds = 5\ncamera_command_seconds = 5\n\
-         cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
-         exposure_start_seconds = 5\nexposure_download_seconds = 5\n\
-         wheel_connect_seconds = 5\nfilter_change_seconds = 5\n",
+         [deadlines]\ncamera_connect_seconds = 60\ncamera_command_seconds = 60\n\
+         cooler_command_seconds = 60\ncooling_wait_seconds = 60\n\
+         exposure_start_seconds = 60\nexposure_download_seconds = 60\n\
+         wheel_connect_seconds = 60\nfilter_change_seconds = 60\n",
         home.serving_lines(),
         server.address()
     )
