@@ -23,6 +23,7 @@ use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use postvorta_core::plan::{Block, Plan};
@@ -57,8 +58,8 @@ use postvorta_store::journal::{
 use postvorta_store::reconcile::{Acceptance, AnsweredRecord, InJournal, Report, Resolution};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
+use tokio::sync::{oneshot, watch};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 
 use crate::commands::{Command, Commands, Inbox, Job, Reply};
 use crate::config::{Config, Device, MountSetup, StepDeadlines};
@@ -104,7 +105,11 @@ const PATH_STOPPED_PAUSE: &str =
 /// A choice, not a measurement.
 const MOST_FRAMES: u64 = 10_000;
 
-/// Reads the sessions in a data root, on a blocking thread. A test puts
+/// How long a listing of the sessions is waited for before it is given up
+/// (ADR 0091). A choice, not a measurement.
+pub(crate) const LIST_LIMIT: Duration = Duration::from_secs(10);
+
+/// Reads the sessions in a data root, on a thread of its own. A test puts
 /// another in its place, to hold the listing back.
 pub(crate) type Lister = Arc<dyn Fn(PathBuf) -> io::Result<Vec<String>> + Send + Sync>;
 
@@ -489,6 +494,8 @@ pub(crate) struct Engine {
     published: Value,
     revision: u64,
     lister: Lister,
+    /// [`LIST_LIMIT`], which a test may change.
+    list_limit: Duration,
     view: View,
     live: Option<Box<Live>>,
     resolving: Option<Resolving>,
@@ -539,6 +546,7 @@ impl Engine {
             published: Value::Null,
             revision: 0,
             lister: Arc::new(read_sessions),
+            list_limit: LIST_LIMIT,
             view: View {
                 status: STARTING_UP,
                 session: None,
@@ -571,6 +579,11 @@ impl Engine {
         self.lister = lister;
     }
 
+    #[cfg(test)]
+    pub(crate) fn limit_listing(&mut self, limit: Duration) {
+        self.list_limit = limit;
+    }
+
     /// The previews this core makes, for the server to serve.
     pub(crate) fn previews(&self) -> Previews {
         self.previews.clone()
@@ -586,7 +599,7 @@ impl Engine {
         // Waited for here: a command that comes meanwhile waits its turn. A
         // Stop does not wait: it is sent, however long the disk takes. Nor
         // does the state, which says that the core is starting up.
-        let mut listing = pin!(sessions(&self.lister, &self.config));
+        let mut listing = pin!(sessions(&self.lister, &self.config, self.list_limit));
         let listed = loop {
             self.publish();
             tokio::select! {
@@ -1092,7 +1105,7 @@ impl Engine {
                         self.previews.clone(),
                     ))
                     .await;
-                let listing = sessions(&self.lister, &self.config);
+                let listing = sessions(&self.lister, &self.config, self.list_limit);
                 let listed = self.during(listing).await;
                 self.listed(listed);
                 return match opened {
@@ -2380,7 +2393,7 @@ impl Engine {
     /// Lists the sessions again because the operator asked (ADR 0090). Only
     /// the data root is read, so no Stop and no state of a device matters.
     async fn list_again(&mut self) -> Result<Next, String> {
-        let listing = sessions(&self.lister, &self.config);
+        let listing = sessions(&self.lister, &self.config, self.list_limit);
         let listed = self.during(listing).await;
         match self.listed(listed) {
             None => Ok(Next::Answer(json!({}))),
@@ -2845,18 +2858,30 @@ fn session_names(
     Ok(found)
 }
 
-/// Lists them away from the core's task, which can so wait for it beside a
-/// Stop.
+/// Lists them on a thread of their own, so that the core's task can wait for
+/// it beside a Stop, and no longer than `limit`. A listing that is given up,
+/// as on a hung disk, leaves its thread waiting and what it may still find is
+/// dropped. The thread is not one of the runtime's, which would wait for it
+/// at its end (ADR 0091).
 fn sessions(
     lister: &Lister,
     config: &Config,
+    limit: Duration,
 ) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
     let (lister, root) = (lister.clone(), config.data_root.clone());
-    let listed = tokio::task::spawn_blocking(move || lister(root));
-    async {
-        match listed.await {
-            Ok(found) => found.map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
+    let (done, listed) = oneshot::channel();
+    let spawned = thread::Builder::new()
+        .name("listing".into())
+        .spawn(move || done.send(lister(root)));
+    async move {
+        spawned.map_err(|error| error.to_string())?;
+        match timeout(limit, listed).await {
+            Ok(Ok(found)) => found.map_err(|error| error.to_string()),
+            Ok(Err(_)) => Err("the listing ended without an answer".to_owned()),
+            Err(_) => Err(format!(
+                "the data root did not answer within {} s",
+                limit.as_secs()
+            )),
         }
     }
 }
