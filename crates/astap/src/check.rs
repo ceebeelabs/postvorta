@@ -1,8 +1,8 @@
 //! The startup check (docs/04-plate-solving.md, section 3).
 
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::{fs, io};
 
 use postvorta_model::live_only;
 
@@ -87,22 +87,33 @@ impl Known {
     }
 
     /// How many files named `<name>_<area>.<extension>` are in `directory`,
-    /// or why they cannot be counted. Names are compared ignoring case.
+    /// or why they cannot be counted.
     fn count(&self, directory: &Path) -> Result<usize, String> {
-        let entries = fs::read_dir(directory)
-            .map_err(|error| format!("cannot read {}: {error}", local(directory)))?;
+        let unreadable = |error| format!("cannot read {}: {error}", local(directory));
+        let entries = fs::read_dir(directory).map_err(unreadable)?;
+        self.count_among(entries.map(|entry| entry.map(|entry| entry.path())))
+            .map_err(unreadable)
+    }
+
+    /// How many of `entries` are area files of this database. Names are
+    /// compared ignoring case. An entry that is an error is not skipped: what
+    /// is left would be counted as if it were all there is.
+    fn count_among(&self, entries: impl Iterator<Item = io::Result<PathBuf>>) -> io::Result<usize> {
         let prefix = format!("{}_", self.name);
         let suffix = format!(".{}", self.extension);
         let mut count = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
+        for entry in entries {
+            let path = entry?;
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let name = name.to_string_lossy().to_lowercase();
             let area = name
                 .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix(&suffix));
             // `metadata` follows links; a directory or a dangling link is not
             // an area file.
-            if area.is_some_and(|a| !a.is_empty())
-                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
+            if area.is_some_and(|a| !a.is_empty()) && fs::metadata(&path).is_ok_and(|m| m.is_file())
             {
                 count += 1;
             }
@@ -236,4 +247,19 @@ fn identify(config: &Config) -> Result<(String, Vec<String>), String> {
         ));
     }
     Ok((version, warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #518: a directory that could not be read to its end is not
+    /// counted, so it is not reported as holding too few area files.
+    #[test]
+    fn a_count_with_an_unreadable_entry_fails() {
+        let w08 = DATABASES.iter().find(|d| d.name == "w08").unwrap();
+        let unreadable = io::Error::new(io::ErrorKind::PermissionDenied, "entry unreadable");
+        let failed = w08.count_among([Err(unreadable)].into_iter());
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
 }
