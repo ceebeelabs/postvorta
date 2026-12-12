@@ -76,6 +76,8 @@ pub(crate) enum Command {
     /// The lights of the open session that are not saved are not to be taken
     /// (ADR 0056).
     SkipLights { session: SessionId },
+    /// The sessions on disk are to be listed again (ADR 0090).
+    ListSessions,
     /// The operator's confirmation of the mount and approval of the tracking
     /// cutoff's limits with no session (ADR 0053).
     Mount,
@@ -281,12 +283,16 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
     let own: &[&str] = match kind {
         "start" => &["plan", "confirm_calibration_mismatch"],
         "resume" => &["session"],
-        "mount" => &[],
+        "mount" | "list_sessions" => &[],
         "skip_lights" => &["session"],
         "confirm" => &["prompt_id", "pier_side"],
         "resolve" => &["prompt_id", "frame"],
         _ => {
-            return Err("type is start, resume, skip_lights, mount, confirm or resolve".to_owned());
+            return Err(
+                "type is start, resume, skip_lights, list_sessions, mount, confirm or \
+                        resolve"
+                    .to_owned(),
+            );
         }
     };
     let common = ["command_id", "run_id", "type"];
@@ -327,6 +333,7 @@ fn command(request: &Map<String, Value>) -> Result<Command, String> {
             },
         },
         "mount" => Command::Mount,
+        "list_sessions" => Command::ListSessions,
         "skip_lights" => Command::SkipLights {
             session: text(request, "session")
                 .and_then(|id| id.parse().ok())
@@ -468,6 +475,7 @@ mod tests {
         wrong(r#","type":"resume","prompt_id":"p""#);
         wrong(r#","type":"mount","session":"s""#);
         wrong(r#","type":"mount","prompt_id":"p""#);
+        wrong(r#","type":"list_sessions","session":"s""#);
         wrong(r#","type":"confirm","prompt_id":"p","frame":"f""#);
         wrong(r#","type":"resolve","prompt_id":"p","pier_side":"east""#);
         wrong(r#","type":"start","plan":{"blocks":[]},"session":"s""#);

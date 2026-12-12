@@ -11,7 +11,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const ui = (name) => readFileSync(join(__dirname, "..", "ui", name), "utf8");
-const BUTTONS = ["resume", "skip-lights", "hold-mount", "start", "open", "again", "start-anyway"];
+const BUTTONS = ["resume", "skip-lights", "hold-mount", "start", "open", "list-sessions", "again", "start-anyway"];
 
 class Element {
   constructor(tag) {
@@ -336,6 +336,24 @@ test("the page says the core is starting up, and sends no command then", () => {
   page.say({ status: "idle", sessions: null });
   assert.match(page.el("sessions-said").textContent, /could not be listed/);
   assert.deepEqual(page.off(), []);
+});
+
+// Issue #523: after a listing that failed, the page can ask for another.
+test("the page offers to list the sessions again only after a listing failed", () => {
+  const page = load();
+  const button = page.el("list-sessions");
+  assert.equal(button.hidden, true);
+  page.say({ status: "starting_up", sessions: null });
+  assert.equal(button.hidden, true);
+  page.say({ status: "idle", sessions: null });
+  assert.equal(button.hidden, false);
+  button.click();
+  const sent = JSON.parse(page.requests[0].body);
+  assert.deepEqual([sent.type, sent.run_id], ["list_sessions", "run"]);
+  assert.deepEqual(Object.keys(sent).sort(), ["command_id", "run_id", "type"]);
+  // None is a list, and so is one with sessions.
+  page.say({ status: "idle", sessions: [] });
+  assert.equal(button.hidden, true);
 });
 
 // Issue #462: beside the plan, from the core's word and nothing filled in.

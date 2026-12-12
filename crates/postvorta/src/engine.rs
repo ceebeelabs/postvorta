@@ -658,12 +658,16 @@ impl Engine {
 
     fn refuse_busy(&mut self, job: Job) {
         let (id, command, _, answer) = job.split();
+        let open = self.view.prompt.as_ref().map(|prompt| &prompt.id);
         let why = match command {
-            Command::Confirm { .. } | Command::Resolve { .. } => ANSWERED.to_owned(),
-            Command::Start { .. }
-            | Command::Resume { .. }
-            | Command::SkipLights { .. }
-            | Command::Mount => format!(
+            // One still open has not been answered, as while the sessions are
+            // listed again.
+            Command::Confirm { prompt, .. } | Command::Resolve { prompt, .. }
+                if open != Some(&prompt) =>
+            {
+                ANSWERED.to_owned()
+            }
+            _ => format!(
                 "the core is busy: the state is \"{}\"; press Stop first, or wait",
                 self.view.status
             ),
@@ -765,6 +769,7 @@ impl Engine {
                     .await
             }
             Command::Mount => self.hold_mount(stops),
+            Command::ListSessions => self.list_again().await,
             Command::SkipLights { session } => self.skip_lights(&id, session),
             Command::Resume { session: None } => self.go_on(stops),
             Command::Resume {
@@ -2372,17 +2377,31 @@ impl Engine {
         })
     }
 
+    /// Lists the sessions again because the operator asked (ADR 0090). Only
+    /// the data root is read, so no Stop and no state of a device matters.
+    async fn list_again(&mut self) -> Result<Next, String> {
+        let listing = sessions(&self.lister, &self.config);
+        let listed = self.during(listing).await;
+        match self.listed(listed) {
+            None => Ok(Next::Answer(json!({}))),
+            Some(why) => Err(why),
+        }
+    }
+
     /// Takes what a listing found. One that failed leaves no list: an
     /// earlier one may be out of date.
-    fn listed(&mut self, found: Result<Vec<String>, String>) {
-        self.view.sessions = match found {
-            Ok(found) => Some(found),
+    /// Gives why it failed, as it is said.
+    fn listed(&mut self, found: Result<Vec<String>, String>) -> Option<String> {
+        let (sessions, failed) = match found {
+            Ok(found) => (Some(found), None),
             Err(why) => {
-                self.view
-                    .say(format!("the sessions could not be listed: {why}"));
-                None
+                let why = format!("the sessions could not be listed: {why}");
+                self.view.say(why.clone());
+                (None, Some(why))
             }
         };
+        self.view.sessions = sessions;
+        failed
     }
 
     /// What the state says of a configured mount: its readings, whether a

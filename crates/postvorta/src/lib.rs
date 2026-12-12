@@ -710,13 +710,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_stop_during_the_listing_after_a_start_is_sent_before_the_listing_ends() {
-        let folder = Folder::new("stop-start");
-        let indi = FakeIndiServer::start().unwrap();
-        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
-        let phd2 = FakePhd2Server::start().unwrap();
-        let text = format!(
+    /// A camera and a mount with all a session's claim needs.
+    fn mounted_config(folder: &Folder, indi: SocketAddr, phd2: SocketAddr) -> String {
+        format!(
             "data_root = '{}'\n[indi]\naddress = '{}'\n\
              [camera]\ndevice = '{CAMERA}'\nserial = 'EXAMPLE-CAMERA-0001'\n\
              [filter_wheel]\nnone = true\n\
@@ -738,12 +734,21 @@ mod tests {
              cooler_command_seconds = 5\ncooling_wait_seconds = 5\n\
              exposure_start_seconds = 5\nexposure_download_seconds = 5\n",
             folder.0.join("data").display(),
-            indi.address(),
-            phd2.address(),
+            indi,
+            phd2,
             // No solver: it is not asked for anything here.
             folder.0.join("no-solver").display(),
             folder.0.join("no-databases").display(),
-        );
+        )
+    }
+
+    #[test]
+    fn a_stop_during_the_listing_after_a_start_is_sent_before_the_listing_ends() {
+        let folder = Folder::new("stop-start");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = mounted_config(&folder, indi.address(), phd2.address());
         let config = Arc::new(Config::parse(&text).unwrap());
         let (lister, begun, release) = held_back(1);
         serving(
@@ -858,6 +863,123 @@ mod tests {
                 let messages = after["messages"].as_array().unwrap();
                 let why = "the sessions could not be listed: the disk did not answer";
                 assert!(messages.iter().any(|m| m["text"] == why), "{after:#}");
+            },
+        );
+    }
+
+    fn list_again(id: &str) -> String {
+        json!({ "command_id": id, "run_id": "a-run", "type": "list_sessions" }).to_string()
+    }
+
+    // Issue #523. The mount's state is unknown here, as after every start:
+    // listing again sends nothing to it or to PHD2.
+    #[test]
+    fn the_sessions_are_listed_again_when_asked_after_a_listing_failed() {
+        let folder = Folder::new("again");
+        let indi = FakeIndiServer::start().unwrap();
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = mounted_config(&folder, indi.address(), phd2.address());
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let start = UtcSecond::new(2026, 1, 2, 3, 4, 5).unwrap();
+        let session = SessionId::new(start, [1, 2, 3]).to_string();
+        // Listings 0 and 1 fail, 2 finds the session, and 3 fails.
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let found = session.clone();
+        let lister: engine::Lister = Arc::new(move |_| {
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                Ok(vec![found.clone()])
+            } else {
+                Err(std::io::Error::other("the disk did not answer"))
+            }
+        });
+        serving(
+            &folder,
+            config,
+            Some(lister),
+            || {},
+            Writers::default(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                let before = mount_had(&indi).len();
+                let mut stream = events(address, &token).await;
+                let first = state_where(&mut stream, |s| s["status"] == "idle").await;
+                assert_eq!(first.get("sessions"), Some(&Value::Null), "{first:#}");
+
+                let why = "the sessions could not be listed: the disk did not answer";
+                let answer = post(address, &token, "/api/commands", &list_again("a")).await;
+                assert!(answer.contains("\"status\":\"refused\""), "{answer}");
+                assert!(answer.contains(why), "{answer}");
+
+                let answer = post(address, &token, "/api/commands", &list_again("b")).await;
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                let listed = state_where(&mut stream, |s| s["sessions"] != Value::Null).await;
+                assert_eq!(listed["sessions"], json!([session]), "{listed:#}");
+                assert_eq!(listed["status"], "idle", "{listed:#}");
+                assert_eq!(listed["prompt"], Value::Null, "{listed:#}");
+
+                // A list that could not be read again is dropped, as after a
+                // Start.
+                post(address, &token, "/api/commands", &list_again("c")).await;
+                state_where(&mut stream, |s| s["sessions"] == Value::Null).await;
+
+                assert_eq!(mount_had(&indi).len(), before);
+                assert_eq!(stop_captures(&phd2), 0);
+            },
+        );
+    }
+
+    // While it lists again the core takes a Stop, and refuses a command as
+    // busy: the open prompt has not been answered.
+    #[test]
+    fn a_stop_is_sent_and_commands_are_refused_as_busy_while_the_sessions_are_listed_again() {
+        let folder = Folder::new("again-held");
+        let indi = FakeIndiServer::start().unwrap();
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = mounted_config(&folder, indi.address(), phd2.address());
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let (lister, begun, release) = held_back(1);
+        serving(
+            &folder,
+            config,
+            Some(lister),
+            || {},
+            Writers::default(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                let mount = json!({ "command_id": "a", "run_id": "a-run", "type": "mount" });
+                let answer = post(address, &token, "/api/commands", &mount.to_string()).await;
+                assert!(answer.contains("needs_confirmation"), "{answer}");
+                let asked = state_where(&mut stream, |s| s["prompt"]["id"].is_string()).await;
+
+                let body = list_again("b");
+                let listing = post(address, &token, "/api/commands", &body);
+                let meanwhile = async {
+                    until("the listing", || begun.try_recv().is_ok()).await;
+                    let confirm = json!({
+                        "command_id": "c",
+                        "run_id": "a-run",
+                        "type": "confirm",
+                        "prompt_id": asked["prompt"]["id"],
+                    })
+                    .to_string();
+                    let answer = post(address, &token, "/api/commands", &confirm).await;
+                    assert!(answer.contains("the core is busy"), "{answer}");
+                    let answer = post(address, &token, "/api/commands", &list_again("d")).await;
+                    assert!(answer.contains("the core is busy"), "{answer}");
+
+                    let before = mount_had(&indi).len();
+                    post(address, &token, "/api/stop", "").await;
+                    until("the abort and stop_capture", || {
+                        mount_had(&indi).len() > before && stop_captures(&phd2) > 0
+                    })
+                    .await;
+                    assert_eq!(mount_had(&indi)[before..], ["TELESCOPE_ABORT_MOTION"]);
+                    release.send(()).unwrap();
+                };
+                let (answer, ()) = tokio::join!(listing, meanwhile);
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
             },
         );
     }
