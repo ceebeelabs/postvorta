@@ -516,7 +516,11 @@ function render() {
     if (state.mount.cutoff_without_phd2) parts.push(el("p", state.mount.cutoff_without_phd2, "alert"));
     // Its "alert" is the one above.
     if (side?.state === "watched") parts.push(el("p", side.text, "warn"));
-    if (side?.state === "cut_off") parts.push(el("p", side.text, "alert"));
+    // Not twice: it is often the report above. The core can take the two from
+    // different claims on the mount, and then both are shown.
+    if (side?.state === "cut_off" && side.text !== state.mount.cutoff) {
+      parts.push(el("p", side.text, "alert"));
+    }
     for (const one of [...state.cutoff_alerts].reverse()) {
       parts.push(el("p", `Tracking cutoff alert ${one.number}: ${one.text}`, "alert"));
     }

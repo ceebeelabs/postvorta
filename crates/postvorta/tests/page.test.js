@@ -334,15 +334,25 @@ test("the page shows the core's second-side status", () => {
   assert.match(line.textContent, /hour angle \d+ h \d\d min, .* limit at \d+ h \d\d min: .* begins in \d+ h \d\d min$/);
 });
 
-test("the page shows the core's second-side cutoff with no sequence running", () => {
+// Issue #537: the core gives the report both as the cutoff and as the
+// second-side status.
+test("the page shows the core's second-side cutoff once, with no sequence running", () => {
   const { page, core } = shown("second_side_cut_off");
   assert.equal(core.session, null);
-  const alerts = alertTexts(page);
-  assert.ok(alerts.includes(`Tracking cutoff: ${core.mount.cutoff}`));
-  assert.ok(alerts.includes(core.mount.second_side.text));
-  for (const one of core.cutoff_alerts) {
-    assert.ok(alerts.includes(`Tracking cutoff alert ${one.number}: ${one.text}`));
-  }
+  assert.equal(core.mount.second_side.text, core.mount.cutoff);
+  assert.deepEqual(alertTexts(page), [
+    `Tracking cutoff: ${core.mount.cutoff}`,
+    ...[...core.cutoff_alerts].reverse().map((one) => `Tracking cutoff alert ${one.number}: ${one.text}`),
+  ]);
+});
+
+// The core can take the two from different claims on the mount.
+test("the page keeps a second-side cutoff that the cutoff's report does not say", () => {
+  const page = load();
+  const { mount } = REAL.second_side_cut_off;
+  const other = REAL.cut_off.mount.cutoff;
+  page.say({ mount: { ...mount, cutoff: other } });
+  assert.deepEqual(alertTexts(page), [`Tracking cutoff: ${other}`, mount.second_side.text]);
 });
 
 test("a test cannot say what the core's states do not have", () => {
