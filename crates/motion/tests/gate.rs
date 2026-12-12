@@ -3825,6 +3825,37 @@ fn an_east_side_that_is_no_longer_read_does_not_exempt_the_mount() {
     }
 }
 
+/// Issue #554: while the mount is unknown nothing is awaited of the cutoff,
+/// so it is not said to be still to come. It is again once the mount is
+/// confirmed, and tracking off is sent only then.
+#[test]
+fn an_unknown_mount_before_tracking_off_is_not_said_to_be_still_to_come() {
+    let rig = tracking_at(6.0, 40.0, PierSide::West);
+    let mut cutoff = rig.gate.cutoff(plan(), None);
+    assert!(rig.gate.cutoff_said().is_none());
+    // A pulse under way holds tracking off back.
+    rig.mount.with(|sim| sim.report.guide_we = busy());
+    at_hour_angle(&rig, 6.0, 1141.0);
+    let _ = tick(&rig, &mut cutoff);
+    let said = |rig: &Rig| rig.gate.cutoff_said().unwrap().tracking_off;
+    assert_eq!(said(&rig), TrackingOff::Pending);
+
+    rig.gate.connection_lost();
+    let _ = tick(&rig, &mut cutoff);
+    assert_eq!(said(&rig), TrackingOff::NotConfirmed);
+    // Only what is said changes: the cutoff itself is still under way.
+    let cut = rig.gate.cutoff_report().unwrap();
+    assert_eq!(cut.tracking_off, TrackingOff::Pending);
+    assert!(rig.mount.received().is_empty());
+
+    rig.mount
+        .with(|sim| sim.report.guide_we = idle(postvorta_model::NoPulse));
+    rig.confirm();
+    assert_eq!(said(&rig), TrackingOff::Pending);
+    let _ = tick(&rig, &mut cutoff);
+    assert_eq!(rig.mount.received(), ["tracking off"]);
+}
+
 #[test]
 fn turning_tracking_off_on_the_east_side_does_not_open_the_window() {
     let rig = tracking_at(4.0, 20.0, PierSide::East);

@@ -894,6 +894,20 @@ where
         self.lock().cutoff
     }
 
+    /// [`MotionGate::cutoff_report`] as the operator is told it. An unknown
+    /// mount is sent nothing, so a cutoff that has not seen tracking off is
+    /// then not said to be still to come, but as not confirmed. The cutoff
+    /// itself stays under way, and is said so again once the operator confirms
+    /// the mount. For words only: nothing is decided by it.
+    pub fn cutoff_said(&self) -> Option<CutReport> {
+        let unknown = matches!(self.state(), State::Unknown(_));
+        let mut cut = self.cutoff_report()?;
+        if unknown && cut.tracking_off == TrackingOff::Pending {
+            cut.tracking_off = TrackingOff::NotConfirmed;
+        }
+        Some(cut)
+    }
+
     /// The approved settings, from which a go-to past the second side's limit
     /// is refused. A [`crate::Cutoff`] gives them too; call this where it is
     /// started later than the first command could be.

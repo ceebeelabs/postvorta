@@ -2391,6 +2391,45 @@ fn a_cutoff_while_the_last_frame_is_committed_still_pauses_the_sequence() {
     });
 }
 
+/// Issue #554: a mount lost while the cutoff waits for PHD2, tracking off not
+/// yet sent, is sent nothing, so the pause does not say that it is still to
+/// come.
+#[test]
+fn a_pause_for_a_cutoff_of_an_unknown_mount_does_not_say_it_is_still_to_come() {
+    runtime(async {
+        let plan = plan_of(vec![lights("East", east_target(), 1, 1), darks(EXPOSURE)]);
+        let (mut seq, bench) = bench(&plan, with_cutoff()).await;
+        let (_send, mut events) = events();
+        approve(&mut seq, &mut events).await;
+        let pause = paused(run(&mut seq, &mut events).await);
+        assert!(matches!(pause, Pause::NeedsCover { .. }), "{pause}");
+        seq.confirm_covered(1, None).await.unwrap();
+        bench.indi.set_image(dark_image());
+        let held = bench.spy.stall_record("\"type\":\"frame_saved\"");
+        let ended = held
+            .during(run(&mut seq, &mut events), async {
+                bench.phd2.ignore_stop_capture();
+                bench.at_hour_angle(east_target(), 3545.0);
+                let deadline = Instant::now() + LONG;
+                while !bench.gate.cutoff_underway() {
+                    assert!(Instant::now() < deadline, "no cutoff");
+                    sleep(Duration::from_millis(10)).await;
+                }
+                bench.gate.connection_lost();
+                held.release.send(()).unwrap();
+            })
+            .await;
+        let pause = paused(ended);
+        assert!(
+            pause
+                .to_string()
+                .contains("tracking was not confirmed off, so check the mount"),
+            "{pause}"
+        );
+        assert_eq!(bench.tracking_offs(), 0);
+    });
+}
+
 // The meridian flip (ADR 0011, ADR 0026, ADR 0038, ADR 0048).
 
 /// Past `H_min` (300 s) and short of the window of the first side (900 s less
