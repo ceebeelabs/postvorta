@@ -530,9 +530,7 @@ mod tests {
                 let _ = state.1.recv_timeout(Duration::from_secs(60));
             }
             state.0 += 1;
-            Ok(fs::read_dir(root)?
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .collect())
+            engine::read_sessions(root)
         });
         (lister, has_begun, release)
     }
