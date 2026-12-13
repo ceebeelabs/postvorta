@@ -1114,6 +1114,55 @@ fn recalibrating_needs_the_operators_confirmation_and_uses_it_up() {
     });
 }
 
+/// Issue #564: a revoked confirmation calibrates nothing.
+#[test]
+fn a_revoked_recalibration_confirmation_sends_no_guide() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let (_client, control) = confirmed_without_record(&server).await;
+        control.confirm_recalibration().unwrap();
+        control.revoke_recalibration_confirmation();
+        refused(&guide(&control, SETTLE, true, SIDE, &ALLOW).await);
+        assert_eq!(sent(&server, "guide"), 0);
+        // A new confirmation is good for its attempt.
+        control.confirm_recalibration().unwrap();
+        assert_eq!(
+            guide(&control, SETTLE, true, SIDE, &ALLOW).await,
+            Outcome::Done
+        );
+        assert_eq!(sent(&server, "guide"), 1);
+    });
+}
+
+/// An attempt that is still reading has not used its confirmation yet, and
+/// the stored record is left where it is.
+#[test]
+fn a_recalibration_confirmation_revoked_while_the_attempt_reads_sends_no_guide() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        let (client, control) = run_with(&server, &store).await;
+        calibrate_and_check(&control).await.unwrap();
+        server.forget_received();
+        server.before_reply("get_settling", &[], Duration::from_millis(500));
+        control.confirm_recalibration().unwrap();
+        let (outcome, ()) = tokio::join!(guide(&control, SETTLE, true, SIDE, &ALLOW), async {
+            timeout(LONG, async {
+                while sent(&server, "get_settling") == 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            control.revoke_recalibration_confirmation();
+        });
+        refused(&outcome);
+        assert_eq!(sent(&server, "guide"), 0);
+        assert_eq!(client.recorded_pier_side(), Some(SIDE));
+        assert!(store.record().is_some());
+    });
+}
+
 #[test]
 fn a_calibration_is_reused_only_after_the_operators_check_of_its_side() {
     runtime(async {
