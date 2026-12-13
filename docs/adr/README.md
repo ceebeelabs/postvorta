@@ -127,3 +127,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0092](0092-watch-a-cutoff-under-way-through-a-stop.md) | Keep watching a cutoff under way when Stop is pressed beside a new claim | Accepted |
 | [0093](0093-give-up-opening-a-session-when-the-data-root-does-not-answer.md) | Give up opening a session when the data root does not answer | Accepted |
 | [0094](0094-give-up-waiting-for-the-calibration-records-save-after-ten-seconds.md) | Give up waiting for the calibration record's save after ten seconds | Accepted |
+| [0095](0095-give-up-the-calibration-records-read-and-removal-after-ten-seconds.md) | Give up the calibration record's read and removal after ten seconds | Proposed |
