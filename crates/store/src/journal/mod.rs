@@ -902,6 +902,15 @@ impl Detachable {
         Self(Mutex::new(None))
     }
 
+    /// The journal, unless it has been detached. The handle is for one write
+    /// and is not kept: it holds the data root's lock as any other does.
+    pub fn held(&self) -> Option<Held> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Lets go of the journal, and with it of the data root's lock once no one
     /// else holds it and its records are written. What was held is returned.
     pub fn detach(&self) -> Option<Held> {
