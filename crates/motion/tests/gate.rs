@@ -1836,6 +1836,8 @@ struct GSim {
     confirmations: Vec<&'static str>,
     /// A connect was confirmed, and no Stop has revoked it since.
     connect_confirmed: bool,
+    /// How often the gate revoked, which also withdraws an attempt under way.
+    connect_revocations: usize,
     /// The same of a recalibration.
     recalibration_confirmed: bool,
     /// Run after the guider's own reads, right before the request is queued.
@@ -1878,6 +1880,7 @@ impl Guider {
             amounts: Vec::new(),
             confirmations: Vec::new(),
             connect_confirmed: false,
+            connect_revocations: 0,
             recalibration_confirmed: false,
             before_queue: None,
             stop_polls: 0,
@@ -2011,6 +2014,13 @@ impl GuiderControl for Guider {
     }
 
     fn revoke_connect_confirmation(&self) {
+        self.with(|g| {
+            g.connect_confirmed = false;
+            g.connect_revocations += 1;
+        });
+    }
+
+    fn discard_connect_confirmation(&self) {
         self.with(|g| g.connect_confirmed = false);
     }
 
@@ -2372,6 +2382,41 @@ fn a_stop_revokes_the_connect_confirmation() {
         rig.gate.confirm_guider_connect().unwrap();
         assert!(rig.guider.with(|g| g.connect_confirmed), "{elsewhere}");
     }
+}
+
+/// Issue #563: a connect that the gate refuses does not leave the operator's
+/// confirmation for a later one.
+#[test]
+fn a_connect_refused_as_busy_revokes_the_connect_confirmation() {
+    let rig = GRig::of(Rig::new());
+    rig.log.with(|w| w.stall_intents = true);
+    let mut first = Box::pin(rig.gate.connect_guider("Guide", Some("g4")));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    rig.gate.confirm_guider_connect().unwrap();
+    let refused = block_on(rig.gate.connect_guider("Guide", Some("g5"))).unwrap_err();
+    assert_eq!(refused, Refusal::Busy);
+    assert!(!rig.guider.with(|g| g.connect_confirmed));
+    // The attempt under way is not withdrawn, as a Stop would.
+    assert_eq!(rig.guider.with(|g| g.connect_revocations), 0);
+    assert!(rig.guider.received().is_empty());
+}
+
+#[test]
+fn a_connect_whose_intent_cannot_be_journaled_revokes_the_connect_confirmation() {
+    let rig = GRig::of(Rig::new());
+    rig.log.with(|w| w.fail_intents = true);
+    rig.gate.confirm_guider_connect().unwrap();
+    let refused = block_on(rig.gate.connect_guider("Guide", Some("g4"))).unwrap_err();
+    assert!(matches!(refused, Refusal::Journal(_)), "{refused:?}");
+    assert!(!rig.guider.with(|g| g.connect_confirmed));
+    assert!(rig.guider.received().is_empty());
+    // A new answer of the operator's reaches the attempt.
+    rig.log.with(|w| w.fail_intents = false);
+    rig.gate.confirm_guider_connect().unwrap();
+    let _ = block_on(rig.gate.connect_guider("Guide", Some("g5"))).unwrap();
+    assert!(rig.guider.with(|g| g.connect_confirmed));
+    assert_eq!(rig.guider.received(), ["connect_profile"]);
 }
 
 /// Issue #564: nor is a recalibration's confirmation left for a later `guide`.

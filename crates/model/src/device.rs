@@ -720,6 +720,12 @@ pub trait GuiderControl: Send + Sync {
     /// equipment. Only the gate calls it, on a Stop. It sends nothing and does
     /// not wait.
     fn revoke_connect_confirmation(&self);
+    /// Drops the confirmation of [`GuiderControl::confirm_connect`] if no
+    /// attempt has used it, so that the next one needs a new answer. Unlike
+    /// [`GuiderControl::revoke_connect_confirmation`], an attempt that has
+    /// used it goes on. Only the gate calls it, on a connect that it refuses.
+    /// It sends nothing and does not wait.
+    fn discard_connect_confirmation(&self);
     /// Records the operator's confirmation that `guide` and `dither` may be
     /// sent on the current connection: after a start or a loss the guider's
     /// history is not known. It lapses with the connection, and with any

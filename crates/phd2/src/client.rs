@@ -1138,6 +1138,12 @@ impl Control {
         inner.connect_revocations += 1;
     }
 
+    /// Drops the confirmation of [`Control::confirm_connect`] if no attempt
+    /// has used it. An attempt that has goes on. Nothing is sent.
+    pub fn discard_connect_confirmation(&self) {
+        self.client.shared.lock().confirmed = None;
+    }
+
     /// Uses up the confirmation, if there is one for this connection. What the
     /// attempt then sends goes by the returned count of revocations.
     fn spend_confirmation(&self) -> Option<Since> {
@@ -2017,6 +2023,10 @@ impl GuiderControl for Control {
 
     fn revoke_connect_confirmation(&self) {
         Self::revoke_connect_confirmation(self);
+    }
+
+    fn discard_connect_confirmation(&self) {
+        Self::discard_connect_confirmation(self);
     }
 
     /// Records the operator's confirmation that `guide` and `dither` may be
