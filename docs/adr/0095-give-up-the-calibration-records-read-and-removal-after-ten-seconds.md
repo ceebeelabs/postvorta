@@ -1,7 +1,7 @@
 # 0095. Give up the calibration record's read and removal after ten seconds
 
-- Status: Proposed
-- Date: 2026-12-12
+- Status: Accepted
+- Date: 2026-12-13
 
 ## Context
 
