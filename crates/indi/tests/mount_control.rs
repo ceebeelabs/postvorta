@@ -11,7 +11,7 @@ use postvorta_indi::{Client, IndiMountControl, IndiMountStatus, MountDeadlines};
 use postvorta_model::{
     Degrees, Hours, Link, MountControl, MountStatus, OfDate, Outcome, Reading, Tracking, Why,
 };
-use postvorta_testkit::indi::{FakeIndiServer, MOUNT, State};
+use postvorta_testkit::indi::{FakeIndiServer, MOUNT, MOUNT_POLL, State};
 
 struct Rig {
     server: FakeIndiServer,
@@ -527,7 +527,9 @@ fn an_ok_position_update_before_busy_is_not_the_answer_but_ok_after_busy_is() {
     runtime(async {
         let rig = connected().await;
         let server = &rig.server;
-        // The test plays the driver.
+        // The test plays the driver: the fake's own polls of a stopped mount
+        // report Idle, which after Busy ends a go-to.
+        server.hold_mount_polls();
         server.ignore_next(MOUNT, "EQUATORIAL_EOD_COORD");
         let go = rig.control.goto(stopped_target(), &|queue| {
             queue();
@@ -547,6 +549,10 @@ fn an_ok_position_update_before_busy_is_not_the_answer_but_ok_after_busy_is() {
             "an Ok update before Busy ended the go-to"
         );
         update(State::Busy);
+        assert!(
+            tokio::time::timeout(3 * MOUNT_POLL, &mut go).await.is_err(),
+            "the go-to ended before the Ok"
+        );
         update(State::Ok);
         let outcome = tokio::time::timeout(LONG, go).await.unwrap();
         assert_eq!(outcome, Outcome::Done);
