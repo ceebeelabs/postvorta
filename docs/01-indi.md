@@ -78,7 +78,7 @@ scripts/build-indi.sh --dir ~/indi-work --prefix ~/indi-2.2.6
 
 **Limits**
 
-- It never uses `sudo` or runs `brew`. The prefix must be writable by you; whether `/usr/local` is on your Mac is not checked. A prefix other than `/usr/local` is proposed in [ADR 0039](adr/0039-operator-named-install-prefix.md).
+- It never uses `sudo` or runs `brew`. The prefix must be writable by you; whether `/usr/local` is on your Mac is not checked. A prefix other than `/usr/local` is allowed by [ADR 0039](adr/0039-operator-named-install-prefix.md).
 - It writes under `--dir` and `--prefix`, and points `TMPDIR` into `--dir`. Whether git, CMake or Apple's tools also write caches elsewhere is not checked.
 - `--dir/build` must not exist, so every build starts from scratch. The sources are kept and verified again.
 - Neither path may contain spaces.
