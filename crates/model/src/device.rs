@@ -736,12 +736,18 @@ pub trait GuiderControl: Send + Sync {
     fn confirm_dither_scale(&self) -> Result<(), String>;
     /// Records the operator's confirmation that PHD2 may calibrate, which
     /// moves the mount, on the current connection. One `guide` with
-    /// `recalibrate: true` uses it up. It lapses with the connection.
+    /// `recalibrate: true` uses it up. It lapses with the connection, and
+    /// when information from the guider is lost.
     fn confirm_recalibration(&self) -> Result<(), String>;
     /// Drops the confirmation of [`GuiderControl::confirm_recalibration`] if
     /// no `guide` has used it, so that the next one needs a new answer. Only
     /// the gate calls it, on a Stop. It sends nothing and does not wait.
     fn revoke_recalibration_confirmation(&self);
+    /// Whether the confirmation of
+    /// [`GuiderControl::confirm_recalibration`] still stands: given on the
+    /// current connection, and since then not used, revoked or lapsed. It
+    /// sends nothing and does not wait.
+    fn recalibration_confirmed(&self) -> bool;
     /// Records the operator's check in PHD2 that the calibration just made
     /// is saved with `pier_side`. It takes effect only for a calibration
     /// that this control started and saw complete, with the mount on the

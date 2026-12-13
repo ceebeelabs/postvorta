@@ -23,7 +23,7 @@ use postvorta_model::{Degrees, Hours, J2000, Outcome};
 use postvorta_testkit::indi::{
     CAMERA, FILTER_WHEEL, FakeIndiServer, Kind, MOUNT, Member, Property, State as PulseState,
 };
-use postvorta_testkit::phd2::{FakePhd2Server, app_state};
+use postvorta_testkit::phd2::{FakePhd2Server, Json, app_state};
 use postvorta_testkit::solver::{FakeSolver, NO_SOLUTION_INI, Run};
 use rig::{
     CAMERA_SERIAL, WHEEL_SERIAL, commanded, dark_of, delivery, exposures, fake, image_of_800_ms,
@@ -3319,6 +3319,102 @@ fn a_stop_drops_a_confirmed_recalibration_and_it_is_offered_anew() {
     rig.confirm("recalibration");
     rig.core
         .until("the calibrating guide", |_| rig.phd2_sent("guide") > guides);
+}
+
+/// Issue #576: so does a recalibration's confirmation that lapses with PHD2's
+/// connection, or with a line from it that cannot be read, before the
+/// calibrating `guide`. Once guiding is recovered the sequence offers it again
+/// and calibrates only on a new answer.
+#[test]
+fn a_recalibration_confirmation_lost_with_phd2_is_offered_anew() {
+    for unreadable in [false, true] {
+        let rig = Rig::start();
+        rig.open(json!([lights(1)]));
+        rig.to_calibration();
+        rig.prompt("recalibration");
+        // Holds the client's reads before the calibrating `guide`.
+        rig.phd2
+            .before_reply("get_settling", &[], Duration::from_secs(3));
+        let reads = rig.phd2_sent("get_settling");
+        let guides = rig.phd2_sent("guide");
+        rig.confirm("recalibration");
+        rig.core.until("the client's reads", |_| {
+            rig.phd2_sent("get_settling") > reads
+        });
+        if unreadable {
+            rig.phd2.truncate_next_line(12);
+            rig.phd2.alert("cut short", "info");
+            rig.phd2.alert("after", "info");
+        } else {
+            rig.phd2.drop_connections();
+        }
+        rig.core.until("the pause for the lost guider", |state| {
+            state["pause"]["kind"] == "guider_lost"
+        });
+        // Each question on the way back is answered until the offer.
+        loop {
+            let state = rig.core.until("a question, or a refusal", |state| {
+                state["pause"]["kind"] == "refused" || state["prompt"]["kind"].is_string()
+            });
+            assert_ne!(state["pause"]["kind"], "refused", "{unreadable}: {state:#}");
+            assert_eq!(rig.phd2_sent("guide"), guides, "{unreadable}");
+            match state["prompt"]["kind"].as_str().unwrap() {
+                "recalibration" => break,
+                kind @ ("guider_connect" | "guider_recovery" | "dither_scale" | "target") => {
+                    rig.confirm(kind);
+                }
+                kind => panic!("{unreadable}: asked {kind}: {state:#}"),
+            }
+        }
+        rig.confirm("recalibration");
+        rig.core
+            .until("the calibrating guide", |_| rig.phd2_sent("guide") > guides);
+        let sent = rig.phd2.received();
+        let guide = sent.iter().rfind(|request| request.method == "guide");
+        let calibrates = guide.unwrap().params.get("recalibrate");
+        assert_eq!(
+            calibrates.and_then(Json::as_bool),
+            Some(true),
+            "{unreadable}"
+        );
+    }
+}
+
+/// Issue #576: with the mount's connection lost as well, its state is
+/// unknown, and recovering PHD2 sends no `guide` of either kind.
+#[test]
+fn a_lapsed_recalibration_sends_no_guide_to_a_mount_whose_state_is_unknown() {
+    let rig = Rig::start();
+    rig.open(json!([lights(1)]));
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    rig.phd2
+        .before_reply("get_settling", &[], Duration::from_secs(3));
+    let reads = rig.phd2_sent("get_settling");
+    let guides = rig.phd2_sent("guide");
+    rig.confirm("recalibration");
+    rig.core.until("the client's reads", |_| {
+        rig.phd2_sent("get_settling") > reads
+    });
+    rig.core.server.drop_connections();
+    rig.phd2.drop_connections();
+    rig.core.until("a pause and a disconnected mount", |state| {
+        state["status"] == "paused"
+            && state["mount"]["readings"]["connection"]["why"] == "connection_lost"
+    });
+    // Resume, and every question about PHD2 that is asked, is answered.
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(200));
+        let prompt = rig.core.state()["prompt"].clone();
+        let (action, arguments) = match prompt["kind"].as_str() {
+            Some("guider_connect" | "guider_recovery" | "dither_scale") => {
+                ("confirm", json!({"prompt_id": prompt["id"]}))
+            }
+            _ => ("resume", json!({})),
+        };
+        rig.core.send(&rig.core.body(action, arguments));
+    }
+    assert_eq!(rig.phd2_sent("guide"), guides);
 }
 
 /// CRC-32 (IEEE), as a journal line starts with it

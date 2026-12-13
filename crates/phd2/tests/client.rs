@@ -1163,6 +1163,34 @@ fn a_recalibration_confirmation_revoked_while_the_attempt_reads_sends_no_guide()
     });
 }
 
+/// Issue #576: the client says whether a recalibration's confirmation still
+/// stands.
+#[test]
+fn a_recalibration_confirmation_no_longer_stands_after_a_loss() {
+    runtime(async {
+        for unreadable in [false, true] {
+            let server = FakePhd2Server::start().unwrap();
+            let (client, control) = confirmed_without_record(&server).await;
+            assert!(!control.recalibration_confirmed());
+            control.confirm_recalibration().unwrap();
+            assert!(control.recalibration_confirmed(), "{unreadable}");
+            if unreadable {
+                server.truncate_next_line(12);
+                server.alert("cut short", "info");
+                server.alert("after", "info");
+            } else {
+                server.drop_connections();
+            }
+            timeout(LONG, async {
+                while !matches!(event(&client).await, GuiderEvent::Lost { .. }) {}
+            })
+            .await
+            .unwrap();
+            assert!(!control.recalibration_confirmed(), "{unreadable}");
+        }
+    });
+}
+
 #[test]
 fn a_calibration_is_reused_only_after_the_operators_check_of_its_side() {
     runtime(async {
