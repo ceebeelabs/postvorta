@@ -8,9 +8,11 @@
 //! The watch stays around the session's journal and frame files for as long as
 //! the session is open. Only [`Watch::bounded`] gives up, so once the opening
 //! has ended it can no longer do so: no later operation is timed out or
-//! refused. Each one still pays for being watched: the watch's lock taken
-//! twice (not held while the disk is waited for), one reading of the clock, an
-//! entry put in a map and taken out, and a call through the wrapper.
+//! refused. The core only looks at it from then on, to alert the operator
+//! while an operation has not returned (ADR 0097). Each one still pays for
+//! being watched: the watch's lock taken twice (not held while the disk is
+//! waited for), one reading of the clock, an entry put in a map and taken out,
+//! and a call through the wrapper.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -87,6 +89,15 @@ impl Watch {
             inner: files,
             around: self.clone(),
         })
+    }
+
+    /// Whether a watched operation has been under way for `limit`. It only
+    /// looks: nothing is given up.
+    pub(crate) fn unanswered(&self, limit: Duration) -> bool {
+        let seen = self.seen();
+        seen.under_way
+            .values()
+            .any(|began| began.elapsed() >= limit)
     }
 
     /// Waits for `work`, but no longer than until one watched operation has

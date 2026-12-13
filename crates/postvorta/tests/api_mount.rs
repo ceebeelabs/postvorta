@@ -5012,7 +5012,10 @@ fn the_recorded_states_fill_what_the_page_shows() {
     }
     let mut found = Vec::new();
     unfilled("state", &states, &mut found);
-    assert_eq!(found, Vec::<String>::new());
+    // The disk alert needs a file operation that does not return, which
+    // nothing outside the process can cause: the core's own tests hold one
+    // and check what it says (`src/lib.rs`).
+    assert_eq!(found, ["state.data_root.alert"]);
 }
 
 /// Issue #415, ADR 0080: the answers made with no session are recorded in a

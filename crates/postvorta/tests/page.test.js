@@ -504,6 +504,17 @@ test("a cutoff with no PHD2 connection is said among the alerts", () => {
   assert.deepEqual(alerts(), []);
 });
 
+// Issue #558.
+test("a disk that does not answer is said among the alerts until it answers", () => {
+  const page = load();
+  const text = "The disk is not answering";
+  const alerts = () => page.el("alerts").children.map((child) => child.textContent);
+  page.say({ data_root: { alert: text } });
+  assert.deepEqual(alerts(), [text]);
+  page.say({ data_root: { alert: null } });
+  assert.deepEqual(alerts(), []);
+});
+
 test("a new prompt's button is held back for a second", () => {
   const page = load();
   page.say({ prompt: FLIP });

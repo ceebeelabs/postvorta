@@ -2363,6 +2363,255 @@ mod tests {
         );
     }
 
+    fn disk_alert(state: &Value) -> Option<&str> {
+        state["data_root"]["alert"].as_str()
+    }
+
+    /// Holds one operation of an open session's journal or frame files, and
+    /// expects the alert once it has not returned for the limit, and none
+    /// once it has. With `reopened` the session is one opened again.
+    fn alerts_while_held(name: &str, at: &'static str, journal: bool, reopened: bool) {
+        let folder = Folder::new(name);
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        indi.set_image(delivery());
+        let on_disk = reopened.then(|| session_on_disk(&folder, false));
+        let hang = Hang::at(at);
+        hang.armed.store(false, Ordering::SeqCst);
+        let recorder: Option<engine::Recorder> = journal.then(|| {
+            let files = hang.files();
+            Arc::new(move |writers| Environment {
+                files: files(),
+                writers,
+                ..Environment::default()
+            }) as engine::Recorder
+        });
+        let files = if journal {
+            Arc::new(|| Box::new(Disk) as Box<dyn FileSystem>) as engine::Files
+        } else {
+            hang.files()
+        };
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| {
+                if let Some(recorder) = recorder {
+                    core.record_with(recorder);
+                }
+                core.open_with(files, DISK);
+            },
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                match on_disk {
+                    Some(id) => {
+                        let resume = json!({ "session": id.to_string() });
+                        command(address, &token, "a", "resume", resume).await;
+                    }
+                    None => {
+                        command(address, &token, "a", "start", dark_plan()).await;
+                    }
+                }
+                let asked = state_where(&mut stream, |s| s["prompt"]["kind"] == "cover").await;
+                assert_eq!(disk_alert(&asked), None, "{asked:#}");
+
+                hang.armed.store(true, Ordering::SeqCst);
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let confirming = command(address, &token, "b", "confirm", prompt);
+                let meanwhile = async {
+                    until("the hung operation", || !hang.armed.load(Ordering::SeqCst)).await;
+                    let held = std::time::Instant::now();
+                    let state = state_where(&mut stream, |s| disk_alert(s).is_some()).await;
+                    // Not before the limit. The margin is the time it took to
+                    // see that the operation was held.
+                    let waited = held.elapsed();
+                    assert!(waited > DISK - Duration::from_millis(500), "{waited:?}");
+                    let alert = disk_alert(&state).unwrap();
+                    assert!(alert.contains("The disk is not answering"), "{alert}");
+                    assert!(alert.contains("has not returned within 2 s"), "{alert}");
+                    assert!(alert.contains("the sequence is waiting on it"), "{alert}");
+                    assert!(
+                        alert.contains("Nothing more is exposed or saved"),
+                        "{alert}"
+                    );
+                    // No mount here: nothing is said of one.
+                    assert!(!alert.contains("flip"), "{alert}");
+                    assert!(!alert.contains("cutoff"), "{alert}");
+                    // Nothing is given up: it stays as long as the disk does
+                    // not answer, and the sequence with it.
+                    sleep(Duration::from_secs(1)).await;
+                    hang.release();
+                    // It clears, and the sequence goes on to its end. One
+                    // wait: a single snapshot may say both.
+                    let state = state_where(&mut stream, |s| {
+                        disk_alert(s).is_none() && s["status"] == "finished"
+                    })
+                    .await;
+                    assert_eq!(state["data_root"]["alert"], Value::Null, "{state:#}");
+                    state
+                };
+                let (answer, state) = tokio::join!(confirming, meanwhile);
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                let records = journal_of(&folder, state["session"].as_str().unwrap());
+                assert!(records.contains("frame_saved"), "{records}");
+            },
+        );
+    }
+
+    // Issue #558.
+    #[test]
+    fn a_journal_append_that_does_not_return_raises_an_alert_until_it_does() {
+        alerts_while_held("alert-append", "append", true, false);
+    }
+
+    #[test]
+    fn a_frame_write_that_does_not_return_raises_an_alert_until_it_does() {
+        alerts_while_held("alert-write", "write", false, false);
+    }
+
+    #[test]
+    fn a_frame_sync_of_a_reopened_session_that_does_not_return_raises_an_alert() {
+        alerts_while_held("alert-reopened", "sync_frame", false, true);
+    }
+
+    // Issue #558: an operation that returns within the limit raises nothing.
+    #[test]
+    fn a_write_that_returns_within_the_limit_raises_no_alert() {
+        let folder = Folder::new("alert-none");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        indi.set_image(delivery());
+        let frames = Hang::at("sync_frame");
+        frames.armed.store(false, Ordering::SeqCst);
+        let files = frames.files();
+        serving_with(
+            &folder,
+            camera_config(&folder, indi.address()),
+            |core| core.open_with(files, DISK),
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                command(address, &token, "a", "start", dark_plan()).await;
+                let asked = state_where(&mut stream, |s| s["prompt"]["kind"] == "cover").await;
+
+                frames.armed.store(true, Ordering::SeqCst);
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let confirming = command(address, &token, "b", "confirm", prompt);
+                let meanwhile = async {
+                    until("the hung operation", || {
+                        !frames.armed.load(Ordering::SeqCst)
+                    })
+                    .await;
+                    sleep(DISK / 2).await;
+                    frames.release();
+                };
+                let watching = state_where(&mut stream, |s| {
+                    assert_eq!(disk_alert(s), None, "{s:#}");
+                    s["status"] == "finished"
+                });
+                let (answer, (), _) = tokio::join!(confirming, meanwhile, watching);
+                assert!(answer.contains("\"status\":\"done\""), "{answer}");
+            },
+        );
+    }
+
+    // Issue #558: the alert changes nothing. With the journal not answering,
+    // the cutoff still turns tracking off (ADR 0024) and Stop is still sent.
+    #[test]
+    fn stop_and_the_cutoff_act_while_the_disk_alert_shows() {
+        let folder = Folder::new("alert-mounted");
+        let indi = FakeIndiServer::start().unwrap();
+        indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
+        indi.set_image(delivery());
+        let phd2 = FakePhd2Server::start().unwrap();
+        let text = mounted_config(&folder, indi.address(), phd2.address());
+        let config = Arc::new(Config::parse(&text).unwrap());
+        let journal = Hang::at("append");
+        journal.armed.store(false, Ordering::SeqCst);
+        let recorder: engine::Recorder = {
+            let files = journal.files();
+            Arc::new(move |writers| Environment {
+                files: files(),
+                writers,
+                ..Environment::default()
+            })
+        };
+        serving_with(
+            &folder,
+            config,
+            |core| {
+                core.record_with(recorder);
+                core.open_with(Arc::new(|| Box::new(Disk)), DISK);
+            },
+            Writers::default(),
+            async |address, token, _| {
+                connect_mount(indi.address()).await;
+                track(indi.address()).await;
+                let mut stream = events(address, &token).await;
+                state_where(&mut stream, |s| s["status"] == "idle").await;
+                command(address, &token, "a", "start", dark_plan()).await;
+                for (id, kind) in [("b", "cutoff_limit"), ("c", "mount_state")] {
+                    let asked = state_where(&mut stream, |s| s["prompt"]["kind"] == kind).await;
+                    let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                    let answer = command(address, &token, id, "confirm", prompt).await;
+                    assert!(answer.contains("\"status\":\"done\""), "{answer}");
+                }
+                let asked = state_where(&mut stream, |s| {
+                    s["prompt"]["kind"] == "cover"
+                        && s["mount"]["readings"]["position"]["state"] == "settled"
+                })
+                .await;
+                let ra = &asked["mount"]["readings"]["position"]["value"]["ra_hours"];
+                let ra = ra.as_f64().unwrap();
+                let before = mount_had(&indi).len();
+
+                journal.armed.store(true, Ordering::SeqCst);
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                let confirming = command(address, &token, "d", "confirm", prompt);
+                let meanwhile = async {
+                    let state = state_where(&mut stream, |s| disk_alert(s).is_some()).await;
+                    let alert = disk_alert(&state).unwrap();
+                    assert!(alert.contains("a flip that is due is not sent"), "{alert}");
+                    assert!(
+                        alert.contains("The tracking cutoff still turns tracking off"),
+                        "{alert}"
+                    );
+                    // The alert itself sends nothing.
+                    assert_eq!(mount_had(&indi).len(), before);
+                    assert_eq!(stop_captures(&phd2), 0);
+
+                    // Past `h_max_seconds` less the lead.
+                    indi.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
+                    let cut = state_where(&mut stream, |s| {
+                        s["mount"]["cutoff"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("tracking was confirmed off"))
+                    })
+                    .await;
+                    let alert = disk_alert(&cut).unwrap();
+                    // It has acted, and no longer can.
+                    assert!(alert.contains("No tracking cutoff can act"), "{alert}");
+                    assert_eq!(mount_had(&indi)[before..], ["TELESCOPE_TRACK_STATE"]);
+
+                    let stops = stop_captures(&phd2);
+                    post(address, &token, "/api/stop", "").await;
+                    let stopped = state_where(&mut stream, stop_ended).await;
+                    assert!(disk_alert(&stopped).is_some(), "{stopped:#}");
+                    assert_eq!(stopped["stop"]["mount"]["state"], "done", "{stopped:#}");
+                    assert!(stop_captures(&phd2) > stops);
+                    journal.release();
+                };
+                let (_, ()) = tokio::join!(confirming, meanwhile);
+                state_where(&mut stream, |s| {
+                    disk_alert(s).is_none() && s["status"] == "stopped"
+                })
+                .await;
+            },
+        );
+    }
+
     /// A `resolve` whose decision is held at the operation `at`, after `skip`
     /// of those, until it has been given up. The session is then opened again.
     fn resolve_held_at(at: &'static str, skip: usize) {
