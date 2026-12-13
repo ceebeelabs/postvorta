@@ -111,8 +111,9 @@ const MOST_FRAMES: u64 = 10_000;
 pub(crate) const LIST_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long one file operation on the data root may take while a session is
-/// opened, or a decision on it recorded, before that is given up (ADR 0093). A
-/// choice, not a measurement.
+/// opened, or a decision on it recorded, before that is given up (ADR 0093).
+/// The calibration record's save, read and removal are given the same (ADR
+/// 0094, ADR 0095). A choice, not a measurement.
 pub(crate) const DISK_LIMIT: Duration = Duration::from_secs(10);
 
 /// Runs the calibration record's save and waits for it, but no longer than

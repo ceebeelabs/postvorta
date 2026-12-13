@@ -46,6 +46,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::config::{Config, Device, Meridian, Solver as SolverConfig, StepDeadlines};
+use crate::engine::DISK_LIMIT;
 
 /// Tokio's blocking threads.
 pub struct BlockingThreads;
@@ -1020,7 +1021,8 @@ pub async fn go_to<G: Attachment>(
 }
 
 /// [`mount_gate`] with PHD2's client attached. The calibration record kept in
-/// `guider.support` is read, which blocks; show the operator
+/// `guider.support` is read, which blocks for at most 10 seconds (ADR 0095);
+/// show the operator
 /// [`Phd2Client::record_warning`] if it gives one. The client is not connected:
 /// connect it with [`Phd2Client::connect`], and the operator's confirmations
 /// reach it through the gate. Nothing is sent to the mount or to PHD2.
@@ -1038,6 +1040,7 @@ pub fn guided_mount_gate<J: IntentJournal + 'static>(
         guider.expected,
         guider.deadlines,
         Arc::new(CalibrationFile::in_folder(&guider.support)),
+        DISK_LIMIT,
     );
     let gate = mount_gate(client, handle, journal, deadlines, settle, limits)
         .with_guider(control, phd2.clone());

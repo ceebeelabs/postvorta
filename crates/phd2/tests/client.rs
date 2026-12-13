@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use postvorta_model::{
     Calibration, CalibrationRecord, CalibrationStore, FrameSize, GuiderControl, GuiderEvent,
@@ -1754,6 +1754,19 @@ struct Kept {
     fail_remove: AtomicBool,
     /// A save says it has begun and waits to be let go, as on a hung disk.
     hold_save: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// The same for a read, which reads what is stored once it is let go.
+    hold_load: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// The same for a removal.
+    hold_remove: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+
+/// Holds the call here, if it is to be held.
+fn held_back(hold: &Mutex<Option<(Sender<()>, Receiver<()>)>>) {
+    let held = hold.lock().unwrap().take();
+    if let Some((begun, release)) = held {
+        begun.send(()).unwrap();
+        release.recv().unwrap();
+    }
 }
 
 impl Kept {
@@ -1764,6 +1777,7 @@ impl Kept {
 
 impl CalibrationStore for Kept {
     fn load(&self) -> Result<Option<CalibrationRecord>, String> {
+        held_back(&self.hold_load);
         if self.unreadable {
             return Err("damaged".to_string());
         }
@@ -1774,16 +1788,13 @@ impl CalibrationStore for Kept {
         if self.fail_save.load(Ordering::SeqCst) {
             return Err("disk full".to_string());
         }
-        let held = self.hold_save.lock().unwrap().take();
-        if let Some((begun, release)) = held {
-            begun.send(()).unwrap();
-            release.recv().unwrap();
-        }
+        held_back(&self.hold_save);
         *self.record.lock().unwrap() = Some(record.clone());
         Ok(())
     }
 
     fn remove(&self) -> Result<(), String> {
+        held_back(&self.hold_remove);
         if self.fail_remove.load(Ordering::SeqCst) {
             return Err("read-only".to_string());
         }
@@ -1794,9 +1805,23 @@ impl CalibrationStore for Kept {
 
 /// A client over `store`, connected, with guiding confirmed.
 async fn run_with(server: &FakePhd2Server, store: &Arc<Kept>) -> (Client, Control) {
+    run_within(server, store, LONG).await
+}
+
+/// [`run_with`], with its own limit on the record's read and removal.
+async fn run_within(
+    server: &FakePhd2Server,
+    store: &Arc<Kept>,
+    limit: Duration,
+) -> (Client, Control) {
     server.change(|s| s.connected = true);
-    let (client, control) =
-        Client::with_record_store(server.address(), expected(), deadlines(), store.clone());
+    let (client, control) = Client::with_record_store(
+        server.address(),
+        expected(),
+        deadlines(),
+        store.clone(),
+        limit,
+    );
     client.connect(LONG).await.unwrap();
     caught_up(&client).await;
     control.confirm_guiding().unwrap();
@@ -1987,5 +2012,105 @@ fn nothing_waits_behind_a_save_of_the_record_that_has_not_returned() {
         assert_eq!(first.join().unwrap(), Ok(()));
         assert_eq!(client.recorded_pier_side(), Some(SIDE));
         assert_eq!(store.record().map(|r| r.pier_side), Some(SIDE));
+    });
+}
+
+/// Issue #567: a read that does not return is given up, and what it returns
+/// later is not taken.
+#[test]
+fn a_read_of_the_record_that_does_not_return_is_given_up() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        let (_client, control) = run_with(&server, &store).await;
+        calibrate_and_check(&control).await.unwrap();
+        drop((_client, control));
+        server.forget_received();
+
+        let (begun, has_begun) = channel();
+        let (release, held) = channel();
+        *store.hold_load.lock().unwrap() = Some((begun, held));
+        let (client, control) = run_within(&server, &store, Duration::from_millis(200)).await;
+        has_begun.recv_timeout(LONG).unwrap();
+        let warning = client.record_warning().expect("the operator is told");
+        let why = "the read did not return within 0.2 s";
+        assert!(warning.contains(why), "{warning}");
+        // The record is there and fits, but was not read.
+        release.send(()).unwrap();
+        assert_eq!(client.recorded_pier_side(), None);
+        offers_recalibration(
+            control.guide(SETTLE, false, SIDE, &ALLOW).await,
+            RecalibrationOffer::RecordUnreadable {
+                why: why.to_string(),
+            },
+        );
+        nothing_sent(&server);
+    });
+}
+
+/// Issue #567: no recalibrating `guide` is sent while the record's removal has
+/// not returned, nor by its late return, and no check is recorded meanwhile.
+#[test]
+fn a_removal_that_does_not_return_sends_no_recalibration() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        let store = Arc::new(Kept::default());
+        // The other removals here return at once: this is room for them.
+        let (client, control) = run_within(&server, &store, Duration::from_secs(2)).await;
+        calibrate_and_check(&control).await.unwrap();
+        // A second calibration, left for the operator to check.
+        calibrated_by_postvorta(&control).await;
+        control.calibration_pier_side_after(Some(SIDE));
+        let kept = CalibrationRecord {
+            profile: "Guide".to_string(),
+            pier_side: SIDE,
+            data: "{}".to_string(),
+        };
+        *store.record.lock().unwrap() = Some(kept.clone());
+        server.forget_received();
+
+        let (begun, has_begun) = channel();
+        let (release, held) = channel();
+        *store.hold_remove.lock().unwrap() = Some((begun, held));
+        control.confirm_recalibration().unwrap();
+        let outcome = guide(&control, SETTLE, true, SIDE, &ALLOW).await;
+        refused(&outcome);
+        let why = "the removal did not return within 2 s; whether it was removed is not known";
+        assert!(format!("{outcome:?}").contains(why), "{outcome:?}");
+        has_begun.recv_timeout(LONG).unwrap();
+        nothing_sent(&server);
+
+        // Refused at once, each of them, while it has not returned.
+        let outcome = guide(&control, SETTLE, true, SIDE, &ALLOW).await;
+        refused(&outcome);
+        assert!(
+            format!("{outcome:?}").contains("has not returned"),
+            "{outcome:?}"
+        );
+        let why = control.confirm_calibration_side(SIDE).unwrap_err();
+        assert!(why.contains("has not returned"), "{why}");
+        nothing_sent(&server);
+        assert_eq!(store.record(), Some(kept));
+
+        // It returns: the record is gone, and still nothing is sent by it.
+        release.send(()).unwrap();
+        let deadline = Instant::now() + LONG;
+        while store.record().is_some() {
+            assert!(Instant::now() < deadline, "not removed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        nothing_sent(&server);
+
+        // Asked for again, it is sent.
+        loop {
+            let outcome = guide(&control, SETTLE, true, SIDE, &ALLOW).await;
+            if outcome == Outcome::Done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{outcome:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sent(&server, "guide"), 1);
+        assert_eq!(client.recorded_pier_side(), None);
     });
 }
