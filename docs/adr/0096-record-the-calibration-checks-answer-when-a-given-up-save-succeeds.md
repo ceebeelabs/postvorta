@@ -1,6 +1,6 @@
 # 0096. Record the calibration check's answer when a given-up save succeeds
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-13
 
 ## Context
