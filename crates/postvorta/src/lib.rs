@@ -350,7 +350,7 @@ mod tests {
     use postvorta_model::{Intent, IntentJournal, Outcome, SessionId, Step, UtcSecond};
     use postvorta_store::DataLock;
     use postvorta_store::fs::{Disk, FileSystem};
-    use postvorta_store::journal::{Environment, Journal, SessionStart};
+    use postvorta_store::journal::{Environment, Journal, SessionStart, utc};
     use postvorta_testkit::indi::{CAMERA, FILTER_WHEEL, FakeIndiServer, MOUNT};
     use postvorta_testkit::phd2::FakePhd2Server;
     use postvorta_testkit::solver::{FakeSolver, Run};
@@ -1315,12 +1315,16 @@ mod tests {
         assert!(answer.contains("\"status\":\"done\""), "{kind}: {answer}");
     }
 
-    /// Issues #559 and #569: while the calibration record's save stalls, the
-    /// cutoff acts and Stop is sent. The limit of the save is one this test
-    /// does not reach, so a loaded runner does not end the save's wait first.
-    #[test]
-    fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
-        let folder = Folder::new("stalled-save");
+    /// The fakes, and the core's configuration, of a guided night whose first
+    /// light asks for a recalibration.
+    struct Guided {
+        indi: FakeIndiServer,
+        _phd2: FakePhd2Server,
+        _solver: FakeSolver,
+        config: Arc<Config>,
+    }
+
+    fn guided(folder: &Folder) -> Guided {
         let indi = FakeIndiServer::start().unwrap();
         indi.set_serial(CAMERA, Some("EXAMPLE-CAMERA-0001"));
         indi.set_serial(FILTER_WHEEL, Some("EXAMPLE-WHEEL-0001"));
@@ -1345,8 +1349,190 @@ mod tests {
             CD1_2=0.0\nCD2_1=0.0\nCD2_2=0.00038\n\
             CMDLINE=astap_cli -f frame.fits -o scratch/solve\n";
         solver.script(&vec![Run::new(solved, 0); 8]);
-        let text = guided_config(&folder, indi.address(), phd2.address(), &solver);
+        let text = guided_config(folder, indi.address(), phd2.address(), &solver);
         let config = Arc::new(Config::parse(&text).unwrap());
+        Guided {
+            indi,
+            _phd2: phd2,
+            _solver: solver,
+            config,
+        }
+    }
+
+    /// The plan of one light, which [`to_calibration_check`] starts.
+    fn one_light() -> Value {
+        let light = json!({
+            "type": "light", "target": "First", "filter_slot": 2, "seconds": 0.8,
+            "count": 1, "gain": 139, "offset": 21,
+            "position": { "ra_hours": 6.0, "dec_degrees": 20.0 },
+        });
+        json!({ "plan": { "cooling": null, "blocks": [light] } })
+    }
+
+    /// Answers every question up to the calibration's check, and gives the
+    /// state that asks it.
+    async fn to_calibration_check(
+        address: SocketAddr,
+        token: &str,
+        stream: &mut BufReader<TcpStream>,
+    ) -> Value {
+        state_where(stream, |s| s["status"] == "idle").await;
+        command(address, token, "start", "start", one_light()).await;
+        for kind in [
+            "cutoff_limit",
+            "mount_connect",
+            "mount_state",
+            "guider_connect",
+            "guiding",
+            "dither_scale",
+            "target",
+            "recalibration",
+        ] {
+            confirm(address, token, stream, kind).await;
+        }
+        state_where(stream, |s| s["prompt"]["kind"] == "calibration_side").await
+    }
+
+    /// The `operator_answered` records of the calibration's check in a
+    /// session's journal.
+    fn calibration_answers(folder: &Folder, session: &str) -> Vec<Value> {
+        let path = folder.0.join("data").join(session).join("journal.jsonl");
+        fs::read_to_string(path)
+            .unwrap()
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| serde_json::from_str::<Value>(&line[9..]).unwrap())
+            .filter(|r| r["type"] == "operator_answered" && r["prompt"] == "calibration_side")
+            .collect()
+    }
+
+    /// The limit of a save that the next two tests hold past it.
+    const SHORT_LIMIT: Duration = Duration::from_secs(5);
+
+    /// Answers the calibration's check with a save that is held until it has
+    /// been given up, and gives the refusal and what lets the save go on.
+    async fn give_up_the_save(
+        address: SocketAddr,
+        token: &str,
+        stream: &mut BufReader<TcpStream>,
+        release: &mpsc::Sender<()>,
+    ) -> (String, impl FnOnce() + use<>) {
+        let asked = to_calibration_check(address, token, stream).await;
+        let session = asked["session"].as_str().unwrap().to_owned();
+        let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+        let answer = command(address, token, "side", "confirm", prompt).await;
+        assert!(
+            answer.contains("whether it was saved is not known"),
+            "{answer}"
+        );
+        let release = release.clone();
+        (session, move || release.send(()).unwrap())
+    }
+
+    /// Whether any message has `part` in it.
+    fn mentions(state: &Value, part: &str) -> bool {
+        state["messages"].to_string().contains(part)
+    }
+
+    /// A save of the calibration record that waits to be released.
+    fn held_save() -> (Arc<dyn Fn() + Send + Sync>, mpsc::Sender<()>) {
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let hold = move || {
+            let released = released.lock().unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(120));
+        };
+        (Arc::new(hold), release)
+    }
+
+    /// Issue #568: a save that was given up and then succeeds records the
+    /// answer in the session's journal, with the time it was given.
+    #[test]
+    fn a_calibration_save_that_succeeds_late_records_the_answer() {
+        let folder = Folder::new("late-save");
+        let night = guided(&folder);
+        let (hold, release) = held_save();
+        serving_with(
+            &folder,
+            night.config.clone(),
+            |core| {
+                core.open_with(Arc::new(|| Box::new(Disk)), SHORT_LIMIT);
+                core.before_calibration_save(hold);
+            },
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                let (session, release) =
+                    give_up_the_save(address, &token, &mut stream, &release).await;
+                assert_eq!(calibration_answers(&folder, &session), [] as [Value; 0]);
+                // The record's time is to be the answer's, which is before this.
+                let refused = utc(std::time::SystemTime::now()).unwrap();
+                sleep(Duration::from_millis(1100)).await;
+                release();
+                let state = state_where(&mut stream, |s| {
+                    mentions(s, "the calibration is saved")
+                        && s["answers"].as_array().is_some_and(|all| {
+                            all.iter().any(|a| a["prompt"] == "calibration_side")
+                        })
+                })
+                .await;
+                assert!(!mentions(&state, "not recorded"), "{state}");
+                let answers = calibration_answers(&folder, &session);
+                assert_eq!(answers.len(), 1, "{answers:?}");
+                assert_eq!(answers[0]["command_id"], "side");
+                let at = answers[0]["at"].as_str().unwrap();
+                assert!(at < refused.as_str(), "{at} {refused}");
+            },
+        );
+    }
+
+    /// Issue #568: the journal of a session that was closed before the save
+    /// returned is not written to, nor is the next one, and that is said.
+    #[test]
+    fn a_late_save_after_its_session_closed_says_the_answer_is_not_recorded() {
+        let folder = Folder::new("closed-save");
+        let night = guided(&folder);
+        let (hold, release) = held_save();
+        serving_with(
+            &folder,
+            night.config.clone(),
+            |core| {
+                core.open_with(Arc::new(|| Box::new(Disk)), SHORT_LIMIT);
+                core.before_calibration_save(hold);
+            },
+            Writers::default(),
+            async |address, token, _| {
+                let mut stream = events(address, &token).await;
+                let (first, release) =
+                    give_up_the_save(address, &token, &mut stream, &release).await;
+                command(address, &token, "again", "start", one_light()).await;
+                let asked =
+                    state_where(&mut stream, |s| s["prompt"]["kind"] == "cutoff_limit").await;
+                let prompt = json!({ "prompt_id": asked["prompt"]["id"] });
+                command(address, &token, "limits", "confirm", prompt).await;
+                let second = state_where(&mut stream, |s| {
+                    s["session"].is_string() && s["session"] != first.as_str()
+                })
+                .await;
+                let second = second["session"].as_str().unwrap().to_owned();
+                release();
+                let state = state_where(&mut stream, |s| mentions(s, "was closed before")).await;
+                assert!(mentions(&state, "the calibration is saved"), "{state}");
+                assert_eq!(calibration_answers(&folder, &first), [] as [Value; 0]);
+                assert_eq!(calibration_answers(&folder, &second), [] as [Value; 0]);
+            },
+        );
+    }
+
+    /// Issues #559 and #569: while the calibration record's save stalls, the
+    /// cutoff acts and Stop is sent. The limit of the save is one this test
+    /// does not reach, so a loaded runner does not end the save's wait first.
+    #[test]
+    fn a_stalled_calibration_save_holds_neither_stop_nor_the_cutoff() {
+        let folder = Folder::new("stalled-save");
+        let night = guided(&folder);
+        let indi = &night.indi;
+        let config = night.config.clone();
         // Opening it blocks until the other end is opened, as a disk that
         // stalls would.
         let part = folder.0.join("calibration.json.part");
@@ -1367,28 +1553,7 @@ mod tests {
             Writers::default(),
             async |address, token, _| {
                 let mut stream = events(address, &token).await;
-                state_where(&mut stream, |s| s["status"] == "idle").await;
-                let light = json!({
-                    "type": "light", "target": "First", "filter_slot": 2, "seconds": 0.8,
-                    "count": 1, "gain": 139, "offset": 21,
-                    "position": { "ra_hours": 6.0, "dec_degrees": 20.0 },
-                });
-                let plan = json!({ "plan": { "cooling": null, "blocks": [light] } });
-                command(address, &token, "start", "start", plan).await;
-                for kind in [
-                    "cutoff_limit",
-                    "mount_connect",
-                    "mount_state",
-                    "guider_connect",
-                    "guiding",
-                    "dither_scale",
-                    "target",
-                    "recalibration",
-                ] {
-                    confirm(address, &token, &mut stream, kind).await;
-                }
-                let asked =
-                    state_where(&mut stream, |s| s["prompt"]["kind"] == "calibration_side").await;
+                let asked = to_calibration_check(address, &token, &mut stream).await;
                 let body = json!({
                     "command_id": "side",
                     "run_id": "a-run",
@@ -1417,12 +1582,12 @@ mod tests {
                     let had = mount_had(indi);
                     had.iter().filter(|n| *n == "TELESCOPE_TRACK_STATE").count()
                 };
-                let sent = tracking(&indi);
+                let sent = tracking(indi);
                 indi.set_sidereal_time((ra + 850.0 / 3600.0).rem_euclid(24.0));
-                until("tracking off", || tracking(&indi) > sent).await;
+                until("tracking off", || tracking(indi) > sent).await;
                 post(address, &token, "/api/stop", "").await;
                 state_where(&mut stream, |s| s["stop"]["mount"]["state"] == "done").await;
-                let had = mount_had(&indi);
+                let had = mount_had(indi);
                 let aborts = had.iter().filter(|n| *n == "TELESCOPE_ABORT_MOTION");
                 assert_eq!(aborts.count(), 1, "{had:?}");
                 assert!(!confirming.is_finished(), "the save did not stall");
