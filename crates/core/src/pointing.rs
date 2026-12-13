@@ -604,8 +604,9 @@ pub struct Pointed<M, J, S, K, GC, GS, Sol, A, Tm, Watch = GS> {
     lights: BTreeMap<usize, u32>,
     dither_due: bool,
     /// The next `guide` calibrates, as the operator asked: the gate's count
-    /// of Stops when they did. A later Stop drops it, as it does the guider's
-    /// confirmation, and the offer is made again.
+    /// of Stops when they did. A later Stop drops it, as does anything else
+    /// that ends the guider's confirmation before a `guide` uses it, and the
+    /// offer is made again.
     recalibrate: Option<u64>,
     /// The number of the last second-side cutoff the sequence paused for.
     said_cutoff: u64,
@@ -798,8 +799,8 @@ where
     }
 
     /// The operator says PHD2 may calibrate, which moves the mount: the next
-    /// `guide` does, unless a Stop comes first. Only an operator's press may
-    /// call it.
+    /// `guide` does, unless a Stop or a loss of PHD2's connection or
+    /// information comes first. Only an operator's press may call it.
     pub fn approve_recalibration(&mut self) -> Result<(), String> {
         self.gate.confirm_recalibration()?;
         self.recalibrate = Some(self.gate.stops());
@@ -1306,7 +1307,10 @@ where
                 frames,
                 ..Health::default()
             };
-            let recalibrate = self.recalibrate == Some(self.gate.stops());
+            // Asked for without the guider's confirmation, a calibration is
+            // only refused, and the offer is never made again.
+            let recalibrate =
+                self.recalibrate == Some(self.gate.stops()) && self.gate.recalibration_confirmed();
             let still = || self.health().lost.is_none() && go_on();
             let command = gate.guide_while(self.settings.settle, recalibrate, None, &still);
             let ended = Self::beside(self.monitor(None, false, timer), command).await;

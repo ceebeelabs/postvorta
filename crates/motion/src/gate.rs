@@ -2054,9 +2054,16 @@ where
     /// The operator's answer that PHD2 may calibrate, which moves the mount,
     /// for the one `guide` with `recalibrate: true` that follows
     /// ([`GuiderControl::confirm_recalibration`]). Only an operator's press
-    /// may call it. A Stop drops it if no `guide` has used it.
+    /// may call it. A Stop drops it if no `guide` has used it, and so does a
+    /// loss of the connection or of information from PHD2.
     pub fn confirm_recalibration(&self) -> Result<(), String> {
         self.guider.control.confirm_recalibration()
+    }
+
+    /// Whether the answer of [`MotionGate::confirm_recalibration`] still
+    /// stands ([`GuiderControl::recalibration_confirmed`]).
+    pub fn recalibration_confirmed(&self) -> bool {
+        self.guider.control.recalibration_confirmed()
     }
 
     /// The operator's check in PHD2 that the calibration just made is saved
