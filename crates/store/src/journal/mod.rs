@@ -818,14 +818,24 @@ impl Future for Intended {
     }
 }
 
-/// A holder of a journal that lets go of it on a thread of its own. The
-/// journal's writer is joined when the last holder lets go, and that blocks
-/// while an append is stalled: a holder that is the last one and is dropped
-/// on an executor thread must not stall it (ADR 0030).
+/// A session's journal as anything holds it. The journal's writer is joined
+/// when the journal is dropped, and that blocks while an append is stalled, so
+/// the last holder to let go hands it to a thread of its own: a holder dropped
+/// on an executor thread does not stall it (ADR 0030). Clones share one
+/// journal, and there is no way from here to a bare `Arc` of it.
+#[derive(Clone)]
 pub struct Held(Option<Arc<Journal>>);
 
 impl Held {
-    pub fn new(journal: Arc<Journal>) -> Self {
+    pub fn new(journal: Journal) -> Self {
+        Self::from(Arc::new(journal))
+    }
+}
+
+/// For one who has the journal shared already. A bare `Arc` kept beside this
+/// still waits for the writer where it is the last and is dropped.
+impl From<Arc<Journal>> for Held {
+    fn from(journal: Arc<Journal>) -> Self {
         Self(Some(journal))
     }
 }
@@ -843,7 +853,8 @@ impl std::ops::Deref for Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Some(held) = self.0.take() {
+        // Exactly one of the holders that let go at once is given the journal.
+        if let Some(held) = self.0.take().and_then(Arc::into_inner) {
             // If no thread can be made, the journal is dropped here instead.
             let _ = thread::Builder::new()
                 .name("teardown".into())
@@ -852,15 +863,36 @@ impl Drop for Held {
     }
 }
 
+impl IntentJournal for Held {
+    fn step_intent(
+        &self,
+        intent: Intent,
+    ) -> (
+        StepId,
+        impl Future<Output = Result<(), JournalError>> + Send,
+    ) {
+        self.intend(intent)
+    }
+
+    fn step_outcome(
+        &self,
+        step: StepId,
+        result: StepResult,
+        reported: &str,
+    ) -> impl Future<Output = Result<(), JournalError>> + Send {
+        self.ended(step, result, reported)
+    }
+}
+
 /// A session's journal as held by something that may outlive the session: the
 /// mount's motion gate (ADR 0047). Once detached it records nothing and every
 /// write fails, so the gate sends no command that needs a record. It is never
 /// attached again.
-pub struct Detachable(Mutex<Option<Arc<Journal>>>);
+pub struct Detachable(Mutex<Option<Held>>);
 
 impl Detachable {
-    pub fn new(journal: Arc<Journal>) -> Self {
-        Self(Mutex::new(Some(journal)))
+    pub fn new(journal: impl Into<Held>) -> Self {
+        Self(Mutex::new(Some(journal.into())))
     }
 
     /// A journal that was never there, for a claim made with no session
@@ -871,9 +903,8 @@ impl Detachable {
     }
 
     /// Lets go of the journal, and with it of the data root's lock once no one
-    /// else holds it. The journal is returned so that the caller chooses where
-    /// it is dropped, which waits for its writes.
-    pub fn detach(&self) -> Option<Arc<Journal>> {
+    /// else holds it and its records are written. What was held is returned.
+    pub fn detach(&self) -> Option<Held> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 

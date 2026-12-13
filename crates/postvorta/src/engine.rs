@@ -3722,6 +3722,7 @@ mod tests {
     use postvorta_testkit::indi::{CAMERA, FakeIndiServer};
 
     use super::*;
+    use crate::data_root::{Around, Wrapped};
 
     /// Issue #559: a save that returns within the limit is the answer; one
     /// given up is reported to `late` when it does return.
@@ -3960,6 +3961,51 @@ mod tests {
             sync_delta: unread(),
             guide_ns: unread(),
             guide_we: unread(),
+        }
+    }
+
+    /// A look at the data root's lock that hangs, as on a hung disk, does
+    /// not hold the end of the runtime.
+    #[test]
+    fn a_hung_look_at_the_data_roots_lock_does_not_hold_the_end_of_the_runtime() {
+        let looking = Arc::new(AtomicBool::new(false));
+        let files: Files = {
+            let looking = looking.clone();
+            Arc::new(move || {
+                Box::new(Wrapped {
+                    inner: Box::new(Disk) as Box<dyn FileSystem>,
+                    around: HungLock(looking.clone()),
+                })
+            })
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(async move { unlocked(&std::env::temp_dir(), &files).await });
+            while !looking.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        drop(runtime);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    /// Holds a look at the data root's lock back, and then fails it, so that
+    /// no lock file is made.
+    #[derive(Clone)]
+    struct HungLock(Arc<AtomicBool>);
+
+    impl Around for HungLock {
+        type Guard = ();
+
+        fn before(&self, _: &'static str) -> io::Result<()> {
+            self.0.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(5));
+            Err(io::Error::other("held back"))
         }
     }
 
