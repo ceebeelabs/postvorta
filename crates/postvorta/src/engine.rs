@@ -1173,6 +1173,10 @@ impl Engine {
         if self.presses.count() != stops {
             return Err("Stop was pressed while the mount was being claimed".to_owned());
         }
+        // As a session's claim tells it.
+        if let Some(warning) = mount.phd2.record_warning() {
+            self.view.say(warning);
+        }
         self.claiming = Some(Arc::new(mount));
         self.claim_question(stops).await?;
         Ok(Next::Answer(json!({})))
