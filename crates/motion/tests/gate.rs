@@ -2360,6 +2360,39 @@ fn a_stop_revokes_the_connect_confirmation() {
     }
 }
 
+/// Issue #563: a connect that the gate refuses does not leave the operator's
+/// confirmation for a later one.
+#[test]
+fn a_connect_refused_as_busy_revokes_the_connect_confirmation() {
+    let rig = GRig::of(Rig::new());
+    rig.log.with(|w| w.stall_intents = true);
+    let mut first = Box::pin(rig.gate.connect_guider("Guide", Some("g4")));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    rig.gate.confirm_guider_connect().unwrap();
+    let refused = block_on(rig.gate.connect_guider("Guide", Some("g5"))).unwrap_err();
+    assert_eq!(refused, Refusal::Busy);
+    assert!(!rig.guider.with(|g| g.connect_confirmed));
+    assert!(rig.guider.received().is_empty());
+}
+
+#[test]
+fn a_connect_whose_intent_cannot_be_journaled_revokes_the_connect_confirmation() {
+    let rig = GRig::of(Rig::new());
+    rig.log.with(|w| w.fail_intents = true);
+    rig.gate.confirm_guider_connect().unwrap();
+    let refused = block_on(rig.gate.connect_guider("Guide", Some("g4"))).unwrap_err();
+    assert!(matches!(refused, Refusal::Journal(_)), "{refused:?}");
+    assert!(!rig.guider.with(|g| g.connect_confirmed));
+    assert!(rig.guider.received().is_empty());
+    // A new answer of the operator's reaches the attempt.
+    rig.log.with(|w| w.fail_intents = false);
+    rig.gate.confirm_guider_connect().unwrap();
+    let _ = block_on(rig.gate.connect_guider("Guide", Some("g5"))).unwrap();
+    assert!(rig.guider.with(|g| g.connect_confirmed));
+    assert_eq!(rig.guider.received(), ["connect_profile"]);
+}
+
 #[test]
 fn the_guiders_connection_is_a_recorded_step_that_leaves_the_mount_alone() {
     let rig = GRig::of(Rig::new());

@@ -2025,7 +2025,8 @@ where
     /// The operator's answer that PHD2's equipment may be connected, on the
     /// current connection ([`GuiderControl::confirm_connect`]). Only an
     /// operator's press may call it: the gate cannot tell who asked. A Stop
-    /// drops it if no attempt has used it.
+    /// drops it if no attempt has used it, and so does a
+    /// [`Self::connect_guider`] that is refused.
     pub fn confirm_guider_connect(&self) -> Result<(), String> {
         self.guider.control.confirm_connect()
     }
@@ -2063,17 +2064,25 @@ where
     /// Selects the configured profile and connects PHD2's equipment, which
     /// needs the operator's confirmation ([`Self::confirm_guider_connect`]):
     /// without it nothing is sent. The mount's state is not changed by it.
+    /// A refusal drops the confirmation, so the next attempt needs a new one.
     pub async fn connect_guider(
         &self,
         profile: &str,
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
         self.observe();
-        let _busy = self.take(&mut self.lock())?;
+        let refused = |why| {
+            self.guider.control.revoke_connect_confirmation();
+            why
+        };
+        let taken = self.take(&mut self.lock());
+        let _busy = taken.map_err(refused)?;
         let stops = self.stops();
         let id = self
             .write_intent(Step::Connect(DeviceRole::Guider), command_id)
-            .await?;
+            .await
+            .map_err(refused)?;
+        // A Stop has revoked the confirmation itself.
         self.not_stopped_since(stops, id).await?;
         let outcome = self.guider.control.connect_profile(profile).await;
         self.record(id, &outcome).await;
