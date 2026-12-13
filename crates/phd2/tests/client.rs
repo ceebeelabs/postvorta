@@ -631,6 +631,36 @@ fn a_confirmation_revoked_while_set_profile_waits_withholds_set_connected() {
     });
 }
 
+/// Issue #563: what a refused connect drops is only an unused answer. The
+/// attempt under way goes on.
+#[test]
+fn a_confirmation_discarded_while_set_profile_waits_leaves_the_attempt_alone() {
+    runtime(async {
+        let server = FakePhd2Server::start().unwrap();
+        server.change(|s| s.selected = 2);
+        let (_client, control) = open(&server, expected()).await;
+        server.before_reply("set_profile", &[], Duration::from_millis(500));
+        control.confirm_connect().unwrap();
+        let (outcome, ()) = tokio::join!(control.connect_profile("Guide"), async {
+            timeout(LONG, async {
+                while sent(&server, "set_profile") == 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            control.confirm_connect().unwrap();
+            control.discard_connect_confirmation();
+        });
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(sent(&server, "set_connected"), 1);
+        // The discarded answer is not left for another attempt.
+        server.change(|s| s.connected = false);
+        refused(&control.connect_profile("Guide").await);
+        assert_eq!(sent(&server, "set_connected"), 1);
+    });
+}
+
 #[test]
 fn a_lost_answer_is_unknown_and_nothing_is_sent_again() {
     for carried_out in [false, true] {
