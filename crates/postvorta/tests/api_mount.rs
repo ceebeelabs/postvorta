@@ -771,6 +771,35 @@ fn stall(rig: &Rig, name: &str) -> PathBuf {
     path
 }
 
+/// Issue #567: the read at the mount's claim is given up after ten seconds.
+/// The claim goes on with no record, which is said, so the mount is asked
+/// about and recalibration is offered rather than anything guided.
+#[test]
+fn a_read_of_the_calibration_record_that_does_not_return_is_given_up() {
+    let rig = Rig::start();
+    stall(&rig, "calibration.json");
+    let said = rig.core.done(
+        "start",
+        json!({"plan": {"cooling": null, "blocks": [lights(1)]},
+            "confirm_calibration_mismatch": true}),
+    );
+    assert_eq!(said["outcome"], "needs_confirmation", "{said}");
+    let id = rig.prompt("cutoff_limit")["id"].clone();
+    let body = rig.core.body("confirm", json!({"prompt_id": id}));
+    let started = Instant::now();
+    // The approval claims the mount, so its answer waits for the read.
+    let (status, said) = rig.core.send_held(&body);
+    assert_eq!(status, 200, "{said}");
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    let messages = rig.core.state()["messages"].to_string();
+    let why = "the read did not return within 10 s";
+    assert!(messages.contains(why), "{messages}");
+    rig.to_calibration();
+    rig.prompt("recalibration");
+    let received = rig.phd2.received();
+    assert!(!received.iter().any(|r| r.method == "guide"));
+}
+
 /// Issue #559: the save is given up after ten seconds, so the core takes
 /// commands again. Nothing says the calibration is saved.
 #[test]
