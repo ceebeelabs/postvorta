@@ -161,7 +161,7 @@ pub trait Attachment: Send + Sync {
     /// read, which it is not while the connection is lost and until it has
     /// been made again and read. It sends nothing.
     fn reads_state(&self) -> Option<bool>;
-    /// Drops an unused confirmation of a connect
+    /// Withdraws the confirmation of a connect, used or not
     /// ([`GuiderControl::revoke_connect_confirmation`]). Without a guider,
     /// nothing.
     fn revoke_connect_confirmation(&self);
@@ -2025,8 +2025,10 @@ where
     /// The operator's answer that PHD2's equipment may be connected, on the
     /// current connection ([`GuiderControl::confirm_connect`]). Only an
     /// operator's press may call it: the gate cannot tell who asked. A Stop
-    /// drops it if no attempt has used it, and so does a
-    /// [`Self::connect_guider`] that is refused.
+    /// withdraws it, also from an attempt under way: that one sends no further
+    /// `set_profile` or `set_connected`. A
+    /// [`Self::connect_guider`] that is refused drops it if no attempt has
+    /// used it.
     pub fn confirm_guider_connect(&self) -> Result<(), String> {
         self.guider.control.confirm_connect()
     }
@@ -2071,8 +2073,10 @@ where
         command_id: Option<&str>,
     ) -> Result<Executed, Refusal> {
         self.observe();
+        // Only an unused answer is dropped: an attempt under way, the one that
+        // keeps this gate busy among them, is not withdrawn.
         let refused = |why| {
-            self.guider.control.revoke_connect_confirmation();
+            self.guider.control.discard_connect_confirmation();
             why
         };
         let taken = self.take(&mut self.lock());

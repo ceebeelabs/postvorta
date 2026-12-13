@@ -1836,6 +1836,8 @@ struct GSim {
     confirmations: Vec<&'static str>,
     /// A connect was confirmed, and no Stop has revoked it since.
     connect_confirmed: bool,
+    /// How often the gate revoked, which also withdraws an attempt under way.
+    connect_revocations: usize,
     /// Run after the guider's own reads, right before the request is queued.
     before_queue: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The stop stays pending for this many polls.
@@ -1876,6 +1878,7 @@ impl Guider {
             amounts: Vec::new(),
             confirmations: Vec::new(),
             connect_confirmed: false,
+            connect_revocations: 0,
             before_queue: None,
             stop_polls: 0,
             queued: 0,
@@ -2008,6 +2011,13 @@ impl GuiderControl for Guider {
     }
 
     fn revoke_connect_confirmation(&self) {
+        self.with(|g| {
+            g.connect_confirmed = false;
+            g.connect_revocations += 1;
+        });
+    }
+
+    fn discard_connect_confirmation(&self) {
         self.with(|g| g.connect_confirmed = false);
     }
 
@@ -2373,6 +2383,8 @@ fn a_connect_refused_as_busy_revokes_the_connect_confirmation() {
     let refused = block_on(rig.gate.connect_guider("Guide", Some("g5"))).unwrap_err();
     assert_eq!(refused, Refusal::Busy);
     assert!(!rig.guider.with(|g| g.connect_confirmed));
+    // The attempt under way is not withdrawn, as a Stop would.
+    assert_eq!(rig.guider.with(|g| g.connect_revocations), 0);
     assert!(rig.guider.received().is_empty());
 }
 
