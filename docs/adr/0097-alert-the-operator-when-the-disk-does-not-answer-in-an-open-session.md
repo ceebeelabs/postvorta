@@ -1,6 +1,6 @@
 # 0097. Alert the operator when the disk does not answer in an open session
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-13
 
 ## Context

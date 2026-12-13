@@ -129,4 +129,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0094](0094-give-up-waiting-for-the-calibration-records-save-after-ten-seconds.md) | Give up waiting for the calibration record's save after ten seconds | Accepted |
 | [0095](0095-give-up-the-calibration-records-read-and-removal-after-ten-seconds.md) | Give up the calibration record's read and removal after ten seconds | Accepted |
 | [0096](0096-record-the-calibration-checks-answer-when-a-given-up-save-succeeds.md) | Record the calibration check's answer when a given-up save succeeds | Accepted |
-| [0097](0097-alert-the-operator-when-the-disk-does-not-answer-in-an-open-session.md) | Alert the operator when the disk does not answer in an open session | Proposed |
+| [0097](0097-alert-the-operator-when-the-disk-does-not-answer-in-an-open-session.md) | Alert the operator when the disk does not answer in an open session | Accepted |
