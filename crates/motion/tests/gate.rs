@@ -1836,6 +1836,8 @@ struct GSim {
     confirmations: Vec<&'static str>,
     /// A connect was confirmed, and no Stop has revoked it since.
     connect_confirmed: bool,
+    /// The same of a recalibration.
+    recalibration_confirmed: bool,
     /// Run after the guider's own reads, right before the request is queued.
     before_queue: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The stop stays pending for this many polls.
@@ -1876,6 +1878,7 @@ impl Guider {
             amounts: Vec::new(),
             confirmations: Vec::new(),
             connect_confirmed: false,
+            recalibration_confirmed: false,
             before_queue: None,
             stop_polls: 0,
             queued: 0,
@@ -2022,8 +2025,15 @@ impl GuiderControl for Guider {
     }
 
     fn confirm_recalibration(&self) -> Result<(), String> {
-        self.with(|g| g.confirmations.push("recalibration"));
+        self.with(|g| {
+            g.confirmations.push("recalibration");
+            g.recalibration_confirmed = true;
+        });
         Ok(())
+    }
+
+    fn revoke_recalibration_confirmation(&self) {
+        self.with(|g| g.recalibration_confirmed = false);
     }
 
     fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
@@ -2357,6 +2367,32 @@ fn a_stop_revokes_the_connect_confirmation() {
         // A new answer of the operator's counts again.
         rig.gate.confirm_guider_connect().unwrap();
         assert!(rig.guider.with(|g| g.connect_confirmed), "{elsewhere}");
+    }
+}
+
+/// Issue #564: nor is a recalibration's confirmation left for a later `guide`.
+#[test]
+fn a_stop_revokes_the_recalibration_confirmation() {
+    for elsewhere in [false, true] {
+        let rig = GRig::tracking();
+        rig.gate.confirm_recalibration().unwrap();
+        assert!(rig.guider.with(|g| g.recalibration_confirmed));
+        if elsewhere {
+            rig.gate.note_stop_sent_elsewhere();
+        } else {
+            let _ = block_on(rig.gate.stop(None));
+        }
+        assert!(
+            !rig.guider.with(|g| g.recalibration_confirmed),
+            "{elsewhere}"
+        );
+        assert_eq!(rig.gate.stops(), 1, "{elsewhere}");
+        // A new answer of the operator's counts again.
+        rig.gate.confirm_recalibration().unwrap();
+        assert!(
+            rig.guider.with(|g| g.recalibration_confirmed),
+            "{elsewhere}"
+        );
     }
 }
 

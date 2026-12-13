@@ -178,7 +178,7 @@ struct Inner {
     /// The connection the operator confirmed a Dither Scale of 1 for.
     scale_confirmed: Option<u64>,
     /// The connection the operator confirmed that PHD2 may calibrate for.
-    /// Used up by one `guide` that recalibrates.
+    /// Used up by one `guide` that recalibrates, and dropped by a Stop.
     recalibration_confirmed: Option<u64>,
     /// `CalibrationComplete` came while the current `guide` was waited on.
     calibration_seen: bool,
@@ -1545,6 +1545,13 @@ impl Control {
         if let Err(end) = self.check_before(what, token).await {
             return end;
         }
+        // A Stop may have revoked the confirmation during the reads: then the
+        // stored record is left alone.
+        if calibrating && shared.lock().recalibration_confirmed != Some(token.generation) {
+            return Ok(Outcome::Refused(
+                "the confirmation to calibrate was withdrawn; nothing was sent".to_string(),
+            ));
+        }
         // The stored record goes before the request does: a stop during the
         // calibration must not leave it to be reused.
         if calibrating && let Err(why) = self.forget_stored_record().await {
@@ -1569,6 +1576,7 @@ impl Control {
             let mut inner = shared.lock();
             if inner.token() != Some(token)
                 || inner.guiding_confirmed != Some(token.generation)
+                || (calibrating && inner.recalibration_confirmed != Some(token.generation))
                 || inner.settle.is_some()
             {
                 return Ok(Outcome::Refused(
@@ -1813,6 +1821,10 @@ impl GuiderControl for Control {
             .generation;
         inner.recalibration_confirmed = Some(generation);
         Ok(())
+    }
+
+    fn revoke_recalibration_confirmation(&self) {
+        self.client.shared.lock().recalibration_confirmed = None;
     }
 
     /// With a record store, the record is saved before this returns, which
