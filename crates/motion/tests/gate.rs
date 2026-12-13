@@ -2046,6 +2046,10 @@ impl GuiderControl for Guider {
         self.with(|g| g.recalibration_confirmed = false);
     }
 
+    fn recalibration_confirmed(&self) -> bool {
+        self.with(|g| g.recalibration_confirmed)
+    }
+
     fn confirm_calibration_side(&self, pier_side: PierSide) -> Result<(), String> {
         self.with(|g| {
             g.confirmations.push(match pier_side {

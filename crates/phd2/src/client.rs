@@ -180,7 +180,8 @@ struct Inner {
     /// The connection the operator confirmed a Dither Scale of 1 for.
     scale_confirmed: Option<u64>,
     /// The connection the operator confirmed that PHD2 may calibrate for.
-    /// Used up by one `guide` that recalibrates, and dropped by a Stop.
+    /// Used up by one `guide` that recalibrates, dropped by a Stop, and
+    /// lapses as every confirmation does ([`Inner::forget_confirmations`]).
     recalibration_confirmed: Option<u64>,
     /// `CalibrationComplete` came while the current `guide` was waited on.
     calibration_seen: bool,
@@ -1887,6 +1888,13 @@ impl GuiderControl for Control {
 
     fn revoke_recalibration_confirmation(&self) {
         self.client.shared.lock().recalibration_confirmed = None;
+    }
+
+    fn recalibration_confirmed(&self) -> bool {
+        let inner = self.client.shared.lock();
+        inner
+            .token()
+            .is_some_and(|token| inner.recalibration_confirmed == Some(token.generation))
     }
 
     /// With a record store, the record is saved before this returns, which
