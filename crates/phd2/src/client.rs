@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::thread;
 use std::time::Duration;
 
 use postvorta_model::{
@@ -421,9 +423,13 @@ struct Shared {
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<GuiderEvent>>,
     /// Where the calibration record is kept across restarts, if anywhere.
     store: Option<Arc<dyn CalibrationStore>>,
+    /// How long the read and the removal of the record are waited for
+    /// (ADR 0095). The save's limit is its caller's (ADR 0094).
+    record_limit: Duration,
     /// Held while the store is changed together with the record in memory,
-    /// never while `inner` is locked. Taken only if it is free: a save that
-    /// has not returned keeps it, and nothing waits behind one (ADR 0094).
+    /// never while `inner` is locked. Taken only if it is free: a save or a
+    /// removal that has not returned keeps it, and nothing waits behind one
+    /// (ADR 0094, ADR 0095).
     storing: Mutex<()>,
 }
 
@@ -432,9 +438,9 @@ impl Shared {
         match self.storing.try_lock() {
             Ok(held) => Ok(held),
             Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                Err("an earlier save of the calibration record has not returned".to_owned())
-            }
+            Err(TryLockError::WouldBlock) => Err(
+                "an earlier save or removal of the calibration record has not returned".to_owned(),
+            ),
         }
     }
 
@@ -467,6 +473,31 @@ impl Client {
             };
         }
         state
+    }
+}
+
+/// Reads the record on a thread of its own, and waits for it no longer than
+/// `limit`. A thread that has not returned is left waiting.
+fn load_within(
+    store: &Arc<dyn CalibrationStore>,
+    limit: Duration,
+) -> Result<Option<CalibrationRecord>, String> {
+    let (done, loaded) = std_mpsc::channel();
+    let store = store.clone();
+    thread::Builder::new()
+        .name("calibration".into())
+        .spawn(move || {
+            // Refused only once the read was given up: it is dropped.
+            let _ = done.send(store.load());
+        })
+        .map_err(|error| format!("reading it failed: {error}"))?;
+    match loaded.recv_timeout(limit) {
+        Ok(read) => read,
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "the read did not return within {} s",
+            limit.as_secs_f64()
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err("reading it failed".to_owned()),
     }
 }
 
@@ -523,19 +554,24 @@ impl Client {
     /// The calibration record is held in memory only:
     /// [`Client::with_record_store`] keeps it across restarts.
     pub fn new(server: SocketAddr, expected: Expected, deadlines: Deadlines) -> (Self, Control) {
-        Self::build(server, expected, deadlines, None)
+        Self::build(server, expected, deadlines, None, Duration::ZERO)
     }
 
     /// [`Client::new`] with the calibration record kept in `store`, which is
     /// read now, blocking. A stored record sends nothing by itself. One that
     /// cannot be read is no record, and [`Client::record_warning`] says why.
+    ///
+    /// The read, and each removal before a recalibration, are waited for no
+    /// longer than `record_limit`, each on a thread of its own (ADR 0095). A
+    /// read given up counts as one that failed, whatever it returns later.
     pub fn with_record_store(
         server: SocketAddr,
         expected: Expected,
         deadlines: Deadlines,
         store: Arc<dyn CalibrationStore>,
+        record_limit: Duration,
     ) -> (Self, Control) {
-        Self::build(server, expected, deadlines, Some(store))
+        Self::build(server, expected, deadlines, Some(store), record_limit)
     }
 
     fn build(
@@ -543,8 +579,10 @@ impl Client {
         expected: Expected,
         deadlines: Deadlines,
         store: Option<Arc<dyn CalibrationStore>>,
+        record_limit: Duration,
     ) -> (Self, Control) {
-        let (record, record_unreadable) = match store.as_ref().map(|store| store.load()) {
+        let loaded = store.as_ref().map(|store| load_within(store, record_limit));
+        let (record, record_unreadable) = match loaded {
             Some(Ok(Some(record))) => (
                 Some(Held {
                     record,
@@ -589,6 +627,7 @@ impl Client {
                 }),
                 events: tokio::sync::Mutex::new(receiver),
                 store,
+                record_limit,
                 storing: Mutex::new(()),
             }),
         };
@@ -1682,23 +1721,40 @@ impl Control {
 
     /// Removes the record from the store and from memory, and with it any
     /// calibration still waiting for the operator's check.
+    ///
+    /// The removal is waited for no longer than the client's limit (ADR
+    /// 0095). It has a thread of its own, not one of the runtime's, which
+    /// would wait for it at its end, on a hung disk for ever. One given up
+    /// that succeeds later removes the record from memory too.
     async fn forget_stored_record(&self) -> Result<(), String> {
         let shared = self.client.shared.clone();
-        if shared.store.is_none() {
+        let Some(store) = shared.store.clone() else {
             return Ok(());
+        };
+        let limit = shared.record_limit;
+        let (done, removed) = oneshot::channel();
+        thread::Builder::new()
+            .name("calibration".into())
+            .spawn(move || {
+                let forget = || {
+                    let _storing = shared.storing()?;
+                    store.remove()?;
+                    let mut inner = shared.lock();
+                    inner.record = None;
+                    inner.record_unreadable = None;
+                    inner.unchecked = None;
+                    Ok(())
+                };
+                let _ = done.send(forget());
+            })
+            .map_err(|error| error.to_string())?;
+        match timeout(limit, removed).await {
+            Ok(ended) => ended.unwrap_or_else(|_| Err("removing it failed".to_owned())),
+            Err(_) => Err(format!(
+                "the removal did not return within {} s; whether it was removed is not known",
+                limit.as_secs_f64()
+            )),
         }
-        let removed = tokio::task::spawn_blocking(move || {
-            let _storing = shared.storing()?;
-            if let Some(store) = &shared.store {
-                store.remove()?;
-            }
-            let mut inner = shared.lock();
-            inner.record = None;
-            inner.record_unreadable = None;
-            inner.unchecked = None;
-            Ok(())
-        });
-        removed.await.unwrap_or_else(|error| Err(error.to_string()))
     }
 
     /// The name of PHD2's selected profile.

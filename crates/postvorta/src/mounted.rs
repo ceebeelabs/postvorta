@@ -226,7 +226,7 @@ pub(crate) async fn attach(
         support,
     };
     // The calibration record is read here: not on the runtime's thread, where a
-    // stalled disk would hold Stop.
+    // stalled disk would hold Stop until the read is given up (ADR 0095).
     let (deadlines, settle, limits) = (setup.deadlines, setup.settle, setup.limits);
     let claimed = client.clone();
     let journal = Arc::new(journal.map_or_else(Detachable::none, Detachable::new));
