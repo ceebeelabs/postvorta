@@ -168,6 +168,9 @@ struct Inner {
     /// The connection the operator confirmed `set_connected` for. Unset by
     /// use, so that one confirmation is one attempt.
     confirmed: Option<u64>,
+    /// Counts [`Control::revoke_connect_confirmation`], so that an attempt
+    /// that has used its confirmation sends nothing more after one.
+    connect_revocations: u64,
     /// The connection the operator confirmed that `guide` and `dither` may be
     /// sent on. Not used up by a command, but unset by any whose end is not
     /// known, and by a loss.
@@ -486,6 +489,15 @@ enum CallError {
 
 type Authorize<'a> = &'a (dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync);
 
+/// A count read earlier: a request is not queued once it has moved on.
+#[derive(Clone, Copy)]
+enum Since {
+    /// [`Inner::breaks`].
+    Break(u64),
+    /// [`Inner::connect_revocations`].
+    Revocation(u64),
+}
+
 /// The reading side of the connection to PHD2. Clones share it.
 /// [`Client::standing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,6 +569,7 @@ impl Client {
                     observed: Observed::all(Why::NeverReported),
                     read_on: None,
                     confirmed: None,
+                    connect_revocations: 0,
                     guiding_confirmed: None,
                     scale_confirmed: None,
                     recalibration_confirmed: None,
@@ -807,17 +820,7 @@ impl Client {
         params: Option<Value>,
         within: Duration,
     ) -> Result<Value, CallError> {
-        self.call_guarded(method, params, within, None).await
-    }
-
-    async fn call_guarded(
-        &self,
-        method: &str,
-        params: Option<Value>,
-        within: Duration,
-        token: Option<Token>,
-    ) -> Result<Value, CallError> {
-        self.call_authorized(method, params, within, token, None, None)
+        self.call_authorized(method, params, within, None, None, None)
             .await
     }
 
@@ -831,7 +834,7 @@ impl Client {
         within: Duration,
         token: Option<Token>,
         authorize: Option<Authorize<'_>>,
-        breaks: Option<u64>,
+        since: Option<Since>,
     ) -> Result<Value, CallError> {
         let (id, answer, deadline) = {
             let mut inner = self.shared.lock();
@@ -840,7 +843,12 @@ impl Client {
                     "information from PHD2 was lost; nothing was sent".to_string(),
                 ));
             }
-            if breaks.is_some_and(|seen| inner.breaks != seen) {
+            let moved_on = match since {
+                Some(Since::Break(seen)) => inner.breaks != seen,
+                Some(Since::Revocation(seen)) => inner.connect_revocations != seen,
+                None => false,
+            };
+            if moved_on {
                 return Err(CallError::Withdrawn);
             }
             let Some(connection) = &inner.connection else {
@@ -1080,17 +1088,24 @@ impl Control {
         Ok(())
     }
 
-    /// Drops the confirmation of [`Control::confirm_connect`] if no attempt
-    /// has used it. Nothing is sent.
+    /// Withdraws the confirmation of [`Control::confirm_connect`]. An attempt
+    /// that has not used it is refused, and one that has queues no further
+    /// `set_profile` or `set_connected`. A request already queued is not
+    /// called back. Nothing is sent.
     pub fn revoke_connect_confirmation(&self) {
-        self.client.shared.lock().confirmed = None;
+        let mut inner = self.client.shared.lock();
+        inner.confirmed = None;
+        inner.connect_revocations += 1;
     }
 
-    fn spend_confirmation(&self) -> bool {
+    /// Uses up the confirmation, if there is one for this connection. What the
+    /// attempt then sends goes by the returned count of revocations.
+    fn spend_confirmation(&self) -> Option<Since> {
         let mut inner = self.client.shared.lock();
         let current = inner.connection.as_ref().map(|c| c.generation);
         let confirmed = inner.confirmed.take();
-        current.is_some() && confirmed == current
+        (current.is_some() && confirmed == current)
+            .then_some(Since::Revocation(inner.connect_revocations))
     }
 
     async fn select_and_connect(&self, name: &str) -> Outcome {
@@ -1145,13 +1160,13 @@ impl Control {
             ));
         }
         if !connected {
-            if !self.spend_confirmation() {
+            let Some(since) = self.spend_confirmation() else {
                 return Outcome::Refused(
                     "connecting PHD2's equipment needs the operator's confirmation \
                      on this connection; nothing was changed"
                         .to_string(),
                 );
-            }
+            };
             let uncertain = |what: &str, why: CallError| match why {
                 CallError::Withdrawn => Outcome::Failed(format!("{what}: withdrawn")),
                 CallError::Refused(m) => Outcome::Failed(format!("{what}: PHD2 refused: {m}")),
@@ -1175,7 +1190,14 @@ impl Control {
             }
             if !right_profile
                 && let Err(why) = client
-                    .call_guarded("set_profile", Some(json!([wanted])), read, Some(token))
+                    .call_authorized(
+                        "set_profile",
+                        Some(json!([wanted])),
+                        read,
+                        Some(token),
+                        None,
+                        Some(since),
+                    )
                     .await
             {
                 return uncertain("selecting the profile", why);
@@ -1185,7 +1207,14 @@ impl Control {
                 return lost();
             }
             if let Err(why) = client
-                .call_guarded("set_connected", Some(json!([true])), connect, Some(token))
+                .call_authorized(
+                    "set_connected",
+                    Some(json!([true])),
+                    connect,
+                    Some(token),
+                    None,
+                    Some(since),
+                )
                 .await
             {
                 return uncertain("connecting the equipment", why);
@@ -1578,7 +1607,7 @@ impl Control {
                 shared.deadlines.read,
                 Some(token),
                 Some(authorize),
-                Some(breaks),
+                Some(Since::Break(breaks)),
             )
             .await;
         match reply {
@@ -1984,11 +2013,13 @@ mod tests {
                 client.connect(Duration::from_secs(5)).await.unwrap();
                 let (mut server, _) = listener.accept().await.unwrap();
                 let token = client.shared.lock().token().unwrap();
-                let call = client.call_guarded(
+                let call = client.call_authorized(
                     "set_connected",
                     Some(json!([true])),
                     Duration::from_secs(2),
                     Some(token),
+                    None,
+                    None,
                 );
                 let mut call = pin!(call);
                 // Polled once: the command is queued, and the writer has not
