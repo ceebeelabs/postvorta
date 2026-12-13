@@ -2145,6 +2145,26 @@ fn the_operator_confirms_the_mount_with_no_session_and_the_cutoff_acts() {
     rig.alerted(false);
 }
 
+/// Issue #578: the claim with no session tells of a calibration record that
+/// cannot be read, as a session's does, and says nothing where there is none.
+#[test]
+fn a_claim_with_no_session_tells_of_a_calibration_record_that_cannot_be_read() {
+    for unreadable in [false, true] {
+        let rig = Rig::tracking_with_no_session();
+        if unreadable {
+            let record = rig.core.home.support().join("calibration.json");
+            fs::write(record, "{\"version\":").unwrap();
+        }
+        let before = commanded(&rig.core.server, MOUNT);
+        rig.claim_with_no_session();
+        rig.prompt("mount_state");
+        let messages = rig.core.state()["messages"].to_string();
+        let said = messages.contains("the stored calibration record cannot be read");
+        assert_eq!(said, unreadable, "{messages}");
+        assert_eq!(commanded(&rig.core.server, MOUNT), before);
+    }
+}
+
 #[test]
 fn a_mount_not_confirmed_with_no_session_is_sent_nothing_and_stop_withdraws_the_question() {
     let rig = Rig::tracking_with_no_session();
