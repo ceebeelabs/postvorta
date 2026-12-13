@@ -732,6 +732,10 @@ pub trait GuiderControl: Send + Sync {
     /// moves the mount, on the current connection. One `guide` with
     /// `recalibrate: true` uses it up. It lapses with the connection.
     fn confirm_recalibration(&self) -> Result<(), String>;
+    /// Drops the confirmation of [`GuiderControl::confirm_recalibration`] if
+    /// no `guide` has used it, so that the next one needs a new answer. Only
+    /// the gate calls it, on a Stop. It sends nothing and does not wait.
+    fn revoke_recalibration_confirmation(&self);
     /// Records the operator's check in PHD2 that the calibration just made
     /// is saved with `pier_side`. It takes effect only for a calibration
     /// that this control started and saw complete, with the mount on the
