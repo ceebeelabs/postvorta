@@ -2025,6 +2025,11 @@ fn a_read_of_the_record_that_does_not_return_is_given_up() {
         drop((_client, control));
         server.forget_received();
 
+        // A store of its own: the first client's holds on it are not counted.
+        let store = Arc::new(Kept {
+            record: Mutex::new(store.record()),
+            ..Kept::default()
+        });
         let (begun, has_begun) = channel();
         let (release, held) = channel();
         *store.hold_load.lock().unwrap() = Some((begun, held));
@@ -2033,9 +2038,18 @@ fn a_read_of_the_record_that_does_not_return_is_given_up() {
         let warning = client.record_warning().expect("the operator is told");
         let why = "the read did not return within 0.2 s";
         assert!(warning.contains(why), "{warning}");
-        // The record is there and fits, but was not read.
+        // The record is there and fits, but was not read in time.
+        // Held by the test, the client and the read, which lets go of the
+        // store only after it has handed over what it read.
+        assert_eq!(Arc::strong_count(&store), 3);
         release.send(()).unwrap();
+        let deadline = Instant::now() + LONG;
+        while Arc::strong_count(&store) > 2 {
+            assert!(Instant::now() < deadline, "the read did not end");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(client.recorded_pier_side(), None);
+        assert_eq!(client.record_warning(), Some(warning));
         offers_recalibration(
             control.guide(SETTLE, false, SIDE, &ALLOW).await,
             RecalibrationOffer::RecordUnreadable {
