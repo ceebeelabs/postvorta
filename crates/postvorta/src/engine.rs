@@ -112,8 +112,9 @@ pub(crate) const LIST_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long one file operation on the data root may take while a session is
 /// opened, or a decision on it recorded, before that is given up (ADR 0093).
-/// The calibration record's save, read and removal are given the same (ADR
-/// 0094, ADR 0095). A choice, not a measurement.
+/// In an open session one that takes longer is alerted and waited for (ADR
+/// 0097). The calibration record's save, read and removal are given the same
+/// (ADR 0094, ADR 0095). A choice, not a measurement.
 pub(crate) const DISK_LIMIT: Duration = Duration::from_secs(10);
 
 /// Runs the calibration record's save and waits for it, but no longer than
@@ -611,6 +612,8 @@ pub(crate) struct Engine {
     disk_limit: Duration,
     view: View,
     live: Option<Box<Live>>,
+    /// What watches the journal and frame files of the open session.
+    open_disk: Option<Watch>,
     resolving: Option<Resolving>,
     awake: KeepAwake,
     /// How many sessions were opened, or tried, in this run. Keeping the Mac
@@ -668,6 +671,7 @@ impl Engine {
             disk_limit: DISK_LIMIT,
             view: View::empty(),
             live: None,
+            open_disk: None,
             resolving: None,
             awake,
             openings: 0,
@@ -1010,6 +1014,7 @@ impl Engine {
     /// Closes what is open. Nothing is sent.
     fn close(&mut self) {
         self.live = None;
+        self.open_disk = None;
         // A confirmed mount keeps its cutoff. Any other could be sent
         // nothing, so its claim is dropped.
         if let Some(mount) = self.mount.take() {
@@ -1283,6 +1288,10 @@ impl Engine {
                 );
                 let opened = self.during(watch.bounded(limit, opening)).await;
                 let opened = opened.and_then(|opened| opened);
+                // Before the listing, which the session does not wait for.
+                if opened.is_ok() {
+                    self.open_disk = Some(watch);
+                }
                 let listing = sessions(&self.lister, &self.config, self.list_limit);
                 let listed = self.during(listing).await;
                 self.listed(listed);
@@ -1309,7 +1318,10 @@ impl Engine {
                 let opened = self.during(watch.bounded(limit, opening)).await;
                 let opened = opened.and_then(|opened| opened);
                 match opened {
-                    Ok(Reopened::Ready(opened)) => return Ok(self.reopened(*opened, stops)),
+                    Ok(Reopened::Ready(opened)) => {
+                        self.open_disk = Some(watch);
+                        return Ok(self.reopened(*opened, stops));
+                    }
                     Ok(Reopened::Stops {
                         report,
                         plan,
@@ -2805,6 +2817,42 @@ impl Engine {
         })
     }
 
+    /// The alert while an operation on the open session's data root has not
+    /// returned within the limit (ADR 0097). It is only said: nothing is given
+    /// up or sent because of it.
+    fn disk_alert(&self) -> Option<String> {
+        let limit = self.disk_limit;
+        if !self.open_disk.as_ref()?.unanswered(limit) {
+            return None;
+        }
+        let mut alert = format!(
+            "The disk is not answering: an operation on the data root has not returned within \
+             {} s, and the sequence is waiting on it. Nothing more is exposed or saved until the \
+             disk answers",
+            limit.as_secs()
+        );
+        if self.config.mount.is_none() {
+            alert.push('.');
+            return Some(alert);
+        }
+        // Not said of a cutoff that would leave the mount tracking: one that
+        // cannot act, or has no limit where the mount is.
+        let cutoff = [&self.mount, &self.held]
+            .into_iter()
+            .flatten()
+            .any(|mount| {
+                mount.cutoff_can_act()
+                    && !matches!(mount.gate().second_side(), SecondSide::Unlimited(_))
+            });
+        alert.push_str(", and a flip that is due is not sent. ");
+        alert.push_str(if cutoff {
+            "The tracking cutoff still turns tracking off."
+        } else {
+            "No tracking cutoff can act on the mount now: check it."
+        });
+        Some(alert)
+    }
+
     /// What the state says of keeping the Mac awake. It is asked for here, so
     /// that it follows every change of the status and of the mount.
     fn awake_state(&mut self) -> Value {
@@ -2922,6 +2970,7 @@ impl Engine {
             "camera_ranges": snapshot::camera_ranges(seen.camera.as_ref()),
             "mount": mount,
             "keep_awake": keep_awake,
+            "data_root": json!({ "alert": self.disk_alert() }),
             "capture_path": json!({
                 "stopped": self.path_stopped.is_some(),
                 "why": self.path_stopped,

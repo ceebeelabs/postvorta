@@ -498,12 +498,14 @@ function render() {
     byId("reach").className = network ? "warn" : "";
   });
   pathStopped = state.capture_path?.stopped === true;
-  draw("alerts", [state.capture_path, network, awake, state.mount.alert, side, state.mount.cutoff, state.mount.cutoff_in_force, state.mount.cutoff_without_phd2, state.cutoff_alerts], () => {
+  draw("alerts", [state.capture_path, network, awake, state.mount.alert, side, state.mount.cutoff, state.mount.cutoff_in_force, state.mount.cutoff_without_phd2, state.cutoff_alerts, state.data_root], () => {
     const parts = [];
     // Stays until the restart; it is not a message that scrolls away.
     if (state.capture_path?.stopped) {
       parts.push(el("p", `The capture path has stopped: ${state.capture_path.why}. Nothing more is captured: restart Postvorta to go on.`, "alert"));
     }
+    // Stays until the disk answers.
+    if (state.data_root?.alert) parts.push(el("p", state.data_root.alert, "alert"));
     // The operator switched this on; the token and this page travel unprotected.
     if (network) {
       parts.push(el("p", "Postvorta is reachable from the network, over plain HTTP: anyone on that network can read the token and what this page shows, and the browser sends the token cookie to every service on this name, whatever its port.", "warn"));
