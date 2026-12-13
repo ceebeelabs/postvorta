@@ -227,7 +227,7 @@ pub trait Pointing<C: Camera>: Send + Sync {
     /// never cuts `work` short.
     fn watch<W: Future + Send>(
         &self,
-        journal: &Arc<Journal>,
+        journal: &Journal,
         exposure: Watched,
         timer: &impl Timer,
         work: W,
@@ -239,7 +239,7 @@ pub trait Pointing<C: Camera>: Send + Sync {
     /// frame was committed, and `block` and `dither_every` say when to dither.
     fn after(
         &mut self,
-        journal: &Arc<Journal>,
+        journal: &Journal,
         exposure: Watched,
         saved: bool,
         block: usize,
@@ -295,7 +295,7 @@ impl<C: Camera> Pointing<C> for Unpointed {
 
     async fn watch<W: Future + Send>(
         &self,
-        _journal: &Arc<Journal>,
+        _journal: &Journal,
         _exposure: Watched,
         _timer: &impl Timer,
         work: W,
@@ -308,7 +308,7 @@ impl<C: Camera> Pointing<C> for Unpointed {
 
     async fn after(
         &mut self,
-        _journal: &Arc<Journal>,
+        _journal: &Journal,
         _exposure: Watched,
         _saved: bool,
         _block: usize,
@@ -412,7 +412,7 @@ impl<C: Camera, P: Pointing<C>> Pointing<C> for Option<P> {
 
     async fn watch<W: Future + Send>(
         &self,
-        journal: &Arc<Journal>,
+        journal: &Journal,
         exposure: Watched,
         timer: &impl Timer,
         work: W,
@@ -428,7 +428,7 @@ impl<C: Camera, P: Pointing<C>> Pointing<C> for Option<P> {
 
     async fn after(
         &mut self,
-        journal: &Arc<Journal>,
+        journal: &Journal,
         exposure: Watched,
         saved: bool,
         block: usize,
@@ -1419,7 +1419,7 @@ where
 
     async fn watch<W: Future + Send>(
         &self,
-        journal: &Arc<Journal>,
+        journal: &Journal,
         exposure: Watched,
         timer: &impl Timer,
         work: W,
@@ -1439,7 +1439,7 @@ where
 
     async fn after(
         &mut self,
-        journal: &Arc<Journal>,
+        journal: &Journal,
         exposure: Watched,
         saved: bool,
         block: usize,

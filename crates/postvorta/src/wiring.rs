@@ -37,7 +37,7 @@ use postvorta_store::calibration::CalibrationFile;
 use postvorta_store::commit::{Frames, Unclaimed};
 use postvorta_store::fs::FileSystem;
 use postvorta_store::journal::{
-    Entry, Environment, Journal, Record, RecordedStep, Repair, SessionStart,
+    Entry, Environment, Held, Journal, Record, RecordedStep, Repair, SessionStart,
 };
 use postvorta_store::reconcile::{
     Acceptance, Report, Resolution, ResolveError, accept, reconcile, resolve,
@@ -62,7 +62,7 @@ impl Aside for BlockingThreads {
 
 /// A session that is open for capture.
 pub struct Session {
-    pub journal: Arc<Journal>,
+    pub journal: Held,
     /// What its frames and its unclaimed images are committed through.
     frames: Arc<Frames>,
     /// Keeps the images that no exposure waits for. Keep a clone before the
@@ -197,7 +197,7 @@ pub async fn new_session(
         let plan = start.plan.clone();
         let lock = files.lock(&data_root).map_err(failed)?;
         let journal = Journal::create(lock, environment, id, run, start).map_err(failed)?;
-        let journal = Arc::new(journal);
+        let journal = Held::new(journal);
         let frames = Frames::new(journal.clone(), files);
         Ok(Session {
             unclaimed: keeper(&frames)?,
@@ -239,7 +239,7 @@ pub async fn open_session(
                 frames: planned,
             });
         }
-        let journal = Arc::new(journal);
+        let journal = Held::new(journal);
         let frames = Frames::new(journal.clone(), files);
         Ok(Session {
             unclaimed: keeper(&frames)?,
@@ -731,12 +731,11 @@ impl Clock for MonotonicClock {
 }
 
 /// The only holder of the mount's commands (ADR 0029).
-pub type MountGate<J = Arc<Journal>> =
-    MotionGate<IndiMountControl, J, IndiMountStatus, MonotonicClock>;
+pub type MountGate<J = Held> = MotionGate<IndiMountControl, J, IndiMountStatus, MonotonicClock>;
 
 /// The mount's gate with PHD2's client attached: a go-to stops PHD2's capture
 /// first, and guide and dither go through the gate (ADR 0016, ADR 0029).
-pub type GuidedMountGate<J = Arc<Journal>> = MotionGate<
+pub type GuidedMountGate<J = Held> = MotionGate<
     IndiMountControl,
     J,
     IndiMountStatus,
@@ -931,7 +930,7 @@ pub fn start_mount_with_cutoff<J: IntentJournal + 'static>(
 /// The mount's gate with the task that keeps it current, which stops when
 /// this is dropped. The gate is not made without the task: a deadline that
 /// passes is noticed only when the gate is given the reports again.
-pub struct RunningMount<G = NoGuider, J = Arc<Journal>> {
+pub struct RunningMount<G = NoGuider, J = Held> {
     pub gate: Arc<MotionGate<IndiMountControl, J, IndiMountStatus, MonotonicClock, G>>,
     keeper: tokio::task::JoinHandle<()>,
 }
@@ -999,7 +998,7 @@ fn utc_now() -> Result<Utc, GoToError> {
 
 /// What a go-to to the J2000 `target` would do now, to show the operator.
 pub fn predict_go_to<G: Attachment>(
-    gate: &MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>,
+    gate: &MotionGate<IndiMountControl, Held, IndiMountStatus, MonotonicClock, G>,
     target: J2000,
 ) -> Result<Prediction, GoToError> {
     let at = utc_now()?;
@@ -1009,7 +1008,7 @@ pub fn predict_go_to<G: Attachment>(
 /// A go-to to the J2000 `target`, converted to the epoch of date at the time
 /// of the system clock now and sent through the gate ([`goto::goto`]).
 pub async fn go_to<G: Attachment>(
-    gate: &MotionGate<IndiMountControl, Arc<Journal>, IndiMountStatus, MonotonicClock, G>,
+    gate: &MotionGate<IndiMountControl, Held, IndiMountStatus, MonotonicClock, G>,
     target: J2000,
     approved_side: Option<PierSide>,
     command_id: Option<&str>,

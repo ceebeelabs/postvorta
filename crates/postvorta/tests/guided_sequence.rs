@@ -58,7 +58,7 @@ const POLL: Duration = Duration::from_millis(50);
 
 type Gate = postvorta_motion::MotionGate<
     IndiMountControl,
-    Arc<postvorta_store::journal::Journal>,
+    postvorta_store::journal::Held,
     IndiMountStatus,
     postvorta::wiring::MonotonicClock,
     Guided<Control, Phd2Client>,
@@ -66,7 +66,7 @@ type Gate = postvorta_motion::MotionGate<
 
 type Points = Pointed<
     IndiMountControl,
-    Arc<postvorta_store::journal::Journal>,
+    postvorta_store::journal::Held,
     IndiMountStatus,
     postvorta::wiring::MonotonicClock,
     Control,

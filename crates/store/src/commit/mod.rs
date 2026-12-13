@@ -35,7 +35,7 @@ use crate::crash::{self, CrashPoint};
 use crate::folders::{self, NameError, Unprepared};
 use crate::fs::{FileSystem, FrameFile};
 use crate::journal::reply::{self, Reply};
-use crate::journal::{Busy, Durations, Entry, Held, Journal, Pending};
+use crate::journal::{Busy, Durations, Entry, Held, Pending};
 use file::Tally;
 pub use unclaimed::{Notice, Unclaimed};
 
@@ -60,7 +60,7 @@ fn frame_length(width: u32, height: u32) -> u64 {
 /// Commits the frames of one session. Every call blocks: use the frame thread,
 /// never an async executor's (ADR 0030).
 pub struct Frames {
-    /// Let go of on a thread of its own, whoever drops the frames last.
+    /// Let go of off the dropping thread, where the frames are its last holder.
     journal: Held,
     files: Box<dyn FileSystem>,
     /// The destination folders this run has made durable.
@@ -267,19 +267,19 @@ fn milliseconds(since: Instant) -> u64 {
 }
 
 impl Frames {
-    pub fn new(journal: Arc<Journal>, files: Box<dyn FileSystem>) -> Arc<Self> {
-        Self::build(journal, files, true)
+    pub fn new(journal: impl Into<Held>, files: Box<dyn FileSystem>) -> Arc<Self> {
+        Self::build(journal.into(), files, true)
     }
 
     /// As [`Frames::new`], without the free-space preflight. Only for the
     /// bench harness, which has to fill a volume.
-    pub fn without_preflight(journal: Arc<Journal>, files: Box<dyn FileSystem>) -> Arc<Self> {
-        Self::build(journal, files, false)
+    pub fn without_preflight(journal: impl Into<Held>, files: Box<dyn FileSystem>) -> Arc<Self> {
+        Self::build(journal.into(), files, false)
     }
 
-    fn build(journal: Arc<Journal>, files: Box<dyn FileSystem>, preflight: bool) -> Arc<Self> {
+    fn build(journal: Held, files: Box<dyn FileSystem>, preflight: bool) -> Arc<Self> {
         Arc::new(Self {
-            journal: Held::new(journal),
+            journal,
             files,
             prepared: Mutex::new(HashSet::new()),
             stopped: AtomicBool::new(false),
