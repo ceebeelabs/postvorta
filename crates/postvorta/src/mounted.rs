@@ -35,7 +35,7 @@ use postvorta_motion::{
 use postvorta_phd2::{
     Client as Phd2Client, Control as Phd2Control, Expected, Standing as Phd2Standing,
 };
-use postvorta_store::journal::{Detachable, Held};
+use postvorta_store::journal::{Detachable, Entry, Held};
 use postvorta_store::reconcile::AnsweredRecord;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -100,8 +100,9 @@ pub(crate) enum News {
     NotRecorded(&'static str, String),
     /// Something for the operator to read.
     Said(String),
-    /// What became of a save of the calibration record that was given up.
-    CalibrationSaved(Result<(), String>),
+    /// What became of a save of the calibration record that was given up, and
+    /// the answer that asked for it.
+    CalibrationSaved(Result<(), String>, Box<UnrecordedAnswer>),
     /// The record of an answer is written, in this session's journal.
     Answered(SessionId, Box<AnsweredRecord>),
     /// What became of the Stop of this press.
@@ -110,6 +111,16 @@ pub(crate) enum News {
         mount: Outcome,
         guider: Outcome,
     },
+}
+
+/// An operator's answer that was not recorded when it was given, since what it
+/// asked for had not returned.
+pub(crate) struct UnrecordedAnswer {
+    pub(crate) answered: Entry,
+    pub(crate) given: std::time::SystemTime,
+    /// The journal of the session it was given in. It holds nothing once that
+    /// session is closed.
+    pub(crate) journal: Arc<Detachable>,
 }
 
 /// The mount and PHD2 as claimed for a session. Dropping it stops the cutoff
@@ -408,6 +419,11 @@ impl Mount {
         // What keeps PHD2 connected for a session reads from it too.
         self.leave_guider();
         drop(self.journal.detach());
+    }
+
+    /// The journal of the claim's session, for as long as it is open.
+    pub(crate) fn journal(&self) -> Arc<Detachable> {
+        self.journal.clone()
     }
 
     pub(crate) fn report(&self) -> MountReport {

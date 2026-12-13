@@ -66,7 +66,7 @@ use crate::commands::{Command, Commands, Inbox, Job, Reply};
 use crate::config::{Config, Device, MountSetup, StepDeadlines};
 use crate::data_root::Watch;
 use crate::keep_awake::{Awake, KeepAwake};
-use crate::mounted::{self, Mount, Needs, News, Points, Question};
+use crate::mounted::{self, Mount, Needs, News, Points, Question, UnrecordedAnswer};
 use crate::preview::Previews;
 use crate::snapshot;
 use crate::token;
@@ -610,6 +610,9 @@ pub(crate) struct Engine {
     disk: Files,
     /// [`DISK_LIMIT`], which a test may change.
     disk_limit: Duration,
+    /// Run by the thread that saves the calibration record, before it saves.
+    /// It does nothing but in a test.
+    before_save: Arc<dyn Fn() + Send + Sync>,
     view: View,
     live: Option<Box<Live>>,
     /// What watches the journal and frame files of the open session.
@@ -669,6 +672,7 @@ impl Engine {
             list_limit: LIST_LIMIT,
             disk: Arc::new(|| Box::new(Disk)),
             disk_limit: DISK_LIMIT,
+            before_save: Arc::new(|| {}),
             view: View::empty(),
             live: None,
             open_disk: None,
@@ -701,6 +705,12 @@ impl Engine {
     pub(crate) fn open_with(&mut self, disk: Files, limit: Duration) {
         self.disk = disk;
         self.disk_limit = limit;
+    }
+
+    /// Runs `hold` in each save of the calibration record, before it saves.
+    #[cfg(test)]
+    pub(crate) fn before_calibration_save(&mut self, hold: Arc<dyn Fn() + Send + Sync>) {
+        self.before_save = hold;
     }
 
     #[cfg(test)]
@@ -898,7 +908,7 @@ impl Engine {
                 self.view.say(format!("{what} not recorded: {why}"));
             }
             News::Said(text) => self.view.say(text),
-            News::CalibrationSaved(Ok(())) => {
+            News::CalibrationSaved(Ok(()), unrecorded) => {
                 if self.calibration_recorded() {
                     self.view.withdraw_calibration_check();
                 }
@@ -906,8 +916,10 @@ impl Engine {
                     "the calibration record's save, given up earlier, has returned: the \
                      calibration is saved",
                 );
+                self.record_late(*unrecorded);
             }
-            News::CalibrationSaved(Err(why)) => self.view.say(format!(
+            // The answer was not taken, so there is no record of it.
+            News::CalibrationSaved(Err(why), _) => self.view.say(format!(
                 "the calibration record's save, given up earlier, has returned: {why}"
             )),
             News::Answered(session, record) => {
@@ -1897,10 +1909,29 @@ impl Engine {
         }
     }
 
+    /// Records an answer that has only now been taken, in the journal of the
+    /// session it was given in and no other.
+    fn record_late(&self, unrecorded: UnrecordedAnswer) {
+        let UnrecordedAnswer {
+            answered,
+            given,
+            journal,
+        } = unrecorded;
+        match journal.held() {
+            Some(journal) => write_answer(self.news.clone(), &journal, answered, Some(given)),
+            None => {
+                let why = "its session was closed before the calibration record's save returned";
+                let _ = self
+                    .news
+                    .send(News::NotRecorded(ANSWER_RECORD, why.to_owned()));
+            }
+        }
+    }
+
     /// Submits `answered` to the run's log. Nothing waits for the write: a
     /// failure is told to the operator and changes nothing else.
     fn record_without_session(&self, answered: Entry) {
-        const WHAT: &str = "the readings your answer was given with were";
+        const WHAT: &str = ANSWER_RECORD;
         let log = self.answer_log.get_or_init(|| {
             let environment = recording(self.writers.clone());
             let root = self.config.data_root.clone();
@@ -2051,16 +2082,27 @@ impl Engine {
                 self.flip(prompt, stops).await
             }
             Ask::CalibrationSide(side) => {
-                let gate = self.mount.as_ref().ok_or(ANSWERED)?.gate().clone();
+                let mount = self.mount.as_ref().ok_or(ANSWERED)?;
+                let gate = mount.gate().clone();
+                // For the record, if the save returns only after it is given up.
+                let unrecorded = Box::new(UnrecordedAnswer {
+                    answered: answered.clone(),
+                    given: SystemTime::now(),
+                    journal: mount.journal(),
+                });
                 // The record is synced to disk: not on the runtime's thread,
                 // where a stalled disk would hold Stop and the cutoff, and not
                 // waited for without end.
                 let news = self.news.clone();
+                let hold = self.before_save.clone();
                 let saving = save_within(
                     self.disk_limit,
-                    move || gate.confirm_calibration_side(side),
+                    move || {
+                        hold();
+                        gate.confirm_calibration_side(side)
+                    },
                     move |result| {
-                        let _ = news.send(News::CalibrationSaved(result));
+                        let _ = news.send(News::CalibrationSaved(result, unrecorded));
                     },
                 );
                 if let Err(why) = self.during(saving).await {
@@ -3010,6 +3052,9 @@ impl Engine {
 
 const ANSWERED: &str = "the prompt was already answered or withdrawn";
 
+/// What is said not to be recorded when an answer's record cannot be written.
+const ANSWER_RECORD: &str = "the readings your answer was given with were";
+
 /// What is said of lights skipped earlier (ADR 0070).
 const PLANNED_AGAIN: &str = "lights skipped earlier are planned again";
 
@@ -3298,28 +3343,42 @@ fn noting(
     answered: Option<Entry>,
 ) -> impl FnOnce(&Journal) + Send + use<> {
     move |journal| {
-        let Some(answered) = answered else {
-            return;
-        };
-        let what = match answered {
-            Entry::LightsSkipped { .. } => "the skip of the lights was",
-            _ => "the readings your answer was given with were",
-        };
-        let command_id = match &answered {
-            Entry::OperatorAnswered { command_id, .. } => Some(command_id.clone()),
-            _ => None,
-        };
-        let session = journal.session();
-        let answers = journal.written_answers();
-        let written = journal.append(answered);
-        tokio::spawn(async move {
-            if let Err(error) = written.await {
-                let _ = news.send(News::NotRecorded(what, error.to_string()));
-            } else if let Some(record) = command_id.and_then(|id| answers.of(&id)) {
-                let _ = news.send(News::Answered(session, Box::new(record)));
-            }
-        });
+        if let Some(answered) = answered {
+            write_answer(news, journal, answered, None);
+        }
     }
+}
+
+/// Submits `answered` to `journal`. The record's time is `given` where the
+/// answer was given before now, and the time of writing otherwise.
+fn write_answer(
+    news: UnboundedSender<News>,
+    journal: &Journal,
+    answered: Entry,
+    given: Option<SystemTime>,
+) {
+    let what = match answered {
+        Entry::LightsSkipped { .. } => "the skip of the lights was",
+        _ => ANSWER_RECORD,
+    };
+    let command_id = match &answered {
+        Entry::OperatorAnswered { command_id, .. } => Some(command_id.clone()),
+        _ => None,
+    };
+    let session = journal.session();
+    let answers = journal.written_answers();
+    let written = match given {
+        // A clock set back since gives the time of writing.
+        Some(given) => journal.append_noticed(answered, given.elapsed().unwrap_or_default()),
+        None => journal.append(answered),
+    };
+    tokio::spawn(async move {
+        if let Err(error) = written.await {
+            let _ = news.send(News::NotRecorded(what, error.to_string()));
+        } else if let Some(record) = command_id.and_then(|id| answers.of(&id)) {
+            let _ = news.send(News::Answered(session, Box::new(record)));
+        }
+    });
 }
 
 /// A reading of a device that was never read.
