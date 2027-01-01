@@ -108,8 +108,10 @@ impl Inner {
                 device,
                 name,
                 state,
+                accepted,
             } => {
                 let outcome = match state {
+                    Some(LightState::Busy) if accepted => Outcome::Done,
                     Some(LightState::Busy) => return,
                     Some(LightState::Ok) => Outcome::Done,
                     Some(LightState::Alert) => {
@@ -330,9 +332,9 @@ impl Client {
         property: &str,
         command: &Command,
         within: Duration,
-        busy_first: bool,
+        how: Answer,
     ) -> impl Future<Output = Outcome> + Send + use<> {
-        let queued = self.queue(device, property, command, within, busy_first);
+        let queued = self.queue(device, property, command, within, how);
         async move {
             let (answer, deadline) = match queued {
                 Ok(queued) => queued,
@@ -352,7 +354,7 @@ impl Client {
         name: &str,
         command: &Command,
         within: Duration,
-        busy_first: bool,
+        how: Answer,
     ) -> Result<(oneshot::Receiver<Outcome>, Instant), Outcome> {
         let refused = |why: String| Outcome::Refused(why);
         let mut inner = self.shared.lock();
@@ -391,7 +393,8 @@ impl Client {
         property.pending = Some(Pending {
             deadline,
             reported: false,
-            busy_first,
+            busy_first: how == Answer::BusyFirst,
+            accept_busy: how == Answer::Busy,
         });
         if overlaps {
             let why = "an earlier command to this property was unanswered, so no answer can be told apart";
@@ -544,7 +547,7 @@ impl DeviceHandle {
         within: Duration,
     ) -> impl Future<Output = Outcome> + Send + use<> {
         self.client
-            .send(&self.device, property, &command, within, false)
+            .send(&self.device, property, &command, within, Answer::Final)
     }
 
     /// Like [`send`](Self::send) for a command that the device answers Busy
@@ -559,6 +562,34 @@ impl DeviceHandle {
         within: Duration,
     ) -> impl Future<Output = Outcome> + Send + use<> {
         self.client
-            .send(&self.device, property, &command, within, true)
+            .send(&self.device, property, &command, within, Answer::BusyFirst)
     }
+
+    /// Like [`send`](Self::send) for a command that the device answers Busy
+    /// at once and keeps Busy until the work is done: a Busy update after
+    /// the command is sent is the answer, and ends the wait as Done, as an Ok
+    /// does. A Busy the property already had is not. An Alert ends it as in
+    /// `send`. The device's later Ok is not waited for, and the property is
+    /// left free for the next command.
+    pub fn send_until_busy(
+        &self,
+        property: &str,
+        command: Command,
+        within: Duration,
+    ) -> impl Future<Output = Outcome> + Send + use<> {
+        self.client
+            .send(&self.device, property, &command, within, Answer::Busy)
+    }
+}
+
+/// What counts as the device's answer to a command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// Ok, Alert or Idle.
+    Final,
+    /// As `Final`, but an Ok or Idle before the device has reported Busy is
+    /// not the answer.
+    BusyFirst,
+    /// As `Final`, and a Busy is the answer too.
+    Busy,
 }

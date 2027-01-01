@@ -115,6 +115,10 @@ pub(crate) struct Pending {
     /// tracking, and answers a go-to it accepts with Busy (docs/02-mount.md,
     /// "Go-to answers").
     pub busy_first: bool,
+    /// The command is a cooler target: the device answers it Busy and keeps
+    /// the property Busy until the target is reached, so a Busy update after
+    /// the command is its answer (docs/01-indi.md, "Cooling").
+    pub accept_busy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +162,8 @@ pub(crate) enum Change {
         device: String,
         name: String,
         state: Option<LightState>,
+        /// A Busy that answers a command sent to accept one.
+        accepted: bool,
     },
     /// The property, or the whole device when `name` is `None`, is gone.
     Deleted {
@@ -488,7 +494,15 @@ impl Snapshot {
         if state.is_none() && property.pending.is_some() {
             self.unattributable.insert(key.clone());
         }
+        let mut accepted = false;
         match (state, &mut property.pending) {
+            (Some(LightState::Busy), Some(pending))
+                if pending.accept_busy && Instant::now() < pending.deadline =>
+            {
+                // The command is answered; later updates are not its.
+                accepted = true;
+                property.pending = None;
+            }
             (Some(LightState::Busy), Some(pending)) => pending.reported = true,
             (_, pending) => *pending = None,
         }
@@ -496,6 +510,7 @@ impl Snapshot {
             device: key.0,
             name: key.1,
             state,
+            accepted,
         })
     }
 

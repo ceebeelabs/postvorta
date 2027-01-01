@@ -184,14 +184,17 @@ data_root = "/Volumes/Astro/Postvorta"
 # A camera setting (gain, offset), an abort, or switching the cooler off.
 # Bench check: time each command on the real camera until it reports it.
 #camera_command_seconds = 10
-# The cooler's target command: until the camera acknowledges it, not until it
-# reaches the temperature. Bench check: send the target to the real camera and
-# time the acknowledgment.
+# The cooler's target command: until the camera acknowledges it (it reports
+# the property busy or ok) and reports its cooler on, not until it reaches the
+# temperature; the cooldown takes minutes and is not bounded by this. Bench
+# check: send the target to the real camera and time the acknowledgment.
 #cooler_command_seconds = 10
 # The wait for the camera to reach its temperature before an exposure, at most
-# 900 (ADR 0040). It also
-# bounds the cooler command inside the wait. Bench check: cool the real camera
-# from ambient to the target on a warm night and take the longest time.
+# 900 (ADR 0040): the camera must read within the plan's tolerance of the
+# target and settled, which the ZWO driver reports only once it is at the
+# target. It also bounds the cooler command inside the wait. Bench check: cool
+# the real camera from ambient to the target on a warm night and take the
+# longest time.
 #cooling_wait_seconds = 900
 # The start of an exposure: from the command until the camera reports it is
 # exposing. Bench check: send short and long exposures to the real camera and

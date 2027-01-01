@@ -50,7 +50,8 @@ pub struct CameraDeadlines {
     pub connect: Duration,
     /// A setting, an abort or switching the cooler off.
     pub command: Duration,
-    /// Reaching a cooling target.
+    /// The camera answering a cooling target, and reporting its cooler on.
+    /// Not the time the cooling takes.
     pub cooler: Duration,
     /// The camera acknowledging an exposure sent to it.
     pub start: Duration,
@@ -340,32 +341,31 @@ impl IndiCamera {
             return refused("the camera is not reported connected");
         }
         let command = Command::Number(vec![(report::TEMPERATURE.1.to_string(), target)]);
+        let Some(deadline) = Instant::now().checked_add(self.deadlines.cooler) else {
+            return refused("the deadline is out of range");
+        };
+        // The driver answers Busy at once and Ok only at the target, so the
+        // command is answered by either; the temperature is the sequence's to
+        // wait for.
         let sent = self
             .handle
-            .send(report::TEMPERATURE.0, command, self.deadlines.cooler)
+            .send_until_busy(report::TEMPERATURE.0, command, self.deadlines.cooler)
             .await;
         if sent != Outcome::Done {
             return sent;
         }
-        // An Ok may be another command's, and the driver also answers Ok
-        // when a temperature stops changing short of the target.
-        let snapshot = self.snapshot();
-        let temperature = self.temperature(&snapshot);
-        let threshold = self.ramp_threshold(&snapshot);
-        let reached = temperature
-            .settled()
-            .zip(threshold.settled())
-            .is_some_and(|(now, threshold)| (now - target).abs() <= *threshold);
-        if reached && self.cooler(&snapshot).settled() == Some(&CoolerState::On) {
+        // An answer may be another command's, and the driver reports the
+        // cooler on by itself: it is read, with the same deadline.
+        let on = |snapshot: &Snapshot| self.cooler(snapshot).settled() == Some(&CoolerState::On);
+        if connection::wait_for(&self.handle, deadline, on)
+            .await
+            .is_some()
+        {
             return Outcome::Done;
         }
-        Outcome::Unknown(match temperature.settled() {
-            Some(now) => format!(
-                "the camera answered Ok, but reads {now} °C for a target of {target} °C, \
-                 or does not report its cooler on"
-            ),
-            None => "the camera answered Ok but its temperature is unknown".to_string(),
-        })
+        Outcome::Unknown(
+            "the camera answered the cooling target but does not report its cooler on".to_string(),
+        )
     }
 
     async fn cooler_off(&self) -> Outcome {
@@ -428,9 +428,9 @@ impl Camera for IndiCamera {
         outcome
     }
 
-    /// A target is `Done` once the camera answers Ok and reads that
-    /// temperature with its cooler on. Off is `Done` once the cooler reads
-    /// off.
+    /// A target is `Done` once the camera answers it, with Busy or Ok, and
+    /// reads its cooler on, whatever the temperature is: reaching it is the
+    /// caller's to wait for. Off is `Done` once the cooler reads off.
     async fn set_cooler(&self, setting: CoolerSetting) -> Outcome {
         match setting {
             CoolerSetting::TargetCelsius(target) => self.cool_to(target).await,

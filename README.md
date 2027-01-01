@@ -125,7 +125,9 @@ key.
 
 - Set `data_root` to your folder.
 - Name the camera, and the filter wheel or `none = true`, by their INDI names,
-  and set every key under `[deadlines]` that applies.
+  and set every key under `[deadlines]` that applies. `cooler_command_seconds`
+  bounds only the camera acknowledging the cooling target; the cooldown itself
+  is bounded by `cooling_wait_seconds`, so the second is the longer of the two.
 - With a mount, also fill in `[mount]`, `[phd2]`, `[centering]` and
   `[meridian]`, and set `field_height_degrees` or `focal_length_mm` under
   `[solver]`.
