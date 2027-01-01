@@ -1,6 +1,6 @@
 # 0098. Answer the cooler command with the driver's Busy
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2027-01-01
 
 ## Context
