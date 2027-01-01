@@ -22,6 +22,8 @@ The wait for the temperature stays the sequence's: before every exposure the coo
 
 `cooler_command_seconds` can stay short. A camera that never reaches its target now ends in the cooling timeout pause with the path not stopped, and the cooler stays on. Not known: whether the driver answers Ok for a target the cooler cannot reach. The protocol does not tie an answer to a command, so a Busy update that a running cooldown sends after the command cannot be told from its answer. This was not checked on other cameras.
 
+Known limit, measured on this camera (ASI1600MM Pro, `indi_asi_ccd` 2.8, 2027-01-01, [#590](https://github.com/ceebeelabs/postvorta/issues/590), [#38](https://github.com/ceebeelabs/postvorta/issues/38)): a driver that has lost its camera (USB cable pulled and put back) went on reporting the connection on, the cooler on and the old temperature for 13 minutes, and answered a new target Ok within 4 ms from that stale reading while the camera was not cooling. The command ends Done in that case too. Nothing at the level of this command can tell that answer from a true one; the later checks (the exposure's Alert, "the camera reports alert") are what stopped the session. The staleness of readings is tracked from #38.
+
 ## References
 
 - [ADR 0040](0040-cooling-readiness-and-no-automatic-warm-up.md)
