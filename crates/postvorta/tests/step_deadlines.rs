@@ -510,6 +510,94 @@ fn a_cooler_command_that_is_not_answered_by_its_deadline_ends_unknown() {
     });
 }
 
+/// Moves the sequence's clock on while real time passes, so that the camera
+/// and the sequence are measured against each other.
+async fn passing(bench: &Bench, each: Duration, real: Duration) {
+    loop {
+        bench.clock.waiting().await;
+        bench.clock.pass(each);
+        tokio::time::sleep(real).await;
+    }
+}
+
+/// The real driver answers a cooling target Busy at once and Ok at the
+/// target (bench of 2027-01-01, docs/01-indi.md, "Cooling"). A cooldown that
+/// takes longer than the command's deadline and less than the wait is a
+/// cooldown that the sequence waits out.
+#[test]
+fn a_cooldown_longer_than_the_command_deadline_and_shorter_than_the_wait_takes_frames() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(Some(2))]);
+        let (mut sequence, bench) = with_wheel(
+            &plan,
+            &[
+                ("cooler_command_seconds", "0.3"),
+                ("cooling_wait_seconds", "60"),
+            ],
+        )
+        .await;
+        // 30 °C at 40 ms a degree: 1.2 s of real time, four times the command's
+        // deadline.
+        bench.server.cool_per_degree(Duration::from_millis(40));
+        let (_keep, mut events) = events();
+        let started = Instant::now();
+        let ended = tokio::select! {
+            ended = sequence.run(&mut events) => ended,
+            () = passing(&bench, Duration::from_millis(20), Duration::from_millis(10)) => {
+                unreachable!()
+            }
+        };
+        assert!(matches!(ended, Ended::Finished));
+        assert!(started.elapsed() > Duration::from_millis(900));
+        assert_eq!(exposures(&bench.server), 1);
+        // The journal is read once the capture path has let it go.
+        drop(sequence);
+        let entries = bench.root.entries();
+        let cooler = entries.iter().find_map(|entry| match entry {
+            Entry::StepOutcome {
+                outcome, reported, ..
+            } if reported.contains("cooler target") => Some(format!("{outcome:?}")),
+            _ => None,
+        });
+        assert!(cooler.is_some_and(|outcome| outcome.contains("Done")));
+    });
+}
+
+/// A target the cooler cannot reach: the command was answered, so the path is
+/// not stopped, and the wait for the temperature pauses at its deadline.
+#[test]
+fn a_target_the_cooler_never_reaches_ends_in_the_cooling_timeout_pause() {
+    runtime(async {
+        let plan = plan_of(vec![light_block(Some(2))]);
+        let (mut sequence, bench) = with_wheel(
+            &plan,
+            &[
+                ("cooler_command_seconds", "0.3"),
+                ("cooling_wait_seconds", "10"),
+            ],
+        )
+        .await;
+        bench.server.cooler_floor(-5.0);
+        let (_keep, mut events) = events();
+        let ended = tokio::select! {
+            ended = sequence.run(&mut events) => ended,
+            () = async {
+                // The command is answered before the clock moves.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                passing(&bench, Duration::from_millis(100), Duration::from_millis(5)).await;
+            } => unreachable!(),
+        };
+        let pause = paused(ended);
+        let Pause::CoolingTimedOut { reported, .. } = &pause else {
+            panic!("{pause}");
+        };
+        assert!(reported.contains("busy"), "{reported}");
+        assert_eq!(exposures(&bench.server), 0);
+        let (outcome, said) = last_outcome(&bench.root, sequence);
+        assert!(outcome.contains("Done"), "{outcome}: {said}");
+    });
+}
+
 #[test]
 fn the_wait_for_the_temperature_pauses_at_its_deadline_and_says_what_the_camera_reports() {
     runtime(async {

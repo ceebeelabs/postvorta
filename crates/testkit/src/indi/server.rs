@@ -179,7 +179,13 @@ enum Action {
     ExposureDone,
     /// The image of an exposure that was answered Ok first.
     Image,
-    TemperatureReached(String),
+    /// One 0.5 °C step of a cooldown: the reading before it, the target,
+    /// and the lowest temperature the cooler can reach.
+    CoolStep {
+        now: f64,
+        target: f64,
+        floor: Option<f64>,
+    },
     FilterArrived(String),
     /// A command whose handling a test delayed.
     Command(Element),
@@ -221,6 +227,11 @@ struct Inner {
     plain_blobs: bool,
     /// Ok is sent first, and the image this much later.
     ok_first: Option<Duration>,
+    /// How long a cooldown of 1 °C takes; `COOL_TIME` is for the whole of
+    /// one if not set.
+    cool_per_degree: Option<Duration>,
+    /// The coldest the cooler gets, for a target it cannot reach.
+    cooler_floor: Option<f64>,
     /// How many exposures are still taken before one that does not end.
     hang_after: Option<usize>,
     image: Vec<u8>,
@@ -632,9 +643,8 @@ impl Inner {
                 }
             }
             Action::Image => self.send_image(&job.device, &job.name),
-            Action::TemperatureReached(target) => {
-                let values = [("CCD_TEMPERATURE_VALUE", target.as_str())];
-                self.update(&job.device, &job.name, State::Ok, &values);
+            Action::CoolStep { now, target, floor } => {
+                self.cool_step(&job.device, now, target, floor);
             }
             Action::FilterArrived(slot) => {
                 let values = [("FILTER_SLOT_VALUE", slot.as_str())];
@@ -739,6 +749,8 @@ impl FakeIndiServer {
                 blob_pause: None,
                 plain_blobs: false,
                 ok_first: None,
+                cool_per_degree: None,
+                cooler_floor: None,
                 hang_after: None,
                 image: blob::tiny_fits(),
                 follows_the_request: false,
@@ -940,6 +952,18 @@ impl FakeIndiServer {
     /// element that closes properly and states the full `size`.
     pub fn short_next_blob(&self, bytes: usize) {
         self.shared.lock().blob_fault = Some(BlobFault::Short(bytes));
+    }
+
+    /// Cooling takes `wait` for each degree from now on, in steps of 0.5 °C,
+    /// instead of `COOL_TIME` for the whole of it.
+    pub fn cool_per_degree(&self, wait: Duration) {
+        self.shared.lock().cool_per_degree = Some(wait);
+    }
+
+    /// The cooler cannot get colder than `celsius`: a cooldown past it stays
+    /// Busy there and never answers Ok.
+    pub fn cooler_floor(&self, celsius: f64) {
+        self.shared.lock().cooler_floor = Some(celsius);
     }
 
     /// Later exposures are answered Ok first, and the image follows `delay`

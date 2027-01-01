@@ -12,7 +12,6 @@ pub(super) const TEMPERATURE: (&str, &str) = ("CCD_TEMPERATURE", "CCD_TEMPERATUR
 pub(super) const COOLER: &str = "CCD_COOLER";
 pub(super) const CONTROLS: &str = "CCD_CONTROLS";
 pub(super) const INFO: &str = "CCD_INFO";
-const RAMP: (&str, &str) = ("CCD_TEMP_RAMP", "RAMP_THRESHOLD");
 const BAYER: &str = "CCD_CFA";
 
 /// The camera's properties the adapter reads, commands, checks or ignores on
@@ -174,16 +173,8 @@ impl IndiCamera {
         exposure_reading(snapshot, self.handle.device())
     }
 
-    pub(super) fn temperature(&self, snapshot: &Snapshot) -> Reading<f64> {
-        temperature(snapshot, self.handle.device())
-    }
-
     pub(super) fn cooler(&self, snapshot: &Snapshot) -> Reading<CoolerState> {
         cooler(snapshot, self.handle.device())
-    }
-
-    pub(super) fn ramp_threshold(&self, snapshot: &Snapshot) -> Reading<f64> {
-        snapshot.number(self.handle.device(), RAMP.0, RAMP.1)
     }
 
     pub(super) fn read(&self, snapshot: &Snapshot) -> CameraReport {

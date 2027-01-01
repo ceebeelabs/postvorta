@@ -1171,24 +1171,36 @@ fn a_dropped_exposure_keeps_the_next_one_out_until_an_abort() {
     });
 }
 
+/// As the ZWO driver answered on the bench: Busy at once, for the whole
+/// cooldown, and Ok at the target. The command is answered by the Busy.
 #[test]
-fn a_cooling_target_is_busy_until_the_camera_reaches_it() {
+fn a_cooling_target_is_answered_by_the_busy_and_not_by_the_target() {
     runtime(async {
-        let rig = ready().await;
-        let cooling = rig.camera.set_cooler(CoolerSetting::TargetCelsius(-10.0));
-        let watch = async {
-            let busy = reports(&rig, |r| {
-                r.cooler.settled() == Some(&CoolerState::On)
-                    && matches!(r.temperature_celsius, Reading::Busy(_))
-            })
-            .await;
-            assert_eq!(busy.temperature_celsius.settled(), None);
+        // 30 °C at 30 ms a degree: well past the deadline of the command.
+        let deadlines = CameraDeadlines {
+            cooler: SHORT,
+            ..PATIENT
         };
-        let (outcome, ()) = tokio::join!(cooling, watch);
+        let rig = ready_with(deadlines).await;
+        rig.server.cool_per_degree(Duration::from_millis(30));
+        let started = Instant::now();
+        let outcome = rig
+            .camera
+            .set_cooler(CoolerSetting::TargetCelsius(-10.0))
+            .await;
         assert_eq!(outcome, Outcome::Done);
+        assert!(started.elapsed() < SHORT, "{:?}", started.elapsed());
         let report = rig.camera.report();
-        assert_eq!(report.temperature_celsius.settled(), Some(&-10.0));
         assert_eq!(report.cooler.settled(), Some(&CoolerState::On));
+        // Still cooling: busy, with the last value it reported, and not at
+        // the target.
+        let Reading::Busy(shown) = report.temperature_celsius else {
+            panic!("{report:?}");
+        };
+        assert_ne!(shown.to_string().parse::<f64>().ok(), Some(-10.0));
+        // The reading moves in steps of half a degree and ends at the target.
+        let done = reports(&rig, |r| r.temperature_celsius.settled() == Some(&-10.0)).await;
+        assert_eq!(done.cooler.settled(), Some(&CoolerState::On));
 
         assert_eq!(
             rig.camera.set_cooler(CoolerSetting::Off).await,
@@ -1202,22 +1214,114 @@ fn a_cooling_target_is_busy_until_the_camera_reaches_it() {
 }
 
 #[test]
-fn a_cooling_target_that_is_not_confirmed_is_not_done() {
-    // Answered Ok short of the target.
+fn a_cooldown_reads_in_steps_of_half_a_degree() {
+    runtime(async {
+        let rig = ready().await;
+        rig.server.cool_per_degree(Duration::from_millis(10));
+        let outcome = rig
+            .camera
+            .set_cooler(CoolerSetting::TargetCelsius(18.0))
+            .await;
+        assert_eq!(outcome, Outcome::Done);
+        let mut seen: Vec<f64> = Vec::new();
+        loop {
+            let report = rig.camera.report();
+            let now = match &report.temperature_celsius {
+                Reading::Busy(shown) => shown.to_string().parse::<f64>().ok(),
+                Reading::Settled(_) => report.temperature_celsius.settled().copied(),
+                other => panic!("{other:?}"),
+            };
+            if let Some(now) = now
+                && seen.last() != Some(&now)
+            {
+                seen.push(now);
+            }
+            if report.temperature_celsius.settled().is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(seen.last(), Some(&18.0));
+        assert!(
+            seen.windows(2).all(|w| (w[1] - w[0]).abs() <= 0.5),
+            "{seen:?}"
+        );
+    });
+}
+
+/// A Busy the property had before the command is not its answer; one that
+/// comes after is, also when the property was Busy from an earlier target.
+#[test]
+fn a_busy_from_before_the_command_is_not_its_answer() {
+    runtime(async {
+        let rig = ready_with(ANSWER_SOON).await;
+        rig.server
+            .update(CAMERA, "CCD_TEMPERATURE", State::Busy, &[]);
+        let state = |rig: &Rig| {
+            rig.client
+                .snapshot()
+                .number(CAMERA, "CCD_TEMPERATURE", "CCD_TEMPERATURE_VALUE")
+        };
+        until(&rig.client, |_| matches!(state(&rig), Reading::Busy(_))).await;
+        rig.server.ignore_next(CAMERA, "CCD_TEMPERATURE");
+        let outcome = rig
+            .camera
+            .set_cooler(CoolerSetting::TargetCelsius(-10.0))
+            .await;
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    });
+    runtime(async {
+        let rig = ready_with(ANSWER_SOON).await;
+        rig.server.cool_per_degree(Duration::from_millis(30));
+        let target = CoolerSetting::TargetCelsius(-10.0);
+        assert_eq!(rig.camera.set_cooler(target).await, Outcome::Done);
+        // Busy from the first target; the same again.
+        assert_eq!(rig.camera.set_cooler(target).await, Outcome::Done);
+        assert_eq!(rig.camera.report().cooler.settled(), Some(&CoolerState::On));
+    });
+}
+
+/// An answer with the cooler not reported on is not Done, at whatever
+/// temperature; with it on it is, and the temperature is the sequence's to
+/// judge.
+#[test]
+fn a_cooling_target_needs_the_cooler_reported_on_and_no_temperature() {
+    let answer = |rig: &Rig| {
+        let values = [("CCD_TEMPERATURE_VALUE", "4")];
+        rig.server
+            .update(CAMERA, "CCD_TEMPERATURE", State::Ok, &values);
+    };
     runtime(async {
         let rig = ready_with(ANSWER_SOON).await;
         rig.server.ignore_next(CAMERA, "CCD_TEMPERATURE");
         let cooling = rig.camera.set_cooler(CoolerSetting::TargetCelsius(-10.0));
-        let answer = async {
+        let answering = async {
             while commanded(&rig.server).is_empty() {
                 sleep(Duration::from_millis(5)).await;
             }
-            let values = [("CCD_TEMPERATURE_VALUE", "4")];
-            rig.server
-                .update(CAMERA, "CCD_TEMPERATURE", State::Ok, &values);
+            answer(&rig);
         };
-        let (outcome, ()) = tokio::join!(cooling, answer);
-        assert!(why(&outcome).contains("reads 4"), "{outcome:?}");
+        let (outcome, ()) = tokio::join!(cooling, answering);
+        assert!(why(&outcome).contains("cooler"), "{outcome:?}");
+    });
+    runtime(async {
+        let rig = ready_with(ANSWER_SOON).await;
+        rig.server.ignore_next(CAMERA, "CCD_TEMPERATURE");
+        let cooling = rig.camera.set_cooler(CoolerSetting::TargetCelsius(-10.0));
+        let answering = async {
+            while commanded(&rig.server).is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+            let on = [("COOLER_ON", "On"), ("COOLER_OFF", "Off")];
+            rig.server.update(CAMERA, "CCD_COOLER", State::Busy, &on);
+            answer(&rig);
+        };
+        let (outcome, ()) = tokio::join!(cooling, answering);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(
+            rig.camera.report().temperature_celsius.settled(),
+            Some(&4.0)
+        );
     });
     runtime(async {
         let rig = ready_with(ANSWER_SOON).await;
