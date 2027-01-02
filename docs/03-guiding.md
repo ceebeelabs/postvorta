@@ -27,7 +27,7 @@ Short names for links:
 
 - TCP, port 4400 for instance 1, `4400 + instance - 1` in general (`EventServerStart`, `event_server.cpp`).
 - The server is on by default (`DefaultServerMode`, [`myframe.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/myframe.cpp)). The operator can switch it off.
-- No authentication step appears in the [wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring) or in the handlers read. The code sets a port but no host on the listening socket, so which interfaces it listens on is **not verified** (bench G1). Postvorta connects to loopback only.
+- No authentication step appears in the [wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring) or in the handlers read. The code sets a port but no host on the listening socket. **Measured ([#66](https://github.com/ceebeelabs/postvorta/issues/66)):** it listens on every interface, port 4400, without authentication. Postvorta connects to loopback only.
 - Messages are JSON objects, one per line, ending CR LF ([wiki](https://github.com/OpenPHDGuiding/phd2/wiki/EventMonitoring)).
 - Requests are JSON-RPC 2.0. `params` may be an array or an object. A request without `id` runs but gets no response (`handle_request`, `event_server.cpp`).
 - A request line must fit a 1024-byte buffer (`ClientReadBuf::SIZE`).
@@ -232,7 +232,7 @@ Each light target goes: approve, slew, center ([ADR 0012](adr/0012-center-by-off
 
 ## 5. PHD2 on macOS with Apple silicon
 
-- Release 2.6.14 offers two Mac ZIPs, "Sonoma+" and "Ventura and older", both labeled `OSX-64` ([downloads](https://openphdguiding.org/downloads/)). Neither the page nor the [snapshots page](https://openphdguiding.org/development-snapshots/) states an architecture. **Whether the release is native Apple silicon is not verified** (bench G1).
+- Release 2.6.14 offers two Mac ZIPs, "Sonoma+" and "Ventura and older", both labeled `OSX-64` ([downloads](https://openphdguiding.org/downloads/)). Neither the page nor the [snapshots page](https://openphdguiding.org/development-snapshots/) states an architecture. **Measured on the reference Mac ([#66](https://github.com/ceebeelabs/postvorta/issues/66), [#589](https://github.com/ceebeelabs/postvorta/issues/589)):** the macOS build is Intel only and runs under Rosetta. macOS 27 says it will not open in macOS 28, so stay on macOS 27 until #589 is settled.
 - [PR #1453](https://github.com/OpenPHDGuiding/phd2/pull/1453), for an Apple silicon build, was open when checked. A tester reports an arm64 build working with simulators; real cameras, mounts and signing were not tested. This is not a release.
 - Command-line options: `-i` instance number, `-l` load settings and exit, `-s` save settings and exit, `-R` reset, `-v` version, `-?` help ([`phd.cpp`](https://github.com/OpenPHDGuiding/phd2/blob/9174a18034f2423a5365bffea421b282a08f280c/src/phd.cpp)). No headless option is among them.
 - A second copy with the same instance number refuses to start (same file).
@@ -351,8 +351,7 @@ All are "not checked on hardware". Each is a proposed issue with the `bench` lab
 
 ## Not verified
 
-- Which interfaces the event server listens on.
-- Architecture of the official Mac builds; whether they run natively on Apple silicon.
+- Whether quitting PHD2 is clean and how it behaves under Rosetta beyond what #66 and #589 measured (bench G1's other steps).
 - Whether PHD2's INDI mount connection works in the official Mac build with the EQ6-R Pro.
 - How to launch PHD2 from another program, and where it stores settings on macOS.
 - What happens when `guide` is called, or a settle is running, while paused.
