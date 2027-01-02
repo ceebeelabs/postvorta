@@ -564,9 +564,9 @@ async fn the_number_form_astap_writes_is_parsed_and_its_warning_reported() {
         panic!("{:?}", report.outcome);
     };
     // The center's right ascension is in hours.
-    assert!((solution.center.ra().get() - 8.5275045601781400E+001 / 15.0).abs() < 1e-12);
-    assert_eq!(solution.center.dec().get(), -2.4584387956183806E+000);
-    assert_eq!(solution.scale.get(), 2.7960282611725875E-004);
+    assert!((solution.center.ra().get() - 85.275_045_601_781_4 / 15.0).abs() < 1e-12);
+    assert_eq!(solution.center.dec().get(), -2.458_438_795_618_380_6);
+    assert_eq!(solution.scale.get(), 0.000_279_602_826_117_258_75);
     let warning = vec!["Warning, small image dimensions!!".to_string()];
     assert_eq!(report.warnings, warning);
     assert_eq!(solution.warnings, warning);
