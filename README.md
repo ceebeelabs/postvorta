@@ -4,8 +4,19 @@ A deep-sky imaging session controller for the Mac: a headless Rust core that
 runs the session, with a browser interface you can open from the Mac or a
 tablet.
 
-> **Status: pre-alpha. Nothing works end to end yet.** The plan is in
-> [docs/charter.md](docs/charter.md), and the build follows its
+> **Status: pre-alpha.** The interface is rough, and the known limitations are
+> listed in the docs.
+>
+> - **Proven on real hardware on the bench** (2027-01-01, macOS 27, INDI
+>   2.2.6): capture sessions with a cooled mono camera (ASI1600MM Pro) and an
+>   uncooled color camera (ASI294MC), cooling to a target, stop and resume,
+>   and recovery after the program is killed mid-exposure. PHD2 looping on a
+>   guide camera alongside capture.
+> - **Not yet proven on hardware:** the mount, guiding through Postvorta,
+>   plate solving on the rig's own frames, the filter wheel, and a night under
+>   the sky.
+>
+> The plan is in [docs/charter.md](docs/charter.md), and the build follows its
 > [milestones](docs/charter.md#milestones). The research documents are in
 > [docs/](docs/), and the decision records in [docs/adr/](docs/adr/README.md).
 
@@ -40,9 +51,11 @@ Known limitations:
 - **A laptop must stay open and on mains power.** Closing the lid still puts it
   to sleep.
 - **Verified with Siril only.** Not tested with WBPP.
-- **Verified on one rig at most.** Only equipment in the
-  [hardware table](docs/hardware.md) has been run on real hardware. The table
-  has no entry yet.
+- **Verified on one bench setup at most.** Only capture sessions with two
+  cameras, cooling, stop and resume, recovery after a kill, and PHD2 looping on
+  a guide camera have been run on real hardware. The mount, guiding through
+  Postvorta, plate solving, the filter wheel and a night under the sky have
+  not. The [hardware table](docs/hardware.md) has no entry for them yet.
 - **Cameras that cannot be told apart.** Postvorta stops; two connected cameras
   of one model are unsupported, even with different serials. See
   [ADR 0004](docs/adr/0004-device-identity-and-roles.md).
@@ -64,7 +77,7 @@ The software is provided without warranty of any kind; see the licenses.
 
 ## Running the alpha
 
-None of these steps has been checked on real hardware. The research documents
+Only the checks in the status note at the top have been run on real hardware; the rest of these steps have not. The research documents
 linked below say what is not verified and which bench check will tell.
 
 ### Install
