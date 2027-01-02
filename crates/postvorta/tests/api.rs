@@ -191,6 +191,7 @@ fn the_walkthrough_brings_up_a_finding_and_a_retake() {
     let (status, said) = core.command("resume", json!({}));
     assert_eq!(status, 409, "{said}");
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     let text = state["prompt"]["text"].as_str().unwrap();
     assert!(
@@ -272,6 +273,9 @@ fn many_unclaimed_files_are_one_message_and_the_pause_reason_stays() {
             .last()
             .map_or(0, |message| message["number"].as_u64().unwrap());
         core.done("resume", json!({"session": session}));
+        if status != "needs_resolution" {
+            core.done("resume", json!({}));
+        }
         let state = core.until_status(status);
         let said: Vec<String> = state["messages"]
             .as_array()
@@ -380,6 +384,7 @@ fn the_walkthrough_reads_commands_while_unknown_waits() {
     let prompt = prompt_of(&state, "unknown_step");
     core.done("resolve", json!({"prompt_id": prompt}));
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "uncover");
     core.done("confirm", json!({"prompt_id": prompt}));
@@ -417,6 +422,7 @@ fn the_walkthrough_brings_up_an_unknown_step() {
     let state = core.state();
     assert_eq!(state["status"], "ready_to_resume", "{state:#}");
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     // The session is open again: the restart leaves the cover to be asked.
     prompt_of(&core.until_status("paused"), "uncover");
 }
@@ -643,6 +649,7 @@ fn a_lost_connection_is_resumed_by_connecting_again() {
     });
     assert_eq!(state["prompt"], Value::Null);
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     let cover = prompt_of(&state, "cover");
     core.done("confirm", json!({"prompt_id": cover}));
@@ -1048,6 +1055,7 @@ fn after_a_kill_during_an_exposure_the_saved_frames_stay_and_the_rest_are_taken(
         &[("CCD_EXPOSURE_VALUE", "0")],
     );
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     // Whether the cover is on was not recorded, so it is asked.
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "uncover");
@@ -1059,6 +1067,236 @@ fn after_a_kill_during_an_exposure_the_saved_frames_stay_and_the_rest_are_taken(
         fs::read(frame_file(&core, &session, &before[0])).unwrap(),
         first
     );
+}
+
+/// Issue #592, ADR 0099: a session opened from disk after a crash is only
+/// shown. Nothing is sent to a device, no question is asked and no frame is
+/// taken until Resume, and what it says Resume will do is what it does.
+#[test]
+fn a_session_opened_after_a_crash_only_shows_and_waits_for_resume() {
+    let core = start();
+    core.server.hang_exposure_after(1);
+    let plan = json!({
+        "cooling": {"target_celsius": -10.0, "tolerance_celsius": 1.0},
+        "blocks": [lights(4)],
+    });
+    let said = core.done("start", json!({"plan": plan}));
+    let session = said["session"].as_str().unwrap().to_owned();
+    // Killed with one frame committed and the camera exposing the second.
+    let deadline = Instant::now() + LONG;
+    while exposures(&core.server) < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let core = core.restart_after_kill();
+    core.server.update(
+        CAMERA,
+        "CCD_EXPOSURE",
+        State::Ok,
+        &[("CCD_EXPOSURE_VALUE", "0")],
+    );
+    let (taken, sent) = (exposures(&core.server), rig::commands(&core.server));
+    let cooled = cooler_commands(&core);
+    let files = core.files(&session);
+    let journal = core.journal(&session).lines().count();
+
+    let said = core.done("resume", json!({"session": session}));
+    assert_eq!(said["session"], session, "{said}");
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["session"], session.as_str(), "{state:#}");
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert_eq!(state["pause"]["kind"], "opened", "{state:#}");
+    assert_eq!(
+        frame_states(&state),
+        ["saved", "not_taken", "not_taken", "not_taken"]
+    );
+    let reason = state["pause"]["reason"].as_str().unwrap();
+    let says = "capture is waiting for Resume. Resume will ask first whether the cover is off, \
+                then send the cooler target of -10 \u{b0}C, then retake frame 2, then frames 3 and 4";
+    assert_eq!(reason, says);
+    // The interrupted step is still recorded, as reconcile does.
+    assert!(core.journal(&session).lines().count() > journal);
+
+    // Nothing is sent and nothing is taken, however long it waits.
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(rig::commands(&core.server), sent);
+    assert_eq!(exposures(&core.server), taken);
+    assert_eq!(core.files(&session), files);
+    assert_eq!(core.state()["status"], "paused");
+
+    // Resume asks about the cover first, and sends the cooler after it.
+    core.done("resume", json!({}));
+    let state = core.until_status("paused");
+    let prompt = prompt_of(&state, "uncover").to_owned();
+    assert_eq!(rig::commands(&core.server), sent);
+    assert_eq!(exposures(&core.server), taken);
+    core.done("confirm", json!({"prompt_id": prompt}));
+    let state = core.until_status("finished");
+    assert_eq!(frame_states(&state), ["saved"; 4]);
+    assert_eq!(cooler_commands(&core) - cooled, 1);
+    // Frame 2 again, then 3 and 4.
+    assert_eq!(exposures(&core.server), taken + 3);
+    assert_eq!(core.files(&session).len(), 4);
+}
+
+/// Issue #592, ADR 0099: opening a session whose camera and wheel report
+/// disconnected sends them nothing, not even the connection. Resume connects
+/// them and shows what a further Resume does, which then takes the frames.
+#[test]
+fn opening_a_session_sends_no_connection_command_to_a_disconnected_device() {
+    let core = start();
+    core.server.hang_exposure_after(1);
+    let session = core.start_plan(json!([lights(2)]));
+    let deadline = Instant::now() + LONG;
+    while exposures(&core.server) < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let core = core.restart_after_kill();
+    core.server.update(
+        CAMERA,
+        "CCD_EXPOSURE",
+        State::Ok,
+        &[("CCD_EXPOSURE_VALUE", "0")],
+    );
+    let off = [("CONNECT", "Off"), ("DISCONNECT", "On")];
+    for device in [CAMERA, FILTER_WHEEL] {
+        core.server.update(device, "CONNECTION", State::Idle, &off);
+    }
+    let sent = |core: &Core| {
+        [CAMERA, FILTER_WHEEL].map(|device| rig::commanded(&core.server, device).len())
+    };
+    let (before, taken) = (sent(&core), exposures(&core.server));
+
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["pause"]["kind"], "opened", "{state:#}");
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    let reason = state["pause"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("the camera and the filter wheel are not reported connected"),
+        "{reason}"
+    );
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(sent(&core), before);
+    assert_eq!(exposures(&core.server), taken);
+
+    // Resume connects them, and the session is shown again, still untaken.
+    core.done("resume", json!({}));
+    let state = core.until("the session shown", |state| {
+        state["pause"]["kind"] == "opened"
+            && state["pause"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Resume will"))
+    });
+    assert_ne!(sent(&core), before);
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(exposures(&core.server), taken);
+    core.done("resume", json!({}));
+    core.until_status("paused");
+}
+
+/// Issue #592, ADR 0099: a connected device that publishes another serial
+/// than the assigned one is not disconnected by opening: nothing is sent until
+/// Resume.
+#[test]
+fn opening_a_session_sends_nothing_to_a_connected_device_with_another_serial() {
+    for device in [CAMERA, FILTER_WHEEL] {
+        let core = start();
+        let session = core.start_plan(json!([lights(1)]));
+        core.until_status("finished");
+        let core = core.restart_after_kill();
+        let mut serial = core.server.property(device, "Serial Number").unwrap();
+        serial.members[0].value = "EXAMPLE-OTHER-0002".to_owned();
+        core.server.define(serial);
+        let sent = |core: &Core| {
+            [CAMERA, FILTER_WHEEL].map(|device| rig::commanded(&core.server, device).len())
+        };
+        let before = sent(&core);
+        core.done("resume", json!({"session": session}));
+        let state = core.state();
+        assert_eq!(state["status"], "paused", "{device} {state:#}");
+        assert_eq!(state["pause"]["kind"], "opened", "{device} {state:#}");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(sent(&core), before, "{device}");
+    }
+}
+
+/// Issue #592, ADR 0099: a device that is not listed when the session is
+/// opened is not left to the role check, which could connect it if it
+/// appeared meanwhile: it waits for Resume, and nothing is sent.
+#[test]
+fn opening_a_session_with_a_device_not_listed_sends_nothing() {
+    let core = start_with_short_camera_connect();
+    let session = core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let core = core.restart_after_kill();
+    core.server.delete(CAMERA, Some("CONNECTION"));
+    let sent = |core: &Core| {
+        [CAMERA, FILTER_WHEEL].map(|device| rig::commanded(&core.server, device).len())
+    };
+    let before = sent(&core);
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["pause"]["kind"], "opened", "{state:#}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(sent(&core), before);
+}
+
+/// Issue #592: a Stop while a session waits with devices not connected leaves
+/// Resume working.
+#[test]
+fn a_stop_after_opening_with_devices_disconnected_leaves_resume_working() {
+    let core = start();
+    let session = core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let core = core.restart_after_kill();
+    let off = [("CONNECT", "Off"), ("DISCONNECT", "On")];
+    for device in [CAMERA, FILTER_WHEEL] {
+        core.server.update(device, "CONNECTION", State::Idle, &off);
+    }
+    core.done("resume", json!({"session": session}));
+    core.stop();
+    core.until_status("stopped");
+    core.done("resume", json!({}));
+    let state = core.until("the session shown", |state| {
+        state["pause"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("Resume will"))
+    });
+    assert_eq!(state["session"], session.as_str(), "{state:#}");
+}
+
+/// Issue #592, ADR 0099: a session with every frame saved is opened and
+/// shown too, and says that Resume takes no frame.
+#[test]
+fn resume_of_a_session_with_nothing_left_says_so_and_takes_no_frame() {
+    let core = start();
+    let session = core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let core = core.restart_after_kill();
+    let taken = exposures(&core.server);
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    let reason = state["pause"]["reason"].as_str().unwrap();
+    assert!(
+        reason.ends_with("Resume will take no frame: none is left to take"),
+        "{reason}"
+    );
+    assert_eq!(exposures(&core.server), taken);
+}
+
+/// The cooler targets the fake camera has been sent.
+fn cooler_commands(core: &Core) -> usize {
+    let received = core.server.received();
+    let cooled = received.iter().filter(|r| {
+        r.element.name.starts_with("new") && r.element.attribute("name") == Some("CCD_TEMPERATURE")
+    });
+    cooled.count()
 }
 
 fn frame_file(core: &Core, session: &str, name: &str) -> std::path::PathBuf {
@@ -1135,6 +1373,7 @@ fn an_unknown_cooler_step_is_resolved_with_the_state_shown() {
     assert!(core.journal(&session).contains("operator_resolved"));
 
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "cover");
     core.done("confirm", json!({"prompt_id": prompt}));
@@ -1176,6 +1415,7 @@ fn an_unknown_filter_move_is_resolved_before_the_session_goes_on() {
     );
     assert_eq!(core.state()["unknown_steps"], json!([]));
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "uncover");
     core.done("confirm", json!({"prompt_id": prompt}));
@@ -1205,6 +1445,7 @@ fn a_finding_is_resolved_and_the_frame_taken_again_only_on_request() {
         json!({"state": "unknown", "why": "never_reported"})
     );
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     let prompt = prompt_of(&state, "retake");
     let frame = state["prompt"]["frames"][0].clone();
@@ -1520,11 +1761,11 @@ fn the_operator_skips_the_lights_and_the_session_finishes_without_them() {
     assert_eq!(frame_states(&state), ["saved", "not_taken", "not_taken"]);
     let again = format!("{PLANNED_AGAIN}: 2");
     assert!(said_times(&state, &again) == 1, "{state:#}");
-    let uncover = prompt_of(&state, "uncover").to_owned();
+    // Opened only: no question of the cover is asked before Resume.
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert_eq!(state["pause"]["kind"], "skipped_lights", "{state:#}");
     core.done("skip_lights", json!({"session": session}));
     assert_eq!(core.state()["prompt"], Value::Null);
-    let (status, said) = core.command("confirm", json!({"prompt_id": uncover}));
-    assert_eq!(status, 409, "{said}");
     core.done("resume", json!({}));
     core.until_status("finished");
     assert_eq!(exposures(&core.server), 1);
@@ -1551,7 +1792,11 @@ fn after_a_restart_the_operator_is_told_of_skipped_lights_until_they_are_saved()
     assert_eq!(frame_states(&state), ["saved", "not_taken", "not_taken"]);
     let again = format!("{PLANNED_AGAIN}: 2");
     assert_eq!(said_times(&state, &again), 1, "{state:#}");
-    // Taken after all, they are no longer news.
+    // Taken after all, they are no longer news. The cover is asked after
+    // Resume, not on opening.
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    core.done("resume", json!({}));
+    let state = core.until_status("paused");
     let uncover = prompt_of(&state, "uncover").to_owned();
     core.server.set_image(delivery());
     core.done("confirm", json!({"prompt_id": uncover}));
@@ -1560,6 +1805,7 @@ fn after_a_restart_the_operator_is_told_of_skipped_lights_until_they_are_saved()
 
     let core = core.restart_after_kill();
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("finished");
     assert_eq!(said_times(&state, PLANNED_AGAIN), 0, "{state:#}");
 }
@@ -1573,6 +1819,7 @@ fn stopped_lights_with_the_cover_off(core: &Core) -> String {
     core.stop();
     core.until_status("stopped");
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let uncover = prompt_of(&core.until_status("paused"), "uncover").to_owned();
     core.done("confirm", json!({"prompt_id": uncover}));
     core.stop();
@@ -1654,20 +1901,31 @@ fn held_lights_can_be_skipped_before_anything_is_taken() {
     assert_eq!(exposures(&core.server), taken);
 }
 
-/// Issue #445: a session with no light skipped starts at once, as before.
+/// Issue #592, ADR 0099: a session with no light skipped is held too, and
+/// Resume takes what is left.
 #[test]
-fn a_session_with_no_skipped_light_is_not_held() {
+fn a_session_with_no_skipped_light_is_held_too() {
     let core = start();
     let session = stopped_lights_with_the_cover_off(&core);
+    let taken = exposures(&core.server);
+    let sent = device_commands(&core);
     core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["pause"]["kind"], "opened", "{state:#}");
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(exposures(&core.server), taken);
+    assert_eq!(device_commands(&core), sent);
+    core.done("resume", json!({}));
     let state = core.until_status("finished");
     assert_eq!(frame_states(&state), ["saved"; 4]);
 }
 
-/// Issue #445: where the cover is asked about, that question holds the
-/// sequence, and its answer is not followed by another hold.
+/// Issue #445, #592: where the cover is asked about, the question comes after
+/// Resume, not on opening.
 #[test]
-fn skipped_lights_behind_a_question_of_the_cover_are_not_held_again() {
+fn skipped_lights_are_held_and_the_question_of_the_cover_comes_after_resume() {
     let core = start();
     core.server.ok_before_image(Duration::from_millis(500));
     let session = core.start_plan(json!([lights(2)]));
@@ -1676,10 +1934,15 @@ fn skipped_lights_behind_a_question_of_the_cover_are_not_held_again() {
     core.done("skip_lights", json!({"session": session}));
 
     core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["pause"]["kind"], "skipped_lights", "{state:#}");
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert_eq!(said_times(&state, &format!("{PLANNED_AGAIN}: ")), 1);
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     let uncover = prompt_of(&state, "uncover").to_owned();
     assert_ne!(state["pause"]["kind"], "skipped_lights", "{state:#}");
-    assert_eq!(said_times(&state, &format!("{PLANNED_AGAIN}: ")), 1);
     core.done("confirm", json!({"prompt_id": uncover}));
     core.until_status("finished");
 }

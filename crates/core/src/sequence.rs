@@ -807,17 +807,69 @@ impl<C: Camera + 'static, W: FilterWheel + 'static, A: Aside, T: Timer, P: Point
         self.lights_left().count()
     }
 
-    /// Whether a run would take a light first, with no question of the cover
-    /// before it (ADR 0077).
-    pub fn starts_with_a_light_unasked(&self) -> bool {
+    /// What a run from now would do, in words, for the operator to read
+    /// before pressing Resume: the question of the cover it would ask first,
+    /// the cooler target it would send, and the frames it would take, with a
+    /// retake named as one. `None` when no frame is left. Nothing is sent.
+    ///
+    /// It follows [`Sequence::run`]: a frame that is saved, skipped or waiting
+    /// for the operator is left out, and the cooler target is sent once per
+    /// run, before the first exposure.
+    pub fn next_steps(&self) -> Option<String> {
         let history = self.capture.history();
-        let first = self.shots.iter().find(|(_, shot)| {
-            !history.is_saved(shot.frame)
-                && !self.skipped.contains(&shot.frame)
-                && !self.attention.contains_key(&shot.frame)
-        });
-        self.cover == Cover::Off
-            && first.is_some_and(|(block, _)| !self.plan.blocks[*block].needs_cover())
+        let left: Vec<(usize, &Shot)> = self
+            .shots
+            .iter()
+            .filter(|(_, shot)| {
+                !history.is_saved(shot.frame)
+                    && !self.skipped.contains(&shot.frame)
+                    && !self.attention.contains_key(&shot.frame)
+            })
+            .map(|(block, shot)| (*block, shot))
+            .collect();
+        let &(block, _) = left.first()?;
+        let mut steps = Vec::new();
+        let calibration = self.plan.blocks[block].needs_cover();
+        if calibration && !self.covered.contains(&block) {
+            steps.push(format!(
+                "ask first whether the cover is on, for {}",
+                self.plan.blocks[block].describe()
+            ));
+        } else if !calibration && self.cover != Cover::Off {
+            steps.push("ask first whether the cover is off".to_owned());
+        }
+        if let (Some(cooling), false) = (self.plan.cooling, self.cooler_sent) {
+            steps.push(format!(
+                "send the cooler target of {} \u{b0}C",
+                cooling.target_celsius
+            ));
+        }
+        // Runs of frames that are retaken, and runs that are not.
+        let mut groups: Vec<(bool, Vec<u32>)> = Vec::new();
+        for (_, shot) in &left {
+            let retake = history.attempts(shot.frame) > 0;
+            match groups.last_mut() {
+                Some((same, numbers)) if *same == retake => numbers.push(shot.frame.number()),
+                _ => groups.push((retake, vec![shot.frame.number()])),
+            }
+        }
+        let mut before = None;
+        for (retake, numbers) in groups {
+            let verb = match (before, retake) {
+                (None, true) => "retake ",
+                (None, false) => "take ",
+                (Some(_), true) => "retake ",
+                (Some(_), false) => "",
+            };
+            let noun = if numbers.len() == 1 {
+                "frame"
+            } else {
+                "frames"
+            };
+            steps.push(format!("{verb}{noun} {}", number_list(&numbers)));
+            before = Some(retake);
+        }
+        Some(steps.join(", then "))
     }
 
     /// The operator's word that the lights not yet saved are not to be taken,
@@ -1460,11 +1512,45 @@ fn now(events: &mut impl DeviceEvents) -> Option<DeviceEvent> {
     }
 }
 
+/// Frame numbers in words: "2", "2 and 3", "2, 3 and 5", and a run of three
+/// or more as "3 to 40".
+fn number_list(numbers: &[u32]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < numbers.len() {
+        let mut end = at;
+        while end + 1 < numbers.len() && numbers[end + 1] == numbers[end] + 1 {
+            end += 1;
+        }
+        if end - at >= 2 {
+            parts.push(format!("{} to {}", numbers[at], numbers[end]));
+            at = end + 1;
+        } else {
+            parts.push(numbers[at].to_string());
+            at += 1;
+        }
+    }
+    match parts.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use postvorta_model::{NamedNumber, for_journal};
 
     use super::*;
+
+    #[test]
+    fn frame_numbers_are_listed_in_words() {
+        assert_eq!(number_list(&[2]), "2");
+        assert_eq!(number_list(&[3, 4]), "3 and 4");
+        assert_eq!(number_list(&[2, 3, 5]), "2, 3 and 5");
+        assert_eq!(number_list(&[3, 4, 5, 6, 9]), "3 to 6 and 9");
+        assert_eq!(number_list(&[1, 2, 3]), "1 to 3");
+    }
 
     #[test]
     fn every_pause_says_why() {

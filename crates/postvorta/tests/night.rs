@@ -1072,6 +1072,7 @@ fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
 
     let core = core.restart_after_kill_with_file_limit(64);
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     core.server.set_image(dark_of(large_image()));
     core.done("confirm", json!({"prompt_id": prompt_of(&state, "cover")}));
@@ -1130,6 +1131,7 @@ fn a_full_disk_during_a_write_saves_no_frame_and_the_restart_reconciles() {
     // It asks for the cover again before it exposes anything.
     let core = core.restart_after_kill();
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     let state = core.until_status("paused");
     prompt_of(&state, "cover");
     assert_eq!(exposures(&core.server), exposed);
