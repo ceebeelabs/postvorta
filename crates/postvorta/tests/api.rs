@@ -1198,6 +1198,56 @@ fn opening_a_session_sends_no_connection_command_to_a_disconnected_device() {
     core.until_status("paused");
 }
 
+/// Issue #592, ADR 0099: a connected device that publishes another serial
+/// than the assigned one is not disconnected by opening: nothing is sent until
+/// Resume.
+#[test]
+fn opening_a_session_sends_nothing_to_a_connected_device_with_another_serial() {
+    for device in [CAMERA, FILTER_WHEEL] {
+        let core = start();
+        let session = core.start_plan(json!([lights(1)]));
+        core.until_status("finished");
+        let core = core.restart_after_kill();
+        let mut serial = core.server.property(device, "Serial Number").unwrap();
+        serial.members[0].value = "EXAMPLE-OTHER-0002".to_owned();
+        core.server.define(serial);
+        let sent = |core: &Core| {
+            [CAMERA, FILTER_WHEEL].map(|device| rig::commanded(&core.server, device).len())
+        };
+        let before = sent(&core);
+        core.done("resume", json!({"session": session}));
+        let state = core.state();
+        assert_eq!(state["status"], "paused", "{device} {state:#}");
+        assert_eq!(state["pause"]["kind"], "opened", "{device} {state:#}");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(sent(&core), before, "{device}");
+    }
+}
+
+/// Issue #592: a Stop while a session waits with devices not connected leaves
+/// Resume working.
+#[test]
+fn a_stop_after_opening_with_devices_disconnected_leaves_resume_working() {
+    let core = start();
+    let session = core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let core = core.restart_after_kill();
+    let off = [("CONNECT", "Off"), ("DISCONNECT", "On")];
+    for device in [CAMERA, FILTER_WHEEL] {
+        core.server.update(device, "CONNECTION", State::Idle, &off);
+    }
+    core.done("resume", json!({"session": session}));
+    core.stop();
+    core.until_status("stopped");
+    core.done("resume", json!({}));
+    let state = core.until("the session shown", |state| {
+        state["pause"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("Resume will"))
+    });
+    assert_eq!(state["session"], session.as_str(), "{state:#}");
+}
+
 /// Issue #592, ADR 0099: a session with every frame saved is opened and
 /// shown too, and says that Resume takes no frame.
 #[test]

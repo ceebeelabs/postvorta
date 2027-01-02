@@ -1362,8 +1362,8 @@ impl Engine {
                             self.view.say(note);
                         }
                         let reason = format!(
-                            "capture is waiting for Resume: {which} not reported connected. \
-                             Nothing was sent to it. Resume will connect it, check that it is \
+                            "capture is waiting for Resume: {which} not reported connected, or not the \
+                             assigned device. Nothing was sent to it. Resume will connect it, check that it is \
                              the assigned device, and show what a further Resume does"
                         );
                         self.view.say(&reason);
@@ -1486,7 +1486,7 @@ impl Engine {
     /// The paused sequence goes on.
     async fn go_on(&mut self, stops: u64) -> Result<Next, String> {
         self.may_begin(stops)?;
-        if let (Some(session), "paused") = (self.deferred, self.view.status) {
+        if let (Some(session), "paused" | "stopped") = (self.deferred, self.view.status) {
             // Connects what was left, and shows the session again.
             ready_to_start(&self.config)?;
             let opening = Opening::Reopen(session, true);
@@ -3863,44 +3863,44 @@ async fn open_existing(
     Ok(Reopened::Ready(Box::new(opened)))
 }
 
-/// Which of the camera and the wheel, in words, report themselves
-/// disconnected or failed, so that their role check would connect them. It
-/// only looks: nothing is sent. `None` where none would be, and where the
-/// server or a device cannot be read, which the role check then says.
+/// Which of the camera and the wheel, in words, are not read as connected
+/// and the assigned device, so that their role check could connect or
+/// disconnect them. It only looks: nothing is sent. `None` where none would
+/// be, and where the server or a device cannot be read, which the role check
+/// then says.
 async fn would_connect(config: &Config, deadlines: StepDeadlines) -> Option<String> {
     let camera = config.camera.as_ref()?;
     let (client, _) = Client::new(config.indi_address);
     client.connect(deadlines.camera_connect).await.ok()?;
-    let mut roles = vec![("the camera", &camera.device, ImagingRole::Camera)];
+    let mut roles = vec![(
+        "the camera",
+        &camera.device,
+        ImagingRole::Camera,
+        camera.serial.as_ref(),
+    )];
     if let (false, Some(wheel)) = (config.no_filter_wheel, &config.filter_wheel)
         && wheel.device != camera.device
     {
-        roles.push(("the filter wheel", &wheel.device, ImagingRole::FilterWheel));
+        roles.push((
+            "the filter wheel",
+            &wheel.device,
+            ImagingRole::FilterWheel,
+            wheel.serial.as_ref(),
+        ));
     }
     let mut which = Vec::new();
-    for (name, device, role) in roles {
+    for (name, device, role, serial) in roles {
+        let within = deadlines.camera_connect;
+        // Not listed: the role check says so, and sends nothing.
         if !matches!(
-            read_listed(&client, device, role, deadlines.camera_connect).await,
+            read_listed(&client, device, role, within).await,
             Ok(Some(_))
         ) {
             continue;
         }
-        let link = match role {
-            ImagingRole::Camera => {
-                IndiCameraStatus::new(client.clone(), device)
-                    .report()
-                    .connection
-            }
-            ImagingRole::FilterWheel => {
-                IndiFilterWheelStatus::new(client.clone(), device)
-                    .report()
-                    .connection
-            }
-        };
-        if matches!(
-            (&link, link.settled()),
-            (_, Some(Link::Disconnected)) | (Reading::Alert(_), _)
-        ) {
+        // Read only: true where it is connected and is the assigned device.
+        let fine = reads_as_assigned(&client, device, role, serial, within).await;
+        if !matches!(fine, Ok(true)) {
             which.push(name);
         }
     }
