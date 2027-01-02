@@ -73,9 +73,11 @@ The source comments that the `.ini` is written in a single write, so it is compl
 | 33 | Error reading star database |
 | 34 | Error updating input file (only with `-update`) |
 
-**The source disagrees with this table.** In main, whenever the image fails to load or `solve_image` returns false, the program writes the `.ini` and then sets `errorlevel:=1`. That would replace 2, 16, 32 and 33 with 1. The `.ini` is written first, so its `ERROR=` line keeps the cause. This is a reading of the mirror, not a run.
+**Measured on the reference Mac ([#74](https://github.com/ceebeelabs/postvorta/issues/74)):** every failure exits 1, whatever the cause, so the table above does not hold for 2, 16, 32 and 33. The exit code cannot tell the causes apart. The `.ini` is written first and its `ERROR=` line keeps the cause.
 
-Two further cases from main: the help branch (`-h`, or no arguments) assigns no exit code, and so does a call without `-f`. Exit code 0 alone is therefore not proof of a solve.
+**`-D` naming a database that is not installed does not fail.** ASTAP solves with another database and prints no warning, so a solve under `-D d80` does not show that D80 was used. Check which databases are installed, as in section 3.
+
+Two further cases, read from the source and not run: the help branch (`-h`, or no arguments) assigns no exit code, and so does a call without `-f`. Exit code 0 alone is therefore not proof of a solve.
 
 Postvorta's rule:
 
@@ -144,7 +146,7 @@ If there is no usable solver or database, the core still starts, so that saved f
 ## 4. Installing and running on macOS with Apple silicon
 
 - **Build to use:** `astap_command-line_version_macOS_M1.zip` from the [macOS installer folder](https://sourceforge.net/projects/astap-program/files/macOS%20installer/). The command-line build only solves.
-- **Signing:** the download table says "code signing required!". For the GUI app the page gives `codesign --force -s - /Applications/ASTAP.app/Contents/MacOS/astap`. The same ad hoc signing applied to the command-line binary is `codesign --force -s - <path to binary>` (my adaptation; bench check 1). Whether macOS quarantine also needs clearing was not confirmed.
+- **Signing:** the download table says "code signing required!". For the GUI app the page gives `codesign --force -s - /Applications/ASTAP.app/Contents/MacOS/astap`. The same ad hoc signing applied to the command-line binary is `codesign --force -s - <path to binary>` (my adaptation; bench check 1). **Measured ([#73](https://github.com/ceebeelabs/postvorta/issues/73)):** Gatekeeper blocks the downloaded `astap_cli`. Clear the quarantine mark with `xattr -d com.apple.quarantine <path to binary>`. Ad hoc signing alone does not unblock it.
 - **Where it lives:** I found no standard install location for the zip. Postvorta takes a configured path, with `/usr/local/bin/astap_cli` as its own default. It does not search `PATH`. The binary's name inside the zip is to be confirmed (bench check 1).
 - **GUI app:** `astap_M1.pkg` installs `/Applications/ASTAP.app`. The alpha supports and tests only `astap_cli`, not the GUI application's binary.
 - **Without a display:** the command-line program's `uses` clause has only `Classes, SysUtils, CustApp` and its own solving units, with no GUI toolkit (main). That indicates a console program, but it has not been run on a Mac without a graphical session (bench check 1).

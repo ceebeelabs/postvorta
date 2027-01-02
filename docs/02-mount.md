@@ -40,6 +40,10 @@ Short names below: [base.cpp] = `eqmodbase.cpp`, [sky.cpp] = `skywatcher.cpp`, [
 ### Connection
 
 - The driver's initial connection settings are network (UDP, `192.168.4.1:11880`) ([base.cpp], `initProperties`). For this rig the operator must select the serial port.
+- **How the Mac reaches the mount (#57).** There are two paths; check which one your mount has.
+  - **A mount with a USB port:** connect a USB cable to it directly.
+  - **The earlier EQ6-R Pro has no USB port.** Connect an EQMOD (EQDirect) USB-to-RJ45 cable to the HAND CONTROL socket, with the hand controller unplugged. **Never use a network console cable**, which is a different cable that fits the same plug. The baud rate for the cable path is **unconfirmed**: forum posts say 9600 (see [01-indi.md](01-indi.md#mount-usb-serial)), and bench check B1 is where to confirm it.
+  - **Name the mount's port.** Another USB serial device on the Mac, a powerbox for example, also appears as a `/dev/cu.usbserial-*` port. Select the mount's port by hand in the driver; never take the only or the first one.
 - Connecting initializes the controller if it is not already initialized. Disconnecting sends a stop to both axes and ignores errors ([sky.cpp], `Init`, `Disconnect`). **So `CONNECTION=DISCONNECT` is a tracking change**, and the core never sends it as cleanup.
 
 ### Properties the core uses
