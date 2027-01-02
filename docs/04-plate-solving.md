@@ -197,7 +197,7 @@ The online astrometry.net service was not examined; a supervised session should 
 
 ## Bench checks
 
-All need the reference Mac. None has been run. They are filed as issues with the label `bench`, and "bench check N" above counts them in this order: 1 is [#73](https://github.com/ceebeelabs/postvorta/issues/73), 2 is [#74](https://github.com/ceebeelabs/postvorta/issues/74), 3 is [#75](https://github.com/ceebeelabs/postvorta/issues/75), 4 is [#76](https://github.com/ceebeelabs/postvorta/issues/76), 5 is [#77](https://github.com/ceebeelabs/postvorta/issues/77).
+All need the reference Mac. Checks 1 and 2 have been run in part: the quarantine result of check 1 ([#73](https://github.com/ceebeelabs/postvorta/issues/73)) and the exit codes and the `-D` behavior of check 2 ([#74](https://github.com/ceebeelabs/postvorta/issues/74)) are measured and recorded in sections 1 and 4. The rest of their steps and checks 3 to 5 have not been run. They are filed as issues with the label `bench`, and "bench check N" above counts them in this order: 1 is [#73](https://github.com/ceebeelabs/postvorta/issues/73), 2 is [#74](https://github.com/ceebeelabs/postvorta/issues/74), 3 is [#75](https://github.com/ceebeelabs/postvorta/issues/75), 4 is [#76](https://github.com/ceebeelabs/postvorta/issues/76), 5 is [#77](https://github.com/ceebeelabs/postvorta/issues/77).
 
 ### `bench`: Install and run astap_cli on Apple silicon
 
@@ -254,10 +254,10 @@ Record: the offsets in arcseconds, and the offset to the same coordinates preces
 
 ## Not verified
 
-- ASTAP's behavior when run: I read documentation and source only. No binary or database was downloaded.
+- ASTAP's behavior when run, beyond what bench checks 1 and 2 measured (the quarantine block, every failure exiting 1, and `-D` naming a missing database solving with another without a warning). The rest of this document is from documentation and source only.
 - The source I read is an unofficial GitHub mirror. I did not open SourceForge's own code repository, and did not confirm that the shipped macOS binaries were built from these files.
-- The exit code behavior in section 1.
-- The command-line binary's name, location, signing and quarantine needs, and operation without a display.
+- Exit codes and output files in cases beyond those #74 reported, including the help branch and a call without `-f`, which are read from source only.
+- The command-line binary's name, location and operation without a display. Its quarantine need is measured (section 4); whether ad hoc signing is needed after clearing it is not recorded.
 - The databases' installed sizes and file counts, and D05, D20 and D80 star densities.
 - The epoch of the databases' star positions, and ICRS versus FK5.
 - Field of view ranges rest on the macOS installer readme. The web page says only that D05, D20, D50 or D80 suit 0.6° or larger. The page's automatic selection order (V50, D50, D20, D05, D80) also differs from the command-line source (D80, D50, V50, D20, D05).
