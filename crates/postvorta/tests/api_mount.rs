@@ -527,6 +527,8 @@ fn stop_reaches_the_mount_and_phd2_and_marks_the_light_under_way() {
     let tracking = rig.mount_sent(TRACK);
     rig.core.done("resume", json!({"session": session}));
     rig.confirm("cutoff_limit");
+    // Opened only: what the resumed work asks comes after Resume.
+    rig.core.done("resume", json!({}));
     rig.prompt("mount_state");
     thread::sleep(Duration::from_millis(500));
     assert_eq!(rig.mount_sent(GOTO), gotos);
@@ -1104,6 +1106,8 @@ fn resolve_after_a_kill(rig: Rig, session: &str, recorded: &str, shown: &str) {
     });
     rig.core.done("resume", json!({"session": session}));
     rig.confirm("cutoff_limit");
+    // Opened only: what the resumed work asks comes after Resume.
+    rig.core.done("resume", json!({}));
     rig.prompt("mount_state");
 }
 
@@ -2613,6 +2617,8 @@ fn an_earlier_cutoff_is_said_and_stood_down_on_a_claim_kept_after_its_session() 
     });
     rig.core.done("resume", json!({"session": second}));
     rig.confirm("cutoff_limit");
+    // Opened only: what the resumed work asks comes after Resume.
+    rig.core.done("resume", json!({}));
     rig.confirm("mount_state");
     rig.core.until("the earlier cutoff said", |state| {
         state["mount"]["cutoff_in_force"].is_string()
@@ -2968,6 +2974,8 @@ impl Rig {
         let rig = self.restart();
         rig.core.done("resume", json!({"session": session}));
         rig.confirm("cutoff_limit");
+        // Opened only: what the resumed work asks comes after Resume.
+        rig.core.done("resume", json!({}));
         (rig, session)
     }
 
@@ -3486,6 +3494,8 @@ impl Rig {
         rig.slewed_elsewhere(8.0, 20.0, "west");
         rig.core.done("resume", json!({"session": session}));
         rig.confirm("cutoff_limit");
+        // Opened only: what the resumed work asks comes after Resume.
+        rig.core.done("resume", json!({}));
         // Nothing goes to the mount before it is confirmed.
         let sent = rig.mount_sent(GOTO);
         rig.prompt("mount_state");
@@ -3608,6 +3618,8 @@ fn a_stop_before_the_new_sessions_confirmation_keeps_the_finished_cutoff() {
     });
     rig.core.done("resume", json!({"session": second}));
     rig.confirm("cutoff_limit");
+    // Opened only: what the resumed work asks comes after Resume.
+    rig.core.done("resume", json!({}));
     rig.confirm("mount_state");
     // The mount tracks past the limit it was cut off at, so the confirmation
     // does not stand the cutoff down (ADR 0048). The state shows, in turn, the
@@ -3982,6 +3994,8 @@ fn the_note_of_a_kept_claim_names_no_offer_while_a_session_is_being_resolved() {
     let sent = commanded(&rig.core.server, MOUNT);
     rig.core.done("resume", json!({"session": second}));
     rig.confirm("cutoff_limit");
+    // Opened only: what the resumed work asks comes after Resume.
+    rig.core.done("resume", json!({}));
     rig.confirm("mount_state");
     let state = rig.core.until("no report of a cutoff", |state| {
         state["mount"]["cutoff"].is_null()
@@ -4023,6 +4037,8 @@ fn an_earlier_cutoff_is_still_said_after_it_has_acted_again_and_until_it_is_stoo
     });
     rig.core.done("resume", json!({"session": second}));
     rig.confirm("cutoff_limit");
+    // Opened only: what the resumed work asks comes after Resume.
+    rig.core.done("resume", json!({}));
     let turned_off = rig.mount_sent(TRACK);
     rig.confirm("mount_state");
     // The mount tracks past the limit, so the cutoff acts again: tracking off
@@ -4086,6 +4102,8 @@ impl Rig {
         });
         rig.core.done("resume", json!({"session": second}));
         rig.confirm("cutoff_limit");
+        // Opened only: what the resumed work asks comes after Resume.
+        rig.core.done("resume", json!({}));
         let turned_off = rig.mount_sent(TRACK);
         rig.confirm("mount_state");
         rig.core.until("the cutoff finished again", |state| {
@@ -4552,11 +4570,12 @@ fn skipping_the_lights_of_an_unconfirmed_mount_sends_it_nothing() {
     assert_eq!(now(), sent);
 }
 
-/// Issue #445, ADR 0077: with a mount, a reopened session asks about the mount
-/// before anything runs, with the lights to skip offered there. It is not held
-/// besides, and the mount, unknown until confirmed, is sent nothing.
+/// Issue #445, #592, ADR 0099: with a mount, a reopened session is only shown.
+/// The mount, unknown until confirmed, is sent nothing and is asked nothing
+/// about before Resume, whose text says its questions come first; the lights
+/// to skip are offered meanwhile.
 #[test]
-fn a_reopened_session_with_a_mount_asks_its_questions_and_is_not_held_besides() {
+fn a_reopened_session_with_a_mount_is_held_and_asks_its_questions_after_resume() {
     let rig = Rig::start();
     let session = rig.open(json!([lights(1)]));
     rig.confirm("mount_connect");
@@ -4574,9 +4593,15 @@ fn a_reopened_session_with_a_mount_asks_its_questions_and_is_not_held_besides() 
 
     rig.core.done("resume", json!({"session": session}));
     rig.confirm("cutoff_limit");
-    rig.prompt("mount_state");
     let state = rig.core.state();
-    assert_eq!(state["pause"], Value::Null, "{state:#}");
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    assert_eq!(state["pause"]["kind"], "skipped_lights", "{state:#}");
+    let reason = state["pause"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Resume will answer the mount's questions, then"),
+        "{reason}"
+    );
     assert_eq!(state["lights_to_skip"], 1, "{state:#}");
     assert!(
         state["messages"]
@@ -4584,6 +4609,12 @@ fn a_reopened_session_with_a_mount_asks_its_questions_and_is_not_held_besides() 
             .contains("lights skipped earlier are planned again: 1"),
         "{state:#}"
     );
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.core.state()["prompt"], Value::Null);
+    assert_eq!(sent(), before);
+
+    rig.core.done("resume", json!({}));
+    rig.prompt("mount_state");
     assert_eq!(sent(), before);
 }
 
@@ -4761,6 +4792,7 @@ fn record_finding_and_retake(pages: &PageStates) {
     });
     core.answer("resolve", "finding", json!({}));
     core.done("resume", json!({"session": session}));
+    core.done("resume", json!({}));
     pages.take(&core, "retake", |state| {
         state["status"] == "paused" && state["prompt"]["kind"] == "retake"
     });

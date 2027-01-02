@@ -131,3 +131,4 @@ Lightweight [MADR](https://adr.github.io/madr/): see [`template.md`](template.md
 | [0096](0096-record-the-calibration-checks-answer-when-a-given-up-save-succeeds.md) | Record the calibration check's answer when a given-up save succeeds | Accepted |
 | [0097](0097-alert-the-operator-when-the-disk-does-not-answer-in-an-open-session.md) | Alert the operator when the disk does not answer in an open session | Accepted |
 | [0098](0098-answer-the-cooler-command-with-the-drivers-busy.md) | Answer the cooler command with the driver's Busy | Accepted |
+| [0099](0099-open-a-session-from-disk-only-to-show-it.md) | Open a session from disk only to show it | Proposed |

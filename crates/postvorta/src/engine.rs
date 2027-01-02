@@ -1089,7 +1089,7 @@ impl Engine {
         let opening = Opening::Start(Box::new(plan));
         match mounted {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
-            None => self.open(opening, None, None, stops).await,
+            None => self.open(opening, None, None).await,
         }
     }
 
@@ -1258,7 +1258,6 @@ impl Engine {
         opening: Opening,
         mount: Option<(MountSetup, Meridian)>,
         answered: Option<Entry>,
-        stops: u64,
     ) -> Result<Next, String> {
         let deadlines = ready_to_start(&self.config)?;
         // The session's claim takes over; one not confirmed sent nothing.
@@ -1332,7 +1331,7 @@ impl Engine {
                 match opened {
                     Ok(Reopened::Ready(opened)) => {
                         self.open_disk = Some(watch);
-                        return Ok(self.reopened(*opened, stops));
+                        return Ok(self.reopened(*opened));
                     }
                     Ok(Reopened::Stops {
                         report,
@@ -1369,29 +1368,42 @@ impl Engine {
         })))
     }
 
-    /// Takes in a session on disk. Its sequence runs, except where it would
-    /// start at once and take lights that were skipped earlier: then it waits
-    /// for Resume, so that they can be skipped first (ADR 0077). With a mount
-    /// the questions about it come first, and nothing more is held.
-    fn reopened(&mut self, opened: Opened, stops: u64) -> Next {
+    /// Takes in a session on disk, and only shows it: its sequence does not
+    /// run, nothing is sent to a device and no prompt is asked. It is paused
+    /// with a reason that says what Resume will do next (ADR 0099). The
+    /// questions that belong to the resumed work, the cover and the mount's,
+    /// are asked after Resume.
+    fn reopened(&mut self, opened: Opened) -> Next {
         let again = opened.planned_again;
         let answer = self.adopt(opened);
-        let starts_at_once = self.mount.is_none()
-            // A Stop since the command is the sequence's to pause for.
-            && self.presses.count() == stops
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|live| live.sequence.starts_with_a_light_unasked());
-        if again == 0 || !starts_at_once {
-            return Next::Run(answer);
-        }
-        let reason = format!(
-            "capture is waiting for Resume: {PLANNED_AGAIN}: {again}. Resume the sequence to \
-             take them, or skip the remaining lights to leave out every light not saved"
-        );
+        let next = self
+            .live
+            .as_ref()
+            .and_then(|live| live.sequence.next_steps());
+        let mut reason = match again {
+            0 => "capture is waiting for Resume".to_owned(),
+            _ => format!(
+                "capture is waiting for Resume: {PLANNED_AGAIN}: {again}. Resume the sequence \
+                 to take them, or skip the remaining lights to leave out every light not saved"
+            ),
+        };
+        reason.push_str(&match next {
+            Some(steps) => {
+                let mount = match self.mount {
+                    Some(_) => "answer the mount's questions, then ",
+                    None => "",
+                };
+                format!(". Resume will {mount}{steps}")
+            }
+            None => ". Resume will take no frame: none is left to take".to_owned(),
+        });
         self.view.status = "paused";
-        self.view.pause = Some(("skipped_lights", reason));
+        let kind = if again > 0 {
+            "skipped_lights"
+        } else {
+            "opened"
+        };
+        self.view.pause = Some((kind, reason));
         Next::Answer(answer)
     }
 
@@ -1491,7 +1503,7 @@ impl Engine {
         let opening = Opening::Reopen(session);
         match self.mount_settings()? {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
-            None => self.open(opening, None, None, stops).await,
+            None => self.open(opening, None, None).await,
         }
     }
 
@@ -2038,7 +2050,7 @@ impl Engine {
                         h_end_seconds: meridian.h_end().as_secs_f64(),
                     },
                 );
-                self.open(opening, Some((setup, meridian)), Some(answered), stops)
+                self.open(opening, Some((setup, meridian)), Some(answered))
                     .await
             }
             Ask::Mount(question) if self.mount.is_none() && self.claiming.is_some() => {
