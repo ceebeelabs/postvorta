@@ -73,7 +73,7 @@ The source comments that the `.ini` is written in a single write, so it is compl
 | 33 | Error reading star database |
 | 34 | Error updating input file (only with `-update`) |
 
-**Measured on the reference Mac ([#74](https://github.com/ceebeelabs/postvorta/issues/74)):** in every failure case the bench check ran (the cases listed under "Confirm ASTAP's exit codes and output files" below), ASTAP exited 1, whatever the cause, so the table above did not hold for 2, 16, 32 and 33 there. Do not use the exit code to tell those causes apart. A failure of `-update` (documented as 34) is not among the cases run and is unmeasured. The `.ini` is written first and its `ERROR=` line keeps the cause.
+**Measured on the reference Mac ([#74](https://github.com/ceebeelabs/postvorta/issues/74)):** in every failure case the bench check ran and ASTAP itself reported an exit code for (the cases listed under "Confirm ASTAP's exit codes and output files" below, except the search killed with `kill -9`, which ASTAP does not report on), ASTAP exited 1, whatever the cause, so the table above did not hold for 2, 16, 32 and 33 there. Do not use the exit code to tell those causes apart. A failure of `-update` (documented as 34) is not among the cases run and is unmeasured. The `.ini` is written first and its `ERROR=` line keeps the cause.
 
 **`-D` naming a database that is not installed does not fail.** ASTAP solves with another database and prints no warning, so a solve under `-D d80` does not show that D80 was used. Check which databases are installed, as in section 3.
 
