@@ -22,8 +22,10 @@
 //!   else.
 //! - Every call's arguments and process id are recorded.
 //!
-//! The `.ini` fixtures were written by hand from the same section; no solver
-//! produced them. Their positions and scale are made up. The number format,
+//! The `.ini` fixtures `solved.ini`, `no-solution.ini` and
+//! `not-enough-stars.ini` were written by hand from the same section; no
+//! solver produced them. The two `-real-form` fixtures are what `astap_cli`
+//! CLI-2026.12.12 wrote on the bench (#74), except for the `CMDLINE=` paths. Their positions and scale are made up. The number format,
 //! the line endings and the order of the lines are not confirmed, so no
 //! client may depend on them without a check against ASTAP.
 
@@ -48,6 +50,16 @@ pub const NO_SOLUTION_INI: &[u8] = include_bytes!("../../tests/fixtures/solver/n
 /// No solution, with a cause in `ERROR=`.
 pub const NOT_ENOUGH_STARS_INI: &[u8] =
     include_bytes!("../../tests/fixtures/solver/not-enough-stars.ini");
+
+/// A solved field in the form `astap_cli` CLI-2026.12.12 wrote (bench run,
+/// #74): numbers with a leading space and a three-digit exponent, and a
+/// `WARNING=` line. Only the `CMDLINE=` paths were replaced.
+pub const SOLVED_REAL_FORM_INI: &[u8] =
+    include_bytes!("../../tests/fixtures/solver/solved-real-form.ini");
+/// No solution, as the same build wrote it: it starts with an empty line and
+/// carries a `WARNING=` line. Only the `CMDLINE=` paths were replaced.
+pub const NO_SOLUTION_REAL_FORM_INI: &[u8] =
+    include_bytes!("../../tests/fixtures/solver/no-solution-real-form.ini");
 
 /// What one solving call does.
 #[derive(Debug, Clone, PartialEq)]
