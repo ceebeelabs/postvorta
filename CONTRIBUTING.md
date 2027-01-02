@@ -1,7 +1,10 @@
 # Contributing to Postvorta
 
-Thanks for your interest. Postvorta is pre-alpha and nothing works end to end
-yet. The plan is in [docs/charter.md](docs/charter.md), and progress is in the
+Thanks for your interest. Postvorta is pre-alpha and its interface is rough.
+Capture, cooling, stop and resume, and recovery after a kill have run on real
+cameras on the bench; the mount, guiding through Postvorta, plate solving on
+the rig's own frames, the filter wheel and a night under the sky have not been
+tried on hardware. The plan is in [docs/charter.md](docs/charter.md), and progress is in the
 milestones. Issues, discussion and pull requests are welcome.
 
 ## The rules every change keeps

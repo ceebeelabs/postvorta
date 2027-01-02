@@ -4,8 +4,19 @@ A deep-sky imaging session controller for the Mac: a headless Rust core that
 runs the session, with a browser interface you can open from the Mac or a
 tablet.
 
-> **Status: pre-alpha. Nothing works end to end yet.** The plan is in
-> [docs/charter.md](docs/charter.md), and the build follows its
+> **Status: pre-alpha.** The interface is rough, and the known limitations are
+> listed in the docs.
+>
+> - **Proven on real hardware on the bench** (2027-01-01, macOS 27, INDI
+>   2.2.6): capture sessions with a cooled mono camera (ASI1600MM Pro) and an
+>   uncooled color camera (ASI294MC), cooling to a target, stop and resume,
+>   and recovery after the program is killed mid-exposure. PHD2 looping on a
+>   guide camera alongside capture.
+> - **Not yet proven on hardware:** the mount, guiding through Postvorta,
+>   plate solving on the rig's own frames, the filter wheel, and a night under
+>   the sky.
+>
+> The plan is in [docs/charter.md](docs/charter.md), and the build follows its
 > [milestones](docs/charter.md#milestones). The research documents are in
 > [docs/](docs/), and the decision records in [docs/adr/](docs/adr/README.md).
 

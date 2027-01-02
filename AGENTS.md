@@ -4,8 +4,14 @@ Guidance for coding agents working in this repository. CLAUDE.md points here.
 
 - **What this is:** a deep-sky imaging session controller for the Mac. Read
   [README.md](README.md), then [docs/charter.md](docs/charter.md).
-- **Status:** pre-alpha; nothing works end to end yet. The research documents
-  are in [docs/](docs/), the decision records in
+- **Status:** pre-alpha. Proven on real hardware on the bench (2027-01-01,
+  macOS 27, INDI 2.2.6): capture sessions with a cooled mono camera and an
+  uncooled color camera, cooling to a target, stop and resume, recovery after
+  the program is killed mid-exposure, and PHD2 looping on a guide camera
+  alongside capture. Not yet proven on hardware: the mount, guiding through
+  Postvorta, plate solving on the rig's own frames, the filter wheel, and a
+  night under the sky. The research documents are in [docs/](docs/), the
+  decision records in
   [docs/adr/](docs/adr/README.md), and the build follows the charter's
   [milestones](docs/charter.md#milestones).
 - **Code follows the documents and ADRs.** A change that contradicts one
