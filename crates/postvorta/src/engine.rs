@@ -3865,13 +3865,16 @@ async fn open_existing(
 
 /// Which of the camera and the wheel, in words, are not read as connected
 /// and the assigned device, so that their role check could connect or
-/// disconnect them. It only looks: nothing is sent. `None` where none would
-/// be, and where the server or a device cannot be read, which the role check
-/// then says.
+/// disconnect them, including one that cannot be read. It only looks:
+/// nothing is sent. `None` only where every device reads as such.
 async fn would_connect(config: &Config, deadlines: StepDeadlines) -> Option<String> {
     let camera = config.camera.as_ref()?;
     let (client, _) = Client::new(config.indi_address);
-    client.connect(deadlines.camera_connect).await.ok()?;
+    if client.connect(deadlines.camera_connect).await.is_err() {
+        // Not read, so not known to need no command: the server may answer
+        // by the time the devices are connected.
+        return Some("the INDI server did not answer, so the devices are".to_owned());
+    }
     let mut roles = vec![(
         "the camera",
         &camera.device,
@@ -3891,11 +3894,13 @@ async fn would_connect(config: &Config, deadlines: StepDeadlines) -> Option<Stri
     let mut which = Vec::new();
     for (name, device, role, serial) in roles {
         let within = deadlines.camera_connect;
-        // Not listed: the role check says so, and sends nothing.
+        // Not listed within the time: one listed later could be connected by
+        // the role check, so it waits for Resume too.
         if !matches!(
             read_listed(&client, device, role, within).await,
             Ok(Some(_))
         ) {
+            which.push(name);
             continue;
         }
         // Read only: true where it is connected and is the assigned device.

@@ -1224,6 +1224,28 @@ fn opening_a_session_sends_nothing_to_a_connected_device_with_another_serial() {
     }
 }
 
+/// Issue #592, ADR 0099: a device that is not listed when the session is
+/// opened is not left to the role check, which could connect it if it
+/// appeared meanwhile: it waits for Resume, and nothing is sent.
+#[test]
+fn opening_a_session_with_a_device_not_listed_sends_nothing() {
+    let core = start_with_short_camera_connect();
+    let session = core.start_plan(json!([lights(1)]));
+    core.until_status("finished");
+    let core = core.restart_after_kill();
+    core.server.delete(CAMERA, Some("CONNECTION"));
+    let sent = |core: &Core| {
+        [CAMERA, FILTER_WHEEL].map(|device| rig::commanded(&core.server, device).len())
+    };
+    let before = sent(&core);
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["pause"]["kind"], "opened", "{state:#}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(sent(&core), before);
+}
+
 /// Issue #592: a Stop while a session waits with devices not connected leaves
 /// Resume working.
 #[test]
