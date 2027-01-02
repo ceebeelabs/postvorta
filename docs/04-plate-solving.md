@@ -73,9 +73,11 @@ The source comments that the `.ini` is written in a single write, so it is compl
 | 33 | Error reading star database |
 | 34 | Error updating input file (only with `-update`) |
 
-**The source disagrees with this table.** In main, whenever the image fails to load or `solve_image` returns false, the program writes the `.ini` and then sets `errorlevel:=1`. That would replace 2, 16, 32 and 33 with 1. The `.ini` is written first, so its `ERROR=` line keeps the cause. This is a reading of the mirror, not a run.
+**Measured on the reference Mac ([#74](https://github.com/ceebeelabs/postvorta/issues/74)):** in every failure case the bench check ran and ASTAP itself reported an exit code for (the cases listed under "Confirm ASTAP's exit codes and output files" below, except the search killed with `kill -9`, which ASTAP does not report on), ASTAP exited 1, whatever the cause, so the table above did not hold for 2, 16, 32 and 33 there. Do not use the exit code to tell those causes apart. A failure of `-update` (documented as 34) is not among the cases run and is unmeasured. The `.ini` is written first and its `ERROR=` line keeps the cause.
 
-Two further cases from main: the help branch (`-h`, or no arguments) assigns no exit code, and so does a call without `-f`. Exit code 0 alone is therefore not proof of a solve.
+**`-D` naming a database that is not installed does not fail.** ASTAP solves with another database and prints no warning, so a solve under `-D d80` does not show that D80 was used. Check which databases are installed, as in section 3.
+
+Two further cases, read from the source and not run: the help branch (`-h`, or no arguments) assigns no exit code, and so does a call without `-f`. Exit code 0 alone is therefore not proof of a solve.
 
 Postvorta's rule:
 
@@ -144,7 +146,7 @@ If there is no usable solver or database, the core still starts, so that saved f
 ## 4. Installing and running on macOS with Apple silicon
 
 - **Build to use:** `astap_command-line_version_macOS_M1.zip` from the [macOS installer folder](https://sourceforge.net/projects/astap-program/files/macOS%20installer/). The command-line build only solves.
-- **Signing:** the download table says "code signing required!". For the GUI app the page gives `codesign --force -s - /Applications/ASTAP.app/Contents/MacOS/astap`. The same ad hoc signing applied to the command-line binary is `codesign --force -s - <path to binary>` (my adaptation; bench check 1). Whether macOS quarantine also needs clearing was not confirmed.
+- **Signing:** the download table says "code signing required!". For the GUI app the page gives `codesign --force -s - /Applications/ASTAP.app/Contents/MacOS/astap`. The same ad hoc signing applied to the command-line binary is `codesign --force -s - <path to binary>` (my adaptation; bench check 1). **Measured ([#73](https://github.com/ceebeelabs/postvorta/issues/73)):** Gatekeeper blocks the downloaded `astap_cli`. Clear the quarantine mark with `xattr -d com.apple.quarantine <path to binary>`. Ad hoc signing alone does not unblock it.
 - **Where it lives:** I found no standard install location for the zip. Postvorta takes a configured path, with `/usr/local/bin/astap_cli` as its own default. It does not search `PATH`. The binary's name inside the zip is to be confirmed (bench check 1).
 - **GUI app:** `astap_M1.pkg` installs `/Applications/ASTAP.app`. The alpha supports and tests only `astap_cli`, not the GUI application's binary.
 - **Without a display:** the command-line program's `uses` clause has only `Classes, SysUtils, CustApp` and its own solving units, with no GUI toolkit (main). That indicates a console program, but it has not been run on a Mac without a graphical session (bench check 1).
@@ -195,7 +197,7 @@ The online astrometry.net service was not examined; a supervised session should 
 
 ## Bench checks
 
-All need the reference Mac. None has been run. They are filed as issues with the label `bench`, and "bench check N" above counts them in this order: 1 is [#73](https://github.com/ceebeelabs/postvorta/issues/73), 2 is [#74](https://github.com/ceebeelabs/postvorta/issues/74), 3 is [#75](https://github.com/ceebeelabs/postvorta/issues/75), 4 is [#76](https://github.com/ceebeelabs/postvorta/issues/76), 5 is [#77](https://github.com/ceebeelabs/postvorta/issues/77).
+All need the reference Mac. Checks 1 and 2 have been run in part: the quarantine result of check 1 ([#73](https://github.com/ceebeelabs/postvorta/issues/73)) and the exit codes and the `-D` behavior of check 2 ([#74](https://github.com/ceebeelabs/postvorta/issues/74)) are measured and recorded in sections 1 and 4. The rest of their steps and checks 3 to 5 have not been run. They are filed as issues with the label `bench`, and "bench check N" above counts them in this order: 1 is [#73](https://github.com/ceebeelabs/postvorta/issues/73), 2 is [#74](https://github.com/ceebeelabs/postvorta/issues/74), 3 is [#75](https://github.com/ceebeelabs/postvorta/issues/75), 4 is [#76](https://github.com/ceebeelabs/postvorta/issues/76), 5 is [#77](https://github.com/ceebeelabs/postvorta/issues/77).
 
 ### `bench`: Install and run astap_cli on Apple silicon
 
@@ -252,10 +254,10 @@ Record: the offsets in arcseconds, and the offset to the same coordinates preces
 
 ## Not verified
 
-- ASTAP's behavior when run: I read documentation and source only. No binary or database was downloaded.
+- ASTAP's behavior when run, beyond what bench checks 1 and 2 measured (the quarantine block, exit 1 in each failure case run, and `-D` naming a missing database solving with another without a warning). The rest of this document is from documentation and source only.
 - The source I read is an unofficial GitHub mirror. I did not open SourceForge's own code repository, and did not confirm that the shipped macOS binaries were built from these files.
-- The exit code behavior in section 1.
-- The command-line binary's name, location, signing and quarantine needs, and operation without a display.
+- Exit codes and output files in cases beyond those #74 reported, including the help branch and a call without `-f`, which are read from source only.
+- The command-line binary's name, location and operation without a display. Its quarantine need is measured (section 4); whether ad hoc signing is needed after clearing it is not recorded.
 - The databases' installed sizes and file counts, and D05, D20 and D80 star densities.
 - The epoch of the databases' star positions, and ICRS versus FK5.
 - Field of view ranges rest on the macOS installer readme. The web page says only that D05, D20, D50 or D80 suit 0.6° or larger. The page's automatic selection order (V50, D50, D20, D05, D80) also differs from the command-line source (D80, D50, V50, D20, D05).

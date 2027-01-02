@@ -59,6 +59,15 @@ Known limitations:
   [ADR 0004](docs/adr/0004-device-identity-and-roles.md).
 - **Plain HTTP.** Anyone who can capture the traffic can use the token. Use a
   trusted network only, and never forward it to the internet.
+- **PHD2 is open to the network.** It listens on every interface, on port 4400,
+  with no authentication. Keep that network trusted.
+- **A pulled camera cable is not reported by the driver.** Readings freeze,
+  the temperature included, and a cooler shown as on stays shown as on. Postvorta
+  stops at the exposure deadline.
+- **Restarting `indiserver` switches the cooler off.** The camera warms
+  unramped, and the session must cool again.
+- **A cooling target the camera cannot reach.** The driver stays Busy and
+  Postvorta waits until the cooling deadline.
 - **Extra tabs on one device can stall**, their Stop button too. Keep one tab
   open.
 
@@ -88,13 +97,21 @@ Neither has been tried.
 **2. PHD2 and its profile.** Install [PHD2](https://openphdguiding.org/). In
 PHD2, make an equipment profile for guiding:
 
-- Choose the guide camera explicitly, through PHD2's own ZWO driver, with only
-  that camera plugged in. With no camera chosen, PHD2 takes the first one it
-  finds, which could be the imaging camera.
+- Choose the guide camera explicitly, through PHD2's own ZWO driver. With more
+  than one ZWO camera attached and none chosen, PHD2 may open the imaging
+  camera, which silently breaks the INDI side until the INDI server is
+  restarted.
+- Make one profile for each guide camera, with PHD2's wizard. Do not change the
+  camera in an existing profile: on macOS 27 the Intel build hangs for good on
+  its "image scale changed" alert and must be killed.
 - Set the mount to the INDI mount, on the same INDI server. A guide cable (ST-4)
   is not supported.
 - Set the profile's Dither Scale to 1.
 - Leave PHD2's event server on, as it is by default.
+
+The macOS build of PHD2 is Intel only and runs under Rosetta. macOS 27 says it
+will not open in macOS 28, so stay on macOS 27 until
+[#589](https://github.com/ceebeelabs/postvorta/issues/589) is settled.
 
 Note the profile's name, the guide camera's frame size and the names PHD2 shows
 for the camera and the mount: the configuration needs them. See
@@ -104,8 +121,9 @@ for the camera and the mount: the configuration needs them. See
 `astap_command-line_version_macOS_M1.zip`, from ASTAP's
 [macOS installer folder](https://sourceforge.net/projects/astap-program/files/macOS%20installer/).
 Put its program at `/usr/local/bin/astap_cli`, or name its path in the
-configuration; macOS may ask for it to be signed
-([docs/04-plate-solving.md](docs/04-plate-solving.md#4-installing-and-running-on-macos-with-apple-silicon)).
+configuration. Gatekeeper blocks the downloaded program; clear it with
+`xattr -d com.apple.quarantine <path to astap_cli>`. Ad hoc signing alone does
+not ([docs/04-plate-solving.md](docs/04-plate-solving.md#4-installing-and-running-on-macos-with-apple-silicon)).
 Then install a [star database](https://sourceforge.net/projects/astap-program/files/star_databases/)
 that suits the height of your field: D50 for 0.2° to 6°, D80 from 0.15° to
 0.2°. This guide does not identify a suitable database for a field below 0.15°.
@@ -149,7 +167,9 @@ not start while a required key is missing, and the refusal names it.
 
 ### Start
 
-1. **The INDI server.** Start it first, and wait for its devices.
+1. **The INDI server.** Attach and power every camera first: `indi_asi_ccd`
+   looks for newly attached cameras for 60 seconds only. Then start the server
+   and wait for its devices.
 
    ```sh
    PATH=~/indi-2.2.6/bin:$PATH indiserver -r 0 -v indi_eqmod_telescope indi_asi_ccd indi_asi_wheel
@@ -157,7 +177,11 @@ not start while a required key is missing, and the refusal names it.
 
 2. **The mount.** With another INDI client, select the EQMod driver's serial
    port (it starts out set to a network connection), set the site location and
-   time, and unpark the mount. Postvorta does none of these.
+   time, and unpark the mount. Postvorta does none of these. Name the mount's
+   port; another USB serial device, a powerbox for example, also appears as a
+   `/dev/cu.usbserial-*` port. How the mount connects, by its own USB port or,
+   on the earlier EQ6-R Pro, by an EQMOD cable, is in
+   [docs/02-mount.md](docs/02-mount.md#connection).
 3. **PHD2.** Start it, and leave connecting its equipment to Postvorta. It stops
    if PHD2 has equipment connected under another profile.
 4. **Postvorta.**
@@ -168,6 +192,16 @@ not start while a required key is missing, and the refusal names it.
 
    It prints the address to open in a browser, by default
    <http://127.0.0.1:8080>. Log in with the token.
+
+### After a knocked camera cable
+
+1. Press Stop in the browser.
+2. Restart `indiserver`, with the cameras attached and powered first.
+3. Restart Postvorta.
+4. Open the session.
+
+A stale Alert on the exposure property blocks new exposures until the server
+is restarted, so restarting Postvorta alone is not enough.
 
 ### The token
 
