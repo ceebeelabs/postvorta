@@ -73,7 +73,7 @@ The source comments that the `.ini` is written in a single write, so it is compl
 | 33 | Error reading star database |
 | 34 | Error updating input file (only with `-update`) |
 
-**Measured on the reference Mac ([#74](https://github.com/ceebeelabs/postvorta/issues/74)):** every failure exits 1, whatever the cause, so the table above does not hold for 2, 16, 32 and 33. The exit code cannot tell the causes apart. The `.ini` is written first and its `ERROR=` line keeps the cause.
+**Measured on the reference Mac ([#74](https://github.com/ceebeelabs/postvorta/issues/74)):** in every failure case the bench check ran (the cases listed under "Confirm ASTAP's exit codes and output files" below), ASTAP exited 1, whatever the cause, so the table above did not hold for 2, 16, 32 and 33 there. Do not use the exit code to tell those causes apart. A failure of `-update` (documented as 34) is not among the cases run and is unmeasured. The `.ini` is written first and its `ERROR=` line keeps the cause.
 
 **`-D` naming a database that is not installed does not fail.** ASTAP solves with another database and prints no warning, so a solve under `-D d80` does not show that D80 was used. Check which databases are installed, as in section 3.
 
@@ -254,7 +254,7 @@ Record: the offsets in arcseconds, and the offset to the same coordinates preces
 
 ## Not verified
 
-- ASTAP's behavior when run, beyond what bench checks 1 and 2 measured (the quarantine block, every failure exiting 1, and `-D` naming a missing database solving with another without a warning). The rest of this document is from documentation and source only.
+- ASTAP's behavior when run, beyond what bench checks 1 and 2 measured (the quarantine block, exit 1 in each failure case run, and `-D` naming a missing database solving with another without a warning). The rest of this document is from documentation and source only.
 - The source I read is an unofficial GitHub mirror. I did not open SourceForge's own code repository, and did not confirm that the shipped macOS binaries were built from these files.
 - Exit codes and output files in cases beyond those #74 reported, including the help branch and a call without `-f`, which are read from source only.
 - The command-line binary's name, location and operation without a display. Its quarantine need is measured (section 4); whether ad hoc signing is needed after clearing it is not recorded.
