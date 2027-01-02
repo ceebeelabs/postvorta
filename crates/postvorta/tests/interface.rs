@@ -108,8 +108,10 @@ const LIMITATIONS: [&str; 7] = [
      Assume nothing else stops the mount; the driver's horizon limits are not protection.",
     "A laptop must stay open and on mains power. Closing the lid still puts it to sleep.",
     "Verified with Siril only. Not tested with WBPP.",
-    "Verified on one rig at most. Only equipment in the hardware table (docs/hardware.md) \
-     has been run on real hardware.",
+    "Verified on one bench setup at most. Only capture sessions with two cameras, cooling, \
+     stop and resume, recovery after a kill, and PHD2 looping on a guide camera have been \
+     run on real hardware. The mount, guiding through Postvorta, plate solving, the filter \
+     wheel and a night under the sky have not.",
     "Cameras that cannot be told apart. Postvorta stops; two connected cameras of one \
      model are unsupported, even with different serials.",
     "Plain HTTP. Anyone who can capture the traffic can use the token. Use a trusted \
@@ -150,7 +152,7 @@ fn the_page_is_right_about_the_hardware_table() {
     // The heading row and the rule under it.
     let rows = table.lines().filter(|line| line.starts_with('|')).count();
     assert_eq!(
-        words(body(&answer)).contains("The table has no entry yet."),
+        words(body(&answer)).contains("has no entry for them yet."),
         rows == 2
     );
 }
@@ -303,5 +305,5 @@ fn the_readme_states_each_limitation_and_credits_gaia() {
 fn the_readme_is_right_about_the_hardware_table() {
     let table = include_str!("../../../docs/hardware.md");
     let rows = table.lines().filter(|line| line.starts_with('|')).count();
-    assert_eq!(readme().contains("The table has no entry yet."), rows == 2);
+    assert_eq!(readme().contains("has no entry for them yet."), rows == 2);
 }
