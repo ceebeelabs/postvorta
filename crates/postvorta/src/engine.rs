@@ -287,7 +287,9 @@ struct Seen {
 /// A session that waits for the operator's approval of the cutoff.
 enum Opening {
     Start(Box<Plan>),
-    Reopen(SessionId),
+    /// Whether the operator has said, with Resume, that the devices that are
+    /// not connected may be.
+    Reopen(SessionId, bool),
 }
 
 /// What an open question asks for.
@@ -550,6 +552,15 @@ enum Reopened {
         frames: Vec<FrameId>,
         notes: Vec<String>,
     },
+    /// A camera or wheel reports itself disconnected: opening the session
+    /// would connect it, which waits for Resume.
+    Waiting {
+        report: Box<Report>,
+        plan: Value,
+        frames: Vec<FrameId>,
+        notes: Vec<String>,
+        which: String,
+    },
 }
 
 /// What a command that was carried out leaves to be done.
@@ -618,6 +629,9 @@ pub(crate) struct Engine {
     /// What watches the journal and frame files of the open session.
     open_disk: Option<Watch>,
     resolving: Option<Resolving>,
+    /// A session shown while a device it needs is not connected: Resume
+    /// connects the devices (ADR 0099).
+    deferred: Option<SessionId>,
     awake: KeepAwake,
     /// How many sessions were opened, or tried, in this run. Keeping the Mac
     /// awake is asked for by this number.
@@ -677,6 +691,7 @@ impl Engine {
             live: None,
             open_disk: None,
             resolving: None,
+            deferred: None,
             awake,
             openings: 0,
             path_stopped: None,
@@ -958,7 +973,7 @@ impl Engine {
             Command::Mount => self.hold_mount(stops),
             Command::ListSessions => self.list_again().await,
             Command::SkipLights { session } => self.skip_lights(&id, session),
-            Command::Resume { session: None } => self.go_on(stops),
+            Command::Resume { session: None } => self.go_on(stops).await,
             Command::Resume {
                 session: Some(session),
             } => self.reopen(session, stops).await,
@@ -1037,6 +1052,7 @@ impl Engine {
             }
         }
         self.resolving = None;
+        self.deferred = None;
         self.view.status = "idle";
         self.view.session = None;
         self.view.plan = Value::Null;
@@ -1311,14 +1327,14 @@ impl Engine {
                     Err(why) => Err(self.not_opened("the session did not start", why)),
                 };
             }
-            Opening::Reopen(session) => {
+            Opening::Reopen(session, connect) => {
                 let mut environment = recording(writers);
                 environment.files = watch.files(environment.files);
                 let opening = open_existing(
                     config,
                     deadlines,
                     run,
-                    session,
+                    (session, connect),
                     mount,
                     OnDisk {
                         journal: environment,
@@ -1329,6 +1345,35 @@ impl Engine {
                 let opened = self.during(watch.bounded(limit, opening)).await;
                 let opened = opened.and_then(|opened| opened);
                 match opened {
+                    Ok(Reopened::Waiting {
+                        report,
+                        plan,
+                        frames,
+                        notes,
+                        which,
+                    }) => {
+                        let states = Progress {
+                            frames: frame_states(frames, &report),
+                            current: None,
+                        };
+                        self.view.frames = watch::channel(states).1;
+                        self.view.read_answers(session, report.answers.clone());
+                        for note in notes {
+                            self.view.say(note);
+                        }
+                        let reason = format!(
+                            "capture is waiting for Resume: {which} not reported connected. \
+                             Nothing was sent to it. Resume will connect it, check that it is \
+                             the assigned device, and show what a further Resume does"
+                        );
+                        self.view.say(&reason);
+                        self.view.status = "paused";
+                        self.view.pause = Some(("opened", reason));
+                        self.view.session = Some(session);
+                        self.view.plan = plan;
+                        self.deferred = Some(session);
+                        return Ok(Next::Answer(json!({ "session": session.to_string() })));
+                    }
                     Ok(Reopened::Ready(opened)) => {
                         self.open_disk = Some(watch);
                         return Ok(self.reopened(*opened));
@@ -1439,8 +1484,17 @@ impl Engine {
     }
 
     /// The paused sequence goes on.
-    fn go_on(&mut self, stops: u64) -> Result<Next, String> {
+    async fn go_on(&mut self, stops: u64) -> Result<Next, String> {
         self.may_begin(stops)?;
+        if let (Some(session), "paused") = (self.deferred, self.view.status) {
+            // Connects what was left, and shows the session again.
+            ready_to_start(&self.config)?;
+            let opening = Opening::Reopen(session, true);
+            return match self.mount_settings()? {
+                Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
+                None => self.open(opening, None, None).await,
+            };
+        }
         match (&self.live, self.view.status) {
             (Some(_), "paused" | "stopped") => Ok(Next::Run(json!({}))),
             _ => Err("there is no paused sequence to resume".to_owned()),
@@ -1500,7 +1554,7 @@ impl Engine {
     async fn reopen(&mut self, session: SessionId, stops: u64) -> Result<Next, String> {
         self.may_begin(stops)?;
         ready_to_start(&self.config)?;
-        let opening = Opening::Reopen(session);
+        let opening = Opening::Reopen(session, false);
         match self.mount_settings()? {
             Some((_, proposal)) => Ok(self.ask_cutoff(opening, &proposal)),
             None => self.open(opening, None, None).await,
@@ -3744,7 +3798,7 @@ async fn open_existing(
     config: Arc<Config>,
     deadlines: StepDeadlines,
     run: String,
-    id: SessionId,
+    (id, connect): (SessionId, bool),
     mount: Option<WithMount>,
     on: OnDisk,
     previews: Previews,
@@ -3794,10 +3848,67 @@ async fn open_existing(
     servable(&plan, config.mount.is_some())?;
     let report = session.report.as_ref().ok_or("the session has no report")?;
     let mut said = notes(report, session.repaired.is_some());
+    if !connect && let Some(which) = would_connect(&config, deadlines).await {
+        return Ok(Reopened::Waiting {
+            report: Box::new(report.clone()),
+            frames: plan.shots(id).iter().map(|(_, shot)| shot.frame).collect(),
+            plan: session.plan.clone(),
+            notes: said,
+            which,
+        });
+    }
     let mut opened = assemble(config, deadlines, session, plan, mount, previews).await?;
     said.append(&mut opened.notes);
     opened.notes = said;
     Ok(Reopened::Ready(Box::new(opened)))
+}
+
+/// Which of the camera and the wheel, in words, report themselves
+/// disconnected or failed, so that their role check would connect them. It
+/// only looks: nothing is sent. `None` where none would be, and where the
+/// server or a device cannot be read, which the role check then says.
+async fn would_connect(config: &Config, deadlines: StepDeadlines) -> Option<String> {
+    let camera = config.camera.as_ref()?;
+    let (client, _) = Client::new(config.indi_address);
+    client.connect(deadlines.camera_connect).await.ok()?;
+    let mut roles = vec![("the camera", &camera.device, ImagingRole::Camera)];
+    if let (false, Some(wheel)) = (config.no_filter_wheel, &config.filter_wheel)
+        && wheel.device != camera.device
+    {
+        roles.push(("the filter wheel", &wheel.device, ImagingRole::FilterWheel));
+    }
+    let mut which = Vec::new();
+    for (name, device, role) in roles {
+        if !matches!(
+            read_listed(&client, device, role, deadlines.camera_connect).await,
+            Ok(Some(_))
+        ) {
+            continue;
+        }
+        let link = match role {
+            ImagingRole::Camera => {
+                IndiCameraStatus::new(client.clone(), device)
+                    .report()
+                    .connection
+            }
+            ImagingRole::FilterWheel => {
+                IndiFilterWheelStatus::new(client.clone(), device)
+                    .report()
+                    .connection
+            }
+        };
+        if matches!(
+            (&link, link.settled()),
+            (_, Some(Link::Disconnected)) | (Reading::Alert(_), _)
+        ) {
+            which.push(name);
+        }
+    }
+    match which.as_slice() {
+        [] => None,
+        [one] => Some(format!("{one} is")),
+        _ => Some(format!("{} are", which.join(" and "))),
+    }
 }
 
 /// What reconcile found that the operator is told, on every open.
@@ -4189,7 +4300,7 @@ mod tests {
                 config,
                 deadlines,
                 run,
-                id,
+                (id, true),
                 None,
                 on(writers),
                 Previews::new(),

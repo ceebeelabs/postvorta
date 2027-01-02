@@ -1140,6 +1140,64 @@ fn a_session_opened_after_a_crash_only_shows_and_waits_for_resume() {
     assert_eq!(core.files(&session).len(), 4);
 }
 
+/// Issue #592, ADR 0099: opening a session whose camera and wheel report
+/// disconnected sends them nothing, not even the connection. Resume connects
+/// them and shows what a further Resume does, which then takes the frames.
+#[test]
+fn opening_a_session_sends_no_connection_command_to_a_disconnected_device() {
+    let core = start();
+    core.server.hang_exposure_after(1);
+    let session = core.start_plan(json!([lights(2)]));
+    let deadline = Instant::now() + LONG;
+    while exposures(&core.server) < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let core = core.restart_after_kill();
+    core.server.update(
+        CAMERA,
+        "CCD_EXPOSURE",
+        State::Ok,
+        &[("CCD_EXPOSURE_VALUE", "0")],
+    );
+    let off = [("CONNECT", "Off"), ("DISCONNECT", "On")];
+    for device in [CAMERA, FILTER_WHEEL] {
+        core.server.update(device, "CONNECTION", State::Idle, &off);
+    }
+    let sent = |core: &Core| {
+        [CAMERA, FILTER_WHEEL].map(|device| rig::commanded(&core.server, device).len())
+    };
+    let (before, taken) = (sent(&core), exposures(&core.server));
+
+    core.done("resume", json!({"session": session}));
+    let state = core.state();
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(state["pause"]["kind"], "opened", "{state:#}");
+    assert_eq!(state["prompt"], Value::Null, "{state:#}");
+    let reason = state["pause"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("the camera and the filter wheel are not reported connected"),
+        "{reason}"
+    );
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(sent(&core), before);
+    assert_eq!(exposures(&core.server), taken);
+
+    // Resume connects them, and the session is shown again, still untaken.
+    core.done("resume", json!({}));
+    let state = core.until("the session shown", |state| {
+        state["pause"]["kind"] == "opened"
+            && state["pause"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Resume will"))
+    });
+    assert_ne!(sent(&core), before);
+    assert_eq!(state["status"], "paused", "{state:#}");
+    assert_eq!(exposures(&core.server), taken);
+    core.done("resume", json!({}));
+    core.until_status("paused");
+}
+
 /// Issue #592, ADR 0099: a session with every frame saved is opened and
 /// shown too, and says that Resume takes no frame.
 #[test]

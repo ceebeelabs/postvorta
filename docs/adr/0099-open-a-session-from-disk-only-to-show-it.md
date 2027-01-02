@@ -15,6 +15,8 @@ Reconcile is unchanged: the interrupted step is still recorded as unknown on ope
 
 The pause says what Resume will do next: the question of the cover that it asks first, if it does; with a mount, that the mount's questions come first; the cooler target it sends, if it is not yet sent in this run; and the frames it takes, a retake named as one ("retake frame 2, then frames 3 and 4"). Where no frame is left, it says so. The text is built from the same state the run uses. When lights skipped earlier are planned again, the pause has the kind `skipped_lights` and says so as ADR 0077 does; otherwise its kind is `opened`. A pause made by opening is not journaled as `sequence_paused`, as in ADR 0077.
 
+Connecting a device is a command. Before it verifies the camera and the wheel, opening only looks at what they report. If one reports itself disconnected, or a failed connection, opening sends it nothing: the session is shown with the reason that the device is not reported connected, with no sequence made, and a `resume` without a session connects the devices through their role checks and shows the session again, now with what a further Resume does. A device that reports itself connected is only asked for its properties, as before.
+
 Every question that belongs to the resumed work (the cover, the mount, the guider) is asked after Resume, not before. With a mount, the confirmation of the cutoff limits still comes with opening, because the claim of the mount and its cutoff belong to the session being open and not to its sequence.
 
 ## Considered options

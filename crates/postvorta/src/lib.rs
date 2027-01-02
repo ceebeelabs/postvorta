@@ -2408,8 +2408,10 @@ mod tests {
                     Some(id) => {
                         let resume = json!({ "session": id.to_string() });
                         command(address, &token, "a", "resume", resume).await;
-                        // Opened only; Resume takes it on.
+                        // Opened only, with the devices not yet connected;
+                        // one Resume connects them, the next takes it on.
                         command(address, &token, "r", "resume", json!({})).await;
+                        command(address, &token, "s", "resume", json!({})).await;
                     }
                     None => {
                         command(address, &token, "a", "start", dark_plan()).await;
@@ -2660,6 +2662,7 @@ mod tests {
                 let answer = command(address, &token, "c", "resume", resume).await;
                 assert!(answer.contains("\"status\":\"done\""), "{answer}");
                 command(address, &token, "r", "resume", json!({})).await;
+                command(address, &token, "s", "resume", json!({})).await;
                 let state = state_where(&mut stream, |s| s["prompt"]["kind"] == "cover").await;
                 assert_eq!(state["unknown_steps"], json!([]), "{state:#}");
             },
