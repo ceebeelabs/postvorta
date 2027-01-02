@@ -51,11 +51,9 @@ Known limitations:
 - **A laptop must stay open and on mains power.** Closing the lid still puts it
   to sleep.
 - **Verified with Siril only.** Not tested with WBPP.
-- **Verified on one bench setup at most.** The checks listed in the status
-  note at the top were run on the bench; the
-  [hardware table](docs/hardware.md) has no entry for them yet, because it
-  records only checks tied to a bench issue. Nothing else has been run on real
-  hardware.
+- **Verified on one bench setup at most.** Only the bench checks named in the
+  status note at the top have been run on real hardware. The
+  [hardware table](docs/hardware.md) has no entry for them yet.
 - **Cameras that cannot be told apart.** Postvorta stops; two connected cameras
   of one model are unsupported, even with different serials. See
   [ADR 0004](docs/adr/0004-device-identity-and-roles.md).
