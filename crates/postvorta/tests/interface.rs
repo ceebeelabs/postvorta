@@ -108,8 +108,10 @@ const LIMITATIONS: [&str; 7] = [
      Assume nothing else stops the mount; the driver's horizon limits are not protection.",
     "A laptop must stay open and on mains power. Closing the lid still puts it to sleep.",
     "Verified with Siril only. Not tested with WBPP.",
-    "Verified on one bench setup at most. Only the bench checks named in the status note at \
-     the top have been run on real hardware.",
+    "Verified on one bench setup at most. Only capture sessions with two cameras, cooling, \
+     stop and resume, recovery after a kill, and PHD2 looping on a guide camera have been \
+     run on real hardware. The mount, guiding through Postvorta, plate solving, the filter \
+     wheel and a night under the sky have not.",
     "Cameras that cannot be told apart. Postvorta stops; two connected cameras of one \
      model are unsupported, even with different serials.",
     "Plain HTTP. Anyone who can capture the traffic can use the token. Use a trusted \
