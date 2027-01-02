@@ -51,9 +51,11 @@ Known limitations:
 - **A laptop must stay open and on mains power.** Closing the lid still puts it
   to sleep.
 - **Verified with Siril only.** Not tested with WBPP.
-- **Verified on one rig at most.** Only equipment in the
-  [hardware table](docs/hardware.md) has been run on real hardware. The table
-  has no entry yet.
+- **Verified on one bench setup at most.** The checks listed in the status
+  note at the top were run on the bench; the
+  [hardware table](docs/hardware.md) has no entry for them yet, because it
+  records only checks tied to a bench issue. Nothing else has been run on real
+  hardware.
 - **Cameras that cannot be told apart.** Postvorta stops; two connected cameras
   of one model are unsupported, even with different serials. See
   [ADR 0004](docs/adr/0004-device-identity-and-roles.md).
@@ -75,7 +77,7 @@ The software is provided without warranty of any kind; see the licenses.
 
 ## Running the alpha
 
-None of these steps has been checked on real hardware. The research documents
+Only the checks in the status note at the top have been run on real hardware; the rest of these steps have not. The research documents
 linked below say what is not verified and which bench check will tell.
 
 ### Install
