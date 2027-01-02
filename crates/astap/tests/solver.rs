@@ -12,7 +12,8 @@ use postvorta_model::{
     Availability, Degrees, Hours, J2000, SolveHint, SolveOutcome, Solver, for_journal,
 };
 use postvorta_testkit::solver::{
-    FakeSolver, NO_SOLUTION_INI, NOT_ENOUGH_STARS_INI, Run, SOLVED_INI,
+    FakeSolver, NO_SOLUTION_INI, NO_SOLUTION_REAL_FORM_INI, NOT_ENOUGH_STARS_INI, Run, SOLVED_INI,
+    SOLVED_REAL_FORM_INI,
 };
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -550,6 +551,39 @@ async fn warnings_are_surfaced_with_a_solution_and_with_a_failure() {
     assert_eq!(
         report.warnings,
         vec!["Check the field of view.".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn the_number_form_astap_writes_is_parsed_and_its_warning_reported() {
+    let bench = Bench::new();
+    let astap = bench.start().await;
+    bench.solver.script(&[Run::new(SOLVED_REAL_FORM_INI, 0)]);
+    let report = astap.solve_report(&bench.frame, hint(DEADLINE)).await;
+    let SolveOutcome::Solved(solution) = report.outcome else {
+        panic!("{:?}", report.outcome);
+    };
+    // The center's right ascension is in hours.
+    assert!((solution.center.ra().get() - 8.5275045601781400E+001 / 15.0).abs() < 1e-12);
+    assert_eq!(solution.center.dec().get(), -2.4584387956183806E+000);
+    assert_eq!(solution.scale.get(), 2.7960282611725875E-004);
+    let warning = vec!["Warning, small image dimensions!!".to_string()];
+    assert_eq!(report.warnings, warning);
+    assert_eq!(solution.warnings, warning);
+}
+
+#[tokio::test]
+async fn a_no_solution_file_in_astaps_form_is_no_solution_with_its_warning() {
+    let bench = Bench::new();
+    let astap = bench.start().await;
+    bench
+        .solver
+        .script(&[Run::new(NO_SOLUTION_REAL_FORM_INI, 1)]);
+    let report = astap.solve_report(&bench.frame, hint(DEADLINE)).await;
+    assert_eq!(report.outcome, SolveOutcome::NoSolution);
+    assert_eq!(
+        report.warnings,
+        vec!["Warning, small image dimensions!!".to_string()]
     );
 }
 
